@@ -16,6 +16,8 @@ from rerun.catalog import CatalogClient
 from simplecv.catalog_layers import atomic_recording, register_layer
 from simplecv.run_record import start_run, write_run_record
 
+from pipelines.capture_to_splat import dataset_of
+
 LAYER_OF_TASK: dict[str, str] = {
     "posekit-lens-masks": "lens_mask", "slam-rs-catalog-layer": "slam_rs", "dataforge-insta360-face-masks": "masks", "colsfm-catalog": "colsfm",
 }
@@ -42,5 +44,5 @@ with atomic_recording(path, application_id="fake-stage", recording_id=segment, s
         recording.flush()
         os.kill(os.getpid(), signal.SIGKILL)
     write_run_record(recording, run.finish(layer, segment))
-register_layer(CatalogClient(catalog_url).get_dataset(name=segment.split("__", 1)[0]), [path], layer)
+register_layer(CatalogClient(catalog_url).get_dataset(name=dataset_of(segment)), [path], layer)
 print(f"{task}: registered {path} as {layer}")

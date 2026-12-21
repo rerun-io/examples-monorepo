@@ -60,6 +60,7 @@ from dataforge.das_ego.source import (
 from dataforge.identity import SequenceIdentity
 from dataforge.logging_toolkit import (
     FRAME_INDEX_FIELD,
+    VIDEO_TIME_FIELD,
     ChunkBatcher,
     ImuChannel,
     annotation_context,
@@ -87,12 +88,6 @@ SIDECAR_DECODERS: tuple[str, ...] = ("protobuf", "schema", "stats", "metadata", 
 SIDECAR_APPLICATION_ID: str = "dataforge-genrobot-sidecar"
 """Its own application id, so a viewer that opens it never merges its raw topics into the segment."""
 
-VIDEO_TIME_FIELD: pa.Field = (
-    rrc.Chunk.from_columns("/", indexes=[time_column(np.array([0], dtype=np.int64))], columns=rr.Scalars.columns(scalars=[0.0]))
-    .to_record_batch()
-    .schema.field(schema.TIMELINE)
-)
-"""Rerun-derived index field of the ``video_time`` duration timeline."""
 
 
 def exposure_path(cam: int) -> str:

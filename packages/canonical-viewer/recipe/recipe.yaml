@@ -6,7 +6,7 @@
 # package directory holds target/ (tens of GB).
 context:
   # The Rerun tag of canonical_viewer/apis/prepare_rerun.py (ci/tests/test_rerun_pins.py checks it).
-  rerun_version: "0.44.0"
+  rerun_version: "0.46.1"
 
 package:
   name: rerun-canonical
@@ -28,10 +28,14 @@ source:
     target_directory: depth-video-viewer
     filter:
       exclude: ["**/target/**", "data/**", ".pixi/**", "**/__pycache__/**", ".pytest_cache/**", ".ruff_cache/**"]
+  - path: ../../kornia-staging/crates/kornia-staging-vt
+    target_directory: kornia-staging/crates/kornia-staging-vt
+    filter:
+      exclude: ["**/target/**"]
 
 build:
   # Raise for every change to the extensions or patches at the same Rerun tag.
-  number: 5
+  number: 0
   script:
     - mkdir -p gsplat-rust-renderer/target
     - ln -sfn "$BUILD_PREFIX/share/brush-src" gsplat-rust-renderer/target/brush-src
@@ -118,6 +122,7 @@ tests:
   - script:
       - rerun-canonical --version
       - rerun-canonical mcp --help
+      - rerun-canonical server --help
 
 about:
   summary: The canonical Rerun viewer, rerun-canonical (the stock rerun command line with every viewer extension)

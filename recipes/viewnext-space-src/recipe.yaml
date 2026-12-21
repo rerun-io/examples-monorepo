@@ -1,0 +1,445 @@
+# The ViewNeXt Hugging Face Space (Journey9ni/ViewNeXt) at dda30d4: app.py (FastAPI demo site + studio), the `viewnext`
+# glue package, vendored MoGe and utils3d, and its assets (studio templates, caption embeddings, fonts, site/static),
+# installed as a tree at $PREFIX/share/viewnext-space. packages/viewnext-rerun's launcher runs app.py from there.
+# Sources: the Space's git tree at the commit (its Git LFS files are pointers there), then every LFS file pinned by
+# url + sha256 (an LFS oid is the sha256 of the content). Regenerate them with
+#   git -C <space clone> lfs ls-files -l <commit> | python -I recipes/viewnext-space-src/gen_space_lfs_sources.py <commit>
+# vendor/diffsynth is not installed: it is byte-identical to viewnext-src's (73/73 files), which also carries the
+# torchaudio build fix; app.py puts vendor/ first on sys.path, so a copy here would shadow it.
+# No patches: the local adaptations (spaces shim, local text encoder, memory manager) live in packages/viewnext-rerun.
+package:
+  name: viewnext-space-src
+  version: "0.0.1.dda30d4"
+
+source:
+  - git: https://huggingface.co/spaces/Journey9ni/ViewNeXt
+    rev: dda30d454ce20c5437b858069bab0d94e495c506
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/embeddings/indoor.pt
+    sha256: 266e98f1a420bd9b68d5d5856ca74a091c8be7e505f4faf39fe9fb1ea544e908
+    file_name: indoor.pt
+    target_directory: embeddings
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/embeddings/outdoor.pt
+    sha256: 8763d251a4ccc43a0e2c4d0e7531c729d8a799eddefb8681744ec18eb763b611
+    file_name: outdoor.pt
+    target_directory: embeddings
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/embeddings/scene.pt
+    sha256: cf37073cad92871cf105a348b291f795ed24bc3668d1d569441ffd5c4487bf1c
+    file_name: scene.pt
+    target_directory: embeddings
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/embeddings/templates/cave-home.pt
+    sha256: bc3b3118aa55de20738ea53606ccf92440269f24692c40859ef5c785072538c6
+    file_name: cave-home.pt
+    target_directory: embeddings/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/embeddings/templates/church-nave.pt
+    sha256: d5f247d40295445a120fccfdf9ebdd3dbda692e464c8bf6b23a7db783dc34419
+    file_name: church-nave.pt
+    target_directory: embeddings/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/embeddings/templates/courtyard-athens.pt
+    sha256: 5553b994379258fd7ed8d4bca6419666705bcd005384f215bb76c87d51a1450c
+    file_name: courtyard-athens.pt
+    target_directory: embeddings/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/embeddings/templates/courtyard-urbino.pt
+    sha256: 6b6197e146b9f8020f7b277908eecc524c337d5b4705e5bde70259f1a7e48710
+    file_name: courtyard-urbino.pt
+    target_directory: embeddings/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/embeddings/templates/kitchen.pt
+    sha256: d9290b1566ec7bb92c4195f6e5509cdeedcdde30474a1d26ce1250d318aece4d
+    file_name: kitchen.pt
+    target_directory: embeddings/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/embeddings/templates/library-asikkala.pt
+    sha256: e8952d5a5b322fca41da6384edf63b1410fa61364ac24d0764e768c2cff71f36
+    file_name: library-asikkala.pt
+    target_directory: embeddings/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/embeddings/templates/living-room.pt
+    sha256: 65830b1d853a596fa684f323cafed07873acd60b7f83b719bc7447870a38a4a5
+    file_name: living-room.pt
+    target_directory: embeddings/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/embeddings/templates/museum-hall.pt
+    sha256: 93a1923711efbe194ff96c05c274662329f95c909e5e030f88ce3e4f82eb1712
+    file_name: museum-hall.pt
+    target_directory: embeddings/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/embeddings/templates/priory-gate.pt
+    sha256: a51c3f0b784a5481c7ae92d938e65e3953214940f2fc219ae4b35483889baf15
+    file_name: priory-gate.pt
+    target_directory: embeddings/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/embeddings/templates/robot-hand.pt
+    sha256: 56a58c740323425cabf33136fe47912606f9bb005f539409373174bfebdbfda1
+    file_name: robot-hand.pt
+    target_directory: embeddings/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/embeddings/templates/street-corner.pt
+    sha256: d2c71ab0f5ce8bb9b186c3848dd49fb40be0ddd0cc522b52bd98f8042718a137
+    file_name: street-corner.pt
+    target_directory: embeddings/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/embeddings/templates/tiny-house.pt
+    sha256: bc4cd9340339d2d1e6f50dd681b9f04509354507658da28f522071666887c363
+    file_name: tiny-house.pt
+    target_directory: embeddings/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/fonts/EBGaramond-wght.ttf
+    sha256: ef9512f92f6d579e5dc75af59a5a4b1b8b47d2eda89e00b954d44520e5369027
+    file_name: EBGaramond-wght.ttf
+    target_directory: fonts
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/site/static/demo/cave/demo.mp4
+    sha256: 61c77d1c2a31fee6662db0059fe81299debc9ee6729fb9aab4ac5f468ff5d2a6
+    file_name: demo.mp4
+    target_directory: site/static/demo/cave
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/site/static/demo/cave/photo.jpg
+    sha256: dbae2c6da3ad597b26c02e72d0dc5a4e4b580dfae87b0f928b2d74a0cb1d7b55
+    file_name: photo.jpg
+    target_directory: site/static/demo/cave
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/site/static/demo/cave/poster.jpg
+    sha256: d8674be075f6b83b47b2eeedf58372578a03e564551ff825e5bf70cf8746c1cd
+    file_name: poster.jpg
+    target_directory: site/static/demo/cave
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/site/static/demo/demo.mp4
+    sha256: 2ed89f88401ec557531cd276d0c7b2619a30664368082e01b02093ae5f820501
+    file_name: demo.mp4
+    target_directory: site/static/demo
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/site/static/demo/house/demo.mp4
+    sha256: bf32fc6d01ce106e270f2302483b5fef55e6ed0311eaf880bd7de26ec3d62f46
+    file_name: demo.mp4
+    target_directory: site/static/demo/house
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/site/static/demo/house/photo.jpg
+    sha256: 3940776704d281eb6a17c67ae15d23e8f2369d0453a4aa8f4aea17ffdb0fe645
+    file_name: photo.jpg
+    target_directory: site/static/demo/house
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/site/static/demo/house/poster.jpg
+    sha256: b1dc053d6b185c0647b73398b914e0ce1852fcc3a2f51b880c7003a0e4884f0a
+    file_name: poster.jpg
+    target_directory: site/static/demo/house
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/site/static/demo/photo.jpg
+    sha256: 81f832a85652a1fdbba48da18f2be2be60041854bce40370be043bb8b05fbdd2
+    file_name: photo.jpg
+    target_directory: site/static/demo
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/site/static/demo/poster.jpg
+    sha256: ed2986f5ba375132d3470ea24a43086565dd6ec136207939b9e831264cbb88c2
+    file_name: poster.jpg
+    target_directory: site/static/demo
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/site/static/demo/robot/demo.mp4
+    sha256: 240b69deaff2681fb35895e1ad3d465d69fb3a1e0985d952794435c7bc478454
+    file_name: demo.mp4
+    target_directory: site/static/demo/robot
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/site/static/demo/robot/photo.jpg
+    sha256: 3bcc3697ff3f28cd5e1a21ba934bf181d7206d40b590580f92ff5aa1bd04973c
+    file_name: photo.jpg
+    target_directory: site/static/demo/robot
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/site/static/demo/robot/poster.jpg
+    sha256: 090a0c206df799309694e39223231758d031a2b2a0131ade390eb7d98579a373
+    file_name: poster.jpg
+    target_directory: site/static/demo/robot
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/site/static/demo/street/demo.mp4
+    sha256: ce97cb502d55f2eb325bc483788dc7ca7d55c45429b142e193acd7ab9018d687
+    file_name: demo.mp4
+    target_directory: site/static/demo/street
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/site/static/demo/street/photo.jpg
+    sha256: c2f4f0395fcce2643be4b81fba5e66be48d7fd7fc06ff74bb5a77e60724267a9
+    file_name: photo.jpg
+    target_directory: site/static/demo/street
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/site/static/demo/street/poster.jpg
+    sha256: bc21a56ea37f2ec96b9f03130ce61c5b00accbeaaf5bb2459fa1cca8d9745673
+    file_name: poster.jpg
+    target_directory: site/static/demo/street
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/site/static/flow/studio-flow-house.jpg
+    sha256: fabe989edc35ce4a36f12e648a6f91b0cea17fa53782921ebba3eccd9b4bf1be
+    file_name: studio-flow-house.jpg
+    target_directory: site/static/flow
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/site/static/flow/studio-flow-house.mp4
+    sha256: 440a0d15cdeb6690d00237f89873316c2f41046708f2861af04fbd51e5d1db54
+    file_name: studio-flow-house.mp4
+    target_directory: site/static/flow
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/site/static/flow/studio-flow-robot.jpg
+    sha256: 929a5c4d96998440ee6f48a77c5e0a5bb7d428b5824eca8bb072f95a8f916fcb
+    file_name: studio-flow-robot.jpg
+    target_directory: site/static/flow
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/site/static/flow/studio-flow-robot.mp4
+    sha256: 530288f635b33ad1a75707d36d6819118f6165fd950bd4ede38e2523d5933659
+    file_name: studio-flow-robot.mp4
+    target_directory: site/static/flow
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/site/static/flow/studio-flow.jpg
+    sha256: 151a86358cf12cae43a8d946313049d11905259a010d1f483757a9aff03cac61
+    file_name: studio-flow.jpg
+    target_directory: site/static/flow
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/site/static/flow/studio-flow.mp4
+    sha256: 33bc365da408866a241e12182b9188b528a5abed9052065292b01055d300f709
+    file_name: studio-flow.mp4
+    target_directory: site/static/flow
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/site/static/how-path.jpg
+    sha256: 5339fdeb811c80ed5b8ab9cbc022c6fdc95f37b6def97a223368636170b05287
+    file_name: how-path.jpg
+    target_directory: site/static
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/site/static/how-photo.jpg
+    sha256: 7a965c050ae629363b749cc339c9e298139c5ee4bb77795be0924593aedb45e5
+    file_name: how-photo.jpg
+    target_directory: site/static
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/site/static/how-video.jpg
+    sha256: 3bbb746bfa01f09acd492f7b24e7435ee487ca93d367fa5fad06c973fd22b990
+    file_name: how-video.jpg
+    target_directory: site/static
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/site/static/og.jpg
+    sha256: b808f68a0a344c38785ead58b65212bd3ab90f022f0c2a66e278850640368d4d
+    file_name: og.jpg
+    target_directory: site/static
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/cave-home-views/01.jpg
+    sha256: 422f287e4963343275eac22175f0faae581eebd1491bc9d8227c0f96f6063b86
+    file_name: 01.jpg
+    target_directory: studio/templates/cave-home-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/cave-home-views/02.jpg
+    sha256: 1d64398321a58ca631faae16070209e1f3a969975eb7ded0049c45d816725eb8
+    file_name: 02.jpg
+    target_directory: studio/templates/cave-home-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/cave-home-views/03.jpg
+    sha256: 6709d7c75c821e0c9af17fd0df8f4141f8fdd35b796450a59f3ebae0a7e81c2c
+    file_name: 03.jpg
+    target_directory: studio/templates/cave-home-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/cave-home-views/04.jpg
+    sha256: f11bee516fa5c2234bc7417fcac5a9acc8d09c97870114beda45b56976a79769
+    file_name: 04.jpg
+    target_directory: studio/templates/cave-home-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/cave-home-views/05.jpg
+    sha256: c19a76f4eb4ba017b6dca42a19de6c9ce9a8c724a705c1030bc1f3297a4b0c31
+    file_name: 05.jpg
+    target_directory: studio/templates/cave-home-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/cave-home-views/06.jpg
+    sha256: 577d1a0f13e93d3281e58c1b92eac3d9f75ebbaa472c26a361d97aeac4de0a2c
+    file_name: 06.jpg
+    target_directory: studio/templates/cave-home-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/cave-home.jpg
+    sha256: fb86700bbc162ddc040747e59688d722e6075a23d1749e25748601940c1a800d
+    file_name: cave-home.jpg
+    target_directory: studio/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/cave-home.mp4
+    sha256: 61c77d1c2a31fee6662db0059fe81299debc9ee6729fb9aab4ac5f468ff5d2a6
+    file_name: cave-home.mp4
+    target_directory: studio/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/cave-home.pctool.json
+    sha256: 14db4b025f65a7b163feeb94b06053346c4327ebb0fef8b0e5a785cbd9927943
+    file_name: cave-home.pctool.json
+    target_directory: studio/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/church-nave-views/01.jpg
+    sha256: e7c77f326742a8ce866efe27351f414157f8ebfd502905fe928f2eb78f638c88
+    file_name: 01.jpg
+    target_directory: studio/templates/church-nave-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/church-nave-views/02.jpg
+    sha256: fd30ba9b7663244f1405a7c0c317d0b13210ef4571473e7f64219a192bc8546b
+    file_name: 02.jpg
+    target_directory: studio/templates/church-nave-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/church-nave-views/03.jpg
+    sha256: 2ecc9738e546d7a2562ec3288089539cd7b90c5ab9683de03bcef390b91708d5
+    file_name: 03.jpg
+    target_directory: studio/templates/church-nave-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/church-nave-views/04.jpg
+    sha256: 1549b52bade2efa6b9c97a85540a846e41e4195a6118bcfadf48e40a101b2016
+    file_name: 04.jpg
+    target_directory: studio/templates/church-nave-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/church-nave-views/05.jpg
+    sha256: 93a4ee2c0b262ace3e81a253250dc8e4fbcbf76238c8b39d62bc66d149ad545b
+    file_name: 05.jpg
+    target_directory: studio/templates/church-nave-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/church-nave-views/06.jpg
+    sha256: 9edaf3cfb3bc7a942a24338f04e1e473c22a8fa63c3b192eae21981762556caa
+    file_name: 06.jpg
+    target_directory: studio/templates/church-nave-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/church-nave.mp4
+    sha256: 985f57fcf87bffa2038db48603393f09a2cd0691214475f29505d4207b028a80
+    file_name: church-nave.mp4
+    target_directory: studio/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/church-nave.pctool.json
+    sha256: c61e51ad1fcabefcb3ec5731358ca67abd9c76c2a3197fb77c2f8fadedeef94d
+    file_name: church-nave.pctool.json
+    target_directory: studio/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/courtyard-athens-views/01.jpg
+    sha256: 6d0d94732ea4dfde425245f7627a9d2ad237d731029fd6927ec712f7bc7b7b97
+    file_name: 01.jpg
+    target_directory: studio/templates/courtyard-athens-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/courtyard-athens-views/02.jpg
+    sha256: 78b40499f9c2a5fd7b7eb96bbf85c8012ec47b27bbc702f5fb219e623e31e79d
+    file_name: 02.jpg
+    target_directory: studio/templates/courtyard-athens-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/courtyard-athens-views/03.jpg
+    sha256: 46b590ffce64aee2fdd24396faf663abb492fc0d522dd8ac3a65818b0cc967b5
+    file_name: 03.jpg
+    target_directory: studio/templates/courtyard-athens-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/courtyard-athens-views/04.jpg
+    sha256: e5c1c81a0b2340eac9a742aa25eac4107457ed020053f4e6110a09fdab42b88f
+    file_name: 04.jpg
+    target_directory: studio/templates/courtyard-athens-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/courtyard-athens-views/05.jpg
+    sha256: 3473ebbdaf9665d97de8602e72ecd0ffcd0524d7ad644eea2860e42c5fa534df
+    file_name: 05.jpg
+    target_directory: studio/templates/courtyard-athens-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/courtyard-athens-views/06.jpg
+    sha256: 48c4cabbff9f5049774653259e5af647556ca724988bd9a65decb9d9e77ed069
+    file_name: 06.jpg
+    target_directory: studio/templates/courtyard-athens-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/courtyard-athens.mp4
+    sha256: 86c09f7e7043ce7b671533db03982fc84e26115f94a601d647b31318976e1828
+    file_name: courtyard-athens.mp4
+    target_directory: studio/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/courtyard-urbino.jpg
+    sha256: 9a98aee538f7bf8ae5d9e278053bf6a9bcc58e836326523582cf3b9062d84860
+    file_name: courtyard-urbino.jpg
+    target_directory: studio/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/courtyard-urbino.mp4
+    sha256: c73fed3bc6511a07ef8c7ec6686ccb1e2ccec5c6c5bb69a621f610ce0a719fde
+    file_name: courtyard-urbino.mp4
+    target_directory: studio/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/courtyard-urbino.pctool.json
+    sha256: 8e834dd8a3fee57d497c88e4d588309aaa766dbda6199f6041ac83885c5323be
+    file_name: courtyard-urbino.pctool.json
+    target_directory: studio/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/kitchen.mp4
+    sha256: a5bff34b716f59dd1f7993f77f88033820beed5225a028d183bc713525b773f9
+    file_name: kitchen.mp4
+    target_directory: studio/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/library-asikkala.mp4
+    sha256: 66473df169f1787ec0d77b8c54e47b855ede9b3e26e0f5d7223dd17bdfa451fa
+    file_name: library-asikkala.mp4
+    target_directory: studio/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/library-asikkala.pctool.json
+    sha256: 1a6a82679bcdfc542c00650fe683193ceda463a29b6d97798679c7b162405c47
+    file_name: library-asikkala.pctool.json
+    target_directory: studio/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/living-room.mp4
+    sha256: c1c158aae7e76fdbd775bc1c40abb0a68e69fe5f230a03c5fc3f34d60e71098c
+    file_name: living-room.mp4
+    target_directory: studio/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/museum-hall-views/01.jpg
+    sha256: 4f1c583b0e36e3577937da933beebdef087b5547dd8396af43faa78d0b8c1fe3
+    file_name: 01.jpg
+    target_directory: studio/templates/museum-hall-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/museum-hall-views/02.jpg
+    sha256: 678a65b42a15f7cf83404d48c302d76e1bb3e75ff0824f6c591d4714bc31cdcb
+    file_name: 02.jpg
+    target_directory: studio/templates/museum-hall-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/museum-hall-views/03.jpg
+    sha256: 2a25cd20ef8e3d76c0e81df4806102225a74f35babc723171f0873b995451ca9
+    file_name: 03.jpg
+    target_directory: studio/templates/museum-hall-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/museum-hall-views/04.jpg
+    sha256: 604c88b2415b9a941c1779c556730607ad6834c0d72119e7673977922bd73bcf
+    file_name: 04.jpg
+    target_directory: studio/templates/museum-hall-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/museum-hall-views/05.jpg
+    sha256: 4d3537ec9b8371d9c94b7d95e59ae58a9efd0c4b0b6e9c09616c598a0b0bb12e
+    file_name: 05.jpg
+    target_directory: studio/templates/museum-hall-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/museum-hall-views/06.jpg
+    sha256: f0b2d3dd1d10e17732ab2abf24faf29a3888ab0f4048ff02175e550a467cb431
+    file_name: 06.jpg
+    target_directory: studio/templates/museum-hall-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/museum-hall.mp4
+    sha256: c5d5fbec0b6c894b66401c830ad810da88f793ae0839acdc96d9a0420668e7fd
+    file_name: museum-hall.mp4
+    target_directory: studio/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/priory-gate.mp4
+    sha256: b22f090d62262a5c0d7a2001b9a05d0dfb8842c284c0c77b54ea5e96ab8f65af
+    file_name: priory-gate.mp4
+    target_directory: studio/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/robot-hand-views/01.jpg
+    sha256: f00795419978de02f6a42bdbfd95cb3bfea98b1ebe28b59e3da6bc6017f74982
+    file_name: 01.jpg
+    target_directory: studio/templates/robot-hand-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/robot-hand-views/02.jpg
+    sha256: e58ceafa6d4581650641b02f0f12d9421d271499ddce9557804b88e90f68daa9
+    file_name: 02.jpg
+    target_directory: studio/templates/robot-hand-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/robot-hand-views/03.jpg
+    sha256: 1de479104d29819a16c79d4f948c791fca64bb1a546efd8adca6a3b07abc847c
+    file_name: 03.jpg
+    target_directory: studio/templates/robot-hand-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/robot-hand-views/04.jpg
+    sha256: 7e84b179e8c61108ae62a849b848b6f5b1ed9714de834c5cff1c4510ba74a6bc
+    file_name: 04.jpg
+    target_directory: studio/templates/robot-hand-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/robot-hand-views/05.jpg
+    sha256: 3edbf8effd66b0e8c11ce834f9e14bcbe5cbe83c2ef8ed6351b13e2f050a00a9
+    file_name: 05.jpg
+    target_directory: studio/templates/robot-hand-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/robot-hand-views/06.jpg
+    sha256: ff500c163ba27c249efe39590f0561f740203e226c5a6a21c44e18ce778b4b3b
+    file_name: 06.jpg
+    target_directory: studio/templates/robot-hand-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/robot-hand.mp4
+    sha256: 240b69deaff2681fb35895e1ad3d465d69fb3a1e0985d952794435c7bc478454
+    file_name: robot-hand.mp4
+    target_directory: studio/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/street-corner-views/01.jpg
+    sha256: 94e42ed115bd8ddbfba6e5cd6616a791a2d9899c59d6ae29af24d501ba0a7b7a
+    file_name: 01.jpg
+    target_directory: studio/templates/street-corner-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/street-corner-views/02.jpg
+    sha256: 70402395bd36017dd55aef43b1ad540bdf021bc60dcd0bea1bae064f19591d5d
+    file_name: 02.jpg
+    target_directory: studio/templates/street-corner-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/street-corner-views/03.jpg
+    sha256: 3d2d3069654360506e85c4c5937dae58434bbbed806f8e5f6fdb2172866786c4
+    file_name: 03.jpg
+    target_directory: studio/templates/street-corner-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/street-corner.mp4
+    sha256: ce97cb502d55f2eb325bc483788dc7ca7d55c45429b142e193acd7ab9018d687
+    file_name: street-corner.mp4
+    target_directory: studio/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/street-corner.pctool.json
+    sha256: 9628c20659f7372a08714e2a5b933dfa9260a962595c57d52bdf5cc931b3fc27
+    file_name: street-corner.pctool.json
+    target_directory: studio/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/tiny-house-views/01.jpg
+    sha256: 84542612d1fe6828656108bff2fd5c9c6a241b5c7c373cd050a15bb8b30a082d
+    file_name: 01.jpg
+    target_directory: studio/templates/tiny-house-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/tiny-house-views/02.jpg
+    sha256: b13ad73d522765f8a135a197a34ccb0461b18e07a6833b4df6b0de319378067a
+    file_name: 02.jpg
+    target_directory: studio/templates/tiny-house-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/tiny-house-views/03.jpg
+    sha256: 09b265d3890b0018018313a95a4d88318b19be2e30115e0bf30ca8ad1814acad
+    file_name: 03.jpg
+    target_directory: studio/templates/tiny-house-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/tiny-house-views/04.jpg
+    sha256: 63be0dd33d5f93673268c19e0f26a84852cd9751dc76bc5e3d97de3cdacccc9f
+    file_name: 04.jpg
+    target_directory: studio/templates/tiny-house-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/tiny-house-views/05.jpg
+    sha256: db6e43c30e74559bb20594ada5d4efca648492bc74c286d4372561b199867f2b
+    file_name: 05.jpg
+    target_directory: studio/templates/tiny-house-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/tiny-house-views/06.jpg
+    sha256: 73aad319e3a0cc338daa00ac6b4db9c832899a851dafdd263f1a3cb6f57cf1ae
+    file_name: 06.jpg
+    target_directory: studio/templates/tiny-house-views
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/tiny-house.jpg
+    sha256: aa0999980bde9804abc36220daac82a881bb13471a95dea0941339382aa8371f
+    file_name: tiny-house.jpg
+    target_directory: studio/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/tiny-house.mp4
+    sha256: bf32fc6d01ce106e270f2302483b5fef55e6ed0311eaf880bd7de26ec3d62f46
+    file_name: tiny-house.mp4
+    target_directory: studio/templates
+  - url: https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve/dda30d454ce20c5437b858069bab0d94e495c506/studio/templates/tiny-house.pctool.json
+    sha256: 9fe754e49d7e42d2edbdac921df5639d47111192bb5657528f4327847de58c1c
+    file_name: tiny-house.pctool.json
+    target_directory: studio/templates
+
+build:
+  number: 0
+  noarch: generic
+  script:
+    # pixi-build reuses the host prefix between rebuilds: clear the target or cp nests a second copy.
+    - rm -rf "$PREFIX/share/viewnext-space"
+    - mkdir -p "$PREFIX/share/viewnext-space/vendor"
+    - cp -r app.py README.md NOTICE LICENSE-MiniMax-H3.txt requirements.txt viewnext studio site embeddings fonts demo_static "$PREFIX/share/viewnext-space/"
+    - cp -r vendor/moge vendor/utils3d_moge vendor/LICENSE-MoGe vendor/LICENSE-ViewNext-Apache-2.0 "$PREFIX/share/viewnext-space/vendor/"
+    # Fail the build if an LFS pointer was left behind (a source entry missing for an LFS file).
+    - if grep -rlI --include='*' '^version https://git-lfs.github.com/spec/v1' "$PREFIX/share/viewnext-space"; then echo "LFS pointer left" >&2; exit 1; fi
+
+requirements:
+  run: []
+
+about:
+  homepage: https://huggingface.co/spaces/Journey9ni/ViewNeXt
+  license: LicenseRef-MiniMax-H3-Community-License AND Apache-2.0 AND MIT
+  license_file:
+    - LICENSE-MiniMax-H3.txt
+    - NOTICE
+    - vendor/LICENSE-ViewNext-Apache-2.0
+    - vendor/LICENSE-MoGe
+  summary: ViewNeXt Space (dda30d4) app, studio and assets, at share/viewnext-space

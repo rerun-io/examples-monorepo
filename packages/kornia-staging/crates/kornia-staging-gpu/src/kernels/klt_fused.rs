@@ -1,6 +1,6 @@
 //! Register-resident KLT: one 16-lane group per point, both passes.
 use super::layout::*;
-use super::sampling::{at, in_bounds, interp};
+use super::sampling::{at, in_bounds, interp, interp_packed_u8};
 use super::{finite::is_finite, trig};
 use cubecl::prelude::*;
 
@@ -41,7 +41,13 @@ pub(crate) struct FusedParams {
     pub max_dist2: f32,
     /// Optional positive finite convergence threshold.
     pub exit_step_px: Option<f32>,
+    /// True when either pyramid stores level 0 as packed gray8 bytes (2 pixels per u16).
+    pub packed_level0: bool,
 }
+
+const FUSED_CUBE_UNITS: usize = 64;
+const FUSED_LANES_PER_POINT: usize = 16;
+const FUSED_POINTS_PER_CUBE: usize = FUSED_CUBE_UNITS / FUSED_LANES_PER_POINT;
 
 /// Enqueue the fused kernel using externally prepared bindings.
 ///
@@ -59,13 +65,19 @@ pub(crate) unsafe fn launch_fused<R: Runtime>(
     cameras: usize,
     params: FusedParams,
 ) {
+    let plane_is_16 = client.properties().hardware.plane_size_min == 16
+        && client.properties().hardware.plane_size_max == 16;
     // SAFETY: Callers supply validated pyramid metadata and FUSED_RUNS values per
     // point. Each 16-unit group owns one point; the kernel rejects groups beyond count.
     unsafe {
         fused_kernel::launch_unchecked::<R>(
             client,
-            CubeCount::Static((count * 16).div_ceil(64) as u32, 1, 1),
-            CubeDim::new_1d(64),
+            CubeCount::Static(
+                (count * FUSED_LANES_PER_POINT).div_ceil(FUSED_CUBE_UNITS) as u32,
+                1,
+                1,
+            ),
+            CubeDim::new_1d(FUSED_CUBE_UNITS as u32),
             BufferArg::from_raw_parts(images[0].0.clone(), images[0].1),
             BufferArg::from_raw_parts(images[1].0.clone(), images[1].1),
             BufferArg::from_raw_parts(images[2].0.clone(), images[2].1),
@@ -80,6 +92,8 @@ pub(crate) unsafe fn launch_fused<R: Runtime>(
             params.taps,
             params.iterations,
             params.exit_step_px.is_some(),
+            plane_is_16,
+            params.packed_level0,
         );
     }
 }
@@ -154,82 +168,282 @@ pub(crate) fn decode_point(
     out.set_track(index, values[RUN_VALID] != 0.0, &transform);
 }
 
-// Central-difference interpolation: twelve pixel loads held in registers.
+// Central-difference interpolation: 8 packed u16 loads on level-0 gray8 (12 on u16 levels).
 #[cube]
-fn gradient(image: &[u16], base: usize, stride: usize, x: f32, y: f32, output: &mut Array<f32>) {
+fn gradient(
+    image: &[u16],
+    base: usize,
+    stride: usize,
+    x: f32,
+    y: f32,
+    output: &mut Array<f32>,
+    #[comptime] packed_u8: bool,
+) {
     let ix = usize::cast_from(x);
     let iy = usize::cast_from(y);
     let dx = x - f32::cast_from(ix);
     let dy = y - f32::cast_from(iy);
     let ddx = 1.0f32 - dx;
     let ddy = 1.0f32 - dy;
-
-    let px0y0 = at(image, base, stride, ix, iy);
-    let px1y0 = at(image, base, stride, ix + 1usize, iy);
-    let px0y1 = at(image, base, stride, ix, iy + 1usize);
-    let px1y1 = at(image, base, stride, ix + 1usize, iy + 1usize);
-    output[0usize] = ddx * ddy * px0y0 + ddx * dy * px0y1 + dx * ddy * px1y0 + dx * dy * px1y1;
-
-    let pxm1y0 = at(image, base, stride, ix - 1usize, iy);
-    let pxm1y1 = at(image, base, stride, ix - 1usize, iy + 1usize);
-    let res_mx = ddx * ddy * pxm1y0 + ddx * dy * pxm1y1 + dx * ddy * px0y0 + dx * dy * px0y1;
-    let px2y0 = at(image, base, stride, ix + 2usize, iy);
-    let px2y1 = at(image, base, stride, ix + 2usize, iy + 1usize);
-    let res_px = ddx * ddy * px1y0 + ddx * dy * px1y1 + dx * ddy * px2y0 + dx * dy * px2y1;
+    let w00 = ddx * ddy;
+    let w01 = ddx * dy;
+    let w10 = dx * ddy;
+    let w11 = dx * dy;
+    // [0..4]=x{0,1}y{0,1}, [4..8]=xm1/x2 y{0,1}, [8..12]=x{0,1} ym1/y2.
+    let mut p = Array::<f32>::new(12usize);
+    if comptime!(packed_u8) {
+        let half = stride / 2usize;
+        let rm1 = base + (iy - 1usize) * half + ix / 2usize;
+        let r0 = rm1 + half;
+        let r1 = r0 + half;
+        let r2 = r1 + half;
+        let wm1_0 = u32::cast_from(image[rm1]);
+        let w0_0 = u32::cast_from(image[r0]);
+        let w1_0 = u32::cast_from(image[r1]);
+        let w2_0 = u32::cast_from(image[r2]);
+        let w0_1 = u32::cast_from(image[r0 + 1usize]);
+        let w1_1 = u32::cast_from(image[r1 + 1usize]);
+        let mut u = Array::<u32>::new(12usize);
+        if (ix & 1usize) == 0usize {
+            let w0_m = u32::cast_from(image[r0 - 1usize]);
+            let w1_m = u32::cast_from(image[r1 - 1usize]);
+            u[0usize] = w0_0;
+            u[1usize] = w0_0 >> 8u32;
+            u[2usize] = w1_0;
+            u[3usize] = w1_0 >> 8u32;
+            u[4usize] = w0_m >> 8u32;
+            u[5usize] = w1_m >> 8u32;
+            u[6usize] = w0_1;
+            u[7usize] = w1_1;
+            u[8usize] = wm1_0;
+            u[9usize] = wm1_0 >> 8u32;
+            u[10usize] = w2_0;
+            u[11usize] = w2_0 >> 8u32;
+        } else {
+            let wm1_1 = u32::cast_from(image[rm1 + 1usize]);
+            let w2_1 = u32::cast_from(image[r2 + 1usize]);
+            u[0usize] = w0_0 >> 8u32;
+            u[1usize] = w0_1;
+            u[2usize] = w1_0 >> 8u32;
+            u[3usize] = w1_1;
+            u[4usize] = w0_0;
+            u[5usize] = w1_0;
+            u[6usize] = w0_1 >> 8u32;
+            u[7usize] = w1_1 >> 8u32;
+            u[8usize] = wm1_0 >> 8u32;
+            u[9usize] = wm1_1;
+            u[10usize] = w2_0 >> 8u32;
+            u[11usize] = w2_1;
+        }
+        #[unroll]
+        for k in 0..12usize {
+            p[k] = f32::cast_from((u[k] & 255u32) << 8u32);
+        }
+    } else {
+        p[0usize] = at(image, base, stride, ix, iy);
+        p[1usize] = at(image, base, stride, ix + 1usize, iy);
+        p[2usize] = at(image, base, stride, ix, iy + 1usize);
+        p[3usize] = at(image, base, stride, ix + 1usize, iy + 1usize);
+        p[4usize] = at(image, base, stride, ix - 1usize, iy);
+        p[5usize] = at(image, base, stride, ix - 1usize, iy + 1usize);
+        p[6usize] = at(image, base, stride, ix + 2usize, iy);
+        p[7usize] = at(image, base, stride, ix + 2usize, iy + 1usize);
+        p[8usize] = at(image, base, stride, ix, iy - 1usize);
+        p[9usize] = at(image, base, stride, ix + 1usize, iy - 1usize);
+        p[10usize] = at(image, base, stride, ix, iy + 2usize);
+        p[11usize] = at(image, base, stride, ix + 1usize, iy + 2usize);
+    }
+    output[0usize] = w00 * p[0usize] + w01 * p[2usize] + w10 * p[1usize] + w11 * p[3usize];
+    let res_mx = w00 * p[4usize] + w01 * p[5usize] + w10 * p[0usize] + w11 * p[2usize];
+    let res_px = w00 * p[1usize] + w01 * p[3usize] + w10 * p[6usize] + w11 * p[7usize];
     output[1usize] = 0.5f32 * (res_px - res_mx);
-
-    let px0ym1 = at(image, base, stride, ix, iy - 1usize);
-    let px1ym1 = at(image, base, stride, ix + 1usize, iy - 1usize);
-    let res_my = ddx * ddy * px0ym1 + ddx * dy * px0y0 + dx * ddy * px1ym1 + dx * dy * px1y0;
-    let px0y2 = at(image, base, stride, ix, iy + 2usize);
-    let px1y2 = at(image, base, stride, ix + 1usize, iy + 2usize);
-    let res_py = ddx * ddy * px0y1 + ddx * dy * px0y2 + dx * ddy * px1y1 + dx * dy * px1y2;
+    let res_my = w00 * p[8usize] + w01 * p[0usize] + w10 * p[9usize] + w11 * p[1usize];
+    let res_py = w00 * p[2usize] + w01 * p[10usize] + w10 * p[3usize] + w11 * p[11usize];
     output[2usize] = 0.5f32 * (res_py - res_my);
 }
 
 #[cube]
-fn reduce(values: &Array<f32>, #[comptime] taps: usize, #[comptime] lanes: usize) -> f32 {
-    let mut sum = 0.0f32;
-    #[unroll]
-    for slot in 0..taps.div_ceil(lanes) {
-        sum += values[slot];
+#[allow(clippy::too_many_arguments)]
+fn gradient_pair(
+    even: &[u16],
+    odd: &[u16],
+    base: usize,
+    stride: usize,
+    parity: usize,
+    x: f32,
+    y: f32,
+    out: &mut Array<f32>,
+    #[comptime] packed_level0: bool,
+) {
+    if comptime!(packed_level0) && parity == 2usize {
+        gradient(even, base, stride, x, y, out, true);
+    } else if parity == 0usize {
+        gradient(even, base, stride, x, y, out, false);
+    } else {
+        gradient(odd, base, stride, x, y, out, false);
     }
-    #[unroll]
-    for bit in 0..lanes.ilog2() {
-        sum += plane_shuffle_xor(sum, 1u32 << bit);
-    }
-    sum
 }
 
 #[cube]
-#[allow(clippy::too_many_arguments, unused_assignments)]
-fn sample(
-    a: &[u16],
-    b: &[u16],
-    c: &[u16],
-    d: &[u16],
+fn reduce_16(val: f32, #[comptime] plane_is_16: bool) -> f32 {
+    if plane_is_16 {
+        plane_sum(val)
+    } else {
+        let mut sum = val;
+        #[unroll]
+        for bit in 0..4u32 {
+            sum += plane_shuffle_xor(sum, 1u32 << bit);
+        }
+        sum
+    }
+}
+
+/// Write an element of a small register array at a runtime index using constant-index stores
+/// so CubeCL keeps the array in SSA registers (zero `OpVariable Function` spills) while letting
+/// the surrounding heavy sampling loop stay rolled.
+#[cube]
+fn write_slot(arr: &mut Array<f32>, slot: usize, val: f32, #[comptime] slots: usize) {
+    #[unroll]
+    for k in 0..slots {
+        if slot == k {
+            arr[k] = val;
+        }
+    }
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn sample_slots(
+    image: &[u16],
+    base: usize,
+    width: usize,
+    xs: &Array<f32>,
+    ys: &Array<f32>,
+    sampled: &mut Array<f32>,
+    #[comptime] slots: usize,
+    #[comptime] packed: bool,
+) {
+    // Independent loads can overlap when every tap uses the same pyramid binding.
+    #[unroll]
+    for slot in 0..slots {
+        let x = xs[slot];
+        let y = ys[slot];
+        let v = if comptime!(packed) {
+            interp_packed_u8(image, base, width, x, y)
+        } else {
+            interp(image, base, width, x, y)
+        };
+        sampled[slot] = v;
+    }
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn sample_pair(
+    even: &[u16],
+    odd: &[u16],
     base: usize,
     width: usize,
     parity: usize,
-    frame: usize,
-    x: f32,
-    y: f32,
-) -> f32 {
-    let mut value = 0.0f32;
-    if frame == 0usize {
-        if parity == 0usize {
-            value = interp(a, base, width, x, y);
-        } else {
-            value = interp(b, base, width, x, y);
-        }
+    xs: &Array<f32>,
+    ys: &Array<f32>,
+    sampled: &mut Array<f32>,
+    #[comptime] slots: usize,
+    #[comptime] packed_level0: bool,
+) {
+    if comptime!(packed_level0) && parity == 2usize {
+        sample_slots(even, base, width, xs, ys, sampled, slots, true);
+    } else if parity == 0usize {
+        sample_slots(even, base, width, xs, ys, sampled, slots, false);
     } else {
-        if parity == 0usize {
-            value = interp(c, base, width, x, y);
+        sample_slots(odd, base, width, xs, ys, sampled, slots, false);
+    }
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn sample_target_taps(
+    prev_a: &[u16],
+    prev_b: &[u16],
+    next_a: &[u16],
+    next_b: &[u16],
+    pass: usize,
+    db: usize,
+    dw: usize,
+    dh: usize,
+    dp: usize,
+    pat_x: &Shared<[f32]>,
+    pat_y: &Shared<[f32]>,
+    state: &Array<f32>,
+    lane: usize,
+    sampled: &mut Array<f32>,
+    #[comptime] taps: usize,
+    #[comptime] lanes: usize,
+    #[comptime] slots: usize,
+    #[comptime] packed_level0: bool,
+) -> (f32, f32) {
+    let mut sum_t = 0.0f32;
+    let mut pts_t = 0.0f32;
+    let s0 = state[0usize];
+    let s1 = state[1usize];
+    let s2 = state[2usize];
+    let s3 = state[3usize];
+    let s4 = state[4usize];
+    let s5 = state[5usize];
+    let mut xs = Array::<f32>::new(slots);
+    let mut ys = Array::<f32>::new(slots);
+    let mut valid = Array::<bool>::new(slots);
+    #[unroll]
+    for slot in 0..slots {
+        let tap = slot * lanes + lane;
+        let safe = min(tap, taps - 1usize);
+        let tx = pat_x[safe];
+        let ty = pat_y[safe];
+        let x = s0 * tx + s1 * ty + s4;
+        let y = s2 * tx + s3 * ty + s5;
+        let ok = tap < taps && in_bounds(x, y, PATCH_BORDER, dw, dh);
+        valid[slot] = ok;
+        xs[slot] = select(ok, x, 0.0f32);
+        ys[slot] = select(ok, y, 0.0f32);
+    }
+    // Even the masked lanes need a readable 2x2 footprint at the origin.
+    if dw >= 2usize && dh >= 2usize {
+        if pass == 0usize {
+            sample_pair(
+                next_a,
+                next_b,
+                db,
+                dw,
+                dp,
+                &xs,
+                &ys,
+                sampled,
+                slots,
+                packed_level0,
+            );
         } else {
-            value = interp(d, base, width, x, y);
+            sample_pair(
+                prev_a,
+                prev_b,
+                db,
+                dw,
+                dp,
+                &xs,
+                &ys,
+                sampled,
+                slots,
+                packed_level0,
+            );
+        }
+        #[unroll]
+        for slot in 0..slots {
+            let v = sampled[slot];
+            sampled[slot] = select(valid[slot], v, -1.0f32);
+            sum_t += select(valid[slot], v, 0.0f32);
+            pts_t += select(valid[slot], 1.0f32, 0.0f32);
         }
     }
-    value
+    (sum_t, pts_t)
 }
 
 #[cube]
@@ -261,26 +475,40 @@ fn compose(state: &mut Array<f32>, t0: f32, t1: f32, theta: f32) {
     state[5usize] = m10 * exp_x + m11 * exp_y + state[5usize];
 }
 
+#[cube]
+fn div_or_zero(v: f32, d: f32) -> f32 {
+    if f32::abs(d) > LDLT_TOLERANCE {
+        v / d
+    } else {
+        0.0f32
+    }
+}
+
 // Fixed-index pivoted LDLT. Dynamic pivot indices
 // force function-local arrays onto Mali's stack. Keep the pivot decisions, but
 // express each possible swap with scalar indices so the compiler can promote
 // every element. Solve H * G = J directly: forming the nine-entry inverse
 // first costs more registers and is only equivalent up to float order.
 #[cube]
-#[allow(clippy::manual_swap)] // CubeCL expands assignments, not std::mem::swap.
+#[allow(clippy::manual_swap, clippy::too_many_arguments)] // CubeCL expands assignments, not std::mem::swap.
 fn precondition(
-    h: &Array<f32>,
+    h00: f32,
+    h10: f32,
+    h11: f32,
+    h20: f32,
+    h21: f32,
+    h22: f32,
     j0: &mut Array<f32>,
     j1: &mut Array<f32>,
     j2: &mut Array<f32>,
     #[comptime] slots: usize,
 ) {
-    let mut d0 = h[0usize];
-    let mut l10 = h[3usize];
-    let mut d1 = h[4usize];
-    let mut l20 = h[6usize];
-    let mut l21 = h[7usize];
-    let mut d2 = h[8usize];
+    let mut d0 = h00;
+    let mut l10 = h10;
+    let mut d1 = h11;
+    let mut l20 = h20;
+    let mut l21 = h21;
+    let mut d2 = h22;
     let mut pivot0 = 0usize;
     let mut largest = f32::abs(d0);
     if f32::abs(d1) > largest {
@@ -291,35 +519,34 @@ fn precondition(
         pivot0 = 2usize;
     }
     if pivot0 == 1usize {
-        let swap = d0;
+        let s = d0;
         d0 = d1;
-        d1 = swap;
-        let swap = l20;
+        d1 = s;
+        let s = l20;
         l20 = l21;
-        l21 = swap;
+        l21 = s;
     }
     if pivot0 == 2usize {
-        let swap = d0;
+        let s = d0;
         d0 = d2;
-        d2 = swap;
-        let swap = l10;
+        d2 = s;
+        let s = l10;
         l10 = l21;
-        l21 = swap;
+        l21 = s;
     }
     let mut pivot1 = false;
     if f32::abs(d0) > 0.0f32 {
         l10 /= d0;
         l20 /= d0;
-        // The reference selects its next pivot before the delayed diagonal
-        // update. Do not compare the Schur-complement diagonals here.
+        // Reference selects pivot1 before the delayed diagonal update.
         pivot1 = f32::abs(d2) > f32::abs(d1);
         if pivot1 {
-            let swap = d1;
+            let s = d1;
             d1 = d2;
-            d2 = swap;
-            let swap = l10;
+            d2 = s;
+            let s = l10;
             l10 = l20;
-            l20 = swap;
+            l20 = s;
         }
         let t0 = d0 * l10;
         d1 -= l10 * t0;
@@ -327,9 +554,7 @@ fn precondition(
         if f32::abs(d1) > 0.0f32 {
             l21 /= d1;
         }
-        let t0 = d0 * l20;
-        let t1 = d1 * l21;
-        d2 -= l20 * t0 + l21 * t1;
+        d2 -= l20 * (d0 * l20) + l21 * (d1 * l21);
     } else {
         pivot0 = 0usize;
     }
@@ -339,55 +564,43 @@ fn precondition(
         let mut y = j1[column];
         let mut z = j2[column];
         if pivot0 == 1usize {
-            let swap = x;
+            let s = x;
             x = y;
-            y = swap;
+            y = s;
         }
         if pivot0 == 2usize {
-            let swap = x;
+            let s = x;
             x = z;
-            z = swap;
+            z = s;
         }
         if pivot1 {
-            let swap = y;
+            let s = y;
             y = z;
-            z = swap;
+            z = s;
         }
         y -= l10 * x;
         z -= l20 * x;
         z -= l21 * y;
-        if f32::abs(d0) > LDLT_TOLERANCE {
-            x /= d0;
-        } else {
-            x = 0.0f32;
-        }
-        if f32::abs(d1) > LDLT_TOLERANCE {
-            y /= d1;
-        } else {
-            y = 0.0f32;
-        }
-        if f32::abs(d2) > LDLT_TOLERANCE {
-            z /= d2;
-        } else {
-            z = 0.0f32;
-        }
+        x = div_or_zero(x, d0);
+        y = div_or_zero(y, d1);
+        z = div_or_zero(z, d2);
         y -= l21 * z;
         x -= l10 * y;
         x -= l20 * z;
         if pivot1 {
-            let swap = y;
+            let s = y;
             y = z;
-            z = swap;
+            z = s;
         }
         if pivot0 == 2usize {
-            let swap = x;
+            let s = x;
             x = z;
-            z = swap;
+            z = s;
         }
         if pivot0 == 1usize {
-            let swap = x;
+            let s = x;
             x = y;
-            y = swap;
+            y = s;
         }
         j0[column] = x;
         j1[column] = y;
@@ -418,11 +631,29 @@ fn fused_kernel(
     #[comptime] taps: usize,
     #[comptime] iterations: usize,
     #[comptime] exit_enabled: bool,
+    #[comptime] plane_is_16: bool,
+    #[comptime] packed_level0: bool,
 ) {
     let lanes = comptime!(16usize);
+    let slots = comptime!(taps.div_ceil(16usize));
+    let exact_slots = comptime!(taps == slots * lanes);
+    let unit_in_cube = usize::cast_from(UNIT_POS_X);
+    let pattern = cameras * comptime!(meta_len(levels, 1, 0));
+    // Stage shared pattern offsets (416 B for Pattern51) before any early exit so sync_cube is uniform.
+    let mut pat_x = Shared::<[f32]>::new_slice(taps);
+    let mut pat_y = Shared::<[f32]>::new_slice(taps);
+    for i in range_stepped(unit_in_cube, taps, comptime!(FUSED_CUBE_UNITS)) {
+        pat_x[i] = f32::reinterpret(meta[pattern + 2usize * i]);
+        pat_y[i] = f32::reinterpret(meta[pattern + 2usize * i + 1usize]);
+    }
+    // Hold pass-0 forward warps for the points in this workgroup (lane-0 private, no barrier).
+    let mut forward_buf = Shared::<[f32]>::new_slice(comptime!(FUSED_POINTS_PER_CUBE * 6usize));
+    sync_cube();
+
     let unit = CUBE_POS_X * CUBE_DIM + PLANE_POS * PLANE_DIM + UNIT_POS_PLANE;
     let point = usize::cast_from(unit) / lanes;
     let lane = usize::cast_from(UNIT_POS_PLANE) % lanes;
+    let point_in_cube = usize::cast_from(PLANE_POS * PLANE_DIM + UNIT_POS_PLANE) / lanes;
     if point >= count {
         terminate!();
     }
@@ -433,7 +664,6 @@ fn fused_kernel(
         terminate!();
     }
     let camera = usize::cast_from(io[idx + RUN_CAMERA]);
-    let pattern = cameras * comptime!(meta_len(levels, 1, 0));
     let source_x = io[idx + RUN_SOURCE_X];
     let source_y = io[idx + RUN_SOURCE_Y];
     let guess_x = io[idx + RUN_WARP + 4];
@@ -444,7 +674,6 @@ fn fused_kernel(
     let mut template_y = source_y;
     let mut target_x = guess_x;
     let mut target_y = guess_y;
-    let mut forward = Array::<f32>::new(6usize);
     let mut state = Array::<f32>::new(6usize);
     let mut alive = io[idx + RUN_VALID] != 0.0f32;
     let width0 = f32::cast_from(meta[(camera * 2usize + 1usize) * levels * 4usize + 1usize]);
@@ -462,8 +691,11 @@ fn fused_kernel(
             let level = levels - 1usize - step;
             if alive {
                 let scale = f32::cast_from(1usize << level);
-                state[4usize] /= scale;
-                state[5usize] /= scale;
+                let inv_scale = 1.0f32 / scale;
+                state[4usize] *= inv_scale;
+                state[5usize] *= inv_scale;
+                let base_tx = template_x * inv_scale;
+                let base_ty = template_y * inv_scale;
                 let src = ((camera * 2usize + pass) * levels + level) * 4usize;
                 let dst = ((camera * 2usize + 1usize - pass) * levels + level) * 4usize;
                 let sb = usize::cast_from(meta[src]);
@@ -474,184 +706,189 @@ fn fused_kernel(
                 let dw = usize::cast_from(meta[dst + 1usize]);
                 let dh = usize::cast_from(meta[dst + 2usize]);
                 let dp = usize::cast_from(meta[dst + 3usize]);
-                let mut data = Array::<f32>::new(taps.div_ceil(lanes));
-                let mut j0 = Array::<f32>::new(taps.div_ceil(lanes));
-                let mut j1 = Array::<f32>::new(taps.div_ceil(lanes));
-                let mut j2 = Array::<f32>::new(taps.div_ceil(lanes));
-                let mut temp = Array::<f32>::new(taps.div_ceil(lanes));
-                let mut valid = Array::<f32>::new(taps.div_ceil(lanes));
-                let mut ox = Array::<f32>::new(taps.div_ceil(lanes));
-                let mut oy = Array::<f32>::new(taps.div_ceil(lanes));
+                let mut data = Array::<f32>::new(slots);
+                let mut j0 = Array::<f32>::new(slots);
+                let mut j1 = Array::<f32>::new(slots);
+                let mut j2 = Array::<f32>::new(slots);
                 #[unroll]
-                for slot in 0..taps.div_ceil(lanes) {
-                    let tap = slot * lanes + lane;
+                for slot in 0..slots {
                     data[slot] = -1.0f32;
-                    temp[slot] = 0.0f32;
-                    valid[slot] = 0.0f32;
                     j0[slot] = 0.0f32;
                     j1[slot] = 0.0f32;
                     j2[slot] = 0.0f32;
-                    ox[slot] = 0.0f32;
-                    oy[slot] = 0.0f32;
-                    if tap < taps {
-                        let tx = f32::reinterpret(meta[pattern + 2usize * tap]);
-                        let ty = f32::reinterpret(meta[pattern + 2usize * tap + 1usize]);
-                        ox[slot] = tx;
-                        oy[slot] = ty;
-                        let x = template_x / scale + tx;
-                        let y = template_y / scale + ty;
+                }
+                let mut sum_l = 0.0f32;
+                let mut pts_l = 0.0f32;
+                let mut sx_l = 0.0f32;
+                let mut sy_l = 0.0f32;
+                let mut st_l = 0.0f32;
+                // Keep the 12-load gradient loop rolled (4x smaller SPIR-V, faster compile & icache)
+                // while write_slot preserves constant-index SSA registers.
+                for slot in 0..slots {
+                    let tap = slot * lanes + lane;
+                    if comptime!(exact_slots) || tap < taps {
+                        let tx = pat_x[tap];
+                        let ty = pat_y[tap];
+                        let x = base_tx + tx;
+                        let y = base_ty + ty;
                         if in_bounds(x, y, PATCH_BORDER, sw, sh) {
                             let mut val_grad = Array::<f32>::new(3usize);
                             if pass == 0usize {
-                                if sp == 0usize {
-                                    gradient(prev_a, sb, sw, x, y, &mut val_grad);
-                                } else {
-                                    gradient(prev_b, sb, sw, x, y, &mut val_grad);
-                                }
+                                gradient_pair(
+                                    prev_a,
+                                    prev_b,
+                                    sb,
+                                    sw,
+                                    sp,
+                                    x,
+                                    y,
+                                    &mut val_grad,
+                                    packed_level0,
+                                );
                             } else {
-                                if sp == 0usize {
-                                    gradient(next_a, sb, sw, x, y, &mut val_grad);
-                                } else {
-                                    gradient(next_b, sb, sw, x, y, &mut val_grad);
-                                }
+                                gradient_pair(
+                                    next_a,
+                                    next_b,
+                                    sb,
+                                    sw,
+                                    sp,
+                                    x,
+                                    y,
+                                    &mut val_grad,
+                                    packed_level0,
+                                );
                             }
                             let v = val_grad[0usize];
                             let gx = val_grad[1usize];
                             let gy = val_grad[2usize];
-                            data[slot] = v;
-
-                            temp[slot] = v;
-                            valid[slot] = 1.0f32;
-                            j0[slot] = gx;
-                            j1[slot] = gy;
-                            j2[slot] = gx * -ty + gy * tx;
+                            let gt = gx * -ty + gy * tx;
+                            write_slot(&mut data, slot, v, slots);
+                            write_slot(&mut j0, slot, gx, slots);
+                            write_slot(&mut j1, slot, gy, slots);
+                            write_slot(&mut j2, slot, gt, slots);
+                            sum_l += v;
+                            pts_l += 1.0f32;
+                            sx_l += gx;
+                            sy_l += gy;
+                            st_l += gt;
                         }
                     }
                 }
-                let sum = reduce(&temp, taps, lanes);
-                let points = reduce(&valid, taps, lanes);
-                let sx = reduce(&j0, taps, lanes);
-                let sy = reduce(&j1, taps, lanes);
-                let st = reduce(&j2, taps, lanes);
-                let mean = sum / points;
+                let sum = reduce_16(sum_l, plane_is_16);
+                let points = reduce_16(pts_l, plane_is_16);
+                let sx = reduce_16(sx_l, plane_is_16);
+                let sy = reduce_16(sy_l, plane_is_16);
+                let st = reduce_16(st_l, plane_is_16);
                 let inv_mean = points / sum;
+                let template_full = points == f32::cast_from(taps);
+                let mut h00_l = 0.0f32;
+                let mut h10_l = 0.0f32;
+                let mut h11_l = 0.0f32;
+                let mut h20_l = 0.0f32;
+                let mut h21_l = 0.0f32;
+                let mut h22_l = 0.0f32;
                 #[unroll]
-                for slot in 0..taps.div_ceil(lanes) {
+                for slot in 0..slots {
                     let raw = data[slot];
                     if raw >= 0.0f32 {
-                        j0[slot] = (j0[slot] - sx * raw / sum) * inv_mean;
-                        j1[slot] = (j1[slot] - sy * raw / sum) * inv_mean;
-                        j2[slot] = (j2[slot] - st * raw / sum) * inv_mean;
+                        let g0 = (j0[slot] - sx * raw / sum) * inv_mean;
+                        let g1 = (j1[slot] - sy * raw / sum) * inv_mean;
+                        let g2 = (j2[slot] - st * raw / sum) * inv_mean;
+                        j0[slot] = g0;
+                        j1[slot] = g1;
+                        j2[slot] = g2;
                         data[slot] = raw * inv_mean;
+                        h00_l += g0 * g0;
+                        h10_l += g1 * g0;
+                        h11_l += g1 * g1;
+                        h20_l += g2 * g0;
+                        h21_l += g2 * g1;
+                        h22_l += g2 * g2;
                     }
                 }
-                let mut h = Array::<f32>::new(9usize);
+                let h00 = reduce_16(h00_l, plane_is_16);
+                let h10 = reduce_16(h10_l, plane_is_16);
+                let h11 = reduce_16(h11_l, plane_is_16);
+                let h20 = reduce_16(h20_l, plane_is_16);
+                let h21 = reduce_16(h21_l, plane_is_16);
+                let h22 = reduce_16(h22_l, plane_is_16);
+                precondition(
+                    h00, h10, h11, h20, h21, h22, &mut j0, &mut j1, &mut j2, slots,
+                );
+                let mut bad_l = 0.0f32;
                 #[unroll]
-                for row in 0..3usize {
-                    #[unroll]
-                    for col in 0..row + 1usize {
-                        #[unroll]
-                        for slot in 0..taps.div_ceil(lanes) {
-                            let mut a = j0[slot];
-                            let mut b = j0[slot];
-                            if row == 1usize {
-                                a = j1[slot];
-                            }
-                            if row == 2usize {
-                                a = j2[slot];
-                            }
-                            if col == 1usize {
-                                b = j1[slot];
-                            }
-                            if col == 2usize {
-                                b = j2[slot];
-                            }
-                            temp[slot] = a * b;
-                        }
-                        h[row * 3usize + col] = reduce(&temp, taps, lanes);
-                    }
-                }
-                precondition(&h, &mut j0, &mut j1, &mut j2, taps.div_ceil(lanes));
-                #[unroll]
-                for slot in 0..taps.div_ceil(lanes) {
-                    let mut bad = 0.0f32;
-                    if slot * lanes + lane < taps
+                for slot in 0..slots {
+                    if (comptime!(exact_slots) || slot * lanes + lane < taps)
                         && !(is_finite(j0[slot])
                             && is_finite(j1[slot])
                             && is_finite(j2[slot])
                             && is_finite(data[slot]))
                     {
-                        bad = 1.0f32;
+                        bad_l += 1.0f32;
                     }
-                    temp[slot] = bad;
                 }
-                alive = mean > f32::new(f32::EPSILON) && reduce(&temp, taps, lanes) == 0.0f32;
+                alive = sum > points * f32::new(f32::EPSILON)
+                    && reduce_16(bad_l, plane_is_16) == 0.0f32;
                 for _iteration in 0..iterations {
                     if alive {
-                        let mut sampled = Array::<f32>::new(taps.div_ceil(lanes));
+                        let mut sampled = Array::<f32>::new(slots);
                         #[unroll]
-                        for slot in 0..taps.div_ceil(lanes) {
+                        for slot in 0..slots {
                             sampled[slot] = -1.0f32;
-                            temp[slot] = 0.0f32;
-                            valid[slot] = 0.0f32;
-                            let x =
-                                state[0usize] * ox[slot] + state[1usize] * oy[slot] + state[4usize];
-                            let y =
-                                state[2usize] * ox[slot] + state[3usize] * oy[slot] + state[5usize];
-                            if slot * lanes + lane < taps && in_bounds(x, y, PATCH_BORDER, dw, dh) {
-                                let v = sample(
-                                    prev_a,
-                                    prev_b,
-                                    next_a,
-                                    next_b,
-                                    db,
-                                    dw,
-                                    dp,
-                                    1usize - pass,
-                                    x,
-                                    y,
-                                );
-                                sampled[slot] = v;
-                                temp[slot] = v;
-                                valid[slot] = 1.0f32;
-                            }
                         }
-                        let sum = reduce(&temp, taps, lanes);
-                        let points = reduce(&valid, taps, lanes);
+                        let (sum_t, pts_t) = sample_target_taps(
+                            prev_a,
+                            prev_b,
+                            next_a,
+                            next_b,
+                            pass,
+                            db,
+                            dw,
+                            dh,
+                            dp,
+                            &pat_x,
+                            &pat_y,
+                            &state,
+                            lane,
+                            &mut sampled,
+                            taps,
+                            lanes,
+                            slots,
+                            packed_level0,
+                        );
+                        let sum = reduce_16(sum_t, plane_is_16);
+                        let points = reduce_16(pts_t, plane_is_16);
+                        // Compute exact per-tap residuals before summing to avoid f32 cancellation,
+                        // while accumulating inc0/inc1/inc2/residuals in scalars (no temp/valid arrays).
+                        let mut i0_l = 0.0f32;
+                        let mut i1_l = 0.0f32;
+                        let mut i2_l = 0.0f32;
+                        let mut ok_l = 0.0f32;
                         #[unroll]
-                        for slot in 0..taps.div_ceil(lanes) {
-                            let mut residual = 0.0f32;
-                            let mut ok = 0.0f32;
-                            if slot * lanes + lane < taps
-                                && sampled[slot] >= 0.0f32
-                                && data[slot] >= 0.0f32
+                        for slot in 0..slots {
+                            let sv = sampled[slot];
+                            let dv = data[slot];
+                            if (comptime!(exact_slots) || slot * lanes + lane < taps)
+                                && sv >= 0.0f32
+                                && dv >= 0.0f32
                             {
-                                residual = points * sampled[slot] / sum - data[slot];
-                                ok = 1.0f32;
+                                let residual = points * sv / sum - dv;
+                                ok_l += 1.0f32;
+                                i0_l += j0[slot] * residual;
+                                i1_l += j1[slot] * residual;
+                                i2_l += j2[slot] * residual;
                             }
-                            sampled[slot] = residual;
-                            valid[slot] = ok;
-                            temp[slot] = j0[slot] * residual;
                         }
-                        let inc0 = -reduce(&temp, taps, lanes);
-                        #[unroll]
-                        for slot in 0..taps.div_ceil(lanes) {
-                            temp[slot] = j1[slot] * sampled[slot];
-                        }
-                        let inc1 = -reduce(&temp, taps, lanes);
-                        #[unroll]
-                        for slot in 0..taps.div_ceil(lanes) {
-                            temp[slot] = j2[slot] * sampled[slot];
-                        }
-                        let inc2 = -reduce(&temp, taps, lanes);
-                        let residuals = reduce(&valid, taps, lanes);
-                        let mut norm = f32::abs(inc0);
-                        if norm < f32::abs(inc1) {
-                            norm = f32::abs(inc1);
-                        }
-                        if norm < f32::abs(inc2) {
-                            norm = f32::abs(inc2);
-                        }
+                        let inc0 = -reduce_16(i0_l, plane_is_16);
+                        let inc1 = -reduce_16(i1_l, plane_is_16);
+                        let inc2 = -reduce_16(i2_l, plane_is_16);
+                        // When every template tap was in-bounds (`dv >= 0`), `ok_l` equals `pts_t`.
+                        let residuals = if template_full {
+                            points
+                        } else {
+                            reduce_16(ok_l, plane_is_16)
+                        };
+                        let norm = max(f32::abs(inc0), max(f32::abs(inc1), f32::abs(inc2)));
                         alive = !(sum < f32::new(f32::EPSILON))
                             && residuals * 2.0f32 > taps as f32
                             && is_finite(inc0)
@@ -679,9 +916,12 @@ fn fused_kernel(
             }
         }
         if pass == 0usize {
-            #[unroll]
-            for k in 0..6usize {
-                forward[k] = state[k];
+            if lane == 0usize {
+                let fbase = point_in_cube * 6usize;
+                #[unroll]
+                for k in 0..6usize {
+                    forward_buf[fbase + k] = state[k];
+                }
             }
             template_x = state[4usize];
             template_y = state[5usize];
@@ -693,16 +933,23 @@ fn fused_kernel(
     let dy = source_y - state[5usize];
     alive = alive && dx * dx + dy * dy < max_dist2;
     if lane == 0usize {
+        let fbase = point_in_cube * 6usize;
+        let f0 = forward_buf[fbase];
+        let f1 = forward_buf[fbase + 1usize];
+        let f2 = forward_buf[fbase + 2usize];
+        let f3 = forward_buf[fbase + 3usize];
+        let f4 = forward_buf[fbase + 4usize];
+        let f5 = forward_buf[fbase + 5usize];
         let o00 = io[idx + RUN_WARP];
         let o01 = io[idx + RUN_WARP + 1];
         let o10 = io[idx + RUN_WARP + 2];
         let o11 = io[idx + RUN_WARP + 3];
-        io[idx + RUN_WARP] = o00 * forward[0usize] + o01 * forward[2usize];
-        io[idx + RUN_WARP + 1] = o00 * forward[1usize] + o01 * forward[3usize];
-        io[idx + RUN_WARP + 2] = o10 * forward[0usize] + o11 * forward[2usize];
-        io[idx + RUN_WARP + 3] = o10 * forward[1usize] + o11 * forward[3usize];
-        io[idx + RUN_WARP + 4] = forward[4usize];
-        io[idx + RUN_WARP + 5] = forward[5usize];
+        io[idx + RUN_WARP] = o00 * f0 + o01 * f2;
+        io[idx + RUN_WARP + 1] = o00 * f1 + o01 * f3;
+        io[idx + RUN_WARP + 2] = o10 * f0 + o11 * f2;
+        io[idx + RUN_WARP + 3] = o10 * f1 + o11 * f3;
+        io[idx + RUN_WARP + 4] = f4;
+        io[idx + RUN_WARP + 5] = f5;
         if !inside {
             io[idx + RUN_WARP] = 1.0f32;
             io[idx + RUN_WARP + 1] = 0.0f32;
@@ -711,10 +958,6 @@ fn fused_kernel(
             io[idx + RUN_WARP + 4] = 0.0f32;
             io[idx + RUN_WARP + 5] = 0.0f32;
         }
-        let mut flag = 0.0f32;
-        if alive {
-            flag = 1.0f32;
-        }
-        io[idx + RUN_VALID] = flag;
+        io[idx + RUN_VALID] = select(alive, 1.0f32, 0.0f32);
     }
 }

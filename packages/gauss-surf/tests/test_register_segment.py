@@ -1,4 +1,4 @@
-"""Extended gauss-surf catalog blueprint artifact tests."""
+"""Development-catalog seeding: which local RRDs a segment registers."""
 
 from pathlib import Path
 from typing import Any
@@ -7,17 +7,7 @@ import pytest
 
 pytest.importorskip("rerun.catalog", reason="requires the rerun.catalog dependency in this environment")
 
-from gauss_surf.apis.register_segment import existing_recovery_rrds, recovery_rrds, write_extended_blueprints
-
-
-def test_write_extended_blueprints_writes_both_orientations(tmp_path: Path) -> None:
-    blueprint_paths: list[Path] = write_extended_blueprints(tmp_path, "arkitscenes-v2")
-
-    assert [path.name for path in blueprint_paths] == [
-        "arkitscenes-v2-gauss-surf-landscape.rbl",
-        "arkitscenes-v2-gauss-surf-portrait.rbl",
-    ]
-    assert all(path.is_file() and path.stat().st_size > 0 for path in blueprint_paths)
+from gauss_surf.apis.register_segment import existing_recovery_rrds, recovery_rrds
 
 
 def test_recovery_rrds_include_the_independent_splat_layers() -> None:

@@ -18,7 +18,7 @@ from slam_rs.catalog_calibration import ImuCalib
 from slam_rs.config import SlamConfig
 from slam_rs.reference import Benchmarks
 
-EUROC_SEGMENT: str = "vslam-lab-euroc__MH_01_easy"
+EUROC_SEGMENT: str = "euroc__MH_01_easy"
 """Any reference segment: the stand-in feed stops the run before a frame."""
 
 
@@ -62,7 +62,6 @@ def test_the_robocap_fleet_never_runs_the_gba(
     from slam_rs import tracking
 
     asked: list[bool] = _capture_drive(monkeypatch, camera, imu)
-    monkeypatch.setattr(tracking, "check_calibration_matches_recording", lambda *_args: None)
     with pytest.raises(_Driven):
         tracking.run_robocap(settings, benchmarks.robocap.session("s00000015"), backend="cpu")
     assert asked == [False]

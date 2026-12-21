@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Build SlamViewer (slam-rs + canonical Rerun native viewer in one iPad app), sign, and install.
+# Usage: scripts/build-viewer.sh <device udid>
+#        scripts/build-viewer.sh sim <sim udid>
+set -euo pipefail
+APPLE="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$APPLE/../../.." && pwd)"
+# shellcheck source=../../../../scripts/ios/signing.sh
+source "$ROOT/scripts/ios/signing.sh"
+
+if [[ "${1:-}" == sim ]]; then
+  SIM=1; UDID=${2:?simulator udid}; TARGET=aarch64-apple-ios-sim; SDK=iphonesimulator; PLATFORM=ios-simulator
+  DEST="generic/platform=iOS Simulator"; PRODUCTS=Release-iphonesimulator
+else
+  SIM=0; UDID=${1:?device udid}; TARGET=aarch64-apple-ios; SDK=iphoneos; PLATFORM=ios
+  DEST="generic/platform=iOS"; PRODUCTS=Release-iphoneos
+fi
+FEAT=${FEAT:-gpu-wgpu,catalog,viewer}
+"$APPLE/scripts/build-rust.sh" "$FEAT" "$TARGET"
+OUTDIR="$APPLE/build/viewer-$TARGET"; mkdir -p "$OUTDIR"
+LIB="${CARGO_TARGET_DIR:-$ROOT/target}/$TARGET/release/libslam_rs_ios.a"
+
+if [[ -n "${RERUN_IOS_LIB:-}" ]]; then
+  RERUN_LIB="$RERUN_IOS_LIB"
+else
+  echo "error: set RERUN_IOS_LIB to canonical librerun_ios.a for $TARGET" >&2
+  exit 1
+fi
+ls -lh "$RERUN_LIB"
+
+# Pre-link libslam_rs_ios.a exposing only its C ABI so its Rust std does not collide with librerun_ios.a.
+# Exported symbols are derived from the single C header so new FFI functions cannot drift out of sync.
+HEADER="$APPLE/../crates/slam-rs-ios/include/slam_rs_ios.h"
+python3 - "$HEADER" > "$OUTDIR/exported.txt" << 'PY'
+import re, sys
+text = open(sys.argv[1]).read()
+for name in sorted(set(re.findall(r"\b(slam_[a-z0-9_]+)\s*\(", text))):
+    print(f"_{name}")
+PY
+xcrun -sdk "$SDK" ld -r -arch arm64 -platform_version "$PLATFORM" 17.0 27.2 -all_load \
+  -exported_symbols_list "$OUTDIR/exported.txt" "$LIB" -o "$OUTDIR/slam_rs_ios_viewer.o"
+ls -lh "$OUTDIR/slam_rs_ios_viewer.o"
+
+mkdir -p "$APPLE/Resources"
+find "$APPLE/Resources" -maxdepth 1 -name '*.rbl' -delete
+cp "$APPLE/../configs/mono_phone_config.json" "$APPLE/Resources/"
+[[ -f "$APPLE/../configs/euroc_config.json" ]] && cp "$APPLE/../configs/euroc_config.json" "$APPLE/Resources/"
+cp "$APPLE/blueprints/"*.rbl "$APPLE/Resources/"
+[[ $SIM -eq 0 ]] && ios_ensure_signing "$APPLE"
+
+(cd "$APPLE" && xcodegen generate -q)
+DERIVED="$APPLE/build/dd-viewer-$TARGET"
+
+if [[ $SIM -eq 1 ]]; then
+  ios_xcodebuild_unsigned "$DERIVED" \
+    -project "$APPLE/SlamNative.xcodeproj" -scheme SlamViewer -configuration Release \
+    -destination "$DEST" \
+    SLAM_VIEWER_OBJ="$OUTDIR/slam_rs_ios_viewer.o" RERUN_IOS_LIB="$RERUN_LIB"
+else
+  ios_xcodebuild_signed "$ROOT" "$APPLE" "$DERIVED" slam-viewer-build com.emve.SlamViewer \
+    -project "$APPLE/SlamNative.xcodeproj" -scheme SlamViewer -configuration Release \
+    -destination "$DEST" -derivedDataPath "$DERIVED" \
+    SLAM_VIEWER_OBJ="$OUTDIR/slam_rs_ios_viewer.o" RERUN_IOS_LIB="$RERUN_LIB"
+fi
+
+APP="$DERIVED/Build/Products/$PRODUCTS/SlamViewer.app"
+ls -lh "$APP/SlamViewer"
+[[ "${NO_INSTALL:-0}" == 1 ]] && { echo "RESULT: built (not installed): $APP"; exit 0; }
+if [[ $SIM -eq 1 ]]; then
+  xcrun simctl install "$UDID" "$APP"
+else
+  xcrun devicectl device install app --device "$UDID" "$APP"
+fi
+echo "RESULT: installed $APP"

@@ -113,6 +113,12 @@ def rigid3d_from_matrix(rotation_matrix: Matrix3, translation_xyz: Vector3) -> p
     return pycolmap.Rigid3d(pycolmap.Rotation3d(quaternion_xyzw), np.asarray(translation_xyz, dtype=np.float64))
 
 
+def transform_pose(alignment: pycolmap.Sim3d, world_T_body: pycolmap.Rigid3d) -> pycolmap.Rigid3d:
+    rotation: Float64[ndarray, "3 3"] = alignment.rotation.matrix()
+    position: Float64[ndarray, " 3"] = alignment.scale * rotation @ np.asarray(world_T_body.translation) + np.asarray(alignment.translation)
+    return rigid3d_from_matrix(rotation @ world_T_body.rotation.matrix(), position)
+
+
 def axis_angle_degrees_from_rigid3d(pose: pycolmap.Rigid3d) -> AxisAngleDegrees:
     """Convert a `Rigid3d` back to cuSFM's axis-angle-in-degrees encoding.
 

@@ -12,9 +12,8 @@ use rerun::sink::{GrpcSinkConnectionState, LogSink};
 use super::display::APPLICATION_ID;
 use super::scene::{DeliveredState, SceneSnapshot};
 use super::video::VideoSample;
-use super::worker::{log_image, log_video_sample};
+use super::worker::log_video_sample;
 use super::{LogCounters, LogError, Prelude, Shutdown, scene};
-use crate::frame::Luma;
 use crate::frame::NUM_CAMERAS;
 
 /// What travels to the preview sender.
@@ -23,11 +22,6 @@ pub(super) enum PreviewItem {
     Video {
         seq: u64,
         sample: VideoSample,
-    },
-    Image {
-        camera: usize,
-        t_ns: i64,
-        luma: Luma,
     },
     Frame(Arc<SceneSnapshot>),
 }
@@ -60,9 +54,12 @@ impl PreviewQueue {
 struct ProxySink(Arc<rerun::external::re_grpc_client::write::Client>);
 
 impl ProxySink {
-    fn new(uri: rerun::external::re_uri::ProxyUri) -> Self {
+    fn new(uri: rerun::external::re_uri::ProxyUri, max_bytes_in_flight: u64) -> Self {
         let options = rerun::external::re_grpc_client::write::Options {
             compression: re_log_encoding::rrd::Compression::Off,
+            // The client's send queue is a second buffer after the batcher (64 MiB by default); bound it the same way, or
+            // a stall queues seconds of H.264 there and the preview lags by that much.
+            max_bytes_in_flight,
             ..rerun::external::re_grpc_client::write::Options::default()
         };
         Self(Arc::new(
@@ -139,7 +136,7 @@ impl PreviewSender {
         ),
         LogError,
     > {
-        let sink = ProxySink::new(self.uri.clone());
+        let sink = ProxySink::new(self.uri.clone(), self.max_bytes_in_flight);
         let client = sink.0.clone();
         let config = rerun::log::ChunkBatcherConfig {
             max_bytes_in_flight: self.max_bytes_in_flight,
@@ -192,6 +189,7 @@ impl PreviewSender {
                                     &fresh.0,
                                     &delivered.record(snapshot),
                                     self.prelude.content,
+                                    self.prelude.space,
                                 )
                             {
                                 self.counters.error("preview scene restore", &error);
@@ -225,15 +223,8 @@ impl PreviewSender {
                     log_video_sample(rec, sample);
                     Ok(())
                 }
-                PreviewItem::Image { camera, t_ns, luma } => {
-                    LogCounters::add(
-                        &self.counters.preview_payload_bytes,
-                        luma.as_slice().len() as u64,
-                    );
-                    log_image(rec, *camera, *t_ns, luma)
-                }
                 PreviewItem::Frame(record) => {
-                    scene::write_record(rec, &delivered.record(record), self.prelude.content)
+                    scene::write_record(rec, &delivered.record(record), self.prelude.content, self.prelude.space)
                 }
             };
             match result {

@@ -15,7 +15,7 @@ def x5_gops(frames: int = 2498, gop: int = 60) -> Int64[ndarray, " g"]:
 
 def test_every_frame_of_the_x5_clip_is_decoded_once_in_runs_of_eight_gops() -> None:
     """Stride 1 on the X5 (GOP 60): 2,498 samples decoded, where a decoder per batch of 4 decoded 19,898."""
-    from simplecv.catalog_video_decode import decode_runs
+    from simplecv.decode_plan import decode_runs
 
     from dataforge.datasets.insta360_lens_video import RUN_GOPS
 

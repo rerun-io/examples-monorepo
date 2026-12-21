@@ -336,7 +336,7 @@ def score_hand(scores: FrameScores, side: int, dataset: str, segment: str, fps: 
         over50=None if empty else float((values > BAD_MM).mean()), over100=None if empty else float((values > CATASTROPHE_MM).mean()),
         catastrophes_per_min=catastrophes / minutes, longest_bad_run=int(bad_runs.max()) if len(bad_runs) else 0,
         restarts_per_min=starts / minutes, swaps_per_min=float(scores.swapped[:, side].sum()) / minutes,
-        mpvpe=None if empty else float(vertex.mean()), mpvpe_p90=None if empty else float(np.percentile(vertex, 90)),
+        mpvpe=None if not len(vertex) else float(vertex.mean()), mpvpe_p90=None if not len(vertex) else float(np.percentile(vertex, 90)),  # no mesh: GSI
         mka=float(acc_pred.mean()) if len(acc_pred) else None, mka_truth=float(acc_truth.mean()) if len(acc_truth) else None,
         hidden_error_share=None if empty else float(error[hidden].sum() / max(values.sum(), 1e-9)),
     )
@@ -367,7 +367,7 @@ def pool(rows: list[ScoreRow], frames: list[tuple[Float32[ndarray, "s"], Float32
         longest_bad_run=max((r.longest_bad_run for r in rows), default=0),
         restarts_per_min=sum(r.restarts_per_min * r.minutes for r in rows) / max(minutes, 1e-9),
         swaps_per_min=sum(r.swaps_per_min * r.minutes for r in rows) / max(minutes, 1e-9),
-        mpvpe=None if empty else float(vertex.mean()), mpvpe_p90=None if empty else float(np.percentile(vertex, 90)),
+        mpvpe=None if not len(vertex) else float(vertex.mean()), mpvpe_p90=None if not len(vertex) else float(np.percentile(vertex, 90)),  # no mesh: GSI
         mka=weighted("mka", "scored_frames"), mka_truth=weighted("mka_truth", "scored_frames"),
         hidden_error_share=weighted("hidden_error_share", "scored_frames"),
         pinch_tp=sum(r.pinch_tp for r in rows), pinch_fp=sum(r.pinch_fp for r in rows), pinch_fn=sum(r.pinch_fn for r in rows),

@@ -42,14 +42,13 @@ def server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[rr.server.Serve
 
 
 def _whole_stream_nhwc(server: rr.server.Server, device: str) -> torch.Tensor:
-    """The replaced path: every packet muxed into one MP4, decoded with approximate seeks (body_calibrate, hands_eval)."""
-    from simplecv.catalog_video_codec import wrap_mp4
+    """Every frame from one packet window over the whole column, independent of the chunked reader under test."""
+    from simplecv.packet_decode import decode_rgb
     from simplecv.testing import whole_column
-    from torchcodec.decoders import VideoDecoder
 
     video = whole_column(server.client().get_dataset("test"), "segment", [ENTITY], "video_time")[0]
-    decoder = VideoDecoder(wrap_mp4(video.samples, video.keyframes, 30, codec=video.codec), device=device, dimension_order="NHWC", seek_mode="approximate")
-    return decoder.get_frames_at(list(range(len(video.samples)))).data.contiguous()
+    frames = decode_rgb(video.codec, torch.device(device), video.samples, list(range(len(video.samples))))
+    return frames.permute(0, 2, 3, 1).contiguous()
 
 
 def test_people_masks_decode_selected_frames_on_nvdec(server: rr.server.Server) -> None:

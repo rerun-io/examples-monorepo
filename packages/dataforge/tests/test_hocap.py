@@ -17,6 +17,7 @@ from numpy import ndarray
 from PIL import Image
 
 from dataforge import objects, writing
+from dataforge.archives import ParallelZipReader
 from dataforge.clocks import frame_times
 from dataforge.datasets.hocap import HocapConfig, HocapDataset
 from dataforge.datasets.hocap_layers import write_base, write_hands
@@ -38,7 +39,6 @@ from dataforge.datasets.hocap_source import (
 from dataforge.hands import coco133_from_coco_hands, confidence_rule
 from dataforge.identity import SequenceIdentity
 from dataforge.timing import SequenceTimer
-from dataforge.video_encoding import FrameSource
 from dataforge.writing import blueprint_views
 
 
@@ -90,11 +90,6 @@ def test_clock_and_direct_hand_order() -> None:
     assert np.isnan(points[0, :112]).all()
     assert (scores[0, :112] == 0).all()
     assert (scores[0, 112:] == 1).all()
-
-
-def test_jpeg_pipe_keeps_encoded_input() -> None:
-
-    assert FrameSource("jpeg").input_args(fps=30) == ["-f", "image2pipe", "-framerate", "30", "-c:v", "mjpeg", "-i", "pipe:0"]
 
 
 def test_metadata_selects_extrinsics_and_checks_full_counts(tmp_path: Path) -> None:
@@ -255,11 +250,22 @@ def test_textured_obj_rejects_short_records_and_polygons(tmp_path: Path, obj: st
             textured_glb(archive, "a")
 
 
-def test_blueprints_have_nine_cameras_and_table_excludes_other_video() -> None:
+def test_the_table_card_has_the_scene_and_the_hololens_pane() -> None:
+    assert len(blueprint_views(HocapConfig().setup().table_blueprint())) == 2
 
-    dataset = HocapConfig().setup()
-    assert len(blueprint_views(dataset.default_blueprint())) == 10
-    assert len(blueprint_views(dataset.table_blueprint())) == 2
+
+def test_default_layout_puts_each_realsense_strip_in_one_row_under_the_world_and_hololens() -> None:
+    import rerun.blueprint as rrb
+
+    blueprint = HocapConfig().setup().default_blueprint()
+    names = [str(view.name) for view in blueprint_views(blueprint)]
+    assert names[:3] == ["Tag 1 world", "World + depth clouds", "HoloLens"]
+    for kind in ("RealSense", "Depth", "Segmentation"):
+        assert [name for name in names if name.startswith(f"{kind} ")] == [f"{kind} {rig:02}" for rig in EXO_RIGS]
+    root = blueprint.root_container
+    strips = list(root.contents)[1]
+    assert isinstance(root, rrb.Vertical) and isinstance(strips, rrb.Tabs)
+    assert all(isinstance(strip, rrb.Horizontal) and len(list(strip.contents)) == len(EXO_RIGS) for strip in strips.contents)
 
 
 @pytest.mark.parametrize("dimensions", [2, 3])
@@ -287,7 +293,7 @@ def test_pv_missing_rows_are_dense_nan_quaternions(tmp_path: Path, monkeypatch: 
     monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path))
     target = tmp_path / "base.rrd"
     with ZipFile(tmp_path / "subject.zip", "w") as archive, writing.atomic_recording(target, recording_id="pv") as recording:
-        write_base(recording, data, archive, "subject_5/test", SequenceIdentity("hocap", ("subject_5", "test")), SequenceTimer())
+        write_base(recording, data, ParallelZipReader(archive), "subject_5/test", SequenceIdentity("hocap", ("subject_5", "test")), SequenceTimer())
     batch = next(c.to_record_batch() for c in read_chunks(target) if c.entity_path == f"/world/rig_{EGO_RIG:02}" and not c.is_static)
     quaternions = batch.column("Transform3D:quaternion").to_pylist()
     np.testing.assert_array_equal(quaternions[0], [[0, 0, 0, 1]])
@@ -312,7 +318,7 @@ def test_each_realsense_colour_lens_reaches_its_pinhole(tmp_path: Path, monkeypa
     monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path))
     target = tmp_path / "base.rrd"
     with ZipFile(tmp_path / "subject.zip", "w") as archive, writing.atomic_recording(target, recording_id="lens") as recording:
-        write_base(recording, data, archive, "subject_5/test", SequenceIdentity("hocap", ("subject_5", "test")), SequenceTimer())
+        write_base(recording, data, ParallelZipReader(archive), "subject_5/test", SequenceIdentity("hocap", ("subject_5", "test")), SequenceTimer())
     static: dict[str, dict[str, list]] = {}  # entity -> component -> its one static cell
     for chunk in read_chunks(target):
         if chunk.is_static and chunk.entity_path.endswith("/pinhole"):
@@ -346,3 +352,201 @@ def test_output_beneath_the_raw_root_is_refused(tmp_path: Path, monkeypatch: pyt
 def test_default_root_is_the_dataset_directory_under_the_raw_root(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DATAFORGE_RAW_ROOT", "/raw")
     assert HocapConfig().root == Path("/raw/hocap")
+
+
+def test_the_table_card_leaves_out_hand_meshes_and_object_models(tmp_path: Path) -> None:
+    card = HocapConfig(root=tmp_path).setup().table_blueprint()
+    for view in writing.blueprint_views(card):
+        assert {"- /world/gt/hands/left/mesh", "- /world/gt/hands/right/mesh", "- /world/gt/objects/**"} <= set(view.contents)  # type: ignore[arg-type]
+
+
+def test_depth_millimetres_become_ten_bit_codes_up_to_the_two_metre_clip() -> None:
+    from dataforge.datasets.hocap_source import depth_codes
+
+    depth_mm = np.array([[[0, 1000, 2000, 1]]], dtype=np.uint16)
+    np.testing.assert_array_equal(depth_codes(depth_mm), np.array([[[0, 512, 1023, 1]]], dtype=np.uint16))
+    with pytest.raises(ValueError, match="2000 mm"):
+        depth_codes(np.array([[[2001]]], dtype=np.uint16))
+
+
+def test_mask_slots_map_to_dataset_wide_classes_and_background_is_transparent() -> None:
+    from dataforge.datasets.hocap_source import mask_class_lut, mask_slots, object_names, segmentation_classes
+
+    names = object_names(frozenset({"models/", "models/E/textured_mesh.obj", "models/A/textured_mesh.obj", "models/A/cleaned_mesh_2000.obj"}))
+    classes = segmentation_classes([*names, "C", "B", "D"])
+    assert classes == ("A", "B", "C", "D", "E", "RIGHT_HAND", "LEFT_HAND")
+    slots = mask_slots(["D", "B", "E", "A"])
+    assert slots == {1: "D", 2: "B", 3: "E", 4: "A", 5: "RIGHT_HAND", 6: "LEFT_HAND"}
+    # Class = 1 + dataset-wide index; background (0) and unused values = 255, transparent.
+    assert mask_class_lut(slots, classes)[:8].tolist() == [255, 4, 2, 5, 1, 6, 7, 255]
+
+
+def test_a_mask_value_outside_its_label_class_list_is_rejected() -> None:
+    from dataforge.datasets.hocap_source import mask_class_lut, mask_classes, mask_slots, segmentation_classes
+
+    slots = mask_slots(["A", "B", "C", "D"])
+    lut = mask_class_lut(slots, segmentation_classes(["A", "B", "C", "D"]))
+    mask = np.array([[0, 1], [5, 0]], dtype=np.uint8)
+    assert mask_classes(mask, ["A", "RIGHT_HAND"], slots, lut).tolist() == [[255, 1], [5, 255]]
+    with pytest.raises(ValueError, match="RIGHT_HAND"):
+        mask_classes(mask, ["A"], slots, lut)
+    with pytest.raises(ValueError, match="7"):
+        mask_classes(np.array([[7]], dtype=np.uint8), ["A"], slots, lut)
+
+
+def write_label_masks(tmp_path: Path, frames: dict[int, np.ndarray]) -> Path:
+    """The masks layer of a 4-frame scene whose camera 0 has a label file only at ``frames`` (index -> seg_mask)."""
+    from dataforge.datasets.hocap_layers import write_masks
+
+    path = tmp_path / "labels.zip"
+    with ZipFile(path, "w") as archive:
+        for index, mask in frames.items():
+            buffer = io.BytesIO()
+            np.savez(buffer, seg_mask=mask, obj_class_names=np.array(["a", "b", "c", "d", "RIGHT_HAND", "LEFT_HAND"]))
+            archive.writestr(f"subject_5/test/cam0/label_{index:06d}.npz", buffer.getvalue())
+    data = scene(times_ns=frame_times(np.arange(4), FRAME_RATE), frame_indices=np.arange(4, dtype=np.int64))
+    target = tmp_path / "masks.rrd"
+    with writing.recording_to(target, recording_id="t") as recording, ZipFile(path) as archive, ParallelZipReader(archive) as labels:
+        write_masks(recording, data, labels, "subject_5/test", members=frozenset(archive.namelist()), classes=MASK_TEST_CLASSES)
+    return target
+
+
+MASK_TEST_CLASSES: tuple[str, ...] = ("a", "b", "c", "d", "RIGHT_HAND", "LEFT_HAND")
+SEGMENTATION_00: str = "/world/rig_00/cam_00/pinhole/segmentation"
+
+
+def slot_masks() -> dict[int, np.ndarray]:
+    """Frames 0 and 2 of camera 0: every slot value, a one-pixel detail in the far corner, a different pattern per frame."""
+    masks: dict[int, np.ndarray] = {}
+    for index in (0, 2):
+        mask = np.zeros((480, 640), np.uint8)
+        for slot in range(1, 7):
+            mask[20 * slot + 5 * index : 20 * slot + 5 * index + 15, 60 * slot : 60 * slot + 40 + index] = slot
+        mask[-1, -1] = 6 - index
+        masks[index] = mask
+    return masks
+
+
+def test_mask_class_ids_round_trip_with_zero_wrong_pixels(tmp_path: Path) -> None:
+    """Bug: the PNG drops or shifts a class id, swaps rows and columns, loses a one-pixel detail, maps a slot to the wrong
+    dataset-wide class, or puts a mask on another frame, so the masks tab draws the wrong class or the wrong frame."""
+    from simplecv.segmentation_media import decode_segmentation_png
+
+    from dataforge.datasets.hocap_source import mask_class_lut, mask_slots
+
+    masks = slot_masks()
+    target = write_label_masks(tmp_path, masks)
+    lut = mask_class_lut(mask_slots(["a", "b", "c", "d"]), MASK_TEST_CLASSES)
+    entity = SEGMENTATION_00
+    decoded: dict[int, np.ndarray] = {}
+    for chunk in read_chunks(target):
+        batch = chunk.to_record_batch()
+        if chunk.entity_path == entity and "EncodedSegmentationImage:blob" in batch.schema.names:
+            assert batch.column("EncodedSegmentationImage:media_type").to_pylist() == [["image/png"]] * batch.num_rows
+            for frame, blob in zip(batch.column("frame_index").to_pylist(), batch.column("EncodedSegmentationImage:blob").to_pylist(), strict=True):
+                decoded[frame] = decode_segmentation_png(bytes(blob[0]))
+    assert sorted(decoded) == [0, 2]
+    for index, mask in masks.items():
+        np.testing.assert_array_equal(decoded[index], lut[mask])  # 0 wrong pixels
+    assert not any(c.entity_path.startswith(f"{SEGMENTATION_00}/") for c in read_chunks(target)), "one entity per camera, no child"
+
+
+def test_masks_clear_a_frame_without_a_label_until_the_next_one(tmp_path: Path) -> None:
+    """Bug: latest-at keeps the previous mask over a frame whose label file is missing."""
+    target = write_label_masks(tmp_path, slot_masks())
+    chunks = [c for c in read_chunks(target) if c.entity_path == SEGMENTATION_00 and not c.is_static]
+    frames = lambda column: sorted(f for c in chunks if column in (b := c.to_record_batch()).schema.names for f, v in zip(b.column("frame_index").to_pylist(), b.column(column).to_pylist(), strict=True) if v is not None)  # noqa: E731
+    assert frames("EncodedSegmentationImage:blob") == [0, 2]
+    assert frames("Clear:is_recursive") == [1, 3], "the mask disappears on a frame without a label, and returns with the next one"
+
+
+def test_mask_entity_carries_the_dataset_wide_annotation_context(tmp_path: Path) -> None:
+    """Bug: hover shows bare numbers, the background draws opaque over the video, or a hand loses its mesh colour."""
+    from dataforge.datasets.hocap_layers import segmentation_class_descriptions
+
+    target = write_label_masks(tmp_path, slot_masks())
+    entity = SEGMENTATION_00
+    statics = [c.to_record_batch() for c in read_chunks(target) if c.entity_path == entity and c.is_static]
+    (((rows,),),) = [b.column("AnnotationContext:context").to_pylist() for b in statics if "AnnotationContext:context" in b.schema.names]
+    expected = rr.AnnotationContext(segmentation_class_descriptions(MASK_TEST_CLASSES)).context.as_arrow_array().to_pylist()  # pyrefly: ignore[missing-attribute]
+    assert [rows] == expected
+    infos = {row["class_id"]: row["class_description"]["info"] for row in rows}
+    assert [infos[i]["label"] for i in range(1, 7)] == list(MASK_TEST_CLASSES)
+    assert infos[255]["label"] == "background" and infos[255]["color"] & 0xFF == 0  # alpha 0: the background is transparent
+
+
+def test_segmentation_tab_draws_the_mask_entity_and_no_other_view_does() -> None:
+    """Bug: the segmentation tab misses the class-id mask, or another view draws it over the colour image or the 3D scene."""
+    import rerun.blueprint as rrb
+
+    from dataforge import schema
+
+    blueprint = HocapConfig().setup().default_blueprint()
+    strips = list(blueprint.root_container.contents)[1]
+    assert isinstance(strips, rrb.Tabs)
+    seg_strip = next(strip for strip in strips.contents if getattr(strip, "name", None) == "Segmentation")  # pyrefly: ignore[not-iterable]
+    for rig, view in zip(EXO_RIGS, seg_strip.contents, strict=True):  # pyrefly: ignore[missing-attribute]
+        assert f"+ {schema.segmentation_path(rig, 0)}" in view.contents
+    for view in blueprint_views(blueprint):
+        rules: list[str] = list(view.contents)  # pyrefly: ignore[bad-argument-type]
+        if str(view.name).startswith("Segmentation ") or "+ /world/**" not in rules:
+            continue
+        hiding = [
+            {
+                f"- {schema.segmentation_path(rig, 0)}",
+                f"- {schema.segmentation_path(rig, 0)}/**",
+                f"- {schema.pinhole_path(rig, 0)}/**",
+            }
+            & set(rules)
+            for rig in EXO_RIGS
+        ]
+        assert all(hiding), view.name
+
+
+@pytest.mark.parametrize(
+    ("rows", "match"),
+    [
+        ([-1], "outside"),
+        ([0, 0], "not strictly after"),
+        ([2, 1], "not strictly after"),
+        ([*range(64), 63], "not strictly after"),
+        ([*range(64), 62], "not strictly after"),
+        ([65], "outside"),
+    ],
+)
+def test_write_class_id_masks_rejects_invalid_row_offsets(tmp_path: Path, rows: list[int], match: str) -> None:
+    """Reject negative, duplicate, descending (including across 64-frame batches), and out-of-range row offsets."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import rerun as rr
+
+    from dataforge.masks import write_class_id_masks
+
+    n: int = 65
+    mask = np.zeros((2, 2), dtype=np.uint8)
+    times = np.arange(n, dtype=np.int64) * 1_000_000
+    indices = np.arange(n, dtype=np.int64)
+    ctx = rr.AnnotationContext([rr.AnnotationInfo(id=0, label="bg", color=(0, 0, 0, 0))])
+    with rr.RecordingStream("masks-contract") as rec, ThreadPoolExecutor(max_workers=2) as pool:
+        rec.save(tmp_path / "bad.rrd")
+        with pytest.raises(ValueError, match=match):
+            write_class_id_masks(rec, "/mask", ctx, ((r, mask) for r in rows), times_ns=times, frame_indices=indices, pool=pool)
+
+
+def test_a_resume_opens_only_the_archives_its_pending_layers_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import dataforge.datasets.hocap as hocap
+
+    for name in ("subject_5", "calibration", "poses"):  # no models.zip or labels.zip on disk
+        with ZipFile(tmp_path / f"{name}.zip", "w") as archive:
+            archive.writestr("subject_5/test/poses_m.npy" if name == "poses" else f"{name}.txt", b"")
+    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
+    dataset = HocapConfig(root=tmp_path).setup()
+    assert isinstance(dataset, HocapDataset)
+    identity = SequenceIdentity("hocap", ("subject_5", "test"))
+    monkeypatch.setattr(HocapDataset, "pending_layers", lambda self, identity, *, force, roots: (self.targets(identity), ["object_pose"]))
+    monkeypatch.setattr(hocap, "read_sequence", lambda *args, **kwargs: scene())
+    written: list[list[str]] = []
+    monkeypatch.setattr(HocapDataset, "write_layers", lambda self, identity, targets, pending, writers: written.append(list(pending)))
+    dataset.convert(identity, "subject_5/test", force=False)
+    assert written == [["object_pose"]]
+    assert set(dataset.archives) == {"subject_5", "calibration", "poses"}

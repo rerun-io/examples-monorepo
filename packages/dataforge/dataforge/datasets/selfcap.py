@@ -57,7 +57,7 @@ from simplecv.rerun_custom_types import CameraDistortion, PinholeWithDistortion
 
 from dataforge import paths, schema, transports, writing
 from dataforge.datasets import selfcap_blueprint
-from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig
+from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, RemoteSequence
 from dataforge.datasets.selfcap_blueprint import CameraPane, build_blueprint, segment_rig_kinds
 from dataforge.datasets.selfcap_raw import (
     QUEST_HAND_SIDES,
@@ -373,7 +373,7 @@ class SelfcapConfig(DataforgeDatasetConfig):
     """Self-collected exo/ego/Quest captures, cut into per-task episodes."""
 
     command: ClassVar[str] = "selfcap"
-    """Registry key, catalog dataset name, and identity ``dataset`` part."""
+    """Registry key and identity ``dataset`` part."""
 
     _target: type = field(default_factory=lambda: SelfcapDataset)
     """Dataset class instantiated by ``setup()``."""
@@ -386,7 +386,16 @@ class SelfcapConfig(DataforgeDatasetConfig):
     revision: str = REVISION
     """Pinned Hub commit; a deliberate override must be a full lowercase commit SHA."""
 
+    @property
+    def smoke_segments(self) -> tuple[str, ...]:
+        """Two episodes of the Hub mirror (``download`` fetches it), an early and a late capture week: 0.35 GB."""
+        return (
+            "2025-11-25/ca1c402b/ep001",  # the earliest capture day (166 MB)
+            "2026-01-05/ecfeb965/ep001",  # January, the latest phone and Quest setup (186 MB)
+        )
+
     def __post_init__(self) -> None:
+        super().__post_init__()
         transports.require_commit_sha(self.revision)
 
 
@@ -537,6 +546,9 @@ def build_episode_plan(episode_dir: Path) -> EpisodePlan:
 class SelfcapDataset(DataforgeDataset[SelfcapConfig, Path]):
     """Converts SelfCap episodes into exoego:v2 base-layer recordings."""
 
+    trail_rigs: ClassVar[tuple[int, ...]] = (DEFAULT_EXO_CAMERAS, DEFAULT_EXO_CAMERAS + 1)
+    """The OAK head rig and the Quest: the moving rig(s) whose head trail ``dataforge-trail`` derives."""
+
     def default_blueprint(self, *, posed_phones: bool = True) -> rrb.Blueprint:
         """See ``selfcap_blueprint.default_blueprint``."""
         return selfcap_blueprint.default_blueprint(posed_phones=posed_phones)
@@ -545,13 +557,9 @@ class SelfcapDataset(DataforgeDataset[SelfcapConfig, Path]):
         """See ``selfcap_blueprint.table_blueprint``."""
         return selfcap_blueprint.table_blueprint(posed_phones=posed_phones)
 
-    def preview_table_blueprint(self, columns: list[str]) -> rrb.table.TableBlueprint:
-        """See ``selfcap_blueprint.preview_table_blueprint``."""
-        return selfcap_blueprint.preview_table_blueprint(columns, self.table_fields())
-
-    def catalog_blueprints(self, entry: DatasetEntry) -> tuple[rrb.Blueprint, rrb.Blueprint | rrb.table.TableBlueprint]:
+    def catalog_blueprints(self, entry: DatasetEntry) -> tuple[rrb.Blueprint, rrb.Blueprint]:
         """See ``selfcap_blueprint.catalog_blueprints``."""
-        return selfcap_blueprint.catalog_blueprints(entry, self.table_fields())
+        return selfcap_blueprint.catalog_blueprints(entry)
 
     def register_assets(self, entry: DatasetEntry, output_root: Path) -> None:
         """Attach the OAK, Quest and phone models to each segment at the rigs it holds them on (``device_asset_id``).
@@ -601,6 +609,43 @@ class SelfcapDataset(DataforgeDataset[SelfcapConfig, Path]):
         dates: set[str] = {date for date, _ in sessions}
         print(f"selfcap: {self.subset_root()} — {len(dates)} days, {len(sessions)} sessions, {len(self.sequences())} readable episodes")
 
+    final_per_raw: ClassVar[float] = 0.88
+    """Measured 2026-12-07: 60 random episodes of ``/mnt/nas/datasets/dataforge-selfcap-rrd/base`` (converted 2026-10),
+    10.7 GB of base against 12.2 GB of raw episode files under ``exoego-self-collected/main/cut`` (0.86-0.91 each). The
+    gt layer (Quest hands) is not in that run; it adds little."""
+
+    def remote_sequences(self) -> list[RemoteSequence]:
+        """Every readable episode with the bytes of its folder; the corpus is local and nothing is deleted after convert.
+
+        A root that holds no episode yet (a fresh machine, before ``download``) lists the pinned Hub mirror ``download``
+        fetches instead, sized from the Hub, so a budget tier can start from scratch.
+        """
+        if not self.session_dirs():
+            return self.mirror_sequences()
+        return [
+            # Group by capture day: one day is one place, one collector setup and one phone layout.
+            RemoteSequence(
+                key=identity.sequence_key,
+                size_bytes=sum((Path(folder) / name).stat().st_size for folder, _, names in os.walk(episode_dir) for name in names),
+                files=(),
+                group=identity.parts[0],
+            )
+            for identity, episode_dir in self.discover()
+        ]
+
+    def mirror_sequences(self) -> list[RemoteSequence]:
+        """Every episode of the pinned Hub mirror (``<subset>/<date>/<session>/episodes/episode-<NNN>/...``), keyed as ``discover``
+        keys it, with the bytes of its files, grouped by capture day."""
+        sizes: dict[tuple[str, str, str], int] = {}
+        for file in transports.hf_list_files(self.config.repo_id, self.config.revision, path_in_repo=self.config.subset):
+            parts: list[str] = file.path.split("/")
+            match: re.Match[str] | None = EPISODE_DIR_RE.match(parts[4]) if len(parts) > 5 and parts[3] == "episodes" else None
+            if match is None or not DATE_DIR_RE.match(parts[1]):
+                continue
+            episode: tuple[str, str, str] = (parts[1], parts[2][:SESSION_KEY_LENGTH], f"ep{int(match['number']):03d}")
+            sizes[episode] = sizes.get(episode, 0) + file.size_bytes
+        return [RemoteSequence(key="/".join(episode), size_bytes=size, files=(), group=episode[0]) for episode, size in sorted(sizes.items())]
+
     def discover(self) -> list[tuple[SequenceIdentity, Path]]:
         """Pair every readable episode with its directory; unreadable ones are dropped, not raised on."""
         pairs: list[tuple[SequenceIdentity, Path]] = []
@@ -625,8 +670,9 @@ class SelfcapDataset(DataforgeDataset[SelfcapConfig, Path]):
     # ── conversion ────────────────────────────────────────────────────────
     def convert(self, identity: SequenceIdentity, source: Path, *, force: bool) -> Path:
         """Write one episode's base-layer rrd (nine cameras, ego IMU, Quest pose and hands)."""
-        target: Path = paths.rrd_path(paths.output_root(), layer=paths.BASE_LAYER, identity=identity)
-        gt_target: Path = paths.rrd_path(paths.output_root(), layer=paths.GT_LAYER, identity=identity)
+        targets: dict[str, Path] = self.targets(identity, force=force)
+        target: Path = targets[paths.BASE_LAYER]
+        gt_target: Path = targets[paths.GT_LAYER]
         if writing.should_skip(target, force=force) and gt_target.is_file():
             print(f"skip {identity.sequence_key} → {target}")
             return target

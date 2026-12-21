@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 import torch.nn.functional as functional
-from arkitscenes_download.ingest.timestamps import TimedeltaNs
+from arkitscenes_download.timestamps import TimedeltaNs
 from einops import rearrange
 from jaxtyping import Float32, Int64, UInt8
 from numpy import ndarray

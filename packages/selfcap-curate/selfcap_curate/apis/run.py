@@ -317,10 +317,17 @@ def swap(run: Run, layer: str, files: list[Path]) -> None:
 def registered_files(config: Config, layer: str) -> dict[str, Path]:
     """The file the catalog holds for each segment of the layer."""
     client: CatalogClient = CatalogClient(config.catalog_url)  # the query needs the client alive until the table is read
-    rows: list[dict[str, str]] = (
-        client.get_dataset(config.dataset).manifest().select("rerun_segment_id", "rerun_layer_name", "rerun_storage_url").to_arrow_table().to_pylist()
-    )
-    return {row["rerun_segment_id"]: Path(unquote(urlparse(row["rerun_storage_url"]).path)) for row in rows if row["rerun_layer_name"] == layer}
+    # Rerun 0.46 made the manifest private; the segment table lists each segment's layers and URLs as parallel lists.
+    table = client.get_dataset(config.dataset).segment_table().select("rerun_segment_id", "rerun_layer_names", "rerun_storage_urls").to_arrow_table()
+    segments: list[str] = table["rerun_segment_id"].to_pylist()
+    names: list[list[str]] = table["rerun_layer_names"].to_pylist()
+    urls: list[list[str]] = table["rerun_storage_urls"].to_pylist()
+    return {
+        segment: Path(unquote(urlparse(url).path))
+        for segment, segment_names, segment_urls in zip(segments, names, urls, strict=True)
+        for name, url in zip(segment_names, segment_urls, strict=True)
+        if name == layer
+    }
 
 
 def remove_superseded(run: Run, layer: str, new: SegmentFile, superseded: SegmentFile, segments: list[str]) -> None:
@@ -363,7 +370,7 @@ def ingest(run: Run) -> list[str]:
     env: dict[str, str] = {"DATAFORGE_RAW_ROOT": str(config.raw_root), "DATAFORGE_OUTPUT_ROOT": str(root)}
     if config.segment_ids:
         step: SegmentStep = SegmentStep(
-            "ingest", lambda only: task("dataforge", "dataforge-convert", "--sequence", *only, REGISTRY_NAME), lambda segment: as_cut_file(config.run_root, paths.BASE_LAYER, segment), env=env,
+            "ingest", lambda only: task("dataforge", "dataforge-convert", REGISTRY_NAME, "--sequences", *only), lambda segment: as_cut_file(config.run_root, paths.BASE_LAYER, segment), env=env,
         )
         return run_segments(run, step, list(config.segment_ids))
     log_path: Path = run.logs / "ingest.log"
@@ -556,12 +563,12 @@ def main(config: Config) -> None:
         SegmentStep(
             "preview",
             lambda selected: task(
-                "selfcap-curate", "selfcap-preview", "--catalog-url", config.catalog_url, "--dataset", config.dataset, "--output-dir", str(root / "preview"),
-                "--segment-ids", *selected, "--workers", str(config.preview_workers),
+                "dataforge", "dataforge-preview", *catalog, "--workers", str(config.preview_workers), REGISTRY_NAME, "--sequences", *selected
             ),
             preview_file,
             layers={"preview": preview_file},
             one_process=True,
+            env={"DATAFORGE_OUTPUT_ROOT": str(root)},  # dataforge-preview writes <root>/preview/<segment>.rrd
         ),
         segments,
     )

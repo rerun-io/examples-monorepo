@@ -27,7 +27,7 @@ from numpy import ndarray
 from scipy.spatial.transform import Rotation
 
 from slam_rs import BackendRequest, _core
-from slam_rs.catalog_feed import CameraCalib, Frameset, LocalSegment, RigProfile, SegmentFeed, open_segment
+from slam_rs.catalog_feed import CameraCalib, FeedOptions, Frameset, LocalSegment, SegmentFeed, open_segment
 from slam_rs.catalog_timing import ImuStream
 from slam_rs.config import load_slam_config
 
@@ -43,7 +43,7 @@ class Config:
 
     rrd: Path
     """Converted Insta360 recording."""
-    dataset: str = "insta360"
+    dataset: str = "dataforge-insta360"
     """Dataset whose VIO config (``slam.toml``) the frontend and the bootstrap run with."""
     rotation_spans_s: tuple[float, ...] = (40.0, 190.0)
     """Start of each span the rotation is fitted on, seconds after the first frame; two disjoint spans give the agreement."""
@@ -437,7 +437,7 @@ def print_report(report: CalibrationReport, offsets_ms: tuple[float, ...]) -> No
 def main(config: Config) -> CalibrationReport:
     """Run the three measurements on the recording, print them and return them."""
     vio_config: _core.VioConfig = _core.VioConfig.from_json(load_slam_config().vio_config_text(config.dataset, profile="fast"))
-    with open_segment(LocalSegment(config.rrd), profile=RigProfile(decode_threads=config.decode_threads), window_s=1.0, include_ground_truth=False) as feed:
+    with open_segment(LocalSegment(config.rrd), options=FeedOptions(decode_threads=config.decode_threads), window_s=1.0, include_ground_truth=False) as feed:
         readout_s: float | None = feed.cameras[0].readout_s
         if readout_s is None:
             raise ValueError(f"{config.rrd}: camera 0 states no rolling_shutter_readout_s; convert the recording again")

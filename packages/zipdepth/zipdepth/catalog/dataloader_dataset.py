@@ -4,9 +4,13 @@ The stock temporal sample index is fixed-rate, while the PromptDA layer is an
 irregular subset of real ``video_time`` packet timestamps. This module queries
 those timestamps once, then lets ``RerunIterableDataset`` own block fetching,
 shuffling, DDP partitioning, field alignment, and batch decoder dispatch.
+
+PromptDA and ARKit prompt depth are ``DepthVideoStream`` layers: each requested
+row decodes from its GOP's keyframe (GOP 10). A shuffled PromptDA row costs up to
+ten 1920x1440 AV1 decodes, about 150 ms on the CPU; rows of one GOP in the same
+fetch block share one decode walk.
 """
 
-from collections import defaultdict
 from collections.abc import Callable, Generator, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -14,18 +18,16 @@ from functools import partial
 from time import perf_counter
 from typing import TypeAlias
 
-import depth_png
 import numpy as np
 import pyarrow as pa
 import torch
 import torch.distributed as dist
-from arkitscenes_download.ingest.paths import DEPTH_PROMPTDA, TIMELINE, VIDEO_WIDE
-from jaxtyping import Int32, Int64, Shaped, UInt8, UInt16
+from arkitscenes_download.paths import CONFIDENCE, DEPTH, DEPTH_PROMPTDA, TIMELINE, VIDEO_WIDE
+from jaxtyping import Int32, Int64, UInt8, UInt16
 from numpy import ndarray
 from rerun.catalog import DatasetEntry
 from rerun.experimental.dataloader import (
     BlockShuffle,
-    ColumnDecoder,
     DataSource,
     DecodeRequest,
     Field,
@@ -39,12 +41,20 @@ from rerun.experimental.dataloader import (
     ShuffleStrategy,
     Yuv420Frame,
 )
-from simplecv.rerun_dataloader import RECOMMENDED_FETCH_BLOCK_SIZE, SegmentNvdecDecoder
+from simplecv.depth_video import millimetres_per_code, read_catalog_depth_meters
+from simplecv.depth_video_dataloader import DepthVideoDecoder
+from simplecv.rerun_dataloader import RECOMMENDED_FETCH_BLOCK_SIZE, EncodedSegmentationDecoder, SegmentNvdecDecoder
 from torch import Tensor
 from torch.utils.data import IterableDataset, get_worker_info
 
 from zipdepth.catalog.builders import CudaSampleBuilder, uint16_to_int32
-from zipdepth.catalog.dataset import CONFIDENCE_COLUMN, PROMPT_BLOB_COLUMN, PROMPTDA_BLOB_COLUMN
+from zipdepth.catalog.dataset import (
+    CONFIDENCE_COLUMN,
+    CONFIDENCE_ENCODED_COLUMN,
+    PROMPT_SAMPLE_COLUMN,
+    PROMPTDA_SAMPLE_COLUMN,
+    select_confidence_row,
+)
 from zipdepth.catalog.segments import SegmentRow
 from zipdepth.catalog.stats import BuilderStats, CatalogDatasetStats
 
@@ -140,81 +150,27 @@ class _ExactTimestampRerunDataset(RerunIterableDataset):
         self._sample_index = sample_index
 
 
-def _component_views(column: pa.Array, column_name: str) -> list[UInt8[ndarray, "n_bytes"] | None]:
-    """Expose one zero-copy uint8 component instance per Arrow row.
-
-    Args:
-        column: One combined Rerun ``list<list<uint8>>`` component array.
-        column_name: Fully-qualified name used in validation errors.
-
-    Returns:
-        A zero-copy byte view per populated row and None for a null row.
-    """
-    if not isinstance(column, pa.ListArray):
-        raise ValueError(f"{column_name}: expected list rows, got {column.type}")
-    outer_offsets: Shaped[ndarray, "n_rows_plus_one"] = column.offsets.to_numpy()
-    inner: pa.Array = column.values
-    if not isinstance(inner, pa.ListArray):
-        raise ValueError(f"{column_name}: expected list component instances, got {inner.type}")
-    inner_offsets: Shaped[ndarray, "n_instances_plus_one"] = inner.offsets.to_numpy()
-    data: pa.Array = inner.values
-    if not pa.types.is_uint8(data.type):
-        raise ValueError(f"{column_name}: expected uint8 component values, got {data.type}")
-    if data.null_count != 0:
-        raise ValueError(f"{column_name}: component values must not be null")
-    data_buffer: pa.Buffer | None = data.buffers()[1]
-    if data_buffer is None:
-        raise ValueError(f"{column_name}: component values have no Arrow data buffer")
-    all_bytes: UInt8[ndarray, "all_bytes"] = np.frombuffer(
-        data_buffer,
-        dtype=np.uint8,
-        offset=data.offset,
-        count=len(data),
-    )
-    null_rows: list[bool] = column.is_null().to_pylist()
-    views: list[UInt8[ndarray, "n_bytes"] | None] = []
-    row: int
-    for row in range(len(column)):
-        if null_rows[row]:
-            views.append(None)
-            continue
-        instance_start: int = int(outer_offsets[row])
-        instance_stop: int = int(outer_offsets[row + 1])
-        if instance_stop - instance_start != 1:
-            raise ValueError(f"{column_name}: each row must contain exactly one component instance")
-        if inner[instance_start].as_py() is None:
-            views.append(None)
-            continue
-        byte_start: int = int(inner_offsets[instance_start]) - data.offset
-        byte_stop: int = int(inner_offsets[instance_start + 1]) - data.offset
-        views.append(all_bytes[byte_start:byte_stop])
-    return views
-
-
-class CudaDepthPngDecoder(ColumnDecoder[Tensor]):
-    """Decode every requested depth PNG in a FieldBatch on CPU threads into pinned memory, then copy it to CUDA."""
+class CudaDepthVideoDecoder(DepthVideoDecoder):
+    """Decode ``DepthVideoStream`` rows to CUDA int32 millimetres, optionally remembering each target row's sample metadata."""
 
     def __init__(
         self,
-        column_name: str,
         device: torch.device,
+        mm_per_code_by_segment: dict[str, int],
         metadata_by_timestamp: dict[tuple[str, int], _SampleMetadata] | None = None,
-        cuda_tile_size: int = 32,
-        decode_threads: int = 8,
     ) -> None:
-        """Bind one depth column and optional target-sample metadata."""
+        """Bind the output device, each segment's millimetres per code (from its stream's meter), and optional target-sample
+        metadata."""
         if device.type != "cuda":
-            raise ValueError("CudaDepthPngDecoder requires a CUDA device")
-        if cuda_tile_size <= 0 or decode_threads <= 0:
-            raise ValueError("cuda_tile_size and decode_threads must be positive")
-        self._column_name: str = column_name
+            raise ValueError("CudaDepthVideoDecoder requires a CUDA device")
+        super().__init__()
         self._device: torch.device = device
-        self._cuda_tile_size: int = cuda_tile_size
-        self._decode_threads: int = decode_threads
+        self._mm_per_code_by_segment: dict[str, int] = mm_per_code_by_segment
         self._metadata_by_timestamp: dict[tuple[str, int], _SampleMetadata] | None = metadata_by_timestamp
         self._metadata_by_tensor: dict[int, _SampleMetadata] = {}
         self.decode_s: float = 0.0
-        """Synchronized Arrow extraction, PNG decode, and host-to-device transfer time."""
+        """AV1 decode and host-to-device copy time (a copy from pageable memory returns once done); the code-to-millimetre
+        kernels are queued on the stream, not waited for."""
 
     def reset_metadata(self) -> None:
         """Drop metadata retained for samples abandoned by a stopped iterator."""
@@ -228,35 +184,20 @@ class CudaDepthPngDecoder(ColumnDecoder[Tensor]):
             raise RuntimeError("decoded target metadata was already consumed or is absent") from None
 
     def decode(self, batch: FieldBatch, requests: Sequence[DecodeRequest]) -> Sequence[Tensor | None]:
-        """Decode the resolved rows on the CPU into pinned tiles, one host-to-device copy per tile and stored shape."""
+        """Decode each request's codes from its keyframe, then upload them as int32 millimetres."""
         started: float = perf_counter()
-        views: list[UInt8[ndarray, "n_bytes"] | None] = _component_views(batch.column, self._column_name)
-        decoded: list[Tensor | None] = [None] * len(requests)
-        groups: dict[tuple[int, int], list[tuple[int, UInt8[ndarray, "n_bytes"]]]] = defaultdict(list)
+        decoded: list[Tensor | None] = []
         request: DecodeRequest
-        for position, request in enumerate(requests):
-            if len(request.output_row_indices) != 1:
-                raise ValueError("ZipDepth depth fields must be unwindowed")
-            blob: UInt8[ndarray, "n_bytes"] | None = views[request.output_row_indices[0]]
-            if blob is None:
+        codes: Tensor | None
+        for request, codes in zip(requests, super().decode(batch, requests), strict=True):
+            if codes is None:
+                decoded.append(None)
                 continue
-            height, width, bit_depth = depth_png.header(blob)
-            if bit_depth != 16:
-                raise ValueError(f"{self._column_name}: depth PNG is {bit_depth}-bit, not 16-bit millimetres")
-            groups[(height, width)].append((position, blob))
-
-        with ThreadPoolExecutor(max_workers=self._decode_threads, thread_name_prefix="depth-png-decode") as pool:
-            for (height, width), group in groups.items():
-                for tile_start in range(0, len(group), self._cuda_tile_size):
-                    tile: list[tuple[int, UInt8[ndarray, "n_bytes"]]] = group[tile_start : tile_start + self._cuda_tile_size]
-                    pinned: UInt16[Tensor, "n h w"] = torch.empty((len(tile), height, width), dtype=torch.uint16, pin_memory=True)
-                    pinned_nhw: UInt16[ndarray, "n h w"] = pinned.numpy()
-                    # One thread per frame: the pool already decodes the tile's frames in parallel.
-                    list(pool.map(partial(depth_png.decode_into, threads=1), [blob for _, blob in tile], pinned_nhw))
-                    depths_mm: Int32[Tensor, "n h w"] = uint16_to_int32(pinned.to(device=self._device, non_blocking=True))
-                    for row, (position, _) in enumerate(tile):
-                        decoded[position] = depths_mm[row]
-        torch.cuda.synchronize(self._device)
+            codes_hw: UInt16[Tensor, "h w"] = codes[0]
+            depth_mm: Int32[Tensor, "h w"] = uint16_to_int32(codes_hw.to(device=self._device)) * self._mm_per_code_by_segment[request.segment_id]
+            decoded.append(depth_mm)
+        # No device-wide synchronize: the consumers use the tensors on the same stream, and a sync only for this timer
+        # would stall training twice per fetch block (target and prompt decoders).
         self.decode_s += perf_counter() - started
 
         if self._metadata_by_timestamp is not None:
@@ -272,7 +213,7 @@ class CudaDepthPngDecoder(ColumnDecoder[Tensor]):
         return decoded
 
     def __repr__(self) -> str:
-        return f"CudaDepthPngDecoder(column_name={self._column_name!r})"
+        return f"CudaDepthVideoDecoder(device={self._device!r})"
 
 
 def _query_exact_timestamps(dataset: DatasetEntry, segment_ids: list[str]) -> pa.Table:
@@ -399,19 +340,31 @@ class RerunPromptDepthDataset(IterableDataset[dict[str, Tensor]]):
             TIMELINE,
             device,
         )
-        self._target_decoder: CudaDepthPngDecoder = CudaDepthPngDecoder(
-            PROMPTDA_BLOB_COLUMN,
-            device,
-            metadata_by_timestamp,
-        )
-        self._prompt_decoder: CudaDepthPngDecoder = CudaDepthPngDecoder(PROMPT_BLOB_COLUMN, device)
+        # Each stream's scale, once per segment from its static meter.
+        selection = dataset_entry.filter_segments(self._segment_ids)
+        target_mm_per_code: dict[str, int] = {
+            segment_id: millimetres_per_code(meter) for segment_id, meter in read_catalog_depth_meters(selection, DEPTH_PROMPTDA, self._segment_ids).items()
+        }
+        prompt_mm_per_code: dict[str, int] = {
+            segment_id: millimetres_per_code(meter) for segment_id, meter in read_catalog_depth_meters(selection, DEPTH, self._segment_ids).items()
+        }
+        self._target_decoder: CudaDepthVideoDecoder = CudaDepthVideoDecoder(device, target_mm_per_code, metadata_by_timestamp)
+        self._prompt_decoder: CudaDepthVideoDecoder = CudaDepthVideoDecoder(device, prompt_mm_per_code)
         fields: dict[str, Field] = {
             "video": Field(f"/{VIDEO_WIDE}:VideoStream:sample", decode=self._video_decoder),
-            "target": Field(PROMPTDA_BLOB_COLUMN, decode=self._target_decoder),
-            "prompt": Field(PROMPT_BLOB_COLUMN, decode=self._prompt_decoder),
+            "target": Field(PROMPTDA_SAMPLE_COLUMN, decode=self._target_decoder),
+            "prompt": Field(PROMPT_SAMPLE_COLUMN, decode=self._prompt_decoder),
         }
         if load_confidence:
-            fields["confidence"] = Field(CONFIDENCE_COLUMN, decode=NumericDecoder())
+            confidence_names: set[str] = set(
+                selection.filter_contents([f"/{CONFIDENCE}"]).reader(index=TIMELINE).schema().names
+            )
+            if CONFIDENCE_ENCODED_COLUMN in confidence_names:
+                fields["confidence_encoded"] = Field(CONFIDENCE_ENCODED_COLUMN, decode=EncodedSegmentationDecoder())
+            if CONFIDENCE_COLUMN in confidence_names:
+                fields["confidence"] = Field(CONFIDENCE_COLUMN, decode=NumericDecoder())
+            if "confidence_encoded" not in fields and "confidence" not in fields:
+                raise ValueError(f"selected segments have no confidence column on /{CONFIDENCE}")
         self._samples: _ExactTimestampRerunDataset = _ExactTimestampRerunDataset(
             DataSource(dataset=dataset_entry, segments=self._segment_ids),
             fields,
@@ -480,7 +433,7 @@ class RerunPromptDepthDataset(IterableDataset[dict[str, Tensor]]):
             decoded_frame: UInt8[Tensor, "3 h w"] = frame
             target_mm: Int32[Tensor, "h w"] = target
             prompt_mm: Int32[Tensor, "prompt_h prompt_w"] = prompt
-            raw_confidence: RawValue = raw.get("confidence")
+            raw_confidence: RawValue = select_confidence_row(raw.get("confidence_encoded"), raw.get("confidence"))
             if raw_confidence is not None and not isinstance(raw_confidence, Tensor):
                 raise TypeError("Rerun confidence decoder returned a non-tensor value")
             confidence: Tensor | None = raw_confidence

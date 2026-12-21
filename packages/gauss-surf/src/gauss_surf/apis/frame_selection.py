@@ -1,13 +1,15 @@
 """Select sharp ARKitScenes frames and publish a catalog layer."""
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import rerun as rr
 import torch
-from arkitscenes_download.ingest.layer_batch import LayerBatchSummary, run_layer_batch, segment_ids_from_selection
-from arkitscenes_download.ingest.paths import (
+from arkitscenes_download.layer_batch import LayerBatchSummary, run_layer_batch, segment_ids_from_selection
+from arkitscenes_download.paths import (
+    APPLICATION_ID,
     FRAME_SELECTION_ULTRAWIDE,
     FRAME_SELECTION_WIDE,
     SHARPNESS_ULTRAWIDE,
@@ -16,15 +18,13 @@ from arkitscenes_download.ingest.paths import (
     VIDEO_ULTRAWIDE,
     VIDEO_WIDE,
 )
-from arkitscenes_download.ingest.recording import atomic_recording
-from einops import rearrange
-from jaxtyping import Float32, UInt8
+from jaxtyping import Float32
 from numpy import ndarray
 from rerun.catalog import CatalogClient, DatasetEntry
-from simplecv.catalog_video_reader import ChunkedVideoDecoder, open_decoders
+from simplecv.catalog_layers import atomic_recording
 from torch import Tensor
 
-from gauss_surf.catalog import DEFAULT_CATALOG_URL, DEFAULT_DATASET_NAME, connect_catalog, register_layer
+from gauss_surf.catalog import DEFAULT_CATALOG_URL, DEFAULT_DATASET_NAME, SegmentReader, connect_catalog, register_layer
 from gauss_surf.contracts import FRAME_SELECTION_LAYER
 from gauss_surf.frame_selection import SelectionResult, TimedeltaNs, select_ultrawide_frames, select_wide_frames, sharpness_scores
 
@@ -64,11 +64,12 @@ class CameraMeasurements:
 
 
 def _score_camera(
-    dataset: DatasetEntry,
-    video_id: str,
+    reader: SegmentReader,
     entity_path: str,
     device: torch.device,
     batch_size: int,
+    *,
+    cache_dense: bool = False,
 ) -> CameraMeasurements:
     """Decode and score every video packet from one camera entity in packet order.
 
@@ -79,16 +80,12 @@ def _score_camera(
     """
     if batch_size < 1:
         raise ValueError("score_batch_size must be positive")
-    decoder: ChunkedVideoDecoder = open_decoders(dataset, video_id, [entity_path], TIMELINE, device)[0]
-    timestamps_n: TimedeltaNs = decoder.index.times
-    sharpness_parts: list[Float32[ndarray, "batch"]] = []
+    timestamps_n: TimedeltaNs = reader.video(entity_path).streams[0].times
+    sharpness_parts: list[Float32[Tensor, "batch"]] = []
     with torch.inference_mode():
-        for first in range(0, len(decoder), batch_size):
-            frames_bchw: UInt8[Tensor, "b 3 h w"] = decoder.get_frames_at(range(first, min(first + batch_size, len(decoder))))
-            frames_bhwc: UInt8[Tensor, "b h w 3"] = rearrange(frames_bchw, "b c h w -> b h w c")
-            sharpness_parts.append(sharpness_scores(frames_bhwc).detach().cpu().numpy().astype(np.float32, copy=False))
-
-    sharpness_n: Float32[ndarray, "n_frames"] = np.concatenate(sharpness_parts).astype(np.float32, copy=False)
+        for frames in reader.dense_batches(entity_path, device=device, batch_size=batch_size, cache_dense=cache_dense):
+            sharpness_parts.append(sharpness_scores(frames))
+    sharpness_n: Float32[ndarray, "n_frames"] = torch.cat(sharpness_parts).cpu().numpy()
     assert len(sharpness_n) == len(timestamps_n), f"{entity_path} scored {len(sharpness_n)} of {len(timestamps_n)} packets"
     return CameraMeasurements(timestamps=timestamps_n, sharpness=sharpness_n)
 
@@ -130,26 +127,25 @@ def _print_summary(camera_name: str, result: SelectionResult) -> None:
     )
 
 
-def process_segment(dataset: DatasetEntry, config: Config, video_id: str, rrd_path: Path, device: torch.device) -> str:
-    """Score both cameras of one segment and write its layer RRD.
+@dataclass(frozen=True, slots=True)
+class ChosenTimes:
+    """Packet times published to the two sparse selection entities."""
 
-    Returns:
-        A short description of the written selection.
-    """
-    wide_measurements: CameraMeasurements = _score_camera(
-        dataset,
-        video_id,
-        VIDEO_WIDE,
-        device,
-        config.score_batch_size,
-    )
-    ultrawide_measurements: CameraMeasurements = _score_camera(
-        dataset,
-        video_id,
-        VIDEO_ULTRAWIDE,
-        device,
-        config.score_batch_size,
-    )
+    wide: TimedeltaNs
+    """Window winners on the wide packet timeline."""
+    ultrawide: TimedeltaNs
+    """Chosen ultrawide packet times."""
+
+
+def select_segment(reader: SegmentReader, config: Config, rrd_path: Path, device: torch.device, *, cache_dense: bool = False) -> ChosenTimes:
+    """Write the selection and retain its packet identities for in-process consumers."""
+    video_id: str = reader.video_id
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="score-ultrawide") as pool:
+        ultrawide: Future[CameraMeasurements] = pool.submit(
+            _score_camera, reader, VIDEO_ULTRAWIDE, device, config.score_batch_size, cache_dense=cache_dense
+        )
+        wide_measurements: CameraMeasurements = _score_camera(reader, VIDEO_WIDE, device, config.score_batch_size, cache_dense=cache_dense)
+        ultrawide_measurements: CameraMeasurements = ultrawide.result()
     wide_result: SelectionResult = select_wide_frames(
         wide_measurements.sharpness,
         wide_measurements.timestamps,
@@ -166,10 +162,16 @@ def process_segment(dataset: DatasetEntry, config: Config, video_id: str, rrd_pa
         raise RuntimeError(f"segment {video_id} rejected: {wide_result.rejection_reason}; no layer written")
 
     rrd_path.parent.mkdir(parents=True, exist_ok=True)
-    with atomic_recording(rrd_path, video_id, send_properties=False) as recording:
+    with atomic_recording(rrd_path, application_id=APPLICATION_ID, recording_id=video_id, send_properties=False) as recording:
         _send_camera_columns(recording, SHARPNESS_WIDE, FRAME_SELECTION_WIDE, wide_result)
         _send_camera_columns(recording, SHARPNESS_ULTRAWIDE, FRAME_SELECTION_ULTRAWIDE, ultrawide_result)
-    return f"{len(wide_result.chosen_indices)} wide + {len(ultrawide_result.chosen_indices)} ultrawide chosen"
+    return ChosenTimes(wide_result.chosen_timestamps, ultrawide_result.chosen_timestamps)
+
+
+def process_segment(dataset: DatasetEntry, config: Config, video_id: str, rrd_path: Path, device: torch.device) -> str:
+    """Score both cameras, write the layer and summarize the selection for the batch queue."""
+    times: ChosenTimes = select_segment(SegmentReader(dataset, video_id), config, rrd_path, device)
+    return f"{len(times.wide)} wide + {len(times.ultrawide)} ultrawide chosen"
 
 
 def main(config: Config) -> None:

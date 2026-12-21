@@ -29,7 +29,7 @@ pub(crate) fn has_explicit_visualizers(
             &data.override_base_path,
             [component],
         )
-        .get(component)
+        .get_if_loaded(component)
         .is_some()
 }
 
@@ -136,11 +136,13 @@ mod tests {
             &re_viewer::external::re_log_types::EntityPath::from("entity"),
             std::iter::once((
                 re_sdk_types::archetypes::GaussianSplats3D::descriptor_centers().component,
-                re_viewer_context::VisualizerComponentSource::SourceComponent {
-                    source_component:
-                        re_sdk_types::archetypes::GaussianSplats3D::descriptor_centers().component,
-                    selector: name.to_owned(),
-                },
+                re_viewer_context::VisualizerComponentSource::from(
+                    re_viewer_context::SourceComponent {
+                        component: re_sdk_types::archetypes::GaussianSplats3D::descriptor_centers()
+                            .component,
+                        selector: name.to_owned(),
+                    },
+                ),
             ))
             .collect(),
         )

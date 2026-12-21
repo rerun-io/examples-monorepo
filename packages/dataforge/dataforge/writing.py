@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlparse
 
 import rerun as rr
 import rerun.blueprint as rrb
@@ -24,7 +25,7 @@ from rerun.recording_stream import RecordingStream
 from simplecv import catalog_layers
 from simplecv.catalog_layers import atomic_write
 
-from dataforge import schema
+from dataforge import paths, schema
 from dataforge.identity import SequenceIdentity
 
 CONVERT_SCHEMA_VERSION: str = "2"
@@ -57,16 +58,19 @@ class TableFields:
     """Card body fields, below the title and the preview."""
     table: tuple[TableField, ...] = ()
     """Table columns after the recording link."""
-    hidden: tuple[str, ...] = ()
-    """Columns a layout with fields hides even when the segment table does not list them at publish time."""
     sort_by: str | None = None
     """Column that orders the rows, ascending; ignored when the table does not have it. None keeps the data order."""
 
 
 @dataclass(frozen=True, slots=True)
 class PublishedColumns:
-    """``TableFields`` applied to the columns a segment table has at publish time."""
+    """``TableFields`` applied to the columns a segment table has at publish time: a blueprint names no other column, since
+    the viewer refuses to load a table whose blueprint projects a missing one ("Unable to project columns")."""
 
+    table_shown: tuple[TableField, ...]
+    """Fields the table layout shows, those the table has."""
+    cards_shown: tuple[TableField, ...]
+    """Fields the card layout shows, those the table has."""
     table_hidden: tuple[str, ...]
     """Columns the table layout hides."""
     cards_hidden: tuple[str, ...]
@@ -76,10 +80,10 @@ class PublishedColumns:
 
 
 def published_columns(fields: TableFields, columns: Sequence[str]) -> PublishedColumns:
-    """Resolve what each segment-table layout hides and sorts by.
+    """Resolve what each segment-table layout shows, hides and sorts by, among the columns the table has.
 
-    A layout with fields hides every column it does not declare, the system columns and ``fields.hidden`` too,
-    except the recording link. A layout with no fields hides nothing.
+    A layout with fields hides every column it does not declare, the system columns too, except the recording link. A layout with no fields hides nothing. A declared field, hidden column or sort column
+    the table does not have is left out; the next publish after a layer adds it names it.
 
     Args:
         fields: Columns each layout shows by default.
@@ -88,15 +92,42 @@ def published_columns(fields: TableFields, columns: Sequence[str]) -> PublishedC
 
     def hidden(shown: tuple[TableField, ...]) -> tuple[str, ...]:
         declared: set[str] = {field.column for field in shown}
-        return tuple(column for column in dict.fromkeys((*columns, *fields.hidden)) if shown and column not in declared and column != SEGMENT_LINK_COLUMN)
+        return tuple(column for column in dict.fromkeys(columns) if shown and column not in declared and column != SEGMENT_LINK_COLUMN)
 
-    return PublishedColumns(hidden(fields.table), hidden(fields.cards), fields.sort_by if fields.sort_by in columns else None)
+    present: set[str] = set(columns)
+    return PublishedColumns(
+        table_shown=tuple(field for field in fields.table if field.column in present),
+        cards_shown=tuple(field for field in fields.cards if field.column in present),
+        table_hidden=hidden(fields.table),
+        cards_hidden=hidden(fields.cards),
+        sort_by=fields.sort_by if fields.sort_by in present else None,
+    )
+
+
+def unknown_table_columns(published: PublishedColumns, columns: Sequence[str]) -> list[str]:
+    """Columns a published table blueprint names that the segment table does not have, in naming order.
+
+    The viewer refuses a table whose blueprint projects a missing column ("Unable to project columns"), which is what a
+    layer dropped after the last publish leaves behind (its ``property:run_<layer>:*`` columns go with it).
+    """
+    shown: tuple[TableField, ...] = (*published.table_shown, *published.cards_shown)
+    sort: tuple[str, ...] = () if published.sort_by is None else (published.sort_by,)
+    named: dict[str, None] = dict.fromkeys((*(field.column for field in shown), *published.table_hidden, *published.cards_hidden, *sort))
+    present: set[str] = set(columns)
+    return [column for column in named if column not in present and column != SEGMENT_LINK_COLUMN]
 
 
 def episode_table_fields(*names: str) -> TableFields:
     """Cards and table both show ``property:episode:<name>`` for each of ``names``, then the frame count."""
     fields: tuple[TableField, ...] = (*(TableField(f"property:episode:{name}", name) for name in names), TableField("property:capture:num_frames", "frames"))
     return TableFields(cards=fields, table=fields)
+
+
+def view_rules(view: rrb.View) -> list[str]:
+    """A view's content rules with ``$origin`` filled in (no contents: the viewer's default, ``$origin/**``)."""
+    raw: object = view.contents
+    contents: list[str] = [raw] if isinstance(raw, str) else [str(rule) for rule in raw] if isinstance(raw, list) and raw else ["$origin/**"]
+    return [rule.replace("$origin", str(view.origin)) for rule in contents]
 
 
 def blueprint_views(blueprint: rrb.Blueprint) -> list[rrb.View]:
@@ -115,8 +146,8 @@ def blueprint_views(blueprint: rrb.Blueprint) -> list[rrb.View]:
 
 
 def save_table_blueprint(
-    blueprint: rrb.Blueprint, target: Path, *, timeline: str, fields: TableFields, columns: Sequence[str]
-) -> None:
+    blueprint: rrb.Blueprint, target: Path, *, timeline: str, fields: TableFields, columns: Sequence[str], loop: bool = False
+) -> PublishedColumns:
     """Write a Rerun 0.41 segment-table blueprint: the views plus the ``/table`` entities.
 
     The card and table layouts each name the preview column; ``TableColumnPreview`` marks it as
@@ -132,6 +163,10 @@ def save_table_blueprint(
         timeline: Timeline the previews play on.
         fields: Columns each layout shows by default; see ``TableFields``.
         columns: Every column of the segment table at publish time; see ``published_columns``.
+        loop: Previews play from the start of ``timeline`` on their own (a short preview layer), instead of waiting paused.
+
+    Returns:
+        The columns the blueprint names, for a check against the table after publication (``unknown_table_columns``).
     """
     target.parent.mkdir(parents=True, exist_ok=True)
     with atomic_write(target) as temp_path, RecordingStream._from_native(
@@ -144,8 +179,8 @@ def save_table_blueprint(
         view_paths: list[str] = [view.blueprint_path() for view in blueprint_views(blueprint)]
         published: PublishedColumns = published_columns(fields, columns)
         layouts: tuple[tuple[str, tuple[TableField, ...], tuple[str, ...]], ...] = (
-            ("/table/layouts/table/columns", fields.table, published.table_hidden),
-            ("/table/layouts/cards/fields", fields.cards, published.cards_hidden),
+            ("/table/layouts/table/columns", published.table_shown, published.table_hidden),
+            ("/table/layouts/cards/fields", published.cards_shown, published.cards_hidden),
         )
         for prefix, shown, hidden in layouts:
             stream.log(f"{prefix}/{link}", rrb.experimental.TableColumnPreview(views=view_paths))
@@ -153,16 +188,22 @@ def save_table_blueprint(
                 stream.log(f"{prefix}/{rr.escape_entity_path_part(field.column)}", rrb.experimental.TableColumn(visible=True, name=field.name))
             for column in hidden:
                 stream.log(f"{prefix}/{rr.escape_entity_path_part(column)}", rrb.experimental.TableColumn(visible=False))
-        stream.log("/table", rrb.experimental.PreviewsConfig(timeline=timeline))
+        stream.log(
+            "/table",
+            rrb.experimental.PreviewsConfig(timeline=timeline, play_state="Playing", start_point=0.0)
+            if loop
+            else rrb.experimental.PreviewsConfig(timeline=timeline),
+        )
         if published.sort_by is not None:
             stream.log("/table", rrb.experimental.TableBlueprint(sort_by=rrb.table.SortBy(published.sort_by, direction="Ascending")))
-        stream.log("/table/layouts/table", rrb.experimental.TableLayout(column_order=[SEGMENT_LINK_COLUMN, *(f.column for f in fields.table)]))
+        stream.log("/table/layouts/table", rrb.experimental.TableLayout(column_order=[SEGMENT_LINK_COLUMN, *(f.column for f in published.table_shown)]))
         stream.log(
             "/table/layouts/cards",
             rrb.experimental.CardLayout(
-                field_order=[SEGMENT_LINK_COLUMN, *(f.column for f in fields.cards)], title="property:RecordingInfo:name", link=SEGMENT_LINK_COLUMN
+                field_order=[SEGMENT_LINK_COLUMN, *(f.column for f in published.cards_shown)], title="property:RecordingInfo:name", link=SEGMENT_LINK_COLUMN
             ),
         )
+    return published
 
 APPLICATION_ID: str = "dataforge"
 """Rerun application id of every recording this package writes; one package, one app."""
@@ -227,6 +268,12 @@ def select_segments(entry: DatasetEntry, requested: Sequence[str]) -> list[str]:
     return selected
 
 
+def registered_paths(entry: DatasetEntry) -> set[Path]:
+    """Every file the catalog dataset has registered, any layer, resolved (one segment-table query)."""
+    table = entry.segment_table().select("rerun_storage_urls").to_arrow_table()
+    return {Path(unquote(urlparse(url).path)).resolve() for urls in table.column("rerun_storage_urls").to_pylist() for url in urls or []}
+
+
 def write_segment_layer(
     entry: DatasetEntry,
     layer: str,
@@ -236,31 +283,40 @@ def write_segment_layer(
     *,
     application_id: str = "dataforge",
     register: bool = True,
+    replace: bool = True,
 ) -> list[str]:
     """Write one ``<segment>.rrd`` per segment under ``output_dir`` and register them as ``layer``.
 
     Use ``dataforge-swap-layer`` for gated replacement on the shared server.
 
     Each file is written atomically with the segment's own recording id, so it
-    joins that segment; an existing copy of the layer is replaced. A layer never
-    restates recording properties: a second ``/__properties`` chunk collides with
-    the base segment's when the catalog merges layers. Returns the registered
-    file URIs (``register=False`` only prepares the files).
+    joins that segment. An existing copy is never rewritten (``paths.rebuild_target``):
+    ``replace`` writes a new version ``<output_dir>/v<stamp>/<segment>.rrd`` and
+    registers it in the old one's place, and a path the catalog lists is refused. A
+    layer never restates recording properties: a second ``/__properties`` chunk
+    collides with the base segment's when the catalog merges layers. Returns the
+    written file URIs (``register=False`` only prepares the files). ``replace=False``
+    never writes beside an existing file nor replaces a registered layer: either is an error.
     """
-    outputs: list[str] = []
+    registered: set[Path] = registered_paths(entry) if register else set()
+    written: list[Path] = []
     for segment in segments:
-        output: Path = output_dir.resolve() / f"{segment}.rrd"
-        with atomic_recording(output, application_id=application_id, recording_id=segment, send_properties=False) as recording:
+        output: Path | None = paths.rebuild_target(output_dir.resolve(), segment, force=replace, registered=registered)
+        if output is None:
+            raise FileExistsError(f"{output_dir / segment}.rrd exists; replace=False never writes another version")
+        with atomic_recording(output, application_id=application_id, recording_id=segment, send_properties=False, exclusive=True) as recording:
             log(segment, recording)
-        outputs.append(output.as_uri())
+        written.append(output)
     if register:
-        catalog_layers.register_layer(entry, [output_dir.resolve() / f"{segment}.rrd" for segment in segments], layer)
-    return outputs
+        catalog_layers.register_layer(entry, written, layer, replace=replace)
+    return [output.as_uri() for output in written]
 
 
 def send_capture_properties(
     recording: rr.RecordingStream,
     identity: SequenceIdentity,
+    convert_version: str = CONVERT_SCHEMA_VERSION,
+    /,
     *,
     num_cameras: int,
     num_frames: int,
@@ -271,6 +327,8 @@ def send_capture_properties(
     Args:
         recording: Destination recording stream.
         identity: Sequence identity; its ``recording_id`` becomes the recording name.
+        convert_version: ``property:convert:version``; a dataset whose base changed meaning on its own raises it alone.
+            Positional-only, so a dataset's unpacked capture keys can never set it.
         num_cameras: Cameras actually logged in this recording.
         num_frames: Longest per-camera video sample count.
         **extra: Dataset-specific capture keys (``start_time_ns``, ``task``, …);
@@ -282,4 +340,4 @@ def send_capture_properties(
         "capture",
         rr.AnyValues(schema=schema.DATAFORGE_SCHEMA_VERSION, num_frames=num_frames, num_cameras=num_cameras, **present),
     )
-    recording.send_property("convert", rr.AnyValues(version=CONVERT_SCHEMA_VERSION))
+    recording.send_property("convert", rr.AnyValues(version=convert_version))

@@ -100,7 +100,7 @@ fn synthetic_map(
         t_i_c: t_i_c(),
         resolutions: vec![[640, 480]; CAMERAS],
     };
-    let mut backend = MapBackend::new(&VioConfig::default(), backend_rig, crate::Backend::Cpu);
+    let mut backend = MapBackend::new(&VioConfig::default(), backend_rig);
     backend.config = config();
     backend.loops = None;
     backend.gba_rig = Some(rig.clone());
@@ -161,11 +161,11 @@ fn rigid_fit(a: &[Vector3<f64>], b: &[Vector3<f64>]) -> (Matrix3<f64>, Vector3<f
             .map(|v| kornia_algebra::Vec3F64::new(v.x, v.y, v.z))
             .collect()
     };
-    let (r, t, _) =
-        kornia_algebra::linalg::rigid::umeyama_f64(&points(a), &points(b), false).unwrap();
+    let out =
+        kornia_algebra::linalg::rigid::umeyama_f64(&points(a), &points(b), None, false).unwrap();
     (
-        Matrix3::from_column_slice(&<[f64; 9]>::from(r)),
-        Vector3::new(t.x, t.y, t.z),
+        Matrix3::from_column_slice(&<[f64; 9]>::from(out.r)),
+        Vector3::new(out.t.x, out.t.y, out.t.z),
     )
 }
 
@@ -466,13 +466,7 @@ fn the_solution_is_written_into_the_map() {
     let (mut backend, _) = synthetic_map(6, 60, Vector3::zeros(), 0.02, 0.01, 0.3);
     let config = VioConfig::default();
     let input = map_problem(backend.map(), &chain_edges(6), &backend.rig.t_i_c, &config);
-    let (solved, _) = solve(
-        &input,
-        backend.gba_rig.as_ref().unwrap(),
-        &config,
-        crate::Backend::Cpu,
-    )
-    .unwrap();
+    let (solved, _) = solve(&input, backend.gba_rig.as_ref().unwrap(), &config).unwrap();
     apply(&mut backend.map, &input, &solved, &backend.rig.t_i_c);
     for (&id, imu_from_world) in input.keyframes.iter().zip(&solved.imu_from_world) {
         let pose = backend.map().keyframe(id).unwrap().pose;

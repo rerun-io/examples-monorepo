@@ -5,7 +5,7 @@ from typing import Any
 import numpy as np
 import pyarrow as pa
 import rerun as rr
-from jaxtyping import Float, Int, Integer, UInt8
+from jaxtyping import Bool, Float, Int, Integer, UInt8, UInt32
 from numpy import ndarray
 from numpy.typing import ArrayLike
 from typing_extensions import Self
@@ -40,27 +40,53 @@ def confidence_scores_to_rgb(
             the corresponding RGB colors as uint8 values. Each color is
             represented as an array of three integers [R, G, B]."""
     n_frames, n_kpts, _ = confidence_scores.shape
-    clipped_confidences: Float[ndarray, "n_frames n_kpts 1"] = np.clip(confidence_scores, a_min=0.0, a_max=1.0)
-    clipped_confidences: Float[ndarray, "n_frames n_kpts"] = np.squeeze(clipped_confidences, axis=-1)
-    safe_confidences: Float[ndarray, "n_frames n_kpts"] = np.nan_to_num(clipped_confidences, nan=0.0)
-
-    colors: UInt8[ndarray, "n_frames n_kpts 3"] = np.zeros((n_frames, n_kpts, 3), dtype=np.uint8)
-    # Segment A: red → yellow for conf ≤ 0.5
-    mask_low = safe_confidences <= 0.5
-    if mask_low.any():
-        t_low = safe_confidences[mask_low] * 2.0  # 0‥1
-        colors[..., 0][mask_low] = 255  # red fixed
-        colors[..., 1][mask_low] = (t_low * 255).astype(np.uint8)
-
-    # Segment B: yellow → green for conf > 0.5
-    mask_high = ~mask_low
-    if mask_high.any():
-        t_high = (safe_confidences[mask_high] - 0.5) * 2.0
-        colors[..., 0][mask_high] = ((1.0 - t_high) * 255).astype(np.uint8)
-        colors[..., 1][mask_high] = 255  # green fixed
-
-    # blue channel remains 0
+    packed: UInt32[ndarray, "n"] = confidence_scores_to_rgba_u32(confidence_scores.reshape(-1))  # 0xRRGGBBFF; NaN is red
+    colors: UInt8[ndarray, "n_frames n_kpts 3"] = packed.astype(">u4").view(np.uint8).reshape(n_frames, n_kpts, 4)[..., :3].copy()
     return colors
+
+
+def confidence_scores_to_rgba_u32(
+    scores: Float[ndarray, "n"],
+    color_range: tuple[float, float] = (0.0, 1.0),
+) -> UInt32[ndarray, "n"]:
+    """Map confidence scores to packed ``0xRRGGBBFF`` uint32 RGBA matching ``confidence_scores_to_rgb``.
+
+    Passing pre-packed ``uint32`` colors into ``Points{2,3}DWithConfidence.columns`` avoids Rerun's
+    ``u8_array_to_rgba`` per-call int64 allocation and copy while writing bit-identical colors.
+
+    Args:
+        scores: Flattened confidence scores ``Float[ndarray, "n"]``.
+        color_range: ``(low, high)`` bounds stretched to red (0.0) -> yellow (0.5) -> green (1.0).
+
+    Returns:
+        Packed ``UInt32[ndarray, "n"]`` RGBA colors.
+    """
+    low: float = color_range[0]
+    high: float = color_range[1]
+    scaled: Float[ndarray, "n"] = (
+        scores
+        if (low == 0.0 and high == 1.0)
+        else ((scores - np.float32(low)) / np.float32(high - low)).astype(np.float32)
+    )
+    ones: Bool[ndarray, "n"] = scaled == np.float32(1.0)
+    zeros: Bool[ndarray, "n"] = scaled == np.float32(0.0)
+    if bool(np.all(ones | zeros)):
+        return np.where(ones, np.uint32(0x00FF00FF), np.uint32(0xFF0000FF))
+    clipped: Float[ndarray, "n"] = np.clip(scaled, np.float32(0.0), np.float32(1.0))
+    out: UInt32[ndarray, "n"] = np.full(clipped.shape, np.uint32(0xFF0000FF), dtype=np.uint32)
+    nonzero: Bool[ndarray, "n"] = clipped > np.float32(0.0)
+    if np.any(nonzero):
+        nz_idx: Int[ndarray, "m"] = np.flatnonzero(nonzero)
+        c: Float[ndarray, "m"] = clipped[nz_idx]
+        low_half: Bool[ndarray, "m"] = c <= np.float32(0.5)
+        if np.any(low_half):
+            g_low: UInt32[ndarray, "k"] = ((c[low_half] * 2.0) * 255).astype(np.uint8).astype(np.uint32)
+            out[nz_idx[low_half]] = np.uint32(0xFF0000FF) | (g_low << np.uint32(16))
+        high_half: Bool[ndarray, "m"] = ~low_half
+        if np.any(high_half):
+            r_high: UInt32[ndarray, "k"] = ((1.0 - (c[high_half] - 0.5) * 2.0) * 255).astype(np.uint8).astype(np.uint32)
+            out[nz_idx[high_half]] = (r_high << np.uint32(24)) | np.uint32(0x00FF00FF)
+    return out
 
 
 def _confidence_component_descriptor(
@@ -140,22 +166,29 @@ def _segment_nanmean(values: Float[ndarray, "n"], lengths: Int[ndarray, "m"]) ->
         Float[np.ndarray, "m"]: Per-segment NaN-aware means (float32).
     """
     m: int = int(lengths.shape[0])
-    averages: Float[ndarray, "m"] = np.full(m, np.nan, dtype=np.float32)
     if m == 0:
+        return np.empty(0, dtype=np.float32)
+
+    uniform_len: int = int(lengths[0])
+    if uniform_len > 0 and bool(np.all(lengths == uniform_len)):
+        # Fast path: IEEE-754 mean propagates any NaN into the m-element result, skipping float64 copy when NaN-free.
+        reshaped: Float[ndarray, "m uniform_len"] = values.reshape(m, uniform_len)
+        avg_f64: Float[ndarray, "m"] = reshaped.mean(axis=1, dtype=np.float64)
+        if not bool(np.isnan(avg_f64).any()):
+            return avg_f64.astype(np.float32)
+        finite_mask_2d: ndarray = ~np.isnan(reshaped)
+        seg_counts: Int[ndarray, "m"] = finite_mask_2d.sum(axis=1)
+        seg_sums: Float[ndarray, "m"] = np.where(finite_mask_2d, reshaped, np.float64(0.0)).sum(axis=1, dtype=np.float64)
+        averages: Float[ndarray, "m"] = np.full(m, np.nan, dtype=np.float32)
+        nonzero: ndarray = seg_counts > 0
+        averages[nonzero] = (seg_sums[nonzero] / seg_counts[nonzero]).astype(np.float32)
         return averages
+
+    averages = np.full(m, np.nan, dtype=np.float32)
     finite_mask: ndarray = ~np.isnan(values)
     # Accumulate in float64 so the per-segment mean is deterministic and does not
     # depend on float32 reduction order (this is only an auxiliary display scalar).
     filled: Float[ndarray, "n"] = np.where(finite_mask, values, np.float64(0.0)).astype(np.float64)
-
-    uniform_len: int = int(lengths[0])
-    if uniform_len > 0 and bool(np.all(lengths == uniform_len)):
-        # Fast path: equal-length segments → reshape and reduce along axis 1.
-        seg_counts: Int[ndarray, "m"] = finite_mask.reshape(m, uniform_len).sum(axis=1)
-        seg_sums: Float[ndarray, "m"] = filled.reshape(m, uniform_len).sum(axis=1)
-        nonzero: ndarray = seg_counts > 0
-        averages[nonzero] = (seg_sums[nonzero] / seg_counts[nonzero]).astype(np.float32)
-        return averages
 
     # General path: contiguous segments of arbitrary (possibly zero) length.
     offsets: Int[ndarray, "m_plus_one"] = np.concatenate(
@@ -289,7 +322,7 @@ class Points2DWithConfidence(rr.AsComponents):
         class_ids: Int[ndarray, "n"] | int | None = None,
         keypoint_ids: Integer[ndarray, "n"] | list[int] | None = None,
         show_labels: bool | ndarray | None = None,
-        colors: UInt8[ndarray, "n 3"] | None = None,
+        colors: UInt8[ndarray, "n 3"] | UInt32[ndarray, "n"] | None = None,
         radii: float | Float[ndarray, "n"] | None = None,
     ) -> rr.ComponentColumnList:
         """Return column components mirroring `rr.Points2D.columns` plus confidences.
@@ -591,7 +624,7 @@ class Points3DWithConfidence(rr.AsComponents):
         class_ids: Int[ndarray, "n"] | int | None = None,
         keypoint_ids: Integer[ndarray, "n"] | list[int] | None = None,
         show_labels: bool | ndarray | None = None,
-        colors: UInt8[ndarray, "n 3"] | None = None,
+        colors: UInt8[ndarray, "n 3"] | UInt32[ndarray, "n"] | None = None,
         radii: float | Float[ndarray, "n"] | None = None,
     ) -> rr.ComponentColumnList:
         """Return column components mirroring `rr.Points3D.columns` plus confidences."""

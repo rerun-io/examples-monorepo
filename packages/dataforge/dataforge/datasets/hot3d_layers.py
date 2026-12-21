@@ -1,5 +1,6 @@
 """HOT3D layer writers; raw VRS and sidecars are read-only."""
 
+import io
 from collections.abc import Callable, Iterator
 from functools import partial
 from itertools import chain
@@ -10,8 +11,9 @@ import pyarrow as pa
 import rerun as rr
 from jaxtyping import Bool, Float32, Float64, Int64
 from numpy import ndarray
+from PIL import Image
 
-from dataforge import aria, hands, objects, schema, writing
+from dataforge import aria, hands, objects, projections, schema, writing
 from dataforge.datasets.hot3d_hands import HandBatch, millimetre_wrists
 from dataforge.datasets.hot3d_source import DEVICES, RELEASE, AssetInfo, pose_array
 from dataforge.datasets.hot3d_vrs import CameraModel, CameraStream, Scene
@@ -35,9 +37,6 @@ from dataforge.vrs import VrsImageReader, census_images
 
 def write_base(recording: rr.RecordingStream, scene: Scene, identity: SequenceIdentity, timer: SequenceTimer) -> None:
     """Encode every native image once and publish shipped device poses and IMU samples."""
-    # PyTurboJPEG is in the dataforge envs only; slam-rs imports this module through the dataset registry.
-    from dataforge.jpeg import decode_jpeg_frames, jpeg_frame_source
-
     rr.log("/", DEVICES[scene.device].view_coordinates, static=True, recording=recording)
     rr.log("/", annotation_context(), static=True, recording=recording)
     log_rig_node(recording, 0, reference=None, num_cameras=len(scene.cameras), name=scene.device, kind="ego")
@@ -50,18 +49,10 @@ def write_base(recording: rr.RecordingStream, scene: Scene, identity: SequenceId
             reader.images(), camera.times_ns, camera.source_count, preview=scene.stop_ns is not None, where=f"{scene.source}/{model.stream_id}"
         )
         first: bytes = next(encoded_images)
-        source: FrameSource = jpeg_frame_source(first)
-        if (source.width, source.height) != (model.width, model.height):
+        if Image.open(io.BytesIO(first)).size != (model.width, model.height):  # the header only
             raise ValueError(f"{scene.source}/{model.stream_id}: JPEG dimensions disagree with calibration")
         encode_frames_to_mp4(
-            decode_jpeg_frames(chain([first], encoded_images), source=source),
-            clip,
-            source=source,
-            fps=30,
-            gop=AV1_GOP,
-            cq=AV1_CQ,
-            rotate_cw_quarter_turns=1,
-            filter_threads=1,
+            chain([first], encoded_images), clip, source=FrameSource("jpeg"), fps=30, gop=AV1_GOP, cq=AV1_CQ, rotate_cw_quarter_turns=1
         )
 
     resolutions: list[str] = []
@@ -203,13 +194,21 @@ def write_hands(recording: rr.RecordingStream, scene: Scene, profile: HandProfil
 def write_projections(recording: rr.RecordingStream, scene: Scene, batch: HandBatch) -> None:
     """Write derived lens-model pixels on the same census as the 3D joints."""
     world_T_device: Float64[ndarray, "n 4 4"] = pose_array(scene.headset, scene.times_ns)
-    hands.log_projections_property(recording, camera_model="FISHEYE624")
-    hands.log_projections(
-        recording,
+    targets: list[tuple[str, projections.ProjectionCamera]] = [
         (
-            (schema.coco133_uv_projected_path(0, cam), aria.project_frames(camera.calibration, world_T_device, batch.positions))
-            for cam, camera in enumerate(scene.cameras)
-        ),
+            schema.coco133_uv_projected_path(0, cam),
+            projections.ProjectionCamera(
+                pose=projections.MovingPose(world_T_cam=world_T_device @ camera.calibration.rig_T_cam.matrix()),
+                lens=projections.Fisheye624Lens(camera.calibration),
+            ),
+        )
+        for cam, camera in enumerate(scene.cameras)
+    ]
+    hands.log_projections_property(recording, camera_model="FISHEYE624")
+    projections.write_projections_layer(
+        recording,
+        targets,
+        batch.positions,
         times_ns=scene.times_ns,
         frame_indices=scene.frame_indices,
         confidence=batch.confidence,

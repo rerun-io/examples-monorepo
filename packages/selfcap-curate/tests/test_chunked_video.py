@@ -36,14 +36,12 @@ def server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[rr.server.Serve
 
 
 def _whole_stream(server: rr.server.Server) -> torch.Tensor:
-    """The replaced path: every packet in one MP4, approximate seeks, on CUDA."""
-    from simplecv.catalog_video_codec import wrap_mp4
+    """Every frame from one packet window over the whole column on CUDA, independent of the chunked reader under test."""
+    from simplecv.packet_decode import decode_rgb
     from simplecv.testing import whole_column
-    from torchcodec.decoders import VideoDecoder
 
     video = whole_column(server.client().get_dataset("test"), "segment", [ENTITY], "capture_time")[0]
-    decoder = VideoDecoder(wrap_mp4(video.samples, video.keyframes, 24, codec=video.codec), device="cuda", seek_mode="approximate")
-    return decoder.get_frames_at(list(range(len(video.samples)))).data
+    return decode_rgb(video.codec, torch.device("cuda"), video.samples, list(range(len(video.samples))))
 
 
 def _decoder(server: rr.server.Server):

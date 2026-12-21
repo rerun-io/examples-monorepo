@@ -19,12 +19,11 @@ from conftest import column_rows, raw_asset, read_back, recording_properties, st
 from jaxtyping import Bool, Float32, Float64
 from numpy import ndarray
 
-from dataforge import paths, schema, writing
+from dataforge import paths, projections, schema, writing
 from dataforge.das_ego.layers import BaseCensus, shipped_counts, write_base_layer, write_sidecar
 from dataforge.das_ego.pose import (
     PoseTrack,
     check_mano,
-    project,
     read_pose_track,
     read_rig_poses,
     world_T_cams,
@@ -212,7 +211,11 @@ def test_projected_hands_land_inside_the_front_camera(barber_sidecar: Path) -> N
     episode: Episode = read_episode(EpisodeFile(barber_sidecar))
     track: PoseTrack = read_pose_track(EpisodeFile(barber_sidecar), episode.clock)
     rig: Float64[ndarray, "f 4 4"] = read_rig_poses(EpisodeFile(barber_sidecar), episode.clock, track.frame_indices)
-    pixels: Float64[ndarray, "f 133 2"] = project(world_T_cams(rig, episode.calibrations)[2], episode.calibrations[2], track.coco133.astype(np.float64))
+    front_cam = projections.ProjectionCamera(
+        pose=projections.MovingPose(world_T_cam=world_T_cams(rig, episode.calibrations)[2]),
+        lens=projections.CallableLens(episode.calibrations[2].lens.project, size=(SOURCE_WIDTH, SOURCE_HEIGHT)),
+    )
+    pixels: Float32[ndarray, "f 133 2"] = projections.project_points(front_cam, track.coco133)
     wrists_seen: Bool[ndarray, "f"] = np.isfinite(pixels[:, [91, 112]]).all(axis=(1, 2))
     assert wrists_seen.mean() > 0.8, "both wrists in the front camera on most frames of a cape-folding task"
 

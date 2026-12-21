@@ -1,4 +1,5 @@
-//! H.264 and HEVC sample conversion from MP4's length-prefixed form to Annex B.
+//! H.264 and HEVC NAL framing: MP4 length-prefixed (`avcC`/`hvcC`) <-> Annex B conversion and
+//! parameter-set extraction.
 use super::mp4::VideoCodec;
 
 /// Why a sample could not be converted.
@@ -19,13 +20,16 @@ pub enum NalError {
 
 const START_CODE: [u8; 4] = [0, 0, 0, 1];
 
+fn to_vt_codec(codec: VideoCodec) -> kornia_staging_vt::NalCodec {
+    match codec {
+        VideoCodec::H264 => kornia_staging_vt::NalCodec::H264,
+        VideoCodec::H265 => kornia_staging_vt::NalCodec::H265,
+    }
+}
+
 /// The `nal_unit_type` of a NAL: 5 bits for H.264 (ITU-T H.264 section 7.3.1), 6 bits for HEVC (H.265 section 7.3.1.2).
 pub fn nal_type(codec: VideoCodec, nal: &[u8]) -> u8 {
-    let first = nal.first().copied().unwrap_or(0);
-    match codec {
-        VideoCodec::H264 => first & 0x1f,
-        VideoCodec::H265 => (first >> 1) & 0x3f,
-    }
+    kornia_staging_vt::nal::nal_type(to_vt_codec(codec), nal)
 }
 
 /// Whether a NAL type starts a picture a decoder can begin at: an IDR slice (H.264 type 5) or an IRAP (HEVC 16-23).
@@ -38,10 +42,23 @@ fn is_random_access(codec: VideoCodec, t: u8) -> bool {
 
 /// The access-unit-delimiter NAL type of a codec.
 fn aud(codec: VideoCodec) -> u8 {
-    match codec {
-        VideoCodec::H264 => 9,
-        VideoCodec::H265 => 35,
-    }
+    kornia_staging_vt::nal::aud_type(to_vt_codec(codec))
+}
+
+/// Split an Annex-B bitstream (`00 00 01` or `00 00 00 1` start codes) into non-empty NAL slices.
+pub fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
+    kornia_staging_vt::nal::split_annex_b(data)
+}
+
+/// Extract H.264 SPS/PPS or H.265 VPS/SPS/PPS parameter sets from an Annex-B access unit.
+pub fn extract_param_sets(codec: VideoCodec, data: &[u8]) -> Vec<&[u8]> {
+    kornia_staging_vt::nal::extract_param_sets(to_vt_codec(codec), data)
+}
+
+/// Convert an Annex-B access unit into 4-byte big-endian length-prefixed AVCC/HVCC framing,
+/// dropping parameter sets and access-unit delimiters.
+pub fn annex_b_to_length_prefixed(codec: VideoCodec, data: &[u8]) -> Vec<u8> {
+    kornia_staging_vt::nal::annex_b_to_length_prefixed(to_vt_codec(codec), data)
 }
 
 /// Convert one length-prefixed H.264 or HEVC sample into an Annex B access unit, appended to `out`.
@@ -253,5 +270,36 @@ mod tests {
             sample_to_annex_b(VideoCodec::H265, &sample, 3, &sets(), &mut Vec::new()),
             Err(NalError::LengthSize(3))
         );
+    }
+
+    #[test]
+    fn splits_annex_b_extracts_param_sets_and_frames_avcc_and_hvcc() {
+        // H.264 with mixed 4-byte and 3-byte start codes, AUD, SPS, PPS, and IDR slice.
+        let mut h264 = Vec::new();
+        h264.extend_from_slice(&[0, 0, 0, 1, 0x09, 0xf0]);
+        h264.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e]);
+        h264.extend_from_slice(&[0, 0, 1, 0x68, 0xce, 0x38, 0x80]);
+        h264.extend_from_slice(&[0, 0, 0, 1, 0x65, 0xaa, 0xbb]);
+        let params = extract_param_sets(VideoCodec::H264, &h264);
+        assert_eq!(
+            params,
+            vec![&[0x67, 0x42, 0x00, 0x1e][..], &[0x68, 0xce, 0x38, 0x80][..]]
+        );
+        assert_eq!(
+            annex_b_to_length_prefixed(VideoCodec::H264, &h264),
+            vec![0, 0, 0, 3, 0x65, 0xaa, 0xbb]
+        );
+
+        // H.265 with AUD, VPS, SPS, PPS, and IDR slice; round-trips through sample_to_annex_b.
+        let hevc = annex_b(&[AUD_NAL, VPS, SPS, PPS, IDR]);
+        assert_eq!(
+            extract_param_sets(VideoCodec::H265, &hevc),
+            vec![VPS, SPS, PPS]
+        );
+        let hvcc = annex_b_to_length_prefixed(VideoCodec::H265, &hevc);
+        assert_eq!(hvcc, prefixed(&[IDR], 4));
+        let mut round_trip = Vec::new();
+        assert!(sample_to_annex_b(VideoCodec::H265, &hvcc, 4, &sets(), &mut round_trip).unwrap());
+        assert_eq!(round_trip, annex_b(&[VPS, SPS, PPS, IDR]));
     }
 }

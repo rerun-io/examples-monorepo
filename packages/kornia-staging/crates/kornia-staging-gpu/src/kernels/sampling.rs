@@ -37,6 +37,39 @@ pub(crate) fn interp(image: &[u16], base: usize, stride: usize, x: f32, y: f32) 
         + dx * dy * at(image, base, stride, ix + 1usize, iy + 1usize)
 }
 
+/// Bilinear sampling of packed-u8 level 0 (`stride` even, 2 gray8 pixels per u16),
+/// bit-exact with [`interp`] on `u8 << 8` while halving memory footprint and even-x loads.
+#[cube]
+pub(crate) fn interp_packed_u8(image: &[u16], base: usize, stride: usize, x: f32, y: f32) -> f32 {
+    let ix = usize::cast_from(x);
+    let iy = usize::cast_from(y);
+    let dx = x - f32::cast_from(ix);
+    let dy = y - f32::cast_from(iy);
+    let ddx = 1.0f32 - dx;
+    let ddy = 1.0f32 - dy;
+    let half_stride = stride / 2usize;
+    let r0 = base + iy * half_stride + ix / 2usize;
+    let r1 = r0 + half_stride;
+    let w00 = u32::cast_from(image[r0]);
+    let w10 = u32::cast_from(image[r1]);
+    let mut p00 = w00 & 255u32;
+    let mut p01 = (w00 >> 8u32) & 255u32;
+    let mut p10 = w10 & 255u32;
+    let mut p11 = (w10 >> 8u32) & 255u32;
+    if (ix & 1usize) != 0usize {
+        let w01 = u32::cast_from(image[r0 + 1usize]);
+        let w11 = u32::cast_from(image[r1 + 1usize]);
+        p00 = (w00 >> 8u32) & 255u32;
+        p01 = w01 & 255u32;
+        p10 = (w10 >> 8u32) & 255u32;
+        p11 = w11 & 255u32;
+    }
+    ddx * ddy * f32::cast_from(p00 << 8u32)
+        + ddx * dy * f32::cast_from(p10 << 8u32)
+        + dx * ddy * f32::cast_from(p01 << 8u32)
+        + dx * dy * f32::cast_from(p11 << 8u32)
+}
+
 /// Copy a typed buffer for the storage probe or a persistent pyramid's level zero.
 #[cube(launch, launch_unchecked)]
 fn copy_kernel<N: Numeric>(src: &[N], dst: &mut [N], count: usize) {

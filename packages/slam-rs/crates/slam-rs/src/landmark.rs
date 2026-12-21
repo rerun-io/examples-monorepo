@@ -5,7 +5,7 @@
 //!
 //! Maps use sorted keys for deterministic accumulation (D31). Landmarks occupy
 //! an id-sorted vector with an id-to-index map, supporting contiguous access.
-//! Insertion and removal rebuild index entries affected by the shift.
+//! Insertion and removal update shifted indices in place.
 
 use kornia_staging_algebra::Scalar;
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,7 +13,7 @@ use std::marker::PhantomData;
 
 use nalgebra::{Matrix2x4, Matrix4x2, Vector2, Vector4};
 
-use crate::lie::{c};
+use crate::lie::c;
 use crate::types::{FrameId, LandmarkId, TimeCamId};
 
 /// Two-parameter stereographic chart on the unit sphere.
@@ -73,6 +73,13 @@ pub struct Landmark<S: Scalar> {
     backup_inv_dist: S,
 }
 
+/// Whether a landmark survives a marginalization step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LandmarkFate {
+    Keep,
+    Drop,
+}
+
 impl<S: Scalar> Landmark<S> {
     /// A landmark with no observations yet.
     ///
@@ -99,6 +106,32 @@ impl<S: Scalar> Landmark<S> {
     pub fn restore(&mut self) {
         self.direction = self.backup_direction;
         self.inv_dist = self.backup_inv_dist;
+    }
+
+    /// Single survivor predicate shared by real marginalization and pre-marginalization depth
+    /// prediction: drops landmarks whose host keyframe is evicted, that are marked lost, or that
+    /// keep fewer than `MIN_NUM_OBS` observations after removed frames leave the window.
+    pub(crate) fn fate(
+        &self,
+        schedule: &crate::marg::MarginalizeSchedule,
+        lost: Option<&BTreeSet<LandmarkId>>,
+    ) -> LandmarkFate {
+        if schedule.kfs_to_marg.contains(&self.host_kf_id.frame_id)
+            || lost.is_some_and(|set| set.contains(&self.id))
+        {
+            return LandmarkFate::Drop;
+        }
+        let surviving = self
+            .obs
+            .keys()
+            .filter(|target| !schedule.removes_frame(target.frame_id))
+            .take(MIN_NUM_OBS)
+            .count();
+        if surviving >= MIN_NUM_OBS {
+            LandmarkFate::Keep
+        } else {
+            LandmarkFate::Drop
+        }
     }
 }
 
@@ -127,6 +160,7 @@ pub struct LandmarkDatabase<S: Scalar> {
     /// Sorted by `LandmarkId`; `index` maps an id to a position here.
     kpts: Vec<Landmark<S>>,
     index: BTreeMap<LandmarkId, usize>,
+    camera_groups: Vec<(TimeCamId, BTreeSet<LandmarkId>)>,
     observations: BTreeMap<TimeCamId, BTreeMap<TimeCamId, BTreeSet<LandmarkId>>>,
 }
 
@@ -142,6 +176,7 @@ impl<S: Scalar> LandmarkDatabase<S> {
         Self {
             kpts: Vec::new(),
             index: BTreeMap::new(),
+            camera_groups: Vec::new(),
             observations: BTreeMap::new(),
         }
     }
@@ -189,7 +224,10 @@ impl<S: Scalar> LandmarkDatabase<S> {
                     at,
                     Landmark::new(lm_id, pos.host_kf_id, pos.direction, pos.inv_dist),
                 );
-                self.reindex_from(at);
+                for (_, pos) in self.index.range_mut(lm_id..) {
+                    *pos += 1;
+                }
+                self.index.insert(lm_id, at);
             }
         }
     }
@@ -205,10 +243,7 @@ impl<S: Scalar> LandmarkDatabase<S> {
             .index
             .get(&lm_id)
             .ok_or(LandmarkError::UnknownLandmark(lm_id))?;
-        let kpt: &mut Landmark<S> = self
-            .kpts
-            .get_mut(at)
-            .ok_or(LandmarkError::UnknownLandmark(lm_id))?;
+        let kpt = &mut self.kpts[at];
         kpt.obs.insert(tcid_target, pos);
         let host: TimeCamId = kpt.host_kf_id;
         self.observations
@@ -216,8 +251,52 @@ impl<S: Scalar> LandmarkDatabase<S> {
             .or_default()
             .entry(tcid_target)
             .or_default()
-            .insert(lm_id);
+            .insert(kpt.id);
         Ok(())
+    }
+
+    pub(crate) fn observe_camera(
+        &mut self,
+        target: TimeCamId,
+        tracks: impl Iterator<Item = (LandmarkId, Vector2<S>)>,
+        seen: &mut [bool],
+        counts: &mut BTreeMap<FrameId, usize>,
+    ) -> usize {
+        // Sorted tracks and landmarks let us skip the id index. Grouping by host
+        // avoids two tree searches for every pixel in the same image pair.
+        let groups = &mut self.camera_groups;
+        let mut cursor = 0;
+        let mut connected = 0;
+        for (id, pixel) in tracks {
+            while self.kpts.get(cursor).is_some_and(|lm| lm.id < id) {
+                cursor += 1;
+            }
+            let Some(lm) = self.kpts.get_mut(cursor) else {
+                break;
+            };
+            if lm.id != id {
+                continue;
+            }
+            seen[cursor] = true;
+            connected += 1;
+            lm.obs.insert(target, pixel);
+            let host = lm.host_kf_id;
+            if let Some((_, ids)) = groups.iter_mut().rev().find(|(h, _)| *h == host) {
+                ids.insert(id);
+            } else {
+                groups.push((host, BTreeSet::from([id])));
+            }
+        }
+        for (host, mut ids) in groups.drain(..) {
+            *counts.entry(host.frame_id).or_default() += ids.len();
+            let targets = self.observations.entry(host).or_default();
+            if let Some(existing) = targets.get_mut(&target) {
+                existing.append(&mut ids);
+            } else {
+                targets.insert(target, ids);
+            }
+        }
+        connected
     }
 
     /// Look up a landmark by id; return `None` if absent.
@@ -248,6 +327,11 @@ impl<S: Scalar> LandmarkDatabase<S> {
     /// `unordered_map`; this is the same content in a reproducible order.
     pub fn landmarks(&self) -> &[Landmark<S>] {
         &self.kpts
+    }
+
+    /// Mutable dense slice of all landmarks in sorted id order (parameters only).
+    pub(crate) fn landmarks_mut(&mut self) -> &mut [Landmark<S>] {
+        &mut self.kpts
     }
 
     /// The host -> target -> landmark-set adjacency, `getObservations`
@@ -314,15 +398,54 @@ impl<S: Scalar> LandmarkDatabase<S> {
         poses_to_marg: &BTreeSet<FrameId>,
         states_to_marg_all: &BTreeSet<FrameId>,
     ) {
-        self.retain_observations(
-            |target| {
-                let fid: FrameId = target.frame_id;
-                !(poses_to_marg.contains(&fid)
-                    || states_to_marg_all.contains(&fid)
-                    || kfs_to_marg.contains(&fid))
-            },
-            |host| kfs_to_marg.contains(&host.frame_id),
-        );
+        let schedule = crate::marg::MarginalizeSchedule {
+            last_state_to_marg: 0,
+            kfs_to_marg: kfs_to_marg.clone(),
+            poses_to_marg: poses_to_marg.clone(),
+            states_to_marg_all: states_to_marg_all.clone(),
+            states_to_marg_vel_bias: BTreeSet::new(),
+        };
+        self.remove_keyframes_and_landmarks(&schedule, None);
+    }
+
+    /// Single-pass marginalization sweep: drops marginalized hosts, observations in removed
+    /// frames, under-observed landmarks, and any explicitly lost landmarks with one `retain_mut`
+    /// and one ordered pass over the index, using [`Landmark::fate`] as the single survivor rule.
+    pub(crate) fn remove_keyframes_and_landmarks(
+        &mut self,
+        schedule: &crate::marg::MarginalizeSchedule,
+        lost_landmarks: Option<&BTreeSet<LandmarkId>>,
+    ) {
+        let observations: &mut BTreeMap<TimeCamId, BTreeMap<TimeCamId, BTreeSet<LandmarkId>>> =
+            &mut self.observations;
+        // A removed target leaves every landmark. Drop its entire id set
+        // once instead of searching and erasing individual ids from it.
+        observations.retain(|_, targets| {
+            targets.retain(|&target, _| !schedule.removes_frame(target.frame_id));
+            !targets.is_empty()
+        });
+        let old_len = self.kpts.len();
+        self.kpts.retain_mut(|kpt| {
+            if kpt.fate(schedule, lost_landmarks) == LandmarkFate::Drop {
+                detach_landmark(observations, kpt.host_kf_id, &kpt.obs, kpt.id);
+                return false;
+            }
+            kpt.obs
+                .retain(|&target, _| !schedule.removes_frame(target.frame_id));
+            true
+        });
+        if self.kpts.len() != old_len {
+            let mut next = 0;
+            self.index.retain(|id, pos| {
+                if self.kpts.get(next).is_some_and(|lm| lm.id == *id) {
+                    *pos = next;
+                    next += 1;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
     }
 
     /// Save every landmark's parameters, `backup`.
@@ -341,40 +464,6 @@ impl<S: Scalar> LandmarkDatabase<S> {
 
     // ─── internals ────────────────────────────────────────────────────────
 
-    /// Remove selected hosts and observations, then delete under-observed landmarks.
-    /// Use one retain pass over the dense vector and one index rebuild.
-    fn retain_observations(
-        &mut self,
-        keep_obs: impl Fn(TimeCamId) -> bool,
-        drop_host: impl Fn(TimeCamId) -> bool,
-    ) {
-        let observations: &mut BTreeMap<TimeCamId, BTreeMap<TimeCamId, BTreeSet<LandmarkId>>> =
-            &mut self.observations;
-        self.kpts.retain_mut(|kpt| {
-            let host: TimeCamId = kpt.host_kf_id;
-            if drop_host(host) {
-                detach_landmark(observations, host, &kpt.obs, kpt.id);
-                return false;
-            }
-            let dropped: Vec<TimeCamId> = kpt
-                .obs
-                .keys()
-                .copied()
-                .filter(|target| !keep_obs(*target))
-                .collect();
-            for target in dropped {
-                kpt.obs.remove(&target);
-                detach_one(observations, host, target, kpt.id);
-            }
-            if kpt.obs.len() < MIN_NUM_OBS {
-                detach_landmark(observations, host, &kpt.obs, kpt.id);
-                return false;
-            }
-            true
-        });
-        self.reindex_from(0);
-    }
-
     /// Erase the landmark at a known position and every adjacency entry it owns,
     /// `removeLandmarkHelper`.
     fn remove_landmark_at(&mut self, at: usize) {
@@ -388,25 +477,16 @@ impl<S: Scalar> LandmarkDatabase<S> {
             self.detach_observation(host, target, lm_id);
         }
         self.kpts.remove(at);
-        self.reindex_from(at);
+        self.index.remove(&lm_id);
+        for (_, pos) in self.index.range_mut(lm_id..) {
+            *pos -= 1;
+        }
     }
 
     /// Remove one adjacency entry, skipping it if absent.
     /// A landmark added without observations has no entry to remove.
     fn detach_observation(&mut self, host: TimeCamId, target: TimeCamId, lm_id: LandmarkId) {
         detach_one(&mut self.observations, host, target, lm_id);
-    }
-
-    /// Rebuild `index` for every position from `at` on, which is exactly the
-    /// range an insert or a remove at `at` shifted.
-    ///
-    /// Entries at or past `at` are dropped first: a removal shrinks the `Vec`,
-    /// and re-adding alone would leave the erased id pointing past the end.
-    fn reindex_from(&mut self, at: usize) {
-        self.index.retain(|_, &mut pos| pos < at);
-        for (pos, lm) in self.kpts.iter().enumerate().skip(at) {
-            self.index.insert(lm.id, pos);
-        }
     }
 }
 

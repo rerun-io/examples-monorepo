@@ -4,7 +4,9 @@ use crate::gpu::{self, bind};
 use crate::kernels::{Kernels, TILE_WIDTH, WG};
 use crate::primitives::dispatch::dispatch_direct;
 use crate::scene::Inputs;
-use crate::{Camera, CameraModel, Error, RenderMode, RenderOptions, Scene, Target};
+use crate::{
+    Camera, CameraModel, Error, RenderMode, RenderOptions, Scene, Target, output::Destination,
+};
 use bytemuck::{Pod, Zeroable};
 
 #[repr(C)]
@@ -67,7 +69,7 @@ impl Uniforms {
     fn new(camera: &Camera, options: &RenderOptions, scene: &Scene, tiles: glam::UVec2) -> Self {
         let focal = camera.focal();
         let center = camera.center_uv * camera.size.as_vec2();
-        let (clamps, radial_limit) = camera.clamp_limits();
+        let limits = camera.clamp_limits();
         let coefficients = camera.model.coefficients();
         Self {
             view_from_obj: (camera.view_from_world() * glam::Mat4::from(options.world_from_local))
@@ -79,7 +81,7 @@ impl Uniforms {
                 .extend(0.0)
                 .to_array(),
             pinhole_params: [focal.x, focal.y, center.x, center.y],
-            jacobian_clamp_limits: clamps.to_array(),
+            jacobian_clamp_limits: limits.clamps.to_array(),
             image: ImageInfo {
                 width: camera.size.x,
                 height: camera.size.y,
@@ -125,8 +127,8 @@ impl Uniforms {
                 kind: camera.model.kind(),
                 padding: 0,
                 padding2: [0; 2],
-                half_max_render_fov: camera.half_max_render_fov(),
-                radial_limit,
+                half_max_render_fov: limits.half_max_render_fov,
+                radial_limit: limits.radial_limit,
                 padding3: [0.0; 2],
             },
             camera_rotation: camera.rotation.to_array(),
@@ -160,14 +162,32 @@ impl ViewState {
         kernels: &Kernels,
         camera: &Camera,
         options: &RenderOptions,
-        target: Target,
+        target: Destination,
     ) -> Result<(), Error> {
-        let raster_kind = target.layout(camera.size)?;
         if self.scene.hexels() && camera.model != CameraModel::Pinhole {
             return Err(Error::Input("hexel scenes render with a pinhole camera"));
         }
         let stages = kernels.stages(&self.scene);
-        let raster = stages.raster(raster_kind)?;
+        let (raster, binding) = match &target {
+            Destination::Standard(t) => {
+                let kind = t.layout(camera.size)?;
+                (stages.raster(kind)?, kind.binding())
+            }
+            Destination::Planes(b) => {
+                if camera.model != CameraModel::Pinhole
+                    || self.scene.hexels()
+                    || self.scene.motion().is_some()
+                {
+                    return Err(Error::Input("planes require static pinhole splats"));
+                }
+                if !b.usage().contains(wgpu::BufferUsages::STORAGE)
+                    || b.size() / 8 < u64::from(camera.size.x) * u64::from(camera.size.y)
+                {
+                    return Err(Error::Input("planes require 8 storage bytes per pixel"));
+                }
+                (kernels.planes(&self.device), 5)
+            }
+        };
         let tiles = self.prepare(queue, kernels, camera.size)?;
         let scratch = &self.scratch;
         let index = self
@@ -192,28 +212,36 @@ impl ViewState {
         frame.raster.take_if(|(cached, _)| cached != &target);
         let (_, raster_group) = frame.raster.get_or_insert_with(|| {
             let (_, ids) = scratch.intersections.sort.output(scratch.bits);
+            let resource = match &target {
+                Destination::Standard(t) => t.resource(),
+                Destination::Planes(b) => b.as_entire_binding(),
+            };
             let mut bindings = vec![
                 (0, frame.uniform.as_entire_binding()),
                 (1, ids.as_entire_binding()),
                 (2, scratch.offsets.as_entire_binding()),
                 (3, scratch.projected.as_entire_binding()),
                 (7, scratch.counts.as_entire_binding()),
-                (raster_kind.binding(), target.resource()),
+                (binding, resource),
             ];
             match &target {
-                Target::TextureDepth { depth, id, .. } => {
+                Destination::Standard(Target::TextureDepth { depth, id, .. }) => {
                     bindings.extend([
                         (8, wgpu::BindingResource::TextureView(depth)),
                         (12, wgpu::BindingResource::TextureView(id)),
                     ]);
                 }
-                Target::Surface { depth, normal, .. } => {
+                Destination::Standard(Target::Surface { depth, normal, .. }) => {
                     bindings.extend([
                         (9, depth.as_entire_binding()),
                         (10, normal.as_entire_binding()),
                     ]);
                 }
-                _ => {}
+                Destination::Planes(_) => {
+                    let transforms = scene.transforms().expect("static splats have transforms");
+                    bindings.push((11, transforms.as_entire_binding()));
+                }
+                Destination::Standard(_) => {}
             }
             let group = bind(&self.device, &raster.layout, &bindings);
             (target, group)

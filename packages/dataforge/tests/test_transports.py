@@ -1,8 +1,10 @@
 import hashlib
+import threading
 from pathlib import Path
 from typing import Any
 
 import pytest
+import requests
 from conftest import serve, zip_bytes  # pyrefly: ignore[missing-import]
 from hub_fake import HubStore
 
@@ -210,9 +212,6 @@ def test_http_fetch_retries_a_stalled_transfer_and_resumes_it(
     assert "attempt 1/4 stalled" in capsys.readouterr().out, "a silent retry looks like a slow link"
 
 
-# ── http_index ────────────────────────────────────────────────────────────
-
-
 @pytest.mark.integration
 def test_http_index_reads_a_page_and_parses_it() -> None:
     with serve({"/training/": APACHE_INDEX.encode()}) as archive:
@@ -237,6 +236,7 @@ def test_content_digest_knows_each_algorithm(tmp_path: Path) -> None:
     assert content_digest(path, "sha256") == "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
     assert content_digest(path, "sha1") == "f572d396fae9206628714fb2ce00f72e94f2258f"
     assert content_digest(path, "git-sha1") == "ce013625030ba8dba906f756967f9e9ca394464a"  # git hash-object
+    assert content_digest(path, "md5") == "b1946ac92492d2347c6235b4d2611184"
 
 
 def test_verify_file_checks_size_before_the_hash(tmp_path: Path) -> None:
@@ -269,6 +269,16 @@ def test_publish_verified_renames_only_verified_bytes(tmp_path: Path) -> None:
     staged.write_bytes(b"newer")
     publish_verified(staged, dest, FileIntegrity(5, None, None), set_aside_replaced=True)
     assert dest.read_bytes() == b"newer" and (tmp_path / "out/a.bin.stale-0").read_bytes() == b"new"
+
+
+def test_publish_verified_makes_the_file_world_readable(tmp_path: Path) -> None:
+    # A file created over NFS in an ACL directory without a mode of its own can later read as mode 000.
+    staged: Path = tmp_path / "a.bin.part"
+    staged.write_bytes(b"new")
+    staged.chmod(0o600)
+    dest: Path = tmp_path / "a.bin"
+    publish_verified(staged, dest, FileIntegrity(3, None, None))
+    assert dest.stat().st_mode & 0o777 == 0o644
 
 
 def test_publish_verified_restores_the_set_aside_file_when_the_rename_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -491,3 +501,68 @@ def test_extract_zip_members_refuses_a_path_outside_the_root(tmp_path: Path, hub
     with hf_zip(transports.HfFileSystem(), HUB_REPO, HUB_REVISION, "evil.zip") as archive, pytest.raises(ValueError, match="outside"):
         extract_zip_members(archive, archive.infolist(), tmp_path / "root", FetchReport())
     assert not list(tmp_path.rglob("evil.txt"))
+
+
+def test_hub_resolves_pace_past_the_limit_and_a_gated_repo_signs_with_the_local_token(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The Hub's ~3,000 resolves per 5 min: a call past the pacer's limit waits for the window; a gated repo answers only a
+    resolve that carries the account's token."""
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    pacer = transports._Pacer(2, 0.3)
+    started = time.monotonic()
+    for _ in range(3):
+        pacer.wait()
+    assert time.monotonic() - started >= 0.29
+
+    class Gated(BaseHTTPRequestHandler):
+        def do_HEAD(self) -> None:
+            if self.headers.get("Authorization") != "Bearer hf_test":
+                self.send_response(401)
+            elif self.path.endswith(".txt"):  # a small git file: the Hub serves it in place, no CDN redirect
+                self.send_response(200)
+                self.send_header("Content-Length", "7")
+                self.end_headers()
+                return
+            else:
+                self.send_response(302)
+                self.send_header("Location", "https://cdn.example/signed")
+                self.send_header("X-Linked-Size", "42")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            if self.headers.get("Authorization") != "Bearer hf_test":
+                self.send_response(401)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(206)
+            self.send_header("Content-Range", "bytes 0-6/7")
+            self.send_header("Content-Length", "7")
+            self.end_headers()
+            self.wfile.write(b"7 bytes")
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Gated)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setattr(transports, "_hf_resolve_url", lambda repo, revision, path: f"http://127.0.0.1:{server.server_port}/{path}")
+        monkeypatch.setattr(transports, "get_token", lambda: "hf_test")
+        monkeypatch.setattr(transports, "HF_HOST", "127.0.0.1")  # the loopback server stands in for the Hub
+        session: requests.Session = transports._make_session()  # its auth hook is the one place the token is attached
+        assert transports.hf_cdn_url(session, "org/gated", "0" * 40, "a.zip") == ("https://cdn.example/signed", 42)
+        assert transports.hf_cdn_url(session, "org/gated", "0" * 40, "a.txt") == (f"http://127.0.0.1:{server.server_port}/a.txt", 7)
+        # A small git file of the gated repo is served in place: its ranged GET goes to the Hub and needs the token too.
+        body = b"7 bytes"
+        job = transports.FetchJob(f"http://127.0.0.1:{server.server_port}/meta.json", tmp_path / "meta.json", transports.FileIntegrity(7, "sha256", hashlib.sha256(body).hexdigest()))
+        assert [r.fetched for r in transports.iter_verified_many([job], workers=1)] == [True]
+        assert (tmp_path / "meta.json").read_bytes() == body
+        monkeypatch.setattr(transports, "get_token", lambda: None)
+        with pytest.raises(RuntimeError, match="HTTP 401"):
+            transports.hf_cdn_url(session, "org/gated", "0" * 40, "a.zip")
+    finally:
+        server.shutdown()
+        server.server_close()

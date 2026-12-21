@@ -11,6 +11,8 @@ from typing import Literal, TypeAlias
 from jaxtyping import Float64
 from numpy import ndarray
 
+WORLD_ENTITY: str = "/world"
+"""The world root; ``simplecv.Gravity`` is stated on it."""
 RIG_ENTITY: str = "/world/rig_00"
 """Rig node of the ``exoego:v2`` tree; its reference frame is the IMU."""
 IMU_ENTITY: str = "/world/rig_00/imu_00"
@@ -30,7 +32,7 @@ class CameraCalib:
     """Camera number the estimator knows this camera by, matching the order of a frameset's images.
 
     On a rig fed whole that is also the rig index. Where
-    :attr:`RigProfile.camera_names` feeds a subset it is the position in that
+    :attr:`FeedOptions.camera_names` feeds a subset it is the position in that
     list, and :attr:`SegmentFeed.camera_positions` maps it back to the rig — so
     the keypoints, the images and the blueprint views all speak the estimator's
     numbering and only the catalog reads speak the rig's.
@@ -79,6 +81,6 @@ class ImuCalib:
     cam_time_offset_ns: int
     """Common shift added to cameras, IMU and GT to restore the estimator time origin; not a relative correction."""
     gravity_ms2: float | None
-    """Gravity magnitude, m/s², from the IMU node's ``gravity_ms2``; None when the recording states none (9.81 applies)."""
+    """Gravity magnitude, m/s², from ``simplecv.Gravity`` on ``/world``; None when the recording states none (9.81 applies)."""
     imu_T_body: Float64[ndarray, "4 4"]
     """Body pose in the IMU frame; the identity whenever the rig reference is the IMU."""

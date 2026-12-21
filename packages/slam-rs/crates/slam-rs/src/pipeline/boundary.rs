@@ -88,6 +88,98 @@ pub struct VioPose {
     pub accel_bias: [f64; 3],
 }
 
+/// Bounds past which a [`VioPose`] is taken as diverged. The defaults suit a walking robot or a hand-held rig.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DivergenceLimits {
+    /// Rig speed, m/s.
+    pub max_speed_mps: f64,
+    /// Norm of the accelerometer bias, m/s².
+    pub max_accel_bias: f64,
+    /// Norm of the gyroscope bias, rad/s.
+    pub max_gyro_bias: f64,
+    /// Rig translation between two consecutive tracked framesets, m.
+    pub max_jump_m: f64,
+}
+
+impl Default for DivergenceLimits {
+    fn default() -> Self {
+        Self {
+            max_speed_mps: 8.0,
+            max_accel_bias: 2.5,
+            max_gyro_bias: 0.5,
+            max_jump_m: 0.5,
+        }
+    }
+}
+
+impl DivergenceLimits {
+    pub fn handheld() -> Self {
+        // A short moving start can hide a real bias. Allow three bootstrap
+        // standard deviations before attributing the offset to divergence.
+        let prior = kornia_staging_slam::init::inertial::InertialInitOptions::default();
+        Self {
+            max_speed_mps: 2.5,
+            max_accel_bias: 3. * prior.accel_bias_sigma,
+            max_gyro_bias: 3. * prior.gyro_bias_sigma,
+            ..Self::default()
+        }
+    }
+}
+
+/// Why [`VioPose::divergence`] rejected a pose; each value is the measured one.
+#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
+pub enum Divergence {
+    #[error("non-finite pose or velocity")]
+    NonFinite,
+    #[error("speed {0:.2} m/s")]
+    Speed(f64),
+    #[error("accelerometer bias {0:.2} m/s²")]
+    AccelBias(f64),
+    #[error("gyroscope bias {0:.3} rad/s")]
+    GyroBias(f64),
+    #[error("jump of {0:.2} m since the previous pose")]
+    Jump(f64),
+    #[error("visual tracking lost for {0:.2} s while moving")]
+    VisualLoss(f64),
+}
+
+impl VioPose {
+    /// The first limit this pose breaks, checked against the previous tracked pose for the jump; `None` when it
+    /// is plausible. On a divergence the estimate does not recover by itself: [`Vio::reset`] starts over.
+    pub fn divergence(
+        &self,
+        previous: Option<&VioPose>,
+        limits: &DivergenceLimits,
+    ) -> Option<Divergence> {
+        let norm = |v: [f64; 3]| nalgebra::Vector3::from(v).norm();
+        let position = |pose: &VioPose| {
+            nalgebra::Vector3::new(
+                pose.world_from_rig[0],
+                pose.world_from_rig[1],
+                pose.world_from_rig[2],
+            )
+        };
+        let speed: f64 = norm(self.velocity);
+        if !self.world_from_rig.iter().all(|v| v.is_finite()) || !speed.is_finite() {
+            return Some(Divergence::NonFinite);
+        }
+        if speed > limits.max_speed_mps {
+            return Some(Divergence::Speed(speed));
+        }
+        let accel_bias: f64 = norm(self.accel_bias);
+        if accel_bias > limits.max_accel_bias {
+            return Some(Divergence::AccelBias(accel_bias));
+        }
+        let gyro_bias: f64 = norm(self.gyro_bias);
+        if gyro_bias > limits.max_gyro_bias {
+            return Some(Divergence::GyroBias(gyro_bias));
+        }
+        let jump: f64 =
+            previous.map_or(0.0, |previous| (position(self) - position(previous)).norm());
+        (jump > limits.max_jump_m).then_some(Divergence::Jump(jump))
+    }
+}
+
 /// `pose` as `[tx, ty, tz, qx, qy, qz, qw]`, the layout of
 /// [`VioPose::world_from_rig`].
 pub fn pose_to_xyzw(pose: &crate::lie::Se3<f64>) -> [f64; 7] {
@@ -140,6 +232,14 @@ pub enum VioError {
     /// backend that is not compiled in is a refusal, not a missing argument.
     #[error("this build has no GPU backend; rebuild with the `gpu-wgpu` cargo feature")]
     GpuUnavailable,
+    /// The configuration turns the back end on (`backend.enabled`) in a build
+    /// without the `backend` feature. Like [`Self::GpuUnavailable`] it exists
+    /// in every build: a config that asks for a back end the build cannot run
+    /// is refused, so a device never believes a map is being built.
+    #[error(
+        "backend.enabled is true but this build has no back end; turn it off (VioConfig::with_backend(None)) or rebuild with the `backend` cargo feature"
+    )]
+    BackendUnavailable,
     /// The back end refused the calibration's rig (ragged camera lists).
     #[error("the back end's rig: {0}")]
     BackendRig(String),
@@ -198,6 +298,9 @@ pub enum VioError {
         /// Bytes actually supplied.
         len: usize,
     },
+    /// Per-frame extrinsics did not match the rig or contained non-finite values.
+    #[error(transparent)]
+    Extrinsic(#[from] crate::ba_base::ExtrinsicError),
     /// The frontend refused the configuration, the rig or a frame.
     #[error("frontend: {0}")]
     Frontend(#[from] frontend::flow::FrontendError),
@@ -243,4 +346,62 @@ pub enum Backend {
     /// returns [`VioError::GpuUnavailable`] otherwise, so the Python surface
     /// carries the same signature either way.
     Gpu,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pose(position: [f64; 3], speed: f64, accel_bias: f64, gyro_bias: f64) -> VioPose {
+        let [x, y, z] = position;
+        VioPose {
+            world_from_rig: [x, y, z, 0.0, 0.0, 0.0, 1.0],
+            velocity: [speed, 0.0, 0.0],
+            gyro_bias: [gyro_bias, 0.0, 0.0],
+            accel_bias: [accel_bias, 0.0, 0.0],
+        }
+    }
+
+    #[test]
+    fn handheld_accepts_a_stable_gyro_offset_inside_the_bootstrap_prior() {
+        let limits = DivergenceLimits::handheld();
+        assert_eq!(
+            pose([0.; 3], 0.1, 0.06, 0.08).divergence(None, &limits),
+            None
+        );
+        assert_eq!(
+            pose([0.; 3], 0.1, 0.06, 0.16).divergence(None, &limits),
+            Some(Divergence::GyroBias(0.16))
+        );
+    }
+
+    #[test]
+    fn divergence_names_the_first_broken_limit() {
+        let limits = DivergenceLimits::default();
+        let still = pose([0.0; 3], 0.2, 0.05, 0.001);
+        assert_eq!(
+            pose([0.01, 0.0, 0.0], 0.2, 0.05, 0.001).divergence(Some(&still), &limits),
+            None
+        );
+        assert_eq!(
+            pose([0.0; 3], 12.0, 0.05, 0.001).divergence(None, &limits),
+            Some(Divergence::Speed(12.0))
+        );
+        assert_eq!(
+            pose([0.0; 3], 0.1, 3.5, 0.001).divergence(None, &limits),
+            Some(Divergence::AccelBias(3.5))
+        );
+        assert_eq!(
+            pose([0.0; 3], 0.1, 0.05, 0.8).divergence(None, &limits),
+            Some(Divergence::GyroBias(0.8))
+        );
+        assert_eq!(
+            pose([1.0, 0.0, 0.0], 0.1, 0.05, 0.001).divergence(Some(&still), &limits),
+            Some(Divergence::Jump(1.0))
+        );
+        assert_eq!(
+            pose([f64::NAN, 0.0, 0.0], 0.0, 0.0, 0.0).divergence(None, &limits),
+            Some(Divergence::NonFinite)
+        );
+    }
 }

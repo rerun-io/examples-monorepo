@@ -15,8 +15,15 @@
 //! Stable sorting retains scan order among tied scores.
 
 mod band;
+/// Scalar FAST-9 prefilter and scoring.
+pub mod fast;
+/// Cell grid dimensions and centering margins.
+pub mod geometry;
 mod grid;
-mod scores;
+/// Packed cell-winner key encoding shared with device cell selection.
+pub mod keys;
+/// Scalar 3x3 non-maximum suppression and horizontal lane filtering.
+pub mod nms;
 use self::grid::cell_masks;
 pub use self::grid::{
     cell_select, decode_cell_key, threshold_rungs, CellGrid, CellGridError, CellMasks, CellSelect,
@@ -24,10 +31,12 @@ pub use self::grid::{
     KEY_FIELD_MASK, KEY_ROW_SHIFT, KEY_SCORE_SHIFT, LOWEST_THRESHOLD_RUNG, MAX_CELLS,
     NO_CELL_WINNER,
 };
-use band::suppress_non_maxima;
 pub use band::BandCache;
-pub use band::{block_filter_end, FAST_FILTER_LANES, FAST_RING_COLUMN, FAST_RING_ROW};
+pub use band::{
+    block_filter_end, FAST_FILTER_LANES, FAST_PASS1_THRESHOLD, FAST_RING_COLUMN, FAST_RING_ROW,
+};
 pub use band::{opencv_corner_score, CpuCornerScan, FAST_BORDER};
+use kornia_imgproc::features::suppress_non_maxima_cell;
 
 /// kornia's FAST corner, re-exported because [`CornerScan::band`] hands it back:
 /// a backend outside this crate cannot implement the trait without naming it.
@@ -546,7 +555,7 @@ pub fn detect_prepared_keypoints_with_cells<
                         .filter(|corner| corner.xy[0] >= first && corner.xy[0] < last)
                         .copied(),
                 );
-                suppress_non_maxima(candidates, scores, keep, x, y, grid.cell);
+                suppress_non_maxima_cell(candidates, scores, keep, x, y, grid.cell);
             }
             candidates.sort_by(|a, b| {
                 b.response

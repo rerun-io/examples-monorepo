@@ -57,9 +57,10 @@ StageName: TypeAlias = Literal[
     "pose_graph",
     "reconstruction",
     "extrinsic_refinement",
+    "vi_ba",
     "export",
 ]
-"""The stages, in the order `CusfmRunner.run_all` runs their blob equivalents."""
+"""The stages, in the order `CusfmRunner.run_all` runs their blob equivalents (plus optional `vi_ba`)."""
 
 EXTRINSIC_REFINEMENT_STAGE: Final[StageName] = "extrinsic_refinement"
 """The second mapping pass `--optimize-extrinsics` adds, mirroring the blob.
@@ -69,11 +70,16 @@ and once with `--optimize_extrinsics=True`, both over the same matches and the
 same `pose_graph/frames_meta.json` poses (`pycusfm/cusfm_runner.py`,
 `run_mapping` then `refine_extrinsics`). The second pass overwrites `kpmap/`."""
 
-ALL_STAGE_NAMES: Final[tuple[StageName, ...]] = get_args(StageName)
-"""Every stage, in `StageName`'s own order; what an `--optimize-extrinsics` run records."""
+VI_BA_STAGE: Final[StageName] = "vi_ba"
+"""Joint visual-inertial bundle adjustment run when a usable catalog IMU track is resolved."""
 
-STAGE_NAMES: Final[tuple[StageName, ...]] = tuple(stage for stage in ALL_STAGE_NAMES if stage != EXTRINSIC_REFINEMENT_STAGE)
-"""The stages a default run records: every stage but the second mapping pass."""
+ALL_STAGE_NAMES: Final[tuple[StageName, ...]] = get_args(StageName)
+"""Every stage, in `StageName`'s own order."""
+
+STAGE_NAMES: Final[tuple[StageName, ...]] = tuple(
+    stage for stage in ALL_STAGE_NAMES if stage not in (EXTRINSIC_REFINEMENT_STAGE, VI_BA_STAGE)
+)
+"""The stages a visual-only run without extrinsic refinement records."""
 
 CheapStageName: TypeAlias = Literal["keyframe_selection", "pair_selection"]
 """The stages the `stage` subcommand can run on their own: metadata only, no GPU."""
@@ -114,16 +120,10 @@ REPLACED_SUFFIX: Final[str] = ".colsfm-replaced"
 """Where the previous run is parked for the microsecond between the two renames."""
 
 
-def stage_names(optimize_extrinsics: bool) -> tuple[StageName, ...]:
-    """The stages a run will record, in order.
-
-    Args:
-        optimize_extrinsics: Whether the run makes the second mapping pass.
-
-    Returns:
-        `ALL_STAGE_NAMES` when the flag is set, `STAGE_NAMES` otherwise.
-    """
-    return ALL_STAGE_NAMES if optimize_extrinsics else STAGE_NAMES
+def stage_names(optimize_extrinsics: bool, *, vi_ba: bool = False) -> tuple[StageName, ...]:
+    """The stages a run will record, in order; `extrinsic_refinement` and `vi_ba` only when the run makes them."""
+    skipped: dict[StageName, bool] = {EXTRINSIC_REFINEMENT_STAGE: not optimize_extrinsics, VI_BA_STAGE: not vi_ba}
+    return tuple(stage for stage in ALL_STAGE_NAMES if not skipped.get(stage, False))
 
 
 def git_sha(repo_root: Path = PACKAGE_DIR) -> str:

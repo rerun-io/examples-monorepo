@@ -9,7 +9,7 @@ fn assert_group_bits<P: Pattern>(image: &Image<u16, 1>, positions: [Vector2<f32>
     use super::oracle::{build_patch, patch_increment, OpticalFlowPatch};
     use super::se2_exp;
     use super::MAX_PATTERN_SIZE;
-    use super::{build_patch_group, patch_increment_rows, patch_residual_taps};
+    use super::{build_patch_group, patch_residual_taps, LevelPatch};
     let mut data = vec![0.0; 4 * P::SIZE];
     let mut jacobian = vec![0.0; 12 * P::SIZE];
     let (means, valid) = build_patch_group::<P>(
@@ -52,12 +52,13 @@ fn assert_group_bits<P: Pattern>(image: &Image<u16, 1>, positions: [Vector2<f32>
         }
         let mut residual = [0.0; MAX_PATTERN_SIZE];
         let survived = scalar.residual(image, &transforms[lane], &mut residual);
+        let mut patch = LevelPatch::EMPTY;
+        patch.fill::<P>(&data[lane..], &jacobian[lane..]);
         let mut tap_residual = [0.0; MAX_PATTERN_SIZE];
         assert_eq!(
             survived,
             patch_residual_taps::<P>(
-                &data[lane..],
-                4,
+                &patch,
                 U16View::new(image),
                 &transforms[lane],
                 &mut tap_residual
@@ -70,7 +71,7 @@ fn assert_group_bits<P: Pattern>(image: &Image<u16, 1>, positions: [Vector2<f32>
             MAX_PATTERN_SIZE,
             &residual,
         );
-        let row_increment = patch_increment_rows::<P>(&jacobian[lane..], 4, 4 * P::SIZE, &residual);
+        let row_increment = patch.increment::<P>(&residual);
         assert_eq!(row_increment.map(f32::to_bits), increment.map(f32::to_bits));
     }
 }

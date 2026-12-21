@@ -1,10 +1,10 @@
 //! Construction of the public window snapshot.
 
-use kornia_staging_algebra::Scalar;
 use super::SqrtKeypointVio;
 use crate::landmark::StereographicParam;
-use crate::lie::{Se3};
+use crate::lie::Se3;
 use crate::types::{FrameId, LandmarkId, PoseVelBiasState, TimeCamId};
+use kornia_staging_algebra::Scalar;
 use nalgebra::{Vector3, Vector4};
 
 /// The nine degrees of freedom a 15-dof state carries beyond its pose.
@@ -125,7 +125,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             let Ok(host) = self.ba.get_pose_state_with_lin(lm.host_kf_id.frame_id) else {
                 continue;
             };
-            let Some(t_i_c) = self.ba.calib.t_i_c.get(lm.host_kf_id.cam_id) else {
+            let Ok(t_i_c) = self.ba.extrinsic(lm.host_kf_id) else {
                 continue;
             };
             let t_w_c: Se3<S> = *host.pose() * *t_i_c;

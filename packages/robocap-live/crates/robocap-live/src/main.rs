@@ -22,7 +22,7 @@ use robocap_live::frame::{NUM_CAMERAS, SMALL_SIZE};
 use robocap_live::hands::{self, HandsConfig, ScaleMode};
 use robocap_live::log::video::{EncoderKind, encoder_config};
 use robocap_live::log::{Logger, LoggerConfig, LoggerSink, VideoMode};
-use robocap_live::nets::{DetNetVersion, HandNets, NetsError, NoNets};
+use robocap_live::nets::{HandNets, NetsError, NoNets};
 use robocap_live::sched::{self, FramesetSink, HandsStage, PipelineConfig, RecordWriter};
 use robocap_live::slam::{
     ReferencePoses, SlamConfig, SlamLane, SlamMode, SlamProfile, parse_override,
@@ -43,25 +43,6 @@ enum HandsArg {
     On,
     /// No hands stage.
     Off,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-enum DetNetVersionArg {
-    /// The 2026-11 DetNet-F mix-1, trained on upright cameras: cameras 2 and 3 are turned 180 degrees for it (models/MODELS.md).
-    #[value(name = "mix1-upright")]
-    Mix1Upright,
-    /// The 2026-09-29 DetNet-F (detnet-demo-0929), trained on every camera as calibrated.
-    #[value(name = "0929")]
-    V0929,
-}
-
-impl From<DetNetVersionArg> for DetNetVersion {
-    fn from(arg: DetNetVersionArg) -> Self {
-        match arg {
-            DetNetVersionArg::Mix1Upright => DetNetVersion::Mix1Upright,
-            DetNetVersionArg::V0929 => DetNetVersion::V0929,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -211,6 +192,13 @@ struct Cli {
     /// Also save the Rerun stream to this .rrd.
     #[arg(long)]
     save: Option<PathBuf>,
+    /// Also serve the saved stream from this cap on 0.0.0.0:<PORT> (`rerun+http://<cap>:<PORT>/proxy`). A live run then
+    /// streams the 1080p colour video (`--colour-video-bps`) instead of the grey `--video`.
+    #[arg(long)]
+    grpc_server_port: Option<u16>,
+    /// Stop saving when free space on the save filesystem falls below this many GiB.
+    #[arg(long, default_value_t = 4.0)]
+    save_min_free_gib: f64,
     /// Write one JSON line per frameset (`RecordLine` in sched/record.rs).
     #[arg(long)]
     record: Option<PathBuf>,
@@ -246,9 +234,6 @@ struct Cli {
     /// (`round-robin`, ROBUST_TRACKER_CONFIG as handtrack runs it; parity with s66-cams4/cams6).
     #[arg(long, value_enum, default_value = "all")]
     detnet: DetNetArg,
-    /// The DetNet version (`<models>/detnet/<version>/`, else a flat --models directory); the camera turn follows its input convention.
-    #[arg(long, value_enum, default_value = "mix1-upright")]
-    detnet_version: DetNetVersionArg,
     /// Cameras DetNet looks at (default: --hand-cameras).
     #[arg(long)]
     detnet_cameras: Option<Cameras>,
@@ -302,10 +287,10 @@ struct Cli {
     /// frameset, so a 10 ms wait gave the frameset's own pose on 34 of 3150 hands steps (Cap B) and added 10 ms of latency to all.
     #[arg(long, default_value_t = 0.0)]
     hands_wait_ms: f64,
-    /// Live: added to IIO timestamps to put IMU0 on the camera clock (default: DataForge's RoboCap alignment, -14.9 ms, which the
-    /// catalog and the replay dumps already carry).
-    #[arg(long, default_value_t = robocap_live::capture::DATAFORGE_IMU_TIME_OFFSET_NS, allow_hyphen_values = true)]
-    imu_time_offset_ns: i64,
+    /// Live: added to IIO timestamps to put IMU0 on the camera clock (default: the cap's calibration, the shift DataForge gives the
+    /// IMU the catalog and the replay dumps carry).
+    #[arg(long, allow_hyphen_values = true)]
+    imu_time_offset_ns: Option<i64>,
     /// Live: the cap's rig.json (its `device` must be this cap's).
     #[arg(long, default_value = robocap_live::capture::DEFAULT_RIG_PATH)]
     rig: PathBuf,
@@ -313,8 +298,8 @@ struct Cli {
     #[cfg(target_os = "linux")]
     #[arg(long, default_value = "zero-copy")]
     capture: CaptureArg,
-    /// Video in the Rerun stream: `h264` (encoder child processes), `raw` (640x360 luma images, local viewers) or `off`.
-    #[arg(long, default_value = if cfg!(target_arch = "aarch64") { "h264" } else { "raw" })]
+    /// Video in the Rerun stream: `h264` (640x360 grey subprocess), `colour` (1920x1080 live colour H.264), or `off`.
+    #[arg(long, default_value = "h264")]
     video: VideoMode,
     /// H.264 encoder: `mpp` (the cap's hardware mpph264enc), `x264` (ffmpeg) or `openh264` (gst).
     #[arg(long, default_value = if cfg!(target_arch = "aarch64") { "mpp" } else { "x264" })]
@@ -341,10 +326,16 @@ struct Cli {
     /// Write per-frame capture diagnostics to this CSV (live source only; opt-in).
     #[arg(long)]
     frame_csv: Option<PathBuf>,
+    /// H.264 bit rate per camera of the 1080p colour video (see `--grpc-server-port`).
+    #[arg(long, default_value_t = 2_500_000)]
+    colour_video_bps: u32,
     /// No per-second lines.
     #[arg(long)]
     quiet: bool,
 }
+
+/// Magnetometer poll rate; the vendor recorder's MAGWriter logs ~110 Hz.
+const MAG_RATE_HZ: f64 = 110.0;
 
 /// CLOCK_MONOTONIC nanoseconds of the first SIGINT/SIGTERM; 0 until one arrives.
 static FIRST_SIGNAL_NS: AtomicU64 = AtomicU64::new(0);
@@ -384,7 +375,7 @@ fn install_signal_handlers() {
     }
 }
 
-fn build_nets(spec: &[String], detnet: DetNetVersion) -> Result<Option<Box<dyn HandNets>>> {
+fn build_nets(spec: &[String]) -> Result<Option<Box<dyn HandNets>>> {
     let dir = |kind: &str| {
         spec.get(1)
             .map(PathBuf::from)
@@ -394,7 +385,7 @@ fn build_nets(spec: &[String], detnet: DetNetVersion) -> Result<Option<Box<dyn H
         None | Some("none") => Ok(None),
         Some("rknn") => {
             let dir = dir("rknn")?;
-            let nets = robocap_live::nets::rknn::RknnNets::open(&dir, detnet)
+            let nets = robocap_live::nets::rknn::RknnNets::open(&dir)
                 .with_context(|| format!("load RKNN models from {}", dir.display()))?;
             Ok(Some(Box::new(nets)))
         }
@@ -402,7 +393,7 @@ fn build_nets(spec: &[String], detnet: DetNetVersion) -> Result<Option<Box<dyn H
         Some("ort") => {
             let dir = dir("ort")?;
             let options = robocap_live::nets::ort::OrtConfig::default();
-            let nets = robocap_live::nets::ort::OrtNets::new(&dir, detnet, &options)
+            let nets = robocap_live::nets::ort::OrtNets::new(&dir, &options)
                 .with_context(|| format!("load ONNX models from {}", dir.display()))?;
             Ok(Some(Box::new(nets)))
         }
@@ -415,10 +406,10 @@ fn build_nets(spec: &[String], detnet: DetNetVersion) -> Result<Option<Box<dyn H
 }
 
 /// Rebuilds the `--nets` backend after a network failure (an RKNN run timeout soft-resets the NPU); `None` for `--nets none`.
-fn nets_factory(spec: &[String], detnet: DetNetVersion) -> Option<sched::NetsFactory> {
+fn nets_factory(spec: &[String]) -> Option<sched::NetsFactory> {
     let spec = spec.to_vec();
     matches!(spec.first().map(String::as_str), Some("rknn" | "ort")).then(|| {
-        let factory: sched::NetsFactory = Box::new(move || match build_nets(&spec, detnet) {
+        let factory: sched::NetsFactory = Box::new(move || match build_nets(&spec) {
             Ok(Some(nets)) => Ok(nets),
             Ok(None) => Err(NetsError::Load {
                 what: "nets".into(),
@@ -509,6 +500,49 @@ fn main() -> Result<()> {
     } else {
         None
     };
+    let time_origin = robocap_live::log::TimeOrigin::first_sample();
+    let recording_id = robocap_live::log::default_recording_id();
+    let save_min_free_bytes = (cli.save_min_free_gib * (1u64 << 30) as f64) as u64;
+    let (save_stream, _) = if cli.save.is_some() || cli.grpc_server_port.is_some() {
+        robocap_live::log::open_save_stream(
+            &recording_id,
+            cli.save.as_deref(),
+            save_min_free_bytes,
+            cli.grpc_server_port,
+            true,
+        )
+        .context("open the Rerun save/gRPC stream")?
+    } else {
+        (None, false)
+    };
+    let colour_encoders = if cli.video == VideoMode::Colour1080p {
+        anyhow::ensure!(
+            kind == Some("live"),
+            "--video colour requires --source live"
+        );
+        let Cameras(cameras) = &cli.video_cameras;
+        if cameras.is_empty() {
+            None
+        } else {
+            let robot = std::fs::read_to_string(robocap_live::capture::ROBOT_JSON)
+                .with_context(|| format!("read {}", robocap_live::capture::ROBOT_JSON))?;
+            Some(
+                robocap_live::log::colour_video::ColourEncoders::spawn(
+                    cli.encoder,
+                    cli.colour_video_bps,
+                    cameras,
+                    save_stream.clone(),
+                    time_origin.clone(),
+                    robocap_live::capture::vendor_turned_180(&robot)
+                        .context("the vendor's camera rotations")?,
+                )
+                .context("start the 1080p colour encoders")?,
+            )
+        }
+    } else {
+        None
+    };
+
     let mut reference = None;
     let realtime;
     let source: Box<dyn FrameSource> = match kind {
@@ -557,11 +591,10 @@ fn main() -> Result<()> {
             realtime = true;
             #[cfg(target_os = "linux")]
             {
-                live_source(
-                    &cli,
-                    stop.clone(),
-                    diagnostic_log.as_ref().map(|log| log.sink()),
-                )?
+                let nv12_observer = colour_encoders.clone().map(|encoders| -> robocap_live::source::live::Nv12Observer {
+                    Arc::new(move |camera, t_ns, nv12, dmabuf_fd| encoders.push(camera, t_ns, nv12, dmabuf_fd))
+                });
+                live_source(&cli, stop.clone(), diagnostic_log.as_ref().map(|log| log.sink()), nv12_observer)?
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -583,7 +616,7 @@ fn main() -> Result<()> {
         },
         ScaleArg::Fixed(phi) => ScaleMode::Fixed(phi),
     };
-    let nets = build_nets(&cli.nets, cli.detnet_version.into())?;
+    let nets = build_nets(&cli.nets)?;
     let hands_mode = cli.hands.unwrap_or(if nets.is_some() {
         HandsArg::On
     } else {
@@ -597,7 +630,6 @@ fn main() -> Result<()> {
                 Box::new(NoNets)
             });
             let config = HandsConfig {
-                detnet_input: DetNetVersion::from(cli.detnet_version).into(),
                 scale,
                 cameras: hand_cameras.clone(),
                 detnet_cameras: detnet_cameras.clone(),
@@ -621,16 +653,38 @@ fn main() -> Result<()> {
             Some(HandsStage {
                 tracker,
                 nets,
-                nets_factory: nets_factory(&cli.nets, cli.detnet_version.into()),
+                nets_factory: nets_factory(&cli.nets),
             })
         }
     };
 
+    // The magnetometer (vendor MAGWriter_dev3) is polled beside the capture and logged on exoego:v2's mag_00/field.
+    #[cfg(not(target_os = "linux"))]
+    let mag_rx = None;
+    #[cfg(target_os = "linux")]
+    let mag_rx = if kind == Some("live") {
+        match robocap_live::capture::mag::MagDevice::find(std::path::Path::new("/sys/bus/iio/devices")) {
+            Some(device) => {
+                eprintln!("robocap-live: magnetometer {} (scale {:?}, unit {:?})", device.root.display(), device.scale, device.unit);
+                let (tx, rx) = std::sync::mpsc::sync_channel(4096);
+                device
+                    .spawn(MAG_RATE_HZ, stop.clone(), tx)
+                    .context("start the magnetometer poller")?;
+                Some(rx)
+            }
+            None => {
+                eprintln!("robocap-live: no IIO magnetometer (in_magn_*_raw) found; mag_00/field stays empty");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut sinks: Vec<Box<dyn FramesetSink>> = Vec::new();
     if let Some(path) = &cli.record {
         sinks.push(Box::new(RecordWriter::create(path)?));
     }
-    if cli.viewer.is_some() || cli.save.is_some() {
+    if cli.viewer.is_some() || cli.save.is_some() || cli.grpc_server_port.is_some() {
         let encoder = encoder_config(cli.encoder, SMALL_SIZE, 30, cli.video_bps, 30)?;
         let Cameras(video_cameras) = cli.video_cameras.clone();
         let options = LoggerConfig {
@@ -639,7 +693,10 @@ fn main() -> Result<()> {
             video: cli.video,
             encoder,
             display: cli.display.clone(),
+            recording_id: Some(recording_id.clone()),
+            time_origin: time_origin.clone(),
             video_cameras,
+            save_min_free_bytes,
             hand_overlays: cli
                 .hand_overlays
                 .unwrap_or(if kind == Some("replay") && !cli.looping {
@@ -647,15 +704,19 @@ fn main() -> Result<()> {
                 } else {
                     robocap_live::log::scene::HandOverlays::Fit
                 }),
+            grpc_server_port: cli.grpc_server_port,
+            save_stream: save_stream.clone(),
+            mag: mag_rx,
             ..LoggerConfig::default()
         };
         let options_overlays = options.hand_overlays;
         let logger = Logger::new(source.rig(), options).context("start the Rerun logger")?;
         eprintln!(
-            "robocap-live: rerun recording {} -> viewer {:?}, save {:?}, video {:?}, hand overlays {:?}",
+            "robocap-live: rerun recording {} -> viewer {:?}, save {:?}, gRPC server {:?}, video {:?}, hand overlays {:?}",
             logger.recording_id(),
             cli.viewer,
             cli.save,
+            cli.grpc_server_port,
             cli.video,
             options_overlays
         );
@@ -684,9 +745,10 @@ fn main() -> Result<()> {
                 path.display().to_string()
             }
             None => {
-                let cap = Cap::from_device(device)
-                    .with_context(|| format!("no factory SLAM calibration for device {device:?} (the rig's `device`); pass --slam-calibration"))?;
-                slam.calibration = cap.slam_calibration().to_string();
+                slam.calibration = Cap::from_device(device)
+                    .and_then(Cap::slam_calibration)
+                    .with_context(|| format!("no factory SLAM calibration for device {device:?} (the rig's `device`); pass --slam-calibration"))?
+                    .to_string();
                 format!("the {device} factory calibration")
             }
         };
@@ -737,6 +799,16 @@ fn main() -> Result<()> {
         }
     );
     let result = sched::run(source, config, sinks, stop);
+    if let Some(encoders) = colour_encoders {
+        encoders.finish();
+    }
+    // Single save stream owner: flush and close once after both worker (in `sinks`) and colour encoders stop.
+    if let Some(rec) = save_stream {
+        if let Err(err) = rec.flush_with_timeout(Duration::from_secs(15)) {
+            eprintln!("robocap-live: save stream flush: {err}");
+        }
+        drop(rec);
+    }
     #[cfg(target_os = "linux")]
     let diagnostic_stats = diagnostic_log.map(|log| log.finish()).transpose()?;
     let mut summary = serde_json::to_value(result?)?;
@@ -765,10 +837,12 @@ fn live_source(
     cli: &Cli,
     stop: Arc<AtomicBool>,
     diagnostic: Option<robocap_live::diagnostic::DiagnosticSink>,
+    nv12_observer: Option<robocap_live::source::live::Nv12Observer>,
 ) -> Result<Box<dyn FrameSource>> {
     use robocap_live::source::live::{LiveConfig, LiveSource};
     let options = LiveConfig {
         diagnostic,
+        nv12_observer,
         rig_path: cli.rig.clone(),
         imu_time_offset_ns: cli.imu_time_offset_ns,
         capture: match cli.capture {
@@ -777,10 +851,6 @@ fn live_source(
         },
         ..LiveConfig::default()
     };
-    eprintln!(
-        "robocap-live: live IMU time offset {} ns",
-        options.imu_time_offset_ns
-    );
     Ok(Box::new(LiveSource::open(options, stop)?))
 }
 

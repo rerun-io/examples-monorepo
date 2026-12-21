@@ -1,7 +1,7 @@
 from typing import Final
 
 import numpy as np
-from jaxtyping import Bool, Float32
+from jaxtyping import Bool, Float32, Int64
 from numpy import ndarray
 
 HAND_LINKS = (
@@ -88,6 +88,19 @@ _ASM2COCO_R: Final[dict[int, tuple[int, ...]]] = {
 }
 _ASM2COCO_R[5] = (112, 10)  # right wrist duplicates → 10
 
+_LEFT_SRC_IDX: Final[Int64[ndarray, "21"]] = np.array(
+    [asm_id for asm_id, coco_ids in _ASM2COCO.items() for _ in coco_ids], dtype=np.int64
+)
+_LEFT_DST_IDX: Final[Int64[ndarray, "21"]] = np.array(
+    [cid for coco_ids in _ASM2COCO.values() for cid in coco_ids], dtype=np.int64
+)
+_RIGHT_SRC_IDX: Final[Int64[ndarray, "21"]] = np.array(
+    [asm_id for asm_id, coco_ids in _ASM2COCO_R.items() for _ in coco_ids], dtype=np.int64
+)
+_RIGHT_DST_IDX: Final[Int64[ndarray, "21"]] = np.array(
+    [cid for coco_ids in _ASM2COCO_R.values() for cid in coco_ids], dtype=np.int64
+)
+
 
 # ------------------------------------------------------------------
 # main helper
@@ -152,9 +165,12 @@ def assembly21_to_coco133_batch(
     neither joint has a NaN coordinate. No confidence column is returned.
     """
     coco_133: Float32[ndarray, "n 133 d"] = np.full((len(kpts_lr), 133, kpts_lr.shape[-1]), np.nan, dtype=np.float32)
-    for hand, mapping in enumerate((_ASM2COCO, _ASM2COCO_R)):
-        for asm_id, coco_ids in mapping.items():
-            coco_133[:, coco_ids, :] = kpts_lr[:, hand, asm_id, None, :]
-        thumb_base_valid: Bool[ndarray, "n"] = ~np.isnan(kpts_lr[:, hand, [5, 6], :]).any(axis=(1, 2))
-        coco_133[thumb_base_valid, 92 + 21 * hand] = (kpts_lr[thumb_base_valid, hand, 5] + kpts_lr[thumb_base_valid, hand, 6]) * np.float32(0.5)
+    coco_133[:, _LEFT_DST_IDX, :] = kpts_lr[:, 0, _LEFT_SRC_IDX, :]
+    coco_133[:, _RIGHT_DST_IDX, :] = kpts_lr[:, 1, _RIGHT_SRC_IDX, :]
+    for hand, thumb_slot in ((0, 92), (1, 113)):
+        wrist: Float32[ndarray, "n d"] = kpts_lr[:, hand, 5, :]
+        cmc: Float32[ndarray, "n d"] = kpts_lr[:, hand, 6, :]
+        thumb_base_valid: Bool[ndarray, "n"] = ~(np.isnan(wrist).any(axis=1) | np.isnan(cmc).any(axis=1))
+        if np.any(thumb_base_valid):
+            coco_133[thumb_base_valid, thumb_slot, :] = (wrist[thumb_base_valid] + cmc[thumb_base_valid]) * np.float32(0.5)
     return coco_133

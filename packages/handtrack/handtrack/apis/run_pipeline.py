@@ -33,6 +33,7 @@ from serde.json import from_json, to_json
 from simplecv.umetrack_temp.generic_hand_model_torch import HandModelTorch
 
 from handtrack.data.catalog import CATALOG_URL, UMETRACK, DatasetName, SegmentInfo, SplitName, list_segments, select_split
+from handtrack.eval.coco_segment import COCO_DATASETS, CocoDatasetName, CocoSegmentInfo, coco_segment_infos, read_coco_segment
 from handtrack.eval.segment import (
     DetectionScore,
     DetNetAloneMetrics,
@@ -73,8 +74,9 @@ class RunConfig:
     """Run name: outputs go to ``<output-root>/<name>/``."""
     segments: tuple[str, ...] = ()
     """Explicit labelled ids from dataset; empty selects split. Domain/interaction filters apply only to UmeTrack."""
-    dataset: DatasetName = UMETRACK
-    """Catalog dataset; SHOW3D uses the two headset cameras on rig 1, HOT3D Quest 3 its two SLAM cameras on rig 0."""
+    dataset: DatasetName | CocoDatasetName = UMETRACK
+    """Catalog dataset; SHOW3D uses the two headset cameras on rig 1, HOT3D Quest 3 its two SLAM cameras on rig 0; GSI RoboCap
+    (``eval.coco_segment``: keypoint truth, explicit ``--segments`` only) its six cameras."""
     split: SplitName = "test"
     """SHOW3D official test scenes lack labels; use val (held-out training subjects) for scored demo clips. HOT3D has only test."""
     domain: Domain = "real"
@@ -173,6 +175,10 @@ def load_networks(config: RunConfig, device: torch.device) -> Networks:
 
 def select_segments(config: RunConfig, entry: DatasetEntry) -> tuple[SegmentInfo, ...]:
     """The configured segments: the given ids, or the split (UmeTrack's filtered by domain and interaction)."""
+    if config.dataset in COCO_DATASETS:
+        if not config.segments:
+            raise ValueError(f"{config.dataset}: name the segments (--segments)")
+        return coco_segment_infos(entry, config.dataset, config.segments[config.shard :: config.shards])
     listed: tuple[SegmentInfo, ...] = list_segments(entry, config.dataset)
     if config.segments:
         by_id: dict[str, SegmentInfo] = {info.segment_id: info for info in listed}
@@ -351,7 +357,7 @@ def run_segment(config: RunConfig, entry: DatasetEntry, info: SegmentInfo, netwo
     """Track one segment in every configured hand mode, write the records and scores, return the scores."""
     identity: str = ensure_run_identity(config, networks)
     start: float = time.perf_counter()
-    data: SegmentData = read_segment(entry, info)
+    data: SegmentData = read_coco_segment(entry, info, device) if isinstance(info, CocoSegmentInfo) else read_segment(entry, info)
     read_s: float = time.perf_counter() - start
     frames: int = data.frames if config.max_frames is None else min(config.max_frames, data.frames)
     truth: GroundTruthViews = GroundTruthViews.from_labels(data.labels)
@@ -510,6 +516,9 @@ class RunRecord:
     """Pretrained pose weights (digest in keynet_sha256 for output compatibility)."""
     umetrack_calibration_json: str = ""
     """Exact frozen calibration used, so edits cannot silently reuse a run."""
+    detnet_input: str = "legacy"
+    """How DetNet saw Quest 3 portrait cameras: ``as_stored`` since 2026-12-03 (``geometry.letterbox.as_stored``); an identity written
+    before records none and reads as ``legacy`` (turned sideways), so resuming such a run asks for a new run directory."""
 
     @staticmethod
     def from_config(config: RunConfig, networks: Networks) -> "RunRecord":
@@ -545,6 +554,7 @@ class RunRecord:
             umetrack_shim=str(umetrack.shim) if umetrack is not None else "",
             umetrack_weights=str(umetrack.weights) if umetrack is not None else "",
             umetrack_calibration_json=to_json(read_umetrack_calibration(umetrack.calibration)) if umetrack is not None else "",
+            detnet_input="as_stored",
         )
 
 

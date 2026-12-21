@@ -42,7 +42,7 @@ from serde.json import to_json
 from simplecv.catalog_calibration import CatalogCameraCalibration, CatalogDistortion, read_camera_models
 from simplecv.catalog_layers import serve_local_segment
 from simplecv.catalog_rig_layout import CatalogCamera, catalog_components, parse_rig_layout
-from simplecv.catalog_video_reader import StreamIndex, read_video_index
+from simplecv.catalog_video_reader import StreamIndex, dataset_clock, read_video_index
 from simplecv.rrd_query_utils import first_valid_value
 
 from colsfm import DATA_DIR
@@ -666,6 +666,8 @@ def prepare_catalog_input(config: CatalogInputConfig, *, view_rig: bool = False)
     """
     started: float = time.perf_counter()
     dataset: DatasetEntry = CatalogClient(config.catalog_url).get_dataset(name=config.dataset)
+    # A dataset whose videos stay in a source file (GSI) names their clock; poses and frames are read on it alike.
+    timeline: str = dataset_clock(dataset, config.timeline)
     if config.calibration_entity is not None:
         refuse_unscaled_calibration(dataset, config.segment, config.calibration_entity)
     cameras: tuple[CatalogCameraModel, ...] = read_catalog_cameras(dataset, config.segment, config.cameras, config.calibration_entity)
@@ -678,10 +680,10 @@ def prepare_catalog_input(config: CatalogInputConfig, *, view_rig: bool = False)
         unmasked: list[str] = [camera.name for camera in cameras if f"{camera.entity}/pinhole/{config.mask_entity}" not in mask_entities]
         if unmasked:
             raise ValueError(f"{config.segment}: cameras {unmasked} carry no SegmentationImage at <camera>/pinhole/{config.mask_entity}")
-    trajectory: CatalogTrajectory = read_catalog_trajectory(dataset, config.segment, config.trajectory_entity, config.timeline)
+    trajectory: CatalogTrajectory = read_catalog_trajectory(dataset, config.segment, config.trajectory_entity, timeline)
     # Timestamps only: the pixels are decoded from the catalog later (`colsfm.frames`), so no sample is read here.
     videos: tuple[StreamIndex, ...] = read_video_index(
-        dataset, config.segment, [f"{camera.entity}/pinhole/video" for camera in cameras], config.timeline
+        dataset, config.segment, [f"{camera.entity}/pinhole/video" for camera in cameras], timeline
     )
     reference: StreamIndex = videos[0]
     times: Int64[ndarray, " n"] = reference.t_ns
@@ -717,12 +719,12 @@ def prepare_catalog_input(config: CatalogInputConfig, *, view_rig: bool = False)
         )
         print(f"[colsfm.catalog] {camera.name}: {len(chosen)} keyframes")
     manifest: FrameSourceManifest = FrameSourceManifest(
-        catalog_url=config.catalog_url, dataset=config.dataset, segment=config.segment, timeline=config.timeline, streams=streams
+        catalog_url=config.catalog_url, dataset=config.dataset, segment=config.segment, timeline=timeline, streams=streams
     )
     # Every catalog read happens before anything is written, so a failed read leaves the previous snapshot whole.
     write_truth: Callable[[Path], object] | None = None
     if config.ground_truth_entity is not None:
-        ground_truth: CatalogTrajectory = read_catalog_trajectory(dataset, config.segment, config.ground_truth_entity, config.timeline)
+        ground_truth: CatalogTrajectory = read_catalog_trajectory(dataset, config.segment, config.ground_truth_entity, timeline)
 
         def write_truth(path: Path) -> object:
             return write_ground_truth(path, ground_truth, rig_frames, cameras)
@@ -760,3 +762,4 @@ def view_rig_source(
         return None
     view_t_ns: Int64[ndarray, " m"] = read_video_index(dataset, config.segment, [next(iter(views.values()))], config.timeline)[0].t_ns
     return ViewRigSource(prior_t_ns=prior.t_ns, world_T_prior=prior.world_T_rig(), view_t_ns=view_t_ns, view_entities=views)
+

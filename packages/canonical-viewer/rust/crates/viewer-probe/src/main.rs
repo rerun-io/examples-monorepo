@@ -425,10 +425,11 @@ fn run(cli: Args) -> anyhow::Result<()> {
     re_log::setup_logging();
     canonical_viewer::install_hooks();
     let (rx, _server) = re_grpc_server::spawn_with_recv(
-        re_grpc_server::ServerListener::bind(std::net::SocketAddr::from((
-            [127, 0, 0, 1],
-            cli.port,
-        )))?,
+        // The caller connects to --port, so a busy port is an error, not a silent move.
+        re_grpc_server::ServerListener::bind(
+            std::net::SocketAddr::from(([127, 0, 0, 1], cli.port)),
+            re_grpc_server::IfPortInUse::Fail,
+        )?,
         re_grpc_server::ServerOptions::default(),
         re_grpc_server::shutdown::never(),
     );
@@ -451,6 +452,7 @@ fn run(cli: Args) -> anyhow::Result<()> {
     let mut harness = egui_kittest::Harness::<re_viewer::App>::builder()
         .with_size(cli.window_size)
         .with_step_dt(1.0 / 60.0)
+        .with_accessibility_check(false)
         .wgpu_setup(setup)
         .build_eframe(move |cc| {
             setup_state

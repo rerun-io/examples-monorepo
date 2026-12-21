@@ -1,5 +1,6 @@
 """Workspace structure checks that need no package environment."""
 
+import json
 import re
 from pathlib import Path
 
@@ -30,6 +31,24 @@ def test_one_torchcodec_and_one_ffmpeg() -> None:
     )
     assert not missing, "Environments without the ffmpeg feature:\n" + "\n".join(missing)
 
+
+def test_ai_demos_packages_that_are_pypi_requirements_are_mapped() -> None:
+    """A conda package from prefix.dev/ai-demos that a member also requires on PyPI needs an entry in
+    conda-pypi-map-ai-demos.json. Without it uv does not see the conda install and locks the PyPI wheel on top
+    (torchcodec 1.0 in selfcap-curate, PR #925): conda-forge packages are mapped by prefix.dev, ai-demos ones only by that file."""
+
+    def normalize(name: str) -> str:
+        return re.sub(r"[-_.]+", "-", name).lower()
+
+    lock: str = (REPO_ROOT / "pixi.lock").read_text()
+    conda_names: set[str] = {re.sub(r"-[^-]+-[^-]+\.conda$", "", file) for file in re.findall(r"^- conda: https://prefix\.dev/ai-demos/[^/]+/(\S+\.conda)$", lock, re.M)}
+    requirements: set[str] = {normalize(name) for feature in MANIFEST["feature"].values() for name in feature.get("pypi-dependencies", {})}
+    for pyproject in REPO_ROOT.glob("packages/*/pyproject.toml"):
+        for requirement in tomllib.loads(pyproject.read_text()).get("project", {}).get("dependencies", []):
+            requirements.add(normalize(re.split(r"[<>=!~\[; @]", requirement, maxsplit=1)[0].strip()))
+    mapped: dict[str, str] = json.loads((REPO_ROOT / "conda-pypi-map-ai-demos.json").read_text())
+    unmapped: list[str] = sorted(name for name in conda_names if normalize(name) in requirements and name not in mapped)
+    assert not unmapped, f"ai-demos conda packages that members require on PyPI, missing from conda-pypi-map-ai-demos.json: {unmapped}"
 
 def test_osx_features_leave_the_linker_to_xcode() -> None:
     """No feature that solves osx-arm64 installs conda clang there: its ld64 956 cannot link against the macOS 27 SDK.

@@ -1,17 +1,32 @@
 # Aria Gen2 Pilot
 
+![Aria Gen2 pilot: the glasses' cameras and hand keypoints in 3D, and the RGB and four SLAM views](media/datasets/aria_gen2_pilot.webp)
+
+*`aria_gen2_pilot__clean_0` at mid-sequence: the glasses' camera frustums and the hand keypoints in 3D, following the
+headset (left); the RGB and the four SLAM cameras (right).*
+
 ## Source
 
 Aria Gen2 Pilot Dataset release `v1.0` (projectaria.com), 12 sequences:
 `clean_0, cook_0, eat_0..3, play_0..3, walk_0, walk_1`.
 
-Catalog dataset `aria_gen2_pilot` (sample `aria_gen2_pilot-sample`); recording
+Catalog dataset `dataforge-aria_gen2_pilot` (sample `aria_gen2_pilot-sample`); recording
 identity `aria_gen2_pilot__<seq>`. Properties: `property:capture:source_resolution`
 (`<stream id>:<w>x<h>` per camera), `source_revision` `AriaGen2PilotDataset v1.0`,
 `dataset_version` `v1.0`, `calibration_source`, `clock_source`, `num_frames`
 (RGB frames), `source_num_frames`; `property:episode:sequence`.
 
 ## Get the raw data
+
+### Access
+
+Manual, about 5 minutes; the links last about a month.
+
+1. Open <https://www.projectaria.com/datasets/gen2pilot/>, sign in with a Meta account and accept the terms.
+2. Download `AriaGen2PilotDataset_download_urls.json` and keep it outside the repository (mode 600); it is a secret.
+3. Check: `pixi run -e dataforge dataforge-download --list-remote aria_gen2_pilot --url-file <URL file>` lists 12 sequences.
+4. Renew when `download` reports an expired link: repeat steps 1-2 (a fresh file lists the same bytes).
+
 
 Download `AriaGen2PilotDataset_download_urls.json` from
 https://www.projectaria.com/datasets/gen2pilot/ (its signed links expire after about a month; a fresh file lists the
@@ -42,29 +57,51 @@ It never reads `_simplecv/` (simplecv's preprocessing output).
 
 ## Raw inventory
 
-| Shipped file or stream | Rate / clock | Layer | Entity or not ingested: reason |
-| --- | --- | --- | --- |
-| `video.vrs` 214-1 `camera-rgb` (H.265 all-intra, 2560×1920 yuv420p) | 10 Hz, capture_timestamp_ns | base | `/world/rig_00/cam_00/pinhole/video` (AV1) |
-| `video.vrs` 1201-1..4 `slam-front-left/right`, `slam-side-left/right` (H.265 all-intra, 512×512 gray) | 30 Hz each, own clock | base | `/world/rig_00/cam_01..04/pinhole/video` (AV1) |
-| `video.vrs` file tag `calib_json` (factory calibration) | static | base | pinholes + `cam_0N` transforms; full FISHEYE624 in `projection_params` |
-| `video.vrs` 1202-1 `imu-left`, 1202-2 `imu-right` | ~800 Hz, own clocks | base | `/world/rig_00/imu_0N/{gyro,accel}` |
-| `video.vrs` 211-1/-2 eye-tracking cameras (H.265 200×200, 5 Hz) | 5 Hz | — | not ingested: eye gaze is a later layer |
-| `video.vrs` 1203-1 `mag0`, 247-1 `baro0`, 246-1 temperature, 248-1 PPG, 500-1 ALS, 240-1 battery | 1–129 Hz | — | not ingested: out of scope (IMU only) |
-| `video.vrs` 231-1 `mic` (opus 8 ch 16 kHz) | 50 Hz blocks | — | not ingested: no audio layer |
-| `video.vrs` 281-*, 282-1, 283-1 GPS / Wi-Fi / Bluetooth | ~1 Hz | — | not ingested: location/beacon data out of scope |
-| `video.vrs` 285-* time-domain mapping | 0–1 records | — | not ingested: device clock needs no mapping |
-| `video.vrs` 371-1 on-device hand tracking, 371-2/-3 on-device VIO, 373-1 on-device eye gaze | 30 / 10 / 800 / 30 Hz | — | not ingested: MPS products are the ground truth; on-device gaze is a later layer |
-| `mps/slam/closed_loop_trajectory.csv` | 1 kHz or ~802 Hz | base | `/world/rig_00` transform (every row), `/world/rig_00/quality` (`quality_score`) |
-| `mps/slam/closed_loop_trajectory.csv` velocity, gravity, ECEF, `utc_timestamp_ns`, `graph_uid` columns | same | — | not ingested: gravity is constant (0, 0, −9.81) = Z-up world; one graph per file |
-| `mps/slam/open_loop_trajectory.csv` | ~800 Hz | — | not ingested: closed loop is the product |
-| `mps/slam/online_calibration.jsonl` | 30 Hz | — | not ingested: static factory calibration chosen (line 0 differs by 0.55–1.19 mm, 0.05–0.11°, principal point 0.8–1.2 px on the SLAM cameras; camera-rgb equal); time-varying calibration is a later layer |
-| `mps/hand_tracking/hand_tracking_results.csv` landmarks + confidence | 30 Hz | hand_pose | `/world/gt/coco133_xyz`, `/world/gt/hands/<side>/confidence` |
-| `mps/hand_tracking/hand_tracking_results.csv` wrist pose, palm/wrist normals | 30 Hz | hand_pose | `/world/gt/hands/<side>/wrist`, `/world/gt/hands/<side>/{palm_normal,wrist_normal}` |
-| `mps/hand_tracking/summary.json` | static | — | not ingested: aggregate statistics of the CSV |
-| `<seq>_main_recording.vrs` | — | — | not ingested: byte duplicate of `video.vrs` (sizes equal, sampled windows and SHA-1 equal) |
-| `<seq>_preview_rgb.mp4` (cook_0, walk_1) | — | — | not ingested: preview re-encode of the RGB stream |
-| depth, scene, heart_rate, diarization, hand_object_interaction, mps_slam_points, mps_slam_summary, mps_artifacts | — | — | not ingested: not downloaded (URLs expired) |
-| `_simplecv/` | — | — | not ingested: simplecv preprocessing output, never read |
+The release ships 13 files per sequence, named `AriaGen2PilotDataset_v1.0_<seq>_<group>`. The download URL file
+lists them with sizes and SHA-1s. `dataforge-download` saves the main VRS as `<seq>/video.vrs` and extracts the MPS
+files into `<seq>/mps/`. Rows for the VRS streams name the stream id and label.
+
+| | Shipped file or stream | Rate | Layer | Archetype | Logged as, or why not |
+| --- | --- | --- | --- | --- | --- |
+| ✅ | `<seq>/AriaGen2PilotDataset_v1.0_<seq>_main_recording.vrs` (saved as `video.vrs`): 214-1 `camera-rgb`, H.265 all-intra, 2560×1920 yuv420p | 10 Hz, capture_timestamp_ns | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` (AV1) | `/world/rig_00/cam_00/pinhole/video` |
+| ✅ | Main VRS 1201-1..4 `slam-front-left/right`, `slam-side-left/right`, H.265 all-intra, 512×512 gray | 30 Hz each, own clock | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` (AV1) | `/world/rig_00/cam_01..04/pinhole/video` |
+| ⚠️ | Main VRS file tag `calib_json` (factory calibration) | static | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `PinholeWithDistortion` (custom) · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | Camera pinholes (Fisheye62 approximation) and `cam_0N` and `imu_0N` transforms; the full FISHEYE624 parameters as `projection_params` on `cam_0N`. Not logged: the eye-tracking camera, ET LED, magnetometer, barometer, microphone and ALS calibrations |
+| ✅ | Main VRS 1202-1 `imu-left`, 1202-2 `imu-right` | ~800 Hz, own clocks | base | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | `/world/rig_00/imu_0N/{gyro,accel}`; static node transform and name/kind `AnyValues` on `imu_0N` |
+| ❌ | Main VRS 211-1/-2 eye-tracking cameras, H.265 200×200 | 5 Hz | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`VideoStream`* | Eye gaze is a later layer |
+| ❌ | Main VRS 1203-1 `mag0`, 247-1 `baro0`, 246-1 temperature, 248-1 PPG, 500-1 ALS, 240-1 battery | 1–129 Hz | — | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> *`Scalars`* | Out of scope (IMU only) |
+| ❌ | Main VRS 231-1 `mic`, opus 8 ch 16 kHz | 50 Hz blocks | — | — | No audio layer |
+| ❌ | Main VRS 281-*, 282-1, 283-1 GPS, Wi-Fi, Bluetooth | ~1 Hz | — | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> *`AnyValues`* | Location and beacon data out of scope |
+| ❌ | Main VRS 285-* time-domain mapping | 0–1 records | — | — | The device clock needs no mapping |
+| ❌ | Main VRS 371-1 on-device hand tracking, 371-2/-3 on-device VIO, 373-1 on-device eye gaze | 30 / 10 / 800 / 30 Hz | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Points3D`* · *`Transform3D`* | MPS products are the ground truth; on-device gaze is a later layer |
+| ✅ | `<seq>/AriaGen2PilotDataset_v1.0_<seq>_mps_slam_trajectories.zip`: `slam/closed_loop_trajectory.csv` pose and `quality_score` | 1 kHz or ~802 Hz | base | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | `/world/rig_00` transform (every row; NaN rows hide the rig between tracking runs), `/world/rig_00/quality` |
+| ❌ | Same CSV: velocity, gravity, ECEF, `utc_timestamp_ns`, `graph_uid` columns | same | — | — | Gravity is constant (0, 0, −9.81) = Z-up world; one graph per file |
+| ❌ | `slam/open_loop_trajectory.csv` | ~800 Hz | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Transform3D`* | The closed loop is the product |
+| ❌ | `slam/online_calibration.jsonl` | 30 Hz | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`Pinhole`* · <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Transform3D`* | Static factory calibration chosen (line 0 differs by 0.55–1.19 mm, 0.05–0.11°, principal point 0.8–1.2 px on the SLAM cameras; camera-rgb equal); time-varying calibration is a later layer |
+| ❌ | `<seq>/AriaGen2PilotDataset_v1.0_<seq>_mps_slam_calibration.zip` | — | — | — | Not downloaded; members not listed (links expired) |
+| ✅ | `<seq>/AriaGen2PilotDataset_v1.0_<seq>_mps_hand_tracking.zip`: `hand_tracking/hand_tracking_results.csv` landmarks and confidence | 30 Hz | hand_pose | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Points3DWithConfidence` (custom) · <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | `/world/gt/coco133_xyz`, `/world/gt/hands/<side>/confidence`; zero-confidence rows kept |
+| ✅ | Same CSV: wrist pose, palm and wrist normals | 30 Hz | hand_pose | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `/world/gt/hands/<side>/wrist`; world normals as `normal_world` on `/world/gt/hands/<side>/{palm_normal,wrist_normal}` |
+| ✅ | Same CSV landmarks + `calib_json` FISHEYE624 + closed-loop poses | 30 Hz | projections | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Points2DWithConfidence` (custom) · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `<pinhole>/coco133_uv_projected` on all 5 cameras; `property:projections:*` |
+| ❌ | `hand_tracking/summary.json` | static | — | — | Aggregate statistics of the CSV |
+| ❌ | `<seq>/AriaGen2PilotDataset_v1.0_<seq>_preview_rgb.mp4` | 10 Hz | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`VideoStream`* | Preview re-encode of the RGB stream; downloaded only for cook_0 and walk_1 |
+| ❌ | `<seq>/AriaGen2PilotDataset_v1.0_<seq>_depth.zip` | — | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`DepthImage`* | Not downloaded (links expired); members not listed |
+| ❌ | `<seq>/AriaGen2PilotDataset_v1.0_<seq>_mps_slam_points.zip` | static | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Points3D`* | Not downloaded (links expired); members not listed |
+| ❌ | `<seq>/AriaGen2PilotDataset_v1.0_<seq>_mps_slam_summary.zip`, `<seq>/AriaGen2PilotDataset_v1.0_<seq>_mps_artifacts.zip` | static | — | — | MPS run summary and intermediate artifacts; not downloaded |
+| ❌ | `<seq>/AriaGen2PilotDataset_v1.0_<seq>_scene.zip` | — | — | — | Not downloaded (links expired); members not listed |
+| ❌ | `<seq>/AriaGen2PilotDataset_v1.0_<seq>_heart_rate.zip` | — | — | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> *`Scalars`* | Not downloaded (links expired); members not listed |
+| ❌ | `<seq>/AriaGen2PilotDataset_v1.0_<seq>_diarization.zip` | — | — | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> *`TextLog`* | Not downloaded (links expired); members not listed |
+| ❌ | `<seq>/AriaGen2PilotDataset_v1.0_<seq>_hand_object_interaction.zip` | — | — | — | Not downloaded (links expired); members not listed |
+| ❌ | `AriaGen2PilotDataset_download_urls.json` | static | — | — | Release file list with signed links, sizes and SHA-1s; the download reads it |
+
+Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is the viewer view that shows the archetype;
+*italics* name the archetype a ❌ row would use. "(custom)" marks a simplecv archetype; all others are built into Rerun.
+
+Not shipped: `<seq>/video.vrs` is the download's name for the main VRS (a byte duplicate, sizes and SHA-1 equal).
+`AriaGen2PilotDataset_manifest.json` is written by the download. `_simplecv/` is simplecv preprocessing output; the
+converter never reads it.
+
+**Archetype check:** two rows log structured data as untyped `AnyValues`. The palm and wrist normals
+(`hand_tracking_results.csv`) need `Arrows3D` from the wrist. The FISHEYE624 `projection_params` (`calib_json`) need a
+typed lens-model component. Every other row uses a matching typed archetype.
 
 ## Clocks
 
@@ -210,19 +247,13 @@ Pixel evidence (headless viewer 0.38.1, the three layer files of one sample
 recording streamed into one recording, prod-env output at 6f45e78e). The hand
 projections sit on the hands in the RGB and SLAM panes:
 
-- play_0, t = 5197.662 s, default layout: https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/aria_gen2_pilot-play_0-sample-default.png
-- play_0 camera-rgb pane: https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/aria_gen2_pilot-play_0-sample-camera-rgb.png
-- play_0 slam-front-left pane: https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/aria_gen2_pilot-play_0-sample-slam-front-left.png
-- eat_2, t = 2815.018 s, default layout: https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/aria_gen2_pilot-eat_2-sample-default.png
-- eat_2 camera-rgb pane: https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/aria_gen2_pilot-eat_2-sample-camera-rgb.png
-- eat_2 slam-front-left pane: https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/aria_gen2_pilot-eat_2-sample-slam-front-left.png
-- clean_0 before MPS starts (1200.2 s) and after the last pose (1530.12 s), rig hidden:
-  https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/aria_gen2_pilot-clean_0-fix2-before-tracking.png,
-  https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/aria_gen2_pilot-clean_0-fix2-after-tracking.png
+- play_0, t = 5197.662 s: the default layout, the camera-rgb pane and the slam-front-left pane.
+- eat_2, t = 2815.018 s: the same three views.
+- clean_0 before MPS starts (1200.2 s) and after the last pose (1530.12 s), rig hidden.
 
 ## Timing
 
-Baseline, 2026-09-25 on pablo-dl-server. Both sides ran in their prod envs on
+Baseline, 2026-09-25. Both sides ran in their prod envs on
 local copies of the same raw files, one at a time under the shared GPU lock.
 simplecv = `preprocess_aria_gen2_pilot.py` (VRS → AV1 mp4) + `batch_raw_to_rrd.py
 aria-gen2`, wall time including two pixi start-ups. dataforge = the convert
@@ -265,7 +296,7 @@ Sample conversions (prod env, same converter, GPU lock):
 
 Every layer file reads back (one recording per file, chunks and rows > 0).
 
-### Projections after the SDK replacement (2026-09-26, pablo-dl-server, prod env)
+### Projections after the SDK replacement (2026-09-26, prod env)
 
 `project_to_calibration` now calls simplecv's `fisheye624.project` instead of
 projectaria-tools' per-point `project` (bit-identical output). Re-timed on the parity

@@ -1,5 +1,10 @@
 # MammaSyn (MAMMA's synthetic training set)
 
+![MammaSyn: rendered SMPL-X bodies among the cameras, and the eight rendered views](media/datasets/mamma-syn.webp)
+
+*`mamma-syn__b1_all_2-6_C_200_00__be_zKWfBuy3QUaE_seq_000110` at 2.4 s: the SMPL-X bodies and the camera frustums (top);
+the eight rendered cameras with the projected keypoints (bottom).*
+
 ## Source
 
 - MammaSyn is MAMMA's synthetic training data (https://mamma.is.tue.mpg.de), the gated Hugging Face dataset
@@ -7,8 +12,8 @@
   the raw root (`mamma/MammaSyn`) at commit `01ecdc88` and read in place. The MPI capture collections are in
   [mamma.md](mamma.md).
 - **The raw copy is deleted** (2026-10-26, Pablo's call): the rrds hold everything the converter reads, and the Hub gives the
-  release back byte for byte at the pinned commit (the file list and LFS hashes of all 8,610 files are in
-  `~/exoego-data/mammasyn-deletion/manifest-before-delete.json` on the dl-server). What went with it, and comes back only from the
+  release back byte for byte at the pinned commit (a manifest of the file list and LFS hashes of all 8,610 files was kept
+  before the delete). What went with it, and comes back only from the
   Hub: the lossless RGBA renders (the rrds keep AV1 4:2:0), the full-size masks (the rrds keep a quarter), the float32 signed
   distances (the rrds keep float16), and the fields the inventory marks "not ingested". A re-conversion fetches the release again
   first (see Get the raw data).
@@ -34,7 +39,7 @@
   one's shards are copied to local disk in order, 4 spans of 256 MB at a time (`work/mamma-syn-stage/<pid>/<recording>`, about
   340 MB/s; each span must copy its full length); its header walk (0.1 s) and member reads come from that copy, which is removed
   once the cameras are read. Each run stages under its own process id, and a run removes the directories of runs that died. The page
-  cache cannot stand in for the copy: on dl-server kswapd reclaimed a read-ahead within seconds while the encoders ran, with
+  cache cannot stand in for the copy: on the conversion host kswapd reclaimed a read-ahead within seconds while the encoders ran, with
   70 GB free. The index (each sample's member offsets) is cached as JSON under `--index-root` (local disk), keyed by each shard's
   size and mtime, which the copies keep. BEDLAM's discovery walks every batch's headers over NFS (4 batches at once) on its
   first run; while one clip converts, the next clip's members are read into memory in shard order, members less than 1 MB apart
@@ -49,6 +54,16 @@
   a failure names the person and frame) and records the largest gap as `property:episode:joints3d_max_error_mm`.
 
 ## Get the raw data
+
+### Access
+
+Manual, once.
+
+1. Open <https://huggingface.co/datasets/Intelligent-Systems/MammaSyn> while signed in to Hugging Face and accept the terms.
+2. Log that account in on the machine: `hf auth login` (or `HF_TOKEN` in `~/.secrets.env`).
+3. The SMPL-X models come with the MAMMA login: see [mamma.md](mamma.md#access).
+4. Check: `hf download Intelligent-Systems/MammaSyn README.md --repo-type dataset` succeeds.
+
 
 The release must be on disk again before any of these commands (the raw copy is deleted, see Source); about 6.6 TB, gated (accept
 the terms on the Hub first):
@@ -79,22 +94,39 @@ pixi run -e dataforge dataforge-convert mamma --family syn-bedlam --root "$RAW_R
 
 ## Raw inventory
 
-| Shipped member or field | Rate / clock | Layer | Entity or not ingested: reason |
-| --- | --- | --- | --- |
-| `<key>.png` | per sample | base | `/world/rig_NN/cam_00/pinhole/video`, AV1 4:2:0 from the RGBA render, alpha dropped (99.8% of pixels are opaque) |
-| `cam_int`, `cam_ext` (every person of every view) | static (renders), per frame (BEDLAM) | base | `Pinhole` and the rig pose (renders: fixed per camera, checked); BEDLAM: K per frame (zoom clips), the camera at the origin |
-| `pose_world`, `shape`, `trans_world`, `gender` | per frame | body_pose | `/world/gt/people/person_NN/body/smplx` (`pose`, `trans` per frame, NaN where absent; `betas` static); BEDLAM adds `cam_T_body` |
-| `joints3d` | per frame | — | checked against the forward (`joints3d_max_error_mm`), not stored: the forward reproduces it |
-| `vertices3d` (camera frame), `vertices2d`, `joints2d`, `camera_normals` | per frame | — | not ingested: the forward of the stored parameters and calibration (body_mesh = `cam_ext`⁻¹ · `vertices3d` within 0.0002 mm) (golden test; our landmark projection matches `vertices2d` within 0.0004 px, renders and BEDLAM closeup and zoom). The renders' `joints2d` is malformed (shape 251 x 2 x 127 x 2, values up to 2e7) |
-| `<key>.mask.png` | per sample | masks | `/world/rig_NN/cam_00/pinhole/masks/person_NN`, a palette PNG per person at a quarter size; everyone a mask shows |
-| `vertex_visibility` (int32 renders, float64 BEDLAM, 0/1), `person_visitiblity_rate` | per view, per frame | visibility | `/world/rig_NN/cam_00/pinhole/visibility/person_NN`: `visible` (list<bool>, 10,475), `visibility_rate`; MammaNet's 512 landmarks drawn |
-| `floor_contact_mask` | per person, per frame (the same in every view, checked) | contacts | `/world/gt/people/person_NN/contact/floor`: `in_contact` (list<bool>), the contacting vertices drawn |
-| `sdf_vertices` (Harmony4D, Inter-X, InteractionCouple, LatinDance10; an empty list elsewhere) | per person, per frame (the same in every view, checked) | contacts | `.../contact/person_MM`, MM the other person of the two: `signed_distance` (list<float16>, metres, negative inside), `in_contact` = under 10 mm |
-| `center`, `scale`, `imgname` | per view | — | not ingested: the upstream crop box and file name |
-| `pose_cam`, `trans_cam` (BEDLAM; `None` in renders), `person_idx` | per view | — | not ingested: `pose_cam` is `pose_world` turned into the camera (`pose_cam[3:]` = `pose_world[3:]`, its root rotation = `R_ext` · the world one, to 1.7e-7); `person_idx` is the label key that becomes `person_NN` |
-| `motion_info` (BEDLAM: six strings; renders ship `unknown`) | per person | body_pose | BEDLAM: `/world/gt/people/person_NN` statics `motion_action` (string 0), `motion_source` (string 2, the AMASS file), `motion_info` (all six) |
-| `sub`, `race` (BEDLAM: texture, skin) | per person | — | not ingested; still in the release |
-| `metadata.json` `num_samples` | per directory | — | checked against the shards' samples (`property:episode:shard_samples`) |
+Paths are Hub files, then shard members after the shard's name: render shards are `<sequence>/<shard>.tar` under
+`MammaSyn-{Hands,Interactions,Singles}/<dataset>/`, BEDLAM shards `<batch>/<shard>.tar` under `MammaSyn-Singles/BEDLAM_MASKS_WD/`.
+Field names are keys of the `.data.pyd` label pickle.
+
+| | Shipped file or stream | Rate | Layer | Archetype | Logged as, or why not |
+| --- | --- | --- | --- | --- | --- |
+| ✅ | `<sequence>/<shard>.tar: IOI_<NN>/<frame>.png`, `<batch>/<shard>.tar: seq_<N>/seq_<N>_<frame>.png` (RGBA render) | per sample, 6 fps | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` | `/world/rig_NN/cam_00/pinhole/video`, AV1 4:2:0 from the RGBA render, alpha dropped (99.8% of pixels are opaque); BEDLAM closeup clips turned back a quarter clockwise |
+| ✅ | `IOI_<NN>/<frame>.data.pyd`, `seq_<N>/seq_<N>_<frame>.data.pyd`: `cam_int`, `cam_ext` (every person of every view) | static (renders), per frame (BEDLAM) | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Pinhole` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | Pinhole and the rig pose (renders: fixed per camera, checked); BEDLAM: K per frame (zoom clips), the camera at the origin |
+| ✅ | Same pickle: `pose_world`, `shape`, `trans_world`, `gender` | per frame | body_pose | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `/world/gt/people/person_NN/body/smplx` (`pose`, `trans` per frame, NaN where absent; `betas` static); BEDLAM adds `cam_T_body` (4×4 per frame) |
+| ✅ | Body parameters + the SMPL-X model | per frame | body_pose | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Points3DWithConfidence` (custom) | `.../person_NN/coco133_xyz` from the posed SMPL-X |
+| ✅ | Body parameters + the SMPL-X model | every third frame | body_mesh | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Mesh3D` | `.../person_NN/body/mesh` |
+| ✅ | `coco133_xyz` through each camera's pinhole | per frame | projections | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Points2DWithConfidence` (custom) | `<pinhole>/coco133_uv_projected/person_NN`; a render has no lens |
+| ❌ | Same pickle: `joints3d` | per frame | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Points3D`* | Checked against the forward (`property:episode:joints3d_max_error_mm`), not stored: the forward reproduces it |
+| ❌ | Same pickle: `vertices3d` (camera frame), `vertices2d`, `joints2d`, `camera_normals` | per frame | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Mesh3D`* · <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`Points2D`* | The forward of the stored parameters and calibration (body_mesh = `cam_ext`⁻¹ · `vertices3d` within 0.0002 mm; golden test: our landmark projection matches `vertices2d` within 0.0004 px, renders and BEDLAM closeup and zoom). The renders' `joints2d` is malformed (shape 251 x 2 x 127 x 2, values up to 2e7) |
+| ✅ | `IOI_<NN>/<frame>.mask.png`, `seq_<N>/seq_<N>_<frame>.mask.png` (8-bit instance mask: person index + 1) | per sample | masks | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `EncodedImage` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | `/world/rig_NN/cam_00/pinhole/masks/person_NN`, a palette PNG per person at a quarter size, laid over the video by a static scale; everyone a mask shows |
+| ✅ | Same pickle: `vertex_visibility` (int32 renders, float64 BEDLAM, 0/1), `person_visitiblity_rate` | per view, per frame | visibility | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `DynamicArchetype` (`dataforge.VertexVisibility`) · <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Points2D` | `/world/rig_NN/cam_00/pinhole/visibility/person_NN`: `visible` (list<bool>, 10,475), `visibility_rate`; MammaNet's 512 landmarks drawn |
+| ✅ | Same pickle: `floor_contact_mask` | per person, per frame (the same in every view, checked) | contacts | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `DynamicArchetype` (`dataforge.VertexContact`) · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Points3D` | `/world/gt/people/person_NN/contact/floor`: `in_contact` (list<bool>), the contacting vertices drawn |
+| ✅ | Same pickle: `sdf_vertices` (Harmony4D, Inter-X, InteractionCouple, LatinDance10; an empty list elsewhere) | per person, per frame (the same in every view, checked) | contacts | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `DynamicArchetype` (`dataforge.VertexContact`) · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Points3D` | `.../contact/person_MM`, MM the other person of the two: `signed_distance` (list<float16>, metres, negative inside), `in_contact` = under 10 mm |
+| ❌ | Same pickle: `center`, `scale`, `imgname` | per view | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`Boxes2D`* | The upstream crop box and file name |
+| ❌ | Same pickle: `pose_cam`, `trans_cam` (BEDLAM; `None` in renders), `person_idx` | per view | — | — | `pose_cam` is `pose_world` turned into the camera (`pose_cam[3:]` = `pose_world[3:]`, its root rotation = `R_ext` · the world one, to 1.7e-7); `person_idx` is the label key that becomes `person_NN` |
+| ✅ | Same pickle: `motion_info` (BEDLAM: six strings; renders ship `unknown`) | per person | body_pose | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | BEDLAM: `/world/gt/people/person_NN` statics `motion_action` (string 0), `motion_source` (string 2, the AMASS file), `motion_info` (all six) |
+| ❌ | Same pickle: `sub`, `race` (BEDLAM: texture, skin) | per person | — | — | Not logged; still in the release |
+| ✅ | `<sequence>/metadata.json`, `<batch>/metadata.json`: `num_samples` | per directory | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | Checked against the shards' samples; `property:episode:shard_samples` |
+| ❌ | `<dataset>/tar_train_list.txt`, `<dataset>/train_data.txt`, also `interactions_couple_1_C_200_00_contact/{tar_train_list_old,train_data_old}.txt` | static | — | — | MAMMA's training lists; discovery walks the shards instead |
+| ❌ | `README.md` | static | — | — | The release card; revision and provenance are in the capture properties |
+
+Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is the viewer view that shows the archetype;
+*italics* name the archetype a ❌ row would use. "(custom)" marks a simplecv archetype; all others are built into Rerun.
+
+**Archetype check:** the SMPL-X parameters (`pose_world`, `shape`, `trans_world`) are untyped `AnyValues`; they need a typed
+body-model archetype with named fields. BEDLAM's `cam_T_body` is a 4×4 transform logged as untyped `AnyValues`; it needs
+`Transform3D` (on a per-person camera-from-body entity). Visibility and contacts use named `DynamicArchetype`s
+(`dataforge.VertexVisibility`, `dataforge.VertexContact`), not Rerun built-ins. Every other row uses a matching typed archetype.
 
 ## Clocks
 
@@ -135,7 +167,7 @@ another camera has.
 
 ## Timing
 
-pablo-dl-server (Ryzen 9 9950X3D, RTX 5090, prod env), 2026-10-11; the release read in place from the NAS over NFSv3.
+Ryzen 9 9950X3D, RTX 5090, prod env, 2026-10-11; the release read in place from the NAS over NFSv3.
 
 - **Renders** (2,112 sequences, 781,366 samples, 4.5 h of capture at 6 fps): 5.68 TB of shards became 58.8 GB of rrds (97x).
   The NAS sets the pace: the next sequence's local copy runs at about 310 MB/s (4 sequential streams; the NAS peaks near

@@ -20,7 +20,7 @@ from conftest import raw_asset
 from simplecv.ops.smplx.smplx_torch import SmplxLayerTorch
 from simplecv.sensors.camera.fisheye62 import project_fisheye62
 
-from dataforge import paths
+from dataforge import paths, projections
 from dataforge.datasets.harmony4d_layers import exo_camera, exo_scale
 from dataforge.datasets.harmony4d_source import ARIA_MODES, Sequence, ZipSequenceFiles, load_pickle, read_sequence, sequences_in
 
@@ -82,9 +82,14 @@ def test_aria_lenses_reproduce_the_shipped_2d(release: tuple[ZipSequenceFiles, S
                 shipped = load_pickle(files.read(f"processed_data/poses2d/{glasses.name}/{mode}/{frame:05d}.npy"), mode)
                 assert isinstance(shipped, dict)
                 for person, joints in ((person, person.joints[row]) for person in sequence.people if person.name in shipped):
-                    upright = glasses.cameras[index].calibration(row)
-                    pixels = glasses.cameras[index].project(row, joints.astype(np.float64))
-                    results.append(compare(pixels, np.asarray(shipped[person.name]), upright.width, upright.height))
+                    aria_cam = glasses.cameras[index]
+                    world_T_upright, upright_base, upright_params = aria_cam.upright_poses_and_params(row + 1)
+                    proj_cam = projections.ProjectionCamera(
+                        pose=projections.MovingPose(world_T_cam=world_T_upright[row : row + 1]),
+                        lens=projections.Fisheye624Lens(upright_base, frame_params=upright_params[row : row + 1]),
+                    )
+                    pixels = projections.project_points(proj_cam, joints[None]).astype(np.float64)[0]
+                    results.append(compare(pixels, np.asarray(shipped[person.name]), upright_base.width, upright_base.height))
     assert [glasses.name for glasses in sequence.glasses] == ["aria01", "aria02"]
     # 12 of 453 are not projected, all just past projectaria-tools' Gen1 cone or valid radius (rgb 57-64 deg off-axis, slam
     # 80-88 deg), which the release's 2D does not apply.

@@ -7,8 +7,7 @@ from pathlib import Path
 
 from serde import SerdeError, from_dict, serde
 from serde.json import to_json
-
-from posekit.models.calibration_rrd import (
+from trtkit.calibration_rrd import (
     CalibrationColumn,
     CalibrationRecording,
     CalibrationScalar,
@@ -16,6 +15,7 @@ from posekit.models.calibration_rrd import (
     read_calibration_rrd,
     write_calibration_rrd,
 )
+
 from posekit.models.dinov3_calibration import CALIBRATED_ATTENTION_INPUTS, CALIBRATED_LINEARS, DINO_BLOCKS
 
 EGOHAND_CALIBRATION_MODEL: str = "egohand"
@@ -60,7 +60,7 @@ class EgoHandCalibration:
 
 
 def load_calibration(path: Path | None = None) -> EgoHandCalibration:
-    """Load the committed five-dataset catalog calibration, or an explicit calibration .rrd (layout: ``posekit.models.calibration_rrd``)."""
+    """Load the committed five-dataset catalog calibration, or an explicit calibration .rrd (layout: ``trtkit.calibration_rrd``)."""
     source: Path = path if path is not None else Path(__file__).parents[1] / "assets" / "egohand_catalog.rrd"
     recording: CalibrationRecording = read_calibration_rrd(source, EGOHAND_CALIBRATION_MODEL)
     tables: dict[str, dict[str, CalibrationColumn]] = recording.tables

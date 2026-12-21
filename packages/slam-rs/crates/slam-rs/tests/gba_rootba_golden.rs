@@ -52,11 +52,11 @@ fn rigid_fit(a: &[Vector3<f64>], b: &[Vector3<f64>]) -> (Matrix3<f64>, Vector3<f
             .map(|v| kornia_algebra::Vec3F64::new(v.x, v.y, v.z))
             .collect()
     };
-    let (r, t, _) =
-        kornia_algebra::linalg::rigid::umeyama_f64(&points(a), &points(b), false).unwrap();
+    let out =
+        kornia_algebra::linalg::rigid::umeyama_f64(&points(a), &points(b), None, false).unwrap();
     (
-        Matrix3::from_column_slice(&<[f64; 9]>::from(r)),
-        Vector3::new(t.x, t.y, t.z),
+        Matrix3::from_column_slice(&<[f64; 9]>::from(out.r)),
+        Vector3::new(out.t.x, out.t.y, out.t.z),
     )
 }
 
@@ -152,7 +152,7 @@ fn golden(seq: &str) {
 
     let config = VioConfig::default();
     let input = map_problem(&map, &edges, t_i_c, &config);
-    let (solved, report) = solve(&input, &rig, &config, slam_rs::Backend::Cpu).unwrap();
+    let (solved, report) = solve(&input, &rig, &config).unwrap();
     let ours = report.final_cost.error;
     let (bal_f32, bal_f64) = (
         rootba_run(seq, "balpgf").final_cost,

@@ -2,7 +2,7 @@
 
 Every assertion reads a converted rrd back through the public reader, so it is
 what a consumer sees rather than what the writer intended. The verbs that drive
-these writers — discover, download, the skip and rebuild rules, the budget — are
+these writers — discover, download, the skip and rebuild rules — are
 next door in ``test_msd``; the sequence they all convert is ``msd_hub``'s.
 """
 
@@ -34,6 +34,7 @@ from scipy.spatial.transform import Rotation
 
 from dataforge import paths, schema
 from dataforge.basalt import BasaltPose, CalibratedCamera, load_calibration, rotate_camera_cw, upright_quarter_turns
+from dataforge.datasets import msd
 from dataforge.datasets.msd import MSD_DEVICES, MsdDataset, MsdDeviceChoice
 from dataforge.euroc import TimestampedSamples, gt_trajectory
 from dataforge.logging_toolkit import TRAIL_RADIUS_UI_POINTS, GtTrajectory, ImuChannel
@@ -285,10 +286,11 @@ def test_the_g2_writes_frames_whose_dimensions_the_quarter_turn_swapped(
 ) -> None:
     """The turn reaches the encoder, not only the metadata: the mp4 itself comes out H x W.
 
-    ``--keep-raw`` leaves the per-camera clips behind, which is the only place the
-    encoded frame size is readable without decoding an rrd's video samples.
+    The per-camera clips are the only place the encoded frame size is readable
+    without decoding an rrd's video samples, so the scratch cleanup is stubbed out.
     """
-    hub: FakeHub = build_hub(tmp_path, monkeypatch, device="g2", keep_raw=True)
+    hub: FakeHub = build_hub(tmp_path, monkeypatch, device="g2")
+    monkeypatch.setattr(msd, "remove_tree", lambda _path: None)
     dataset: MsdDataset = MsdDataset(hub.config)
     identity, source = dataset.discover()[0]
     dataset.convert(identity, source, force=False)
@@ -416,15 +418,14 @@ def test_the_gt_layer_carries_a_full_path_and_a_trail_of_a_row_per_camera_frame(
 
 
 @pytest.mark.integration
-def test_only_the_gt_layer_states_the_world_axes(converted_index: tuple[FakeHub, Path, Path]) -> None:
-    """The pose layer establishes a world frame, so it owns the root ViewCoordinates."""
+def test_only_the_base_layer_states_the_world_axes(converted_index: tuple[FakeHub, Path, Path]) -> None:
+    """Root statics are base's (exoego §3): base states the device's declared up axis, gt states none."""
     _, base_target, gt_target = converted_index
 
-    gt_root: pa.Table = read_back(gt_target).reader(index=None, contents="/").to_arrow_table()
-    assert "/:ViewCoordinates:xyz" in gt_root.column_names
+    base_root: pa.Table = read_back(base_target).reader(index=None, contents="/").to_arrow_table()
     declared: list[int] = [int(direction.value) for direction in WORLD_UP_VIEW_COORDINATES[MSD_DEVICES["index"].world_up].coordinates]
-    assert [int(value) for value in gt_root.to_pylist()[0]["/:ViewCoordinates:xyz"][0]] == declared
-    assert "/:ViewCoordinates:xyz" not in read_back(base_target).reader(index=None, contents="/").to_arrow_table().column_names
+    assert [int(value) for value in base_root.to_pylist()[0]["/:ViewCoordinates:xyz"][0]] == declared
+    assert "/:ViewCoordinates:xyz" not in read_back(gt_target).reader(index=None, contents="/").to_arrow_table().column_names
 
 
 @pytest.mark.integration

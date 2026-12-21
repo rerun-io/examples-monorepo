@@ -7,10 +7,10 @@ from typing import Literal, TypeAlias
 import pyarrow as pa
 from rerun.catalog import CatalogClient, DatasetEntry
 
-# Matches arkitscenes_download.ingest.catalog.DEFAULT_CATALOG_URL. Keeping the
-# literal here lets pure policy tests import this module without catalog-only deps.
+# Match arkitscenes_download.paths.DEFAULT_CATALOG_URL and CATALOG_NAME (the dataforge arkitscenes dataset). Keeping the
+# literals here lets pure policy tests import this module without catalog-only deps.
 DEFAULT_CATALOG_URL: str = "rerun+http://127.0.0.1:51235"
-DEFAULT_DATASET_NAME: str = "arkitscenes-v2"
+DEFAULT_DATASET_NAME: str = "dataforge-arkitscenes"
 PROMPTDA_LAYER: str = "promptda"
 """Catalog layer containing the chosen-frame pseudo-depth targets."""
 

@@ -10,6 +10,7 @@ import pyarrow as pa
 import pytest
 import rerun as rr
 import rerun.blueprint as rrb
+from conftest import content_rules
 from jaxtyping import Float64, Int64
 from numpy import ndarray
 
@@ -27,6 +28,7 @@ from dataforge.datasets.robocap import (  # noqa: E402
     FACTORY_TIME_SHIFT_SOURCE,
     GYRO_SCALE,
     LEGACY_TIME_SHIFT_SOURCE,
+    LIVE_APPLICATION_ID,
     TIME_SHIFT_CAMERAS,
     FactoryCalibration,
     RobocapConfig,
@@ -35,6 +37,7 @@ from dataforge.datasets.robocap import (  # noqa: E402
     build_blueprint,
     build_table_blueprint,
     read_imu_database,
+    write_layouts,
 )
 from dataforge.identity import SequenceIdentity  # noqa: E402
 from dataforge.logging_toolkit import ImuChannel  # noqa: E402
@@ -110,27 +113,46 @@ def test_blueprints_serialize_with_canonical_camera_order(tmp_path: Path) -> Non
 
 
 
-@pytest.mark.parametrize("source", ["basalt", "slam_rs", "slam_rs_vio"])
-def test_robocaps_follow_view_dims_every_run_path_like_every_rig_layout(source: str) -> None:
-    """The path/trail pair is one shared skeleton, so every RoboCap run gets the same treatment.
+def test_the_layout_plots_gyro_accel_and_the_magnetometer() -> None:
+    """The live recorder sends the same layout, so its magnetometer field gets the third sensor pane (exoego:v2 §9)."""
+    plots: dict[str, rrb.View] = {str(view.name): view for view in blueprint_views(build_blueprint(list(CAMERA_DISPLAY_ORDER))) if view.class_identifier == "TimeSeries"}
 
-    ``blueprints.rig_blueprint`` builds both datasets' layouts and takes the run
-    sources as arguments, so a change to how the follow view separates the path
-    from the trail lands on RoboCap's ``basalt`` paths and on both slam-rs runs
-    (final and raw VIO) too. That is intended, and asserted here rather than left
-    to be noticed on the next viewer session.
-    """
+    assert list(plots) == ["Gyroscope", "Accelerometer", "Magnetometer"]
+    assert plots["Magnetometer"].origin == schema.mag_path(0, 0)
+    assert content_rules(plots["Magnetometer"]) == [schema.field_path(0, 0)]
+
+
+def test_write_layouts_writes_every_layout_under_the_live_recorders_application_id(tmp_path: Path) -> None:
+    """A blueprint applies only to recordings of its application: the live recorder streams as ``robocap``."""
+    from rerun.chunk import RrdReader
+
+    written: list[Path] = write_layouts(tmp_path / "layouts")
+    assert [path.name for path in written] == [f"robocap-{shape}.rbl" for shape in blueprints.ScreenShape]
+    for path, shape in zip(written, blueprints.ScreenShape, strict=True):
+        reader: RrdReader = RrdReader(path)
+        assert [store.application_id for store in reader.blueprints()] == [LIVE_APPLICATION_ID] and reader.recordings() == []
+        names: list[str] = []
+        for chunk in reader.stream(store=reader.blueprints()[0]).to_chunks():
+            batch = chunk.to_record_batch()
+            if "ViewBlueprint:display_name" in batch.schema.names:
+                names.append(batch.column("ViewBlueprint:display_name").to_pylist()[0][0])
+        assert sorted(names) == sorted(str(view.name) for view in blueprint_views(build_blueprint(list(CAMERA_DISPLAY_ORDER), shape)))
+
+
+@pytest.mark.parametrize("source", ["slam_rs", "slam_rs_vio"])
+def test_every_robocap_run_gets_the_shared_overview_and_now_treatment(source: str) -> None:
+    """Both slam-rs runs: the Overview draws the path thin and dim with a 10 s trail, Now drops the path and keeps 5 s."""
     views: list[rrb.View] = blueprint_views(build_blueprint(list(CAMERA_DISPLAY_ORDER)))
 
-    follow: rrb.View = next(view for view in views if view.name == "Follow")
-    dimmed: object = follow.visualizer_overrides[schema.trajectory_path(source)]
-    assert isinstance(dimmed, rr.LineStrips3D), "the Follow view styles the path rather than hiding it"
-    assert dimmed.radii is not None
+    overview: rrb.View = next(view for view in views if view.name == "Overview")
+    dimmed: object = overview.visualizer_overrides[schema.trajectory_path(source)]
+    assert isinstance(dimmed, rr.LineStrips3D) and dimmed.radii is not None
     assert dimmed.radii.as_arrow_array().to_pylist() == [-blueprints.DIM_TRAJECTORY_RADIUS_UI_POINTS]
-    assert follow.visualizer_overrides[schema.trail_path(source)] == blueprints.trail_window_range()
+    assert overview.visualizer_overrides[schema.trail_path(source)] == blueprints.trail_style(blueprints.TRAIL_WINDOW_S)
 
-    rig: rrb.View = next(view for view in views if view.name == "Rig")
-    assert rig.visualizer_overrides[schema.trail_path(source)] == rrb.EntityBehavior(visible=False)
+    now: rrb.View = next(view for view in views if view.name == "Now")
+    assert f"- {schema.trajectory_path(source)}/**" in content_rules(now)
+    assert now.visualizer_overrides[schema.trail_path(source)] == blueprints.trail_style(blueprints.NOW_TRAIL_S)
 
 
 def write_imu_db(db_path: Path) -> None:
@@ -252,11 +274,11 @@ def test_factory_metadata_states_the_cap_the_applied_mean_shift_and_the_per_came
     assert imu.gyro_noise_density == 0.0007
     assert imu.rate_hz == 200.0
     assert imu.source == f"0factory-calibration-{DEVICE}/imus_intrinsic/imu_mid_0.yaml"
-    assert table["/world/rig_00/imu_00:applied_time_shift_ns"].to_pylist() == [[-1_221_003]]
-    assert table["/world/rig_00/imu_00:time_shift_spread_ns"].to_pylist() == [[725_775]]
-    assert table["/world/rig_00/imu_00:time_shift_source"].to_pylist() == [[FACTORY_TIME_SHIFT_SOURCE]]
-    assert table["/world/rig_00/cam_02:camera_imu_time_offset_ns"].to_pylist() == [[1_591_904]]
-    assert table["/world/rig_00/cam_02:time_offset_reference"].to_pylist() == [["/world/rig_00/imu_00"]]
+    assert table["/world/rig_00/imu_00:simplecv.ImuTimeShift:applied_ns"].to_pylist() == [[-1_221_003]]
+    assert table["/world/rig_00/imu_00:simplecv.ImuTimeShift:spread_ns"].to_pylist() == [[725_775]]
+    assert table["/world/rig_00/imu_00:simplecv.ImuTimeShift:source"].to_pylist() == [[FACTORY_TIME_SHIFT_SOURCE]]
+    assert table["/world/rig_00/cam_02:simplecv.CameraImuTimeOffset:offset_ns"].to_pylist() == [[1_591_904]]
+    assert table["/world/rig_00/cam_02:simplecv.CameraImuTimeOffset:reference"].to_pylist() == [["/world/rig_00/imu_00"]]
     assert table["/world/rig_00:cap_name"].to_pylist() == [["Cap A"]]
     assert table["/world/rig_00:cap_serial"].to_pylist() == [[DEVICE]]
     assert table["/world/rig_00:calibration_source"].to_pylist() == [[f"0factory-calibration-{DEVICE}"]]
@@ -268,6 +290,83 @@ def test_backfill_metadata_states_the_legacy_shift_old_recordings_carry(tmp_path
     write_factory(tmp_path, DEVICE)
     dataset: RobocapDataset = RobocapDataset(RobocapConfig(root=tmp_path))
     table: pa.Table = read_metadata(dataset, tmp_path / "metadata.rrd", CAMERA_TO_IMU_OFFSET_NS, LEGACY_TIME_SHIFT_SOURCE)
-    assert table["/world/rig_00/imu_00:applied_time_shift_ns"].to_pylist() == [[-14_902_432]]
-    assert table["/world/rig_00/imu_00:time_shift_source"].to_pylist() == [[LEGACY_TIME_SHIFT_SOURCE]]
+    assert table["/world/rig_00/imu_00:simplecv.ImuTimeShift:applied_ns"].to_pylist() == [[-14_902_432]]
+    assert table["/world/rig_00/imu_00:simplecv.ImuTimeShift:source"].to_pylist() == [[LEGACY_TIME_SHIFT_SOURCE]]
     assert table["/world/rig_00:cap_name"].to_pylist() == [["Cap A"]]
+
+
+@pytest.fixture
+def one_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[RobocapDataset, SequenceIdentity, RobocapSource]:
+    """A raw root with Cap A's factory calibration and one session of one tiny H.264 camera stream, converting into ``out``."""
+    import subprocess
+
+    from dataforge.video_encoding import resolve_ffmpeg
+
+    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
+    root: Path = tmp_path / "raw"
+    write_factory(root, DEVICE)
+    session_dir: Path = root / f"{DEVICE}_session_1"
+    session_dir.mkdir()
+    video: Path = session_dir / "video_dev1_session1_segment1_left-front.mp4"
+    subprocess.run(
+        [str(resolve_ffmpeg()), "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=30", "-frames:v", "3", "-c:v", "libx264", "-bf", "0",
+         "-pix_fmt", "yuv420p", "-metadata", "comment=1000000", str(video)],
+        check=True,
+    )
+    dataset: RobocapDataset = RobocapDataset(RobocapConfig(root=root))
+    ((identity, source),) = dataset.discover()
+    return dataset, identity, source
+
+
+def test_convert_writes_the_imu_metadata_into_its_own_sensor_metadata_layer(one_session: tuple[RobocapDataset, SequenceIdentity, RobocapSource]) -> None:
+    """The base carries the samples; the noise model, the applied shift and the cap facts are in the sensor_metadata layer."""
+    import rerun.chunk as rrc
+    from conftest import read_back, static_values  # pyrefly: ignore[missing-import]
+
+    from dataforge import paths
+
+    dataset, identity, source = one_session
+    base: rrc.ChunkStore = read_back(dataset.convert(identity, source, force=False))
+    metadata: rrc.ChunkStore = read_back(dataset.targets(identity)[paths.SENSOR_METADATA_LAYER])
+
+    assert "applied_ns" not in static_values(base, schema.imu_path(0, 0))
+    assert "cap_serial" not in static_values(base, schema.rig_path(0))
+    imu: dict[str, object] = static_values(metadata, schema.imu_path(0, 0))
+    assert imu["applied_ns"] == -1_221_003  # simplecv.ImuTimeShift: minus Cap B's mean SLAM-camera shift
+    assert imu["gyro_noise_density"] == 0.0007  # simplecv.ImuCalibration
+    assert static_values(metadata, schema.rig_path(0))["cap_serial"] == DEVICE
+
+
+def test_a_failed_forced_reconversion_keeps_the_published_metadata(
+    one_session: tuple[RobocapDataset, SequenceIdentity, RobocapSource], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The metadata describes the base beside it, so it is published only once that base is written."""
+    from dataforge import paths
+
+    dataset, identity, source = one_session
+    dataset.convert(identity, source, force=False)
+    metadata: Path = dataset.targets(identity)[paths.SENSOR_METADATA_LAYER]
+    published: bytes = metadata.read_bytes()
+
+    def fail(*_: object) -> None:
+        raise RuntimeError("IMU database unreadable")
+
+    monkeypatch.setattr(dataset, "_log_imu", fail)
+    with pytest.raises(RuntimeError, match="unreadable"):
+        dataset.convert(identity, source, force=True)
+    assert metadata.read_bytes() == published
+
+
+def test_a_base_without_metadata_is_left_for_an_explicit_reconversion(
+    one_session: tuple[RobocapDataset, SequenceIdentity, RobocapSource], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A base of unknown provenance gets no metadata invented for it: its shift may be the legacy one."""
+    from dataforge import paths
+
+    dataset, identity, source = one_session
+    base: Path = dataset.convert(identity, source, force=False)
+    metadata: Path = dataset.targets(identity)[paths.SENSOR_METADATA_LAYER]
+    metadata.unlink()
+    assert dataset.convert(identity, source, force=False) == base
+    assert not metadata.exists()
+    assert "--force" in capsys.readouterr().out

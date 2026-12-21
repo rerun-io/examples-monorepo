@@ -338,23 +338,124 @@ def test_next_prompt_timestamp_does_not_extend_previous_turn(tmp_path: Path) -> 
 
 
 @pytest.mark.parametrize("spawned", [False, True])
-def test_child_rows_inherit_spawn_turn_or_main_prompt_interval(tmp_path: Path, spawned: bool) -> None:
-    """An explicit spawn call beats later timestamps; unlinked children use each row's interval."""
+def test_child_rows_inherit_spawn_turn_or_first_event_turn(tmp_path: Path, spawned: bool) -> None:
+    """Both explicit spawn links and unlinked children stay pinned to their launching main turn."""
+    from agent_traces.events import AgentMetadata
+
     main: list[TimedRecord] = [
         TimedRecord(TurnBoundary("start"), 10, 0, turn_id="one"),
         TimedRecord(Prompt("first"), 10, 0, turn_id="one"),
         TimedRecord(TurnBoundary("start"), 20, 2, turn_id="two"),
         TimedRecord(Prompt("second"), 20, 2, turn_id="two"),
     ]
+    agent_metadata: dict[str, AgentMetadata] = {}
     if spawned:
         main.extend([TimedRecord(ToolCall("Agent", "spawn", "{}", "subagent"), 11, 1, turn_id="one"),
                      TimedRecord(ToolResult("Agent", "spawn", "started", "{}", "subagent", None, agent_id="child"), 21, 3, turn_id="two")])
+        agent_metadata["child"] = AgentMetadata(spawn_call_id="spawn")
     session: Session = Session("children", "synthetic", tmp_path / "source.jsonl", main, {"child": [
         TimedRecord(Prompt("child"), 12, 0, turn_id="child-local"),
         TimedRecord(ToolCall("Read", "read", "{}", "file_read"), 22, 1),
         TimedRecord(UsageSample(Usage(output_tokens=3)), 23, 2),
-    ]}, Counter())
+    ]}, Counter(), agent_metadata=agent_metadata)
     rows = collect_rows(session)
     assert next(row for row in rows.texts["conversation/user"] if row.values["agent_id"] == "child").values["turn_id"] == "one"
-    assert rows.texts["tools"][-1].values["turn_id"] == ("one" if spawned else "two")
-    assert rows.scalars["usage/output_tokens/children"][0].values["turn_id"] == ("one" if spawned else "two")
+    assert rows.texts["tools"][-1].values["turn_id"] == "one"
+    assert rows.scalars["usage/output_tokens/children"][0].values["turn_id"] == "one"
+    assert rows.properties["total_output_tokens"] == 3
+
+
+def test_agent_lineage_and_grandchild_turn_inheritance(tmp_path: Path) -> None:
+    """Nested subagents record parent lineage and inherit root turn."""
+    from agent_traces.events import AgentMetadata
+
+    main: list[TimedRecord] = [
+        TimedRecord(TurnBoundary("start"), 10, 0, turn_id="one"),
+        TimedRecord(Prompt("first"), 10, 0, turn_id="one"),
+        TimedRecord(TurnBoundary("start"), 50, 2, turn_id="two"),
+        TimedRecord(Prompt("second"), 50, 2, turn_id="two"),
+    ]
+    session: Session = Session(
+        "lineage", "synthetic", tmp_path / "source.jsonl", main,
+        {
+            "child": [TimedRecord(Prompt("child"), 15, 0), TimedRecord(UsageSample(Usage(input_tokens=4, output_tokens=2)), 30, 1)],
+            "grand": [TimedRecord(Prompt("grand"), 60, 0), TimedRecord(UsageSample(Usage(input_tokens=1, output_tokens=1)), 70, 1)],
+        },
+        Counter(),
+        agent_metadata={
+            "child": AgentMetadata(agent_type="lead", description="Lead", parent_agent_id="", spawn_call_id="c1", relation="subagent"),
+            "grand": AgentMetadata(agent_type="worker", description="Worker", parent_agent_id="child", spawn_call_id="c2", relation="workflow"),
+        },
+    )
+    entities = read_entities(write_session_rrd(session, tmp_path / "lineage.rrd").path)
+    agents = entities["/__properties/agents"]
+    assert agents["agent_id"].to_pylist() == [["child", "grand"]]
+    assert agents["parent_agent_id"].to_pylist() == [["", "child"]]
+    assert agents["spawn_call_id"].to_pylist() == [["c1", "c2"]]
+    assert agents["relation"].to_pylist() == [["subagent", "workflow"]]
+    assert agent_rows(entities["/conversation/user"], "grand")["turn_id"].to_pylist() == [["one"]]
+    props = entities["/__properties/session"]
+    assert props["total_input_tokens"].to_pylist() == [[5]]
+    assert props["total_output_tokens"].to_pylist() == [[3]]
+
+
+def test_colliding_call_ids_across_agents_do_not_misattribute_turns(tmp_path: Path) -> None:
+    """Per-conversation call IDs like '3.0' cannot pin another agent's child to main's call."""
+    from agent_traces.events import AgentMetadata
+
+    main: list[TimedRecord] = [
+        TimedRecord(TurnBoundary("start"), 10, 0, turn_id="one"),
+        TimedRecord(Prompt("first"), 10, 0, turn_id="one"),
+        TimedRecord(ToolCall("Read", "3.0", "{}", "file_read"), 11, 1, turn_id="one"),
+        TimedRecord(TurnBoundary("start"), 50, 2, turn_id="two"),
+        TimedRecord(Prompt("second"), 50, 2, turn_id="two"),
+        TimedRecord(ToolCall("invoke_subagent", "4.0", "{}", "subagent"), 51, 3, turn_id="two"),
+    ]
+    session: Session = Session(
+        "collide", "synthetic", tmp_path / "source.jsonl", main,
+        {
+            "child": [TimedRecord(Prompt("child"), 52, 0), TimedRecord(ToolCall("invoke_subagent", "3.0", "{}", "subagent"), 53, 1)],
+            "grand": [TimedRecord(Prompt("grand"), 54, 0)],
+            "orphan": [TimedRecord(Prompt("orphan"), 55, 0)],
+        },
+        Counter(),
+        agent_metadata={
+            "child": AgentMetadata(parent_agent_id="", spawn_call_id="4.0"),
+            "grand": AgentMetadata(parent_agent_id="child", spawn_call_id="3.0"),
+            "orphan": AgentMetadata(parent_agent_id="missing", spawn_call_id="3.0"),
+        },
+    )
+    rows = collect_rows(session)
+    turns_by_agent: dict[str, object] = {
+        str(row.values["agent_id"]): row.values["turn_id"]
+        for row in rows.texts["conversation/user"] if row.values["agent_id"]
+    }
+    assert turns_by_agent == {"child": "two", "grand": "two", "orphan": "two"}
+
+
+def test_agent_parent_cycle_resolves_safely(tmp_path: Path) -> None:
+    """Cyclic parent_agent_id metadata never loops and falls back to the first-event turn."""
+    from agent_traces.events import AgentMetadata
+
+    main: list[TimedRecord] = [
+        TimedRecord(TurnBoundary("start"), 10, 0, turn_id="one"),
+        TimedRecord(Prompt("first"), 10, 0, turn_id="one"),
+        TimedRecord(TurnBoundary("start"), 50, 1, turn_id="two"),
+        TimedRecord(Prompt("second"), 50, 1, turn_id="two"),
+    ]
+    session: Session = Session(
+        "cycle", "synthetic", tmp_path / "source.jsonl", main,
+        {"a": [TimedRecord(Prompt("a"), 20, 0)], "b": [TimedRecord(Prompt("b"), 60, 0)]},
+        Counter(),
+        agent_metadata={
+            "a": AgentMetadata(parent_agent_id="b"),
+            "b": AgentMetadata(parent_agent_id="a"),
+        },
+    )
+    rows = collect_rows(session)
+    assert [agent.agent_id for agent in rows.agents] == ["a", "b"]
+    turns_by_agent: dict[str, object] = {
+        str(row.values["agent_id"]): row.values["turn_id"]
+        for row in rows.texts["conversation/user"] if row.values["agent_id"]
+    }
+    assert turns_by_agent == {"a": "one", "b": "two"}

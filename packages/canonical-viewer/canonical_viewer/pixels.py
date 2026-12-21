@@ -14,7 +14,7 @@ import rerun as rr
 import rerun.blueprint as rrb
 from jaxtyping import UInt8
 from PIL import Image
-from rerun.experimental import ViewerClient
+from rerun import Viewer
 
 STOCK_VIEWER: Path = Path(sys.executable).parent / "rerun"
 """This environment's stock viewer, from the conda rerun-sdk at the same Rerun release."""
@@ -27,7 +27,7 @@ def free_port() -> int:
         return int(listener.getsockname()[1])
 
 
-def spawn_viewer(binary: Path, state_dir: Path) -> ViewerClient:
+def spawn_viewer(binary: Path, state_dir: Path) -> Viewer:
     """Start an owned headless viewer on a free port; the client is a context manager that stops it.
 
     The viewer keeps its config, data, cache and state (persisted blueprints, recent catalog sources) under
@@ -43,7 +43,7 @@ def spawn_viewer(binary: Path, state_dir: Path) -> ViewerClient:
         # eframe ignores XDG on macOS: its storage (Rerun's persisted blueprints) is $HOME/Library/Application Support.
         isolated["HOME"] = str(state_dir / "home")
     with patch.dict(os.environ, {"RUST_LOG": "info,re_viewer::headless=warn", **isolated}):
-        viewer: ViewerClient = ViewerClient.spawn(headless=True, port=free_port(), executable_path=str(binary), hide_welcome_screen=True)
+        viewer: Viewer = Viewer.spawn(headless=True, port=free_port(), executable_path=str(binary), hide_welcome_screen=True)
     version: str | None = viewer.get_state().viewer_version
     if version != rr.__version__:
         viewer.close()
@@ -51,7 +51,7 @@ def spawn_viewer(binary: Path, state_dir: Path) -> ViewerClient:
     return viewer
 
 
-def capture(viewer: ViewerClient, view: rrb.View | None, path: Path, timeout_s: float = 60.0) -> UInt8[np.ndarray, "h w 3"]:
+def capture(viewer: Viewer, view: rrb.View | None, path: Path, timeout_s: float = 60.0) -> UInt8[np.ndarray, "h w 3"]:
     """Screenshot one view (or, with ``view=None``, the whole window) until two captures in a row are equal and not blank;
     return the settled pixels.
 

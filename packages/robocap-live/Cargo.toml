@@ -6,6 +6,7 @@ members = ["crates/robocap-live", "crates/robocap-live-py", "crates/robocap-pane
 # robocap-live-py (the Python extension) builds only when named (`-p robocap-live-py`, the robocap-live-build pixi task): the cap
 # build and the workspace's own build, test and clippy runs need no Python.
 default-members = ["crates/robocap-live", "crates/robocap-panel", "crates/robocap-types"]
+exclude = ["target"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,25 +16,24 @@ publish = false
 
 [workspace.dependencies]
 kornia-staging-3d = { path = "../kornia-staging/crates/kornia-staging-3d", features = ["virtual-camera"] }
-kornia-algebra = { version = "0.2", default-features = false }
+kornia-algebra = { git = "https://github.com/kornia/kornia-rs", rev = "4414701b88d37b5b86cf2a37b94ae87e75225579", default-features = false }
 kornia-staging-sensors = { path = "../kornia-staging/crates/kornia-staging-sensors" }
 kornia-staging-io = { path = "../kornia-staging/crates/kornia-staging-io", features = ["v4l", "encoder"] }
 kornia-staging-sensor-iio = { path = "../kornia-staging/crates/kornia-staging-sensor-iio" }
 kornia-staging-imgproc = { path = "../kornia-staging/crates/kornia-staging-imgproc" }
 anyhow = "1"
 handfit = { path = "../handfit/crates/handfit" }
-# Match slam-rs on crates.io kornia 0.2 so both consumers share one Image type.
-kornia-image = { version = "0.2", default-features = false }
-kornia-imgproc = { version = "0.2", default-features = false }
+# Match slam-rs and kornia-staging on kornia-rs@4414701b88d3 so all consumers share one Image type.
+kornia-image = { git = "https://github.com/kornia/kornia-rs", rev = "4414701b88d37b5b86cf2a37b94ae87e75225579", default-features = false }
+kornia-imgproc = { git = "https://github.com/kornia/kornia-rs", rev = "4414701b88d37b5b86cf2a37b94ae87e75225579", default-features = false }
 nalgebra = "0.35"
 robocap-types = { path = "crates/robocap-types" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 slam-rs = { path = "../slam-rs/crates/slam-rs" }
 thiserror = "2"
-# Rerun 0.44.0 is not on crates.io: its release tag.
-rerun = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0", default-features = false }
-re_log_encoding = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0", default-features = false }
+rerun = { version = "0.46", default-features = false }
+re_log_encoding = { version = "0.46", default-features = false }
 
 # kornia-staging's patched cubecl-common (see packages/slam-rs/Cargo.toml); the tree is prepared by kornia-staging-patch-deps.
 [patch.crates-io]
@@ -42,9 +42,29 @@ cubecl-common = { path = "../kornia-staging/target/patch/cubecl-common-0.11.0-pr
 # The Mali shader-compiler fix (kornia-staging patches/cubecl-spirv-0.11.0-pre.3-shared-implicit-pointer.patch): without it the
 # GPU lane's first kernel crashes libmali's compiler on the caps. All three CubeCL patches are owned by kornia-staging (see its Cargo.toml).
 cubecl-spirv = { path = "../kornia-staging/target/patch/cubecl-spirv-0.11.0-pre.3" }
-# The egui crates in the Rerun SDK graph, at the revision in Rerun's 0.44.0 Cargo.lock (Rerun patches them to egui main).
-ecolor = { git = "https://github.com/emilk/egui.git", rev = "90431d979ab1faae2de6d9f736e9d33ca0d31956" }
-emath = { git = "https://github.com/emilk/egui.git", rev = "90431d979ab1faae2de6d9f736e9d33ca0d31956" }
+# Single-source proxy slow-reader patch (packages/canonical-viewer/patches/rerun-0.46.1-proxy-slow-reader.patch):
+# a stalled gRPC proxy reader skips oldest messages instead of blocking the shared RecordingStream / FileSink.
+# Redirect the Rerun crates named directly by this workspace so all Rerun crates resolve to one checkout copy.
+rerun = { path = "target/patch/rerun-0.46.1/crates/top/rerun" }
+re_log_encoding = { path = "target/patch/rerun-0.46.1/crates/store/re_log_encoding" }
+re_chunk = { path = "target/patch/rerun-0.46.1/crates/store/re_chunk" }
+re_log_types = { path = "target/patch/rerun-0.46.1/crates/store/re_log_types" }
+re_sdk_types = { path = "target/patch/rerun-0.46.1/crates/store/re_sdk_types" }
+re_redap_client = { path = "target/patch/rerun-0.46.1/crates/data_flow/re_redap_client" }
+re_grpc_client = { path = "target/patch/rerun-0.46.1/crates/data_flow/re_grpc_client" }
+re_uri = { path = "target/patch/rerun-0.46.1/crates/store/re_uri" }
+re_quota_channel = { path = "target/patch/rerun-0.46.1/crates/utils/re_quota_channel" }
+re_byte_size = { path = "target/patch/rerun-0.46.1/crates/utils/re_byte_size" }
+re_error = { path = "target/patch/rerun-0.46.1/crates/utils/re_error" }
+re_format = { path = "target/patch/rerun-0.46.1/crates/utils/re_format" }
+re_log = { path = "target/patch/rerun-0.46.1/crates/utils/re_log" }
+re_build_info = { path = "target/patch/rerun-0.46.1/crates/utils/re_build_info" }
+
+[patch."https://github.com/kornia/kornia-rs"]
+kornia-algebra = { path = "../kornia-staging/target/patch/kornia-rs-4414701/crates/kornia-algebra" }
+kornia-image = { path = "../kornia-staging/target/patch/kornia-rs-4414701/crates/kornia-image" }
+kornia-imgproc = { path = "../kornia-staging/target/patch/kornia-rs-4414701/crates/kornia-imgproc" }
+kornia-tensor = { path = "../kornia-staging/target/patch/kornia-rs-4414701/crates/kornia-tensor" }
 
 [profile.dev]
 opt-level = 2

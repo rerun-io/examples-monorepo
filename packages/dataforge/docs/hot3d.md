@@ -1,10 +1,15 @@
 # HOT3D Aria and Quest 3
 
+![HOT3D: hand and object meshes around the Aria frustums, and the RGB and SLAM views](media/datasets/hot3d.webp)
+
+*`hot3d-aria__P0001_4bf4e21a` at mid-sequence: the hand meshes, the object meshes and the Aria frustums, following the
+headset (left); the RGB and both SLAM cameras with the projected hands (right).*
+
 ## Source
 
 HOT3D CDN release `v4.0.0`: <https://www.projectaria.com/datasets/hot3D/>.
 
-Catalog names are `hot3d-aria` and `hot3d-quest3`; recording identities are
+Catalog names are `dataforge-hot3d-aria` and `dataforge-hot3d-quest3`; recording identities are
 `hot3d-<device>__<sequence>`. Samples are registered by the driver as
 `hot3d-aria-sample` and `hot3d-quest3-sample`.
 `property:capture:source_resolution` preserves each native stream's resolution,
@@ -42,8 +47,19 @@ Raw gyro/accel values are retained without rectification.
 
 ## Get the raw data
 
+### Access
+
+Manual, about 5 minutes; the links last about three weeks.
+
+1. Open <https://www.projectaria.com/datasets/hot3D/>, sign in with a Meta account and accept the terms.
+2. Download `Hot3DAria_download_urls.json`, `Hot3DQuest_download_urls.json` and `Hot3DAssets_download_urls.json`.
+3. Keep the three files outside the repository (for example `~/Downloads`, mode 600); they are secrets.
+4. Check: `pixi run -e dataforge dataforge-download --list-remote hot3d-aria --url-file <Aria URL file>` lists sequences.
+5. Renew when `download` reports an expired link: repeat steps 1-2.
+
+
 The release is fetched from Meta's CDN with the signed URL files you
-download (after accepting the licence) from
+download from
 <https://www.projectaria.com/datasets/hot3D/>: `Hot3DAria_download_urls*.json`,
 `Hot3DQuest_download_urls*.json` and `Hot3DAssets_download_urls*.json`. The links
 expire about three weeks after issue; `download()` stops with that message before
@@ -64,7 +80,7 @@ pixi run -e dataforge dataforge-download hot3d-aria --url-file $U/Hot3DAria_down
 
 Per sequence, `download()` fetches only what the converter reads: `main_vrs`
 (saved as `recording.vrs`), `ground_truth.zip` and `hand_data.zip`. It extracts
-the members the converter reads (not `box2d_*.csv` or `license.txt`) and then
+the members the converter reads (not `box2d_*.csv`) and then
 removes the zip. The preview mp4 and every MPS archive are skipped. Once, for both
 devices, it fetches `assets.zip` and extracts the 33 GLBs, then `instance.json`
 last, so `instance.json` marks a finished extraction. A lock on `assets/.lock`
@@ -111,42 +127,53 @@ an output or temporary-work root beneath the raw root.
 
 ## Raw inventory
 
-| Shipped file or stream | Rate / clock | Layer | Entity or not ingested: reason |
-| --- | --- | --- | --- |
-| `recording.vrs`, Aria `214-1` RGB | Native ~30 Hz, device | base | `/world/rig_00/cam_00/pinhole/video` |
-| VRS Aria `1201-1`, `1201-2` SLAM | Native ~30 Hz, independent stamps | base | `cam_01`, `cam_02` pinhole/video |
-| VRS Quest `1201-1`, `1201-2` | 30 Hz device grid | base | `cam_00`, `cam_01` pinhole/video |
-| VRS Aria `1202-1`, `1202-2` | Native ~1000 / 800 Hz device | base | `/world/rig_00/imu_00`, `imu_01`, gyro rad/s and accel m/s² |
-| VRS Aria time streams `285-*`, inactive `286-1` | UTC/timecode | — | Not ingested: explicit shipped label mapping supplies the required clock join |
-| VRS factory calibration | Static | base | Aria IMU geometry only; camera geometry uses GT JSON |
-| `camera_models.json` | Static | base | Rig camera extrinsics and pinholes; rotation and approximation above |
-| `headset_trajectory.csv` | All native label stamps | base | `/world/rig_00`, world-from-device in metres |
-| `metadata.json` | Static | base | `property:episode:{participant_id,object_ids,has_gt}` |
-| `timecode_devicetime_mapping.csv` (Aria) | Every label stamp | all | Exact timecode→device join; no mapping by row count or nearest index |
-| `umetrack_hand_pose_trajectory.jsonl` | All native rows, usually three per Aria frameset | hand_pose | `/world/gt/coco133_xyz`, `/world/gt/hands/<side>/{joint_angles,wrist,confidence}` |
-| `umetrack_hand_user_profile.json` | Per sequence | hand_pose, hand_mesh | Verbatim profile at `/world/gt/hands/profile`; typed model drives FK/skinning |
-| `mano_hand_pose_trajectory.jsonl` | Its own timestamps | hand_pose | `/world/gt/hands/<side>/mano`: PCA 15, betas 10, wrist translation/quaternion; not drawn |
-| `masks/mask_good_exposure.csv` | Per stream / native label stamps | hand_pose | `/world/gt/quality/rig_00/cam_<index>/good_exposure`, 0/1 scalar |
-| `masks/mask_hand_pose_available.csv` | Same | hand_pose | `.../hand_pose_available` |
-| `masks/mask_hand_visible.csv` | Same | hand_pose | `.../hand_visible` |
-| `masks/mask_headset_pose_available.csv` | Same | hand_pose | `.../headset_pose_available` |
-| `masks/mask_object_pose_available.csv` | Same | hand_pose | `.../object_pose_available` |
-| `masks/mask_object_visible.csv` | Same | hand_pose | `.../object_visible` |
-| `masks/mask_qa_pass.csv` | Same | hand_pose | `.../qa_pass`; quality does not rewrite source confidence |
-| `dynamic_objects.csv` | Native label stamps, sparse per UID | object_pose | `/world/gt/objects/<uid>` and confidence; metres, scalar-last logged quaternion |
-| `assets/instance.json` | Static | object_pose | Native instance ID and human name; BOP IDs are not used |
-| `assets/<uid>.glb` | Static geometry; temporal visibility | object_mesh | `/world/gt/objects/<uid>/mesh`, Asset3D in native object coordinates |
-| Download URL files | Release metadata | download / discovery | Sizes, sha1sums and extracted-file inventory, copied without URLs into `Hot3D{Aria,Quest}_manifest.json`; URLs are never logged or written |
-| `box2d_hands.csv`, `box2d_objects.csv` | Per-camera labels | — | Not ingested: 2D boxes deferred; not extracted by download |
-| Segmentation masks, if supplied | Pixel labels | — | Not ingested: segmentation deferred; CSV quality masks above are included |
-| `mps/slam/{closed_loop_trajectory,open_loop_trajectory}.csv` | Up to 1 kHz | — | Not ingested: dense MPS trajectories deferred; GT headset trajectory owns rig pose |
-| `mps/slam/online_calibration.jsonl`, `summary.json`, MPS artifacts | Calibration / diagnostics | — | Not ingested: GT camera JSON owns calibration; MPS processing deferred |
-| `mps/slam/semidense_{points,observations}.csv.gz` | Sparse map | — | Not ingested: semi-dense reconstruction deferred |
-| `mps/eye_gaze/{general,personalized}_eye_gaze.csv`, `mps/hand_tracking/` | MPS outputs | — | Not ingested: gaze deferred; shipped benchmark hands are the source |
-| `*_preview_rgb.mp4` | Derived preview | — | Not read or downloaded: VRS is the image source |
-| `_simplecv/` | Prior derived outputs | — | Never read or written |
-| CDN-named duplicate VRS, `*.part`, `.download/*.done` | Download artifacts | — | Ignored: discovery checks `recording.vrs` size and the required sidecars |
-| `license.txt` | Document | — | Not ingested or extracted: outside recording content |
+Per sequence the CDN ships `<seq>_main_recording.vrs`, `<seq>_ground_truth.zip`, `<seq>_hand_data.zip` and
+`<seq>_preview_rgb.mp4`. Each Aria sequence also ships six MPS zips. `Hot3DAssets_assets_assets.zip` holds the shared
+objects. Paths below are the members after extraction; the zip that holds them follows in the row.
+
+| | Shipped file or stream | Rate | Layer | Archetype | Logged as, or why not |
+| --- | --- | --- | --- | --- | --- |
+| ✅ | `<seq>/Hot3D{Aria,Quest}_v4.0.0_<seq>_main_recording.vrs`, saved as `<seq>/recording.vrs`: Aria stream `214-1` RGB, 1408×1408 | ~30 Hz, device clock | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` (AV1) | `/world/rig_00/cam_00/pinhole/video`, turned 90° clockwise |
+| ✅ | Same VRS: Aria SLAM streams `1201-1`, `1201-2`, 640×480 gray | ~30 Hz, independent stamps | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` (AV1) | `cam_01`, `cam_02` `pinhole/video`, turned 90° clockwise |
+| ✅ | Same VRS: Quest streams `1201-1`, `1201-2`, 1280×1024 gray | 30 Hz, device grid | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` (AV1) | `cam_00`, `cam_01` `pinhole/video`, turned 90° clockwise |
+| ✅ | Same VRS: Aria IMU streams `1202-1`, `1202-2` | ~1000 / 800 Hz, device clock | base | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | `/world/rig_00/imu_00`, `imu_01`: `/gyro` rad/s and `/accel` m/s², not rectified; static `rig_T_imu` |
+| ❌ | Same VRS: Aria time streams `285-*`, inactive `286-1` | UTC / timecode | — | — | The shipped timecode mapping supplies the clock join |
+| ⚠️ | Same VRS: factory calibration | static | base | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | Aria IMU extrinsics only, bridged into the GT device frame through the SLAM-left camera; camera geometry comes from `camera_models.json` |
+| ⚠️ | `ground_truth.zip: <seq>/camera_models.json` | static | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `PinholeWithDistortion` (custom) · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | `/world/rig_00/cam_<i>`: `rig_T_cam`, rotated pinhole with FISHEYE62 distortion; node `name`, `kind`, `camera_model`, source size. The four thin-prism terms are dropped; the projections layer uses the full FISHEYE624 |
+| ✅ | `ground_truth.zip: <seq>/headset_trajectory.csv` | every native label stamp | base | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | `/world/rig_00`, world-from-device in metres; only when the sequence has GT |
+| ✅ | `ground_truth.zip: <seq>/metadata.json` | static | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `property:episode:{participant_id,object_ids,has_gt}`; `has_gt` false selects the base layer only |
+| ❌ | `ground_truth.zip: <seq>/timecode_devicetime_mapping.csv` (Aria) | every label stamp | — | — | Read, not logged: it joins each label timecode to device time exactly; no join by row count or nearest index |
+| ✅ | `hand_data.zip: <seq>/umetrack_hand_pose_trajectory.jsonl` | all native rows, usually three per Aria frameset | hand_pose | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Points3DWithConfidence` (custom) · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `/world/gt/coco133_xyz` (UmeTrack FK landmarks); `/world/gt/hands/<side>/wrist`, `/confidence`, `/joint_angles` (22 angles) |
+| ✅ | `umetrack_hand_pose_trajectory.jsonl` + `umetrack_hand_user_profile.json` | same census | hand_mesh | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Mesh3D` | `/world/gt/hands/<side>/mesh`, skinned for rows with finite angles and a positive score; other rows empty |
+| ✅ | `umetrack_hand_pose_trajectory.jsonl` + `camera_models.json` + `headset_trajectory.csv` | same census | projections | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Points2DWithConfidence` (custom) · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `<pinhole>/coco133_uv_projected` on every camera, full FISHEYE624; `property:projections:{derived_from,camera_model}` |
+| ✅ | `hand_data.zip: <seq>/umetrack_hand_user_profile.json` | static | hand_pose | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `TextDocument` | `/world/gt/hands/profile`, verbatim JSON; the typed model drives FK and skinning |
+| ✅ | `hand_data.zip: <seq>/mano_hand_pose_trajectory.jsonl` | its own stamps, joined on the label census | hand_pose | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `/world/gt/hands/<side>/mano`: 15 PCA coefficients, 10 betas, wrist translation, wxyz quaternion; not drawn |
+| ✅ | `ground_truth.zip: masks/mask_{good_exposure,hand_pose_available,hand_visible,headset_pose_available,object_pose_available,object_visible,qa_pass}.csv` | per stream, native label stamps | hand_pose | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | `/world/gt/quality/rig_00/cam_<i>/<name>`, 0/1 scalar; static `stream_id`. Quality does not rewrite source confidence |
+| ✅ | `ground_truth.zip: <seq>/dynamic_objects.csv` | native label stamps, sparse per UID | object_pose | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | `/world/gt/objects/<uid>` in metres, NaN in census gaps; `/confidence` 1 when posed |
+| ✅ | `assets/instance.json` | static | object_pose | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | `/world/gt/objects/<uid>`: native `instance_id` and `name`; BOP IDs are not used |
+| ✅ | `Hot3DAssets_assets_assets.zip: assets/*.glb`, 33 objects | static geometry, temporal visibility | object_mesh | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Asset3D` (GLB) · <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | `/world/gt/objects/<uid>/mesh` in native object coordinates, texture transform stripped; hidden when unposed |
+| ❌ | `ground_truth.zip: <seq>/box2d_hands.csv`, `box2d_objects.csv` | per-camera labels | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`Boxes2D`* | 2D boxes deferred; download does not extract them |
+| ❌ | `<seq>_mps_slam_trajectories.zip: slam/closed_loop_trajectory.csv`, `slam/open_loop_trajectory.csv` | up to 1 kHz | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Transform3D`* | Dense MPS trajectories deferred; the GT headset trajectory owns the rig pose |
+| ❌ | `<seq>_mps_slam_calibration.zip: slam/online_calibration.jsonl` | per frame | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`Pinhole`* | `camera_models.json` owns calibration |
+| ❌ | `<seq>_mps_slam_points.zip: slam/semidense_points.csv.gz`, `slam/semidense_observations.csv.gz` | static map, per-frame observations | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Points3D`* | Semi-dense reconstruction deferred |
+| ❌ | `<seq>_mps_eye_gaze.zip: eye_gaze/general_eye_gaze.csv`, `eye_gaze/personalized_eye_gaze.csv` | per eye-camera frame | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Arrows3D`* | Gaze deferred |
+| ❌ | `<seq>_mps_slam_summary.zip: slam/summary.json`, also `eye_gaze/summary.json` | static | — | — | MPS diagnostics |
+| ❌ | `mps/Hot3DAria_v4.0.0_<seq>_mps_artifacts.zip`: the same `slam/` and `eye_gaze/` files, empty `hand_tracking/` | — | — | — | Copies of the MPS rows above; the shipped benchmark hands are the hand source |
+| ❌ | `<seq>/Hot3D{Aria,Quest}_v4.0.0_<seq>_preview_rgb.mp4` | ~30 Hz, derived preview | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`VideoStream`* | Not read or downloaded: the VRS is the image source |
+| ❌ | `Hot3D{Aria,Quest,Assets}_download_urls*.json` | release metadata | — | — | Download only: names, sizes and sha1sums go, without URLs, into `Hot3D{Aria,Quest}_manifest.json`; URLs are never logged or written |
+
+Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is the viewer view that shows the archetype;
+*italics* name the archetype a ❌ row would use. "(custom)" marks a simplecv archetype; all others are built into Rerun.
+
+The 130 test-split sequences (62 Aria, 68 Quest 3) ship `metadata.json` with `have_hand_object_pose_gt: false`, no
+`masks/` and an empty `hand_data.zip`; they convert to the base layer only, without the headset trajectory. HOT3D
+v4.0.0 ships no segmentation masks; the CSV quality masks above are the only masks. Not shipped, so not in the table:
+prior `_simplecv/` outputs (never read or written) and download state (`*.part`, `.download/*.done`), which discovery
+ignores.
+
+**Archetype check:** the UmeTrack joint angles (`/world/gt/hands/<side>/joint_angles`) and the MANO parameters
+(`mano_hand_pose_trajectory.jsonl`) are untyped `AnyValues`. They need a typed archetype with named fields. Every other
+row uses a matching typed archetype.
 
 ## Clocks
 
@@ -210,9 +237,9 @@ objects because the viewer's pinhole cannot project them through a fisheye lens.
   stamp `VrsImageReader.capture_timestamps` read for the same index, and the
   record count must equal the stream's (a preview reads only its prefix). The recorder
   keeps a record lz4- or zstd-compressed when that is smaller (Aria `P0015_179e1b84` has one
-  zstd RGB record); the reader inflates it with pyarrow's codec. `dataforge.jpeg.decode_jpeg_frames` decodes them with
-  TurboJPEG to the JPEG's own planes (gray, or YUV 4:2:0 for RGB) on 8 threads per camera;
-  ffmpeg rotates them, maps the JPEG's full-range YUV to limited range and encodes.
+  zstd RGB record); the reader inflates it with pyarrow's codec. `encode_frames_to_mp4` pipes the JPEG bytes to ffmpeg,
+  which decodes them on NVDEC, rotates them, maps the JPEG's full-range YUV to limited range on the GPU and encodes
+  (before 2026-12-08: TurboJPEG decoded them on 8 CPU threads per camera).
   Gray streams are byte-identical to the old RGB/gray path; RGB skips the old
   YUV→RGB→YUV round trip (chroma within 19 levels, mean 0.6).
   `parallel_clips` runs camera jobs with a separate reader per job and
@@ -299,18 +326,14 @@ tests on the staged captures (`dataforge-dev gate`).
 
 Pixel evidence (headless Rerun 0.38.1, all six layers, default blueprint), from the local sample files:
 
-- Aria `P0001_550ea2ac` frame 2093: [full](https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/hot3d-aria-sample-P0001_550ea2ac-f2093-default-blueprint.png),
-  [RGB pane zoom](https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/hot3d-aria-sample-P0001_550ea2ac-f2093-rgb-projections-zoom.png),
-  [SLAM-left zoom](https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/hot3d-aria-sample-P0001_550ea2ac-f2093-slam-left-zoom.png).
-- Quest 3 `P0002_273c2819` frame 1722: [full](https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/hot3d-quest3-sample-P0002_273c2819-f1722-default-blueprint.png),
-  [left pane zoom](https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/hot3d-quest3-sample-P0002_273c2819-f1722-left-projections-zoom.png),
-  [3D zoom](https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/hot3d-quest3-sample-P0002_273c2819-f1722-3d-zoom.png).
+- Aria `P0001_550ea2ac` frame 2093: the full window, the RGB pane and the SLAM-left pane.
+- Quest 3 `P0002_273c2819` frame 1722: the full window, the left pane and the 3D view.
 
 In every camera pane `coco133_uv_projected` sits on both hands.
 
 ## Parity with simplecv
 
-Measured 2026-09-25 on pablo-dl-server: simplecv `main` @ 34ee7f4c against this converter
+Measured 2026-09-25: simplecv `main` @ 34ee7f4c against this converter
 (`1+fb2576abcf9d`, prod env) on Aria `P0001_4bf4e21a` and Quest 3 `P0002_5a9cfa51`. The reference is
 simplecv's own rrds; a fresh simplecv run on local copies reproduces them (identical stamps and
 NaN pattern, keypoints within 2.4e-7 m). Full report and scripts:
@@ -336,7 +359,7 @@ appends `<output_root>/timing/convert.jsonl`. Registration uses
 `<output_root>/timing/register.jsonl`. Read with `load_records` and `ConvertRecord` /
 `RegisterRecord`.
 
-### Baseline against simplecv (2026-09-25, pablo-dl-server, AV1 NVENC)
+### Baseline against simplecv (2026-09-25, AV1 NVENC)
 
 Both run in their prod envs on local copies of the same raw files, one at a time under the shared
 GPU lock. simplecv = `preprocess_hot3d.py` (VRS → AV1 mp4) + `batch_raw_to_rrd.py hot3d`, wall
@@ -349,7 +372,7 @@ dataforge = the convert record's `total_s` for all six layers.
 | hot3d-quest3__P0002_5a9cfa51 | 121.6 | 12.1 | 6.0 | 7.3 | 3.6 | 4.3 | 140 / 191 MB |
 
 **Soft gate: met** after the TurboJPEG decode path (dataforge rows above; all six layers,
-prod env, pablo-dl-server, 2026-09-25). Before it, dataforge took 17.9 s (17.7 s/capture-min,
+prod env, 2026-09-25). Before it, dataforge took 17.9 s (17.7 s/capture-min,
 transcode 12.9 s) on Aria and 17.4 s (8.6, transcode 14.3 s) on Quest 3: every JPEG went through
 projectaria-tools to an RGB/gray array (Aria RGB alone: 7.3 s for 1827 frames; one Quest camera:
 5.5 s for 3650 frames) before ffmpeg rotated it. Now the raw JPEG blocks come straight from the
@@ -358,7 +381,7 @@ frames/s; Quest camera 630 → 4,700 frames/s, CPU only). ffmpeg still rotates: 
 NumPy measured slower (0.21 vs 0.17 s per 100 RGB frames). dataforge also writes more than simplecv:
 hand meshes (0.7–1.5 s), projections (1.0–2.1 s), IMU, objects.
 
-### Projections after the SDK replacement (2026-09-26, pablo-dl-server, prod env)
+### Projections after the SDK replacement (2026-09-26, prod env)
 
 `project_to_calibration` now calls simplecv's `fisheye624.project` instead of
 projectaria-tools' `project` (bit-identical output). `write:projections` on the parity

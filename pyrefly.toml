@@ -14,6 +14,10 @@ project-includes = [
     "packages/sam3/src/**/*",
     "packages/mv-api/src/**/*",
     "packages/dataforge/dataforge/**/*",
+    "packages/exoego-schema/exoego_schema/**/*",
+    "packages/exoego-schema/tests/**/*",
+    "packages/somafit/somafit/**/*",
+    "packages/somafit/tests/**/*",
     "packages/handtrack/handtrack/**/*",
     "packages/exo-calib/exo_calib/**/*",
     "packages/selfcap-curate/selfcap_curate/**/*",
@@ -21,6 +25,9 @@ project-includes = [
     "packages/vistadream/src/**/*",
     "packages/pyvrs-viewer/src/**/*",
     "packages/gsplat-rust-renderer/gsplat_rust_renderer/**/*",
+    "packages/live-splat/live_splat/**/*",
+    "packages/live-splat/tools/**/*",
+    "packages/live-splat/tests/**/*",
     "packages/canonical-viewer/canonical_viewer/**/*",
     "packages/depth-video-viewer/depth_video_viewer/**/*",
     "packages/mast3r-slam/mast3r_slam/**/*",
@@ -61,6 +68,12 @@ project-includes = [
     "packages/fdanyone-rerun/src/**/*",
     "packages/fdanyone-rerun/tools/**/*",
     "packages/fdanyone-rerun/tests/**/*",
+    "packages/viewnext-rerun/src/**/*",
+    "packages/viewnext-rerun/tools/**/*",
+    "packages/viewnext-rerun/tests/**/*",
+    "packages/k1-stereo/k1_stereo/**/*",
+    "packages/k1-stereo/tools/**/*",
+    "packages/k1-stereo/tests/**/*",
 ]
 project-excludes = [
     "**/node_modules",
@@ -107,6 +120,8 @@ search-path = [
     "packages/sam3/src",
     "packages/mv-api/src",
     "packages/dataforge",
+    "packages/exoego-schema",
+    "packages/somafit",
     "packages/handtrack",
     "packages/exo-calib",
     "packages/selfcap-curate",
@@ -139,6 +154,9 @@ search-path = [
     "packages/metrictrail",
     "packages/colsfm",
     "packages/fdanyone-rerun/src",
+    "packages/viewnext-rerun/src",
+    "packages/live-splat",
+    "packages/k1-stereo",
     # Vendored sam2 fork is installed editable; pyrefly can't follow the
     # __editable__ finder, so resolve `sam2.*` from the source tree directly.
     "packages/sam2-streaming",
@@ -166,6 +184,13 @@ site-package-path = [
     ".pixi/envs/sam3-dev/lib/python3.12/site-packages",
     ".pixi/envs/mv-api-dev/lib/python3.12/site-packages",
     ".pixi/envs/dataforge-dev/lib/python3.12/site-packages",
+    ".pixi/envs/exoego-schema-dev/lib/python3.12/site-packages",
+    ".pixi/envs/somafit-dev/lib/python3.12/site-packages",
+    # py-soma-x (`soma`), which dataforge's FORM-HOI body forward imports, is installed only in the GPU step's environments.
+    ".pixi/envs/dataforge-soma-x-dev/lib/python3.12/site-packages",
+    ".pixi/envs/dataforge-soma-x/lib/python3.12/site-packages",
+    # The macOS lane (somafit-mac, a development environment): a path that does not exist is skipped.
+    ".pixi/envs/somafit-mac/lib/python3.12/site-packages",
     ".pixi/envs/handtrack-dev/lib/python3.12/site-packages",
     ".pixi/envs/exo-calib-dev/lib/python3.12/site-packages",
     ".pixi/envs/selfcap-curate-dev/lib/python3.12/site-packages",
@@ -173,6 +198,7 @@ site-package-path = [
     ".pixi/envs/vistadream-dev/lib/python3.12/site-packages",
     ".pixi/envs/pyvrs-viewer-dev/lib/python3.12/site-packages",
     ".pixi/envs/gsplat-rust-renderer-dev/lib/python3.12/site-packages",
+    ".pixi/envs/live-splat-dev/lib/python3.12/site-packages",
     ".pixi/envs/canonical-viewer-dev/lib/python3.12/site-packages",
     ".pixi/envs/depth-video-viewer-dev/lib/python3.12/site-packages",
     ".pixi/envs/mast3r-slam-dev/lib/python3.12/site-packages",
@@ -203,6 +229,8 @@ site-package-path = [
     ".pixi/envs/metrictrail-dev/lib/python3.12/site-packages",
     ".pixi/envs/colsfm-dev/lib/python3.12/site-packages",
     ".pixi/envs/fdanyone-rerun-dev/lib/python3.12/site-packages",
+    ".pixi/envs/viewnext-rerun-dev/lib/python3.12/site-packages",
+    ".pixi/envs/k1-stereo-dev/lib/python3.12/site-packages",
 ]
 
 python-interpreter-path = ".pixi/envs/dev/bin/python"

@@ -112,7 +112,7 @@ prompt by at most 1.3 canvas pixels and is not worth the complexity.
 
 ## Prompt timing
 
-The ARKit lowres depth (`cam_00/pinhole_lowres/depth`) runs at 60 Hz, and the
+The ARKit depth (`cam_02/pinhole/depth`) runs at 60 Hz, and the
 ultrawide rows are at 10 Hz on their own grid. The query uses
 `reader(index="video_time", fill_latest_at=True)` filtered on the ultrawide depth
 blob being non-null, so each ultrawide frame takes the **nearest LiDAR map at or
@@ -384,7 +384,7 @@ Ultrawide frames land under `world/rig_00/cam_01/pinhole_rect` as `rgb` (with th
 prompt footprint outlined on it), `prompt_footprint` (the padded 192x256 canvas),
 `depth_pred`, `depth_target`, and `abs_error`; wide frames land under
 `world/rig_00/cam_00/pinhole` with the raw ARKit prompt beside them under
-`pinhole_lowres`. Per-frame AbsRel, delta1, and MAE are logged per region under
+`world/rig_00/cam_02/pinhole/prompt`. Per-frame AbsRel, delta1, and MAE are logged per region under
 `metrics/`, and the run prints — and, with `--rr-config.save`, writes as JSON next
 to the `.rrd` — the same footprint split the evaluation reports. Both cameras are
 logged in the lane's 768x1024 network frame, so a portrait capture appears

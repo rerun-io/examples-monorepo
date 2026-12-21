@@ -1,6 +1,7 @@
 //! Run Brush's pinned training stream with optional native Rerun observations.
 mod dashboard;
 mod logging;
+mod readback;
 mod recorder;
 mod test_renders;
 

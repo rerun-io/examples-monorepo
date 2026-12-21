@@ -11,21 +11,31 @@ HEAD: str = "let wasm_bindgen = (function(exports) {"
 TAIL: str = "return Object.assign(__wbg_init, { initSync }, exports);\n})({ __proto__: null });"
 
 
-def no_modules(*blocks: str) -> str:
-    """A minimal wasm-bindgen no-modules file holding `blocks`."""
+def no_modules(*blocks: str, finalize: str = "        wasm = instance.exports;\n        cachedUint8ArrayMemory0 = null;\n") -> str:
+    """A minimal wasm-bindgen 0.2.130 no-modules file holding `blocks`."""
     body: str = (
-        "\nlet wasmModule, wasm;\nlet cachedUint8ArrayMemory0 = null;\n" + "\n".join(blocks) + "\nfunction __wbg_init() {}\nfunction initSync() {}\n"
+        "\n    let script_src;\n    let wasmModule, wasm;\n    let cachedUint8ArrayMemory0 = null;\n"
+        "    const WebHandleFinalization = (typeof FinalizationRegistry === 'undefined')\n"
+        "        ? { register: () => {}, unregister: () => {} }\n"
+        "        : new FinalizationRegistry(ptr => wasm.__wbg_webhandle_free(ptr, 1));\n"
+        + "\n".join(blocks)
+        + "\n    function __wbg_finalize_init(instance, module) {\n"
+        + finalize
+        + "        return wasm;\n    }\n"
+        + "    function __wbg_init() {}\n    function initSync() {}\n"
     )
     return HEAD + body + TAIL
 
 
-def test_the_factory_has_deinit_and_rerun_s_closure_guards() -> None:
+def test_the_factory_has_deinit_and_rerun_s_guards() -> None:
     module: str = npm_module(no_modules(CLOSURE_DTORS[0], MAKE_MUT_CLOSURE[0]))
     assert module.startswith("\nexport default function() {\nconst exports = { __proto__: null };\n")
-    for name in ("wasmModule", "wasm", "cachedUint8ArrayMemory0"):
-        assert f"  {name} = null;\n" in module
+    deinit: str = module[module.index("function deinit() {") :]
+    for reset in ("script_src = undefined;", "wasmModule = undefined;", "wasm = undefined;", "cachedUint8ArrayMemory0 = null;"):
+        assert f"  {reset}\n" in deinit
     for original, patched in (CLOSURE_DTORS, MAKE_MUT_CLOSURE):
         assert patched in module and original not in module
+    assert "new FinalizationRegistry(ptr => { if (wasm) wasm.__wbg_webhandle_free(ptr, 1); })" in module
     assert module.endswith("return Object.assign(__wbg_init, { initSync, deinit }, exports);\n}\n")
 
 
@@ -34,6 +44,8 @@ def test_another_wasm_bindgen_layout_is_refused() -> None:
         npm_module("export function start() {}")
     with pytest.raises(ValueError, match="block Rerun's npm build patches"):
         npm_module(no_modules(CLOSURE_DTORS[0]))
+    with pytest.raises(ValueError, match="instance state"):
+        npm_module(no_modules(CLOSURE_DTORS[0], MAKE_MUT_CLOSURE[0], finalize="        wasm = instance.exports;\n        unknownState = 1;\n"))
 
 
 def test_the_layout_replaces_the_stock_viewer_files_and_lists_every_file(tmp_path: Path) -> None:

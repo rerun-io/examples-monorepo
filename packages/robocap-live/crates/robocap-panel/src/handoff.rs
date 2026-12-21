@@ -2,7 +2,9 @@
 //! from the IDLE vendor recorder, runs the command, and always gives them back. The panel starts it as the leader of the run's own
 //! session, so a run outlives a panel restart. The PR #270 recipe (https://github.com/rerun-io/examples-monorepo/pull/270):
 //! 1. refuse unless the host is a cap (`robocap_<device>`), the vendor launcher loop and recorder each run once, the recorder
-//!    reports `is_recording` and `is_recording_key_on` false over MQTT, and the SoC is below [`MAX_START_TEMP_C`];
+//!    reports `is_recording` and `is_recording_key_on` false over MQTT, and the SoC is below [`MAX_START_TEMP_C`]. The recorder
+//!    state is the panel's cached `prop/all` message when it is at most [`MAX_STATE_AGE`] old, else the next message (the vendor
+//!    publishes one every 10 s). Not covered: a vendor recording started after that cached message (at most 12 s);
 //! 2. pause the launcher loop (SIGSTOP) and kill the idle recorder (SIGKILL; SIGTERM hangs it);
 //! 3. run the command in its own process group; log a warning at [`WARN_TEMP_C`]; stop it (SIGINT, then SIGKILL to its group
 //!    after a grace period) at the time limit if there is one, at [`STOP_TEMP_C`], or when the supervisor itself gets SIGINT,
@@ -40,6 +42,9 @@ pub const LAUNCHER: &str = "frodobots.sh";
 pub const RECORDER: &str = "omni-specs.bin";
 /// The supervisor's log says this once the run is gone and it gives the cameras back.
 pub const RUN_ENDED: &str = "resuming the vendor launcher";
+/// The vendor publishes `prop/all` every 10.0 s (not retained): a cached message up to one period plus margin old stands for the
+/// recorder's state now.
+const MAX_STATE_AGE: Duration = Duration::from_secs(12);
 /// From SIGINT to SIGKILL when the supervisor stops a run.
 const GRACE: Duration = Duration::from_secs(20);
 
@@ -211,8 +216,66 @@ fn recorder_idle(props: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The cap itself: /proc, sysfs, and the vendor's MQTT broker on 127.0.0.1.
-pub struct CapVendor;
+/// The vendor recorder may be taken: from the panel's cached `prop/all` when it is fresh (no wait), else from `read`, a fresh
+/// message (waits up to one 10 s publish period). Ok says which source decided.
+fn vendor_idle(cached: Option<(String, Duration)>, read: impl FnOnce() -> String) -> Result<String, String> {
+    match cached.filter(|(_, age)| *age <= MAX_STATE_AGE) {
+        Some((props, age)) => recorder_idle(&props).map(|()| format!("cached, {:.1} s old", age.as_secs_f64())),
+        None => recorder_idle(&read()).map(|()| "fresh".to_string()),
+    }
+}
+
+/// The panel's copy of the vendor's latest `prop/all` message, under the root; its mtime is when the panel received it.
+const STATE: &str = "run/vendor-state.json";
+
+/// Replace the cached `prop/all` message (write, then rename: a reader never sees half a message).
+fn store_state(root: &Path, props: &str) -> Result<(), String> {
+    let path = root.join(STATE);
+    let partial = path.with_extension("json.partial");
+    fs::create_dir_all(root.join("run")).and_then(|()| fs::write(&partial, props)).and_then(|()| fs::rename(&partial, &path))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The cached `prop/all` message and its age; `None` if there is none (or the clock went back since it was written).
+fn cached_state(root: &Path) -> Option<(String, Duration)> {
+    let path = root.join(STATE);
+    let age = SystemTime::now().duration_since(fs::metadata(&path).ok()?.modified().ok()?).ok()?;
+    Some((fs::read_to_string(&path).ok()?, age))
+}
+
+/// The cap's device id, from its hostname (`robocap_<device>`).
+fn device() -> Result<String, String> {
+    let host = read_trim("/proc/sys/kernel/hostname").unwrap_or_default();
+    host.strip_prefix("robocap_").map(str::to_string).ok_or_else(|| format!("host {host:?} is not a RoboCap (robocap_<device>)"))
+}
+
+/// The panel's standing subscription to the vendor's `prop/all`: every message replaces the cache, so a Start need not wait for
+/// the next one. Runs for the panel's life (re-subscribes 5 s after the broker goes away); returns at once on a host that is not a cap.
+pub fn cache_vendor_state(root: &Path) {
+    let Ok(device) = device() else { return };
+    loop {
+        let mut command = Command::new("mosquitto_sub");
+        command.args(["-h", "127.0.0.1", "-t", &format!("robocap/{device}/prop/all")]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        // `robocap-panel stop` signals the panel alone: without this the subscriber outlives it (and one more joins every restart).
+        // SAFETY: prctl(2) with integer arguments only, between fork and exec; it allocates nothing.
+        unsafe { command.pre_exec(|| if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }); }
+        let child = command.spawn();
+        if let Ok(mut child) = child {
+            for line in child.stdout.take().map(std::io::BufReader::new).into_iter().flat_map(std::io::BufRead::lines).map_while(Result::ok) {
+                // Only a whole message: a fresh cache that does not parse would refuse every Start until the next one.
+                if serde_json::from_str::<Value>(&line).is_err() { continue; }
+                if let Err(error) = store_state(root, &line) { eprintln!("robocap-panel: {error}"); }
+            }
+            let _ = child.wait();
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    }
+}
+
+/// The cap itself: /proc, sysfs, and the vendor's MQTT broker on 127.0.0.1. `root` holds the panel's cached vendor state.
+pub struct CapVendor {
+    pub root: std::path::PathBuf,
+}
 
 impl CapVendor {
     /// The one process called `name`.
@@ -234,9 +297,10 @@ const TAINTED: &str = "/proc/sys/kernel/tainted";
 
 impl Vendor for CapVendor {
     fn check_idle(&self) -> Result<Held, String> {
-        let host = read_trim("/proc/sys/kernel/hostname").unwrap_or_default();
-        let device = host.strip_prefix("robocap_").ok_or_else(|| format!("host {host:?} is not a RoboCap (robocap_<device>)"))?.to_string();
-        recorder_idle(&Self::props(&device))?;
+        let device = device()?;
+        let asked = Instant::now();
+        let source = vendor_idle(cached_state(&self.root), || Self::props(&device))?;
+        log(&format!("vendor recorder idle ({source}; checked in {:.2} s)", asked.elapsed().as_secs_f64()));
         let (launcher, recorder) = (Self::only(LAUNCHER)?, Self::only(RECORDER)?);
         Ok(Held { device, launcher, recorder, tainted: read_trim(TAINTED).unwrap_or_default() })
     }
@@ -330,7 +394,7 @@ pub fn main(args: &[String]) -> i32 {
     let limits = Limits { max_run, grace: GRACE, poll: Duration::from_millis(500) };
     let root = match std::env::current_dir() { Ok(root) => root, Err(error) => { log(&error.to_string()); return 2; } };
     let _lease = match lock(&root) { Ok(lease) => lease, Err(error) => { log(&error); return 2; } };
-    match supervise(&CapVendor, command, &limits, &STOP) {
+    match supervise(&CapVendor { root }, command, &limits, &STOP) {
         Ok(status) => status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
         Err(error) => {
             log(&error);
@@ -601,5 +665,64 @@ mod tests {
         assert!(recorder_idle(&props(true, false)).is_err_and(|e| e.contains("is_recording")));
         assert!(recorder_idle(&props(false, true)).is_err_and(|e| e.contains("key")));
         assert!(recorder_idle("").is_err(), "no answer from the broker");
+    }
+
+    const IDLE: &str = r#"{"device_id":"fe62fa","is_recording":false,"is_recording_key_on":false}"#;
+
+    /// `vendor_idle` with a fake fresh read that answers `fresh` and counts its calls.
+    fn decide(cached: Option<(&str, Duration)>, fresh: &str) -> (Result<String, String>, usize) {
+        let reads = std::cell::Cell::new(0);
+        let result = vendor_idle(cached.map(|(props, age)| (props.to_string(), age)), || {
+            reads.set(reads.get() + 1);
+            fresh.to_string()
+        });
+        (result, reads.get())
+    }
+
+    #[test]
+    fn a_fresh_idle_cache_starts_without_a_fresh_read() {
+        let (result, reads) = decide(Some((IDLE, Duration::from_secs(3))), "");
+        assert!(result.is_ok_and(|how| how.contains("cached")));
+        assert_eq!(reads, 0);
+    }
+
+    #[test]
+    fn a_stale_cache_falls_back_to_a_fresh_read() {
+        let (result, reads) = decide(Some((IDLE, Duration::from_secs(13))), IDLE);
+        assert!(result.is_ok_and(|how| how.contains("fresh")));
+        assert_eq!(reads, 1);
+        let (result, _) = decide(Some((IDLE, Duration::from_secs(13))), "");
+        assert!(result.is_err(), "the stale idle cache must not stand in for a failed fresh read");
+    }
+
+    #[test]
+    fn a_fresh_cache_that_says_recording_refuses_without_a_fresh_read() {
+        let recording = r#"{"device_id":"fe62fa","is_recording":true,"is_recording_key_on":false}"#;
+        let key_on = r#"{"device_id":"fe62fa","is_recording":false,"is_recording_key_on":true}"#;
+        for cached in [recording, key_on] {
+            let (result, reads) = decide(Some((cached, Duration::from_secs(1))), IDLE);
+            assert!(result.is_err(), "{cached}");
+            assert_eq!(reads, 0, "an idle fresh read must not overrule a recent recording");
+        }
+    }
+
+    #[test]
+    fn the_panel_cache_reads_back_with_its_age() -> Result<(), String> {
+        let root = std::env::temp_dir().join(format!("robocap-panel-{}-vendor-state", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        assert!(cached_state(&root).is_none(), "no cache yet");
+        store_state(&root, IDLE)?;
+        let (props, age) = cached_state(&root).ok_or("cache written")?;
+        assert_eq!(props, IDLE);
+        assert!(age < Duration::from_secs(2));
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_cache_falls_back_to_a_fresh_read() {
+        let (result, reads) = decide(None, IDLE);
+        assert!(result.is_ok_and(|how| how.contains("fresh")));
+        assert_eq!(reads, 1);
     }
 }

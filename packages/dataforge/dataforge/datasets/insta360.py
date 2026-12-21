@@ -1,4 +1,4 @@
-"""Insta360 dual-fisheye ``.insv`` clips: one base recording per clip, and on request a derived panorama layer.
+"""Insta360 dual-fisheye ``.insv`` clips: one base recording per clip, a sensor_metadata layer for a profiled body, and on request a derived panorama layer.
 
 The base is ``insta360_io.InsvReader``'s chunk stream (packages/insta360-io; the reader's module docstring states its
 entities, the device profile and the clock) with ``entity_path`` the rig ``/world/rig_00`` and ``timeline_name``
@@ -13,7 +13,7 @@ Panorama layer (``--panorama``; off by default). ``panorama`` holds the RGB equi
 frameset at ``/world/rig_00/pano`` (``insta360_panorama``: ``W x W/2``, by default ``W`` = twice the lens width, 3840x1920
 at 1920), encoded AV1 (NVENC, else SVT-AV1), on the frame times. Each pixel reads its own lens; in a seam band
 (``pano_band_deg``, default 5 deg either side of the seam plane) the two lenses are blended, on ``pano_device`` ``cuda``
-(the default when torch sees a GPU; the dataforge-cuda env) across an optical-flow seam (NVIDIA's flow engine) so near
+(the default when torch sees a GPU; the dataforge env) across an optical-flow seam (NVIDIA's flow engine) so near
 objects do not ghost, and on ``cpu`` with the plain feather. On ``cuda`` the stage stays on the GPU: NVDEC decode,
 remap, flow, blend, NVENC from device memory. It is a derived
 output: nothing reads it as input, slam-rs tracks the two lens cameras of the base, and the lens brightness is not
@@ -27,7 +27,7 @@ Cube layer (``--cube``; off by default). ``cube`` holds the six-face cubemap of 
 the node, a static face-from-IMU ``Transform3D`` (``ChildFromParent``), a plain ``Pinhole`` (RDF) and an RGB AV1
 ``VideoStream`` on the source frameset's stamp. The tables come from the base recording's two cameras through
 ``MeiCamera.project`` and the pictures from its lens videos, so the layer can be added beside an existing base. On ``cube_device`` ``cuda`` (the default when torch sees a GPU) the
-stage stays on the GPU (the dataforge-cuda env): NVDEC decode, one remap per face, NVENC from device memory (SVT-AV1 from
+stage stays on the GPU (the dataforge env): NVDEC decode, one remap per face, NVENC from device memory (SVT-AV1 from
 host memory where NVENC does not encode AV1, e.g. Ampere); ``cpu`` decodes with PyAV and remaps with OpenCV behind the
 same API, and encodes on NVENC when the host has it, else SVT-AV1.
 
@@ -64,7 +64,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import io
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar, Literal
@@ -80,14 +80,14 @@ from numpy import ndarray
 from rerun.catalog import DatasetEntry
 from simplecv.camera_parameters import MeiParameters
 from simplecv.catalog_calibration import CatalogCameraCalibration, read_camera_models_from_store
-from simplecv.imu_calibration import ImuCalibration
+from simplecv.imu_calibration import ImuCalibration, ImuTimeShift
 from simplecv.ops.gpu_image import area_downscale_uint8
 from torch import Tensor
 
 from dataforge import blueprints, paths, schema, writing
 from dataforge.datasets import insta360_cube as cube
 from dataforge.datasets import insta360_panorama
-from dataforge.datasets.base import DataforgeDataset, FrameLimitedConfig
+from dataforge.datasets.base import DataforgeDataset, FrameLimitedConfig, RemoteSequence
 from dataforge.datasets.insta360_blueprint import FACE_CAMS, FIRST_FACE_CAM, PANO_ENTITY, RIG, colsfm_view_rig, segment_layout, segment_walk
 from dataforge.datasets.insta360_lens_video import LENS_FPS, LENS_MAX_SIZE, BaseLensVideos, lens_pictures, read_base_lens_videos
 from dataforge.identity import SequenceIdentity
@@ -183,8 +183,14 @@ def log_face_cameras(recording: rr.RecordingStream, rig: FaceRig) -> None:
 
 
 def layer_device(choice: Literal["cuda", "cpu"] | None) -> torch.device:
-    """A layer's device: the configured one, else ``cuda`` when torch sees a GPU."""
-    return torch.device(choice or ("cuda" if torch.cuda.is_available() else "cpu"))
+    """A layer's device: the configured one, else ``cuda``; the CPU only when configured, never as a fallback.
+
+    Raises:
+        ValueError: If ``cuda`` is the device and NVDEC is unavailable (no torchcodec, or torch sees no CUDA device).
+    """
+    from simplecv.catalog_video_reader import select_decode_device
+
+    return torch.device("cpu") if choice == "cpu" else torch.device(select_decode_device("cuda"))
 
 
 def cube_indices(frames: int, stride: int, limit: int | None) -> Int64[ndarray, " k"]:
@@ -327,7 +333,7 @@ class Insta360Config(FrameLimitedConfig):
     """Half-width of the seam band, degrees either side of the seam plane, where the two lenses are blended."""
     pano_device: Literal["cuda", "cpu"] | None = None
     """Where the panorama is decoded and joined: ``cuda`` (NVDEC, CUDA remap, flow seam on NVOF, NVENC from device
-    memory; the dataforge-cuda env) or ``cpu`` (PyAV, ``cv2.remap``; no NVOF there, so the band is the plain feather;
+    memory; the dataforge env) or ``cpu`` (PyAV, ``cv2.remap``; no NVOF there, so the band is the plain feather;
     NVENC when the host has it, else SVT-AV1). None = ``cuda`` when torch sees a GPU, else ``cpu``."""
     decode_threads: int = 4
     """PyAV threads per lens decoder of the panorama and cube layers on ``cpu``."""
@@ -357,22 +363,68 @@ class Insta360Config(FrameLimitedConfig):
     """Viewing face keyframe interval in sampled framesets, about one second at stride 1."""
     lens_device: Literal["cuda", "cpu"] | None = None
     """Where the base's lens videos are decoded, halved and encoded: ``cuda`` (NVDEC, CUDA box filter, NVENC from device
-    memory, or SVT-AV1 where NVENC does not encode AV1; the dataforge-cuda env) or ``cpu`` (PyAV, torch on the host,
+    memory, or SVT-AV1 where NVENC does not encode AV1; the dataforge env) or ``cpu`` (PyAV, torch on the host,
     NVENC when the host has it, else SVT-AV1). None: ``cuda`` when torch sees a GPU."""
     cube_device: Literal["cuda", "cpu"] | None = None
     """Where the faces are decoded and joined: ``cuda`` (NVDEC, CUDA remap, NVENC from device memory, or SVT-AV1 where NVENC
-    does not encode AV1; the dataforge-cuda env) or ``cpu`` (PyAV, OpenCV remap; NVENC when the host has it, else software AV1). None: ``cuda`` when torch sees a GPU."""
+    does not encode AV1; the dataforge env) or ``cpu`` (PyAV, OpenCV remap; NVENC when the host has it, else software AV1). None: ``cuda`` when torch sees a GPU."""
+
+    @property
+    def smoke_segments(self) -> tuple[str, ...]:
+        """Two X4 Air clips from two days, 0.72 GB of .insv in all."""
+        return (
+            "VID_20261125_102732_00_015",  # 107 MB: a short single-file clip
+            "VID_20261129_090343_00_020",  # 612 MB: a mid-length clip from another day
+        )
+
+
+def write_sensor_metadata(recording: rr.RecordingStream, noise: insta360_io.ImuNoise) -> None:
+    """The sensor_metadata layer: the device profile's IMU noise model and the zero time shift on the IMU."""
+    imu_node: str = schema.imu_path(RIG, 0)
+    recording.log(
+        imu_node,
+        ImuCalibration(
+            gyro_noise_density=noise.gyro_noise_density,
+            accel_noise_density=noise.accel_noise_density,
+            gyro_bias_random_walk=noise.gyro_bias_random_walk,
+            accel_bias_random_walk=noise.accel_bias_random_walk,
+            rate_hz=noise.rate_hz,
+            source=noise.source,
+        ),
+        static=True,
+    )
+    recording.log(imu_node, ImuTimeShift(applied_ns=0, source="none applied: frames carry the profile's time model"), static=True)
 
 
 class Insta360Dataset(DataforgeDataset[Insta360Config, ClipSource]):
-    """Converts ``.insv`` clips into a base layer (lens videos, IMU, calibration) and, on request, a panorama layer."""
+    """Converts ``.insv`` clips into a base layer (lens videos, IMU, calibration), a sensor_metadata layer (the IMU noise
+    model, for a profiled body) and, on request, a panorama layer."""
 
-    layers: tuple[str, ...] = (paths.BASE_LAYER, PANORAMA_LAYER, CUBE_LAYER, CUBE_VIEW_LAYER)
+    layers: tuple[str, ...] = (paths.BASE_LAYER, paths.SENSOR_METADATA_LAYER, PANORAMA_LAYER, CUBE_LAYER, CUBE_VIEW_LAYER)
+
 
     def download(self) -> None:
         """Local device captures: check that the clip directory holds a clip."""
         if not any(self.config.root.glob("*.insv")):
             raise FileNotFoundError(f"no .insv clip in {self.config.root}: copy the camera's clips there")
+
+    final_per_raw: ClassVar[float] = 0.28
+    """Measured 2026-12-07 on the base (AV1 lenses at 1920, since 2026-11-23), the default convert's only sizeable layer: X4 Air
+    clip ``VID_20261118_073341_00_007``, 470.8 MB of base for its first 180.1 s of 1068.6 s (1.67 GB of its 9.92 GB clip),
+    0.28 (``scratch/pipelines-package/proof/local-pr1-pr8/df/timing/convert.jsonl``, 2026-11-27); the X5 clip
+    ``VID_20261113_145021_00_003`` gave 276.6 MB from 1.98 GB, 0.14 (``scratch/slam-blueprints/x5-dataforge``,
+    2026-11-30). The corpus is X4 Air clips, so the X4 Air figure. ``--panorama``, ``--cube`` and ``--cube-view`` add to it."""
+
+    def remote_sequences(self) -> list[RemoteSequence]:
+        """Every discovered clip with the bytes of its ``.insv`` file(s); the clips are local and nothing is deleted after convert."""
+        rows: list[RemoteSequence] = []
+        for identity, source in self.discover():
+            lens_1: Path = source.path.with_name(source.path.name.replace("_00_", "_10_", 1))
+            files: list[Path] = [source.path, lens_1] if lens_1 != source.path and lens_1.is_file() else [source.path]
+            day: str = source.path.name.split("_")[1] if source.path.name.count("_") >= 2 else ""
+            # Group by capture day (``VID_<YYYYMMDD>_...``): one day is one outing, one place and its light.
+            rows.append(RemoteSequence(key=identity.sequence_key, size_bytes=sum(path.stat().st_size for path in files), files=(), group=day))
+        return rows
 
     def discover(self) -> list[tuple[SequenceIdentity, ClipSource]]:
         """Every ``.insv`` clip directly in the root, named by its file stem; a two-file clip (``…_00_…`` holds lens 0
@@ -388,7 +440,7 @@ class Insta360Dataset(DataforgeDataset[Insta360Config, ClipSource]):
         return [(SequenceIdentity(self.config.name, (path.stem,)), ClipSource(path)) for path in paths if not is_lens_1_member(path)]
 
     def convert(self, identity: SequenceIdentity, source: ClipSource, *, force: bool) -> Path:
-        """Write the pending layers of one clip: the base, and the panorama under ``--panorama``."""
+        """Write the pending layers of one clip: the base, the sensor_metadata of a profiled body, and the panorama under ``--panorama``."""
         targets, pending = self.pending_layers(identity, force=force, roots=[self.config.root])
         if not self.config.panorama:
             pending = [layer for layer in pending if layer != PANORAMA_LAYER]
@@ -406,23 +458,29 @@ class Insta360Dataset(DataforgeDataset[Insta360Config, ClipSource]):
                 max_lens_size=LENS_MAX_SIZE,
                 videos=False,
             )
+            writers: dict[str, Callable[[rr.RecordingStream], None]] = {
+                paths.BASE_LAYER: lambda recording: self.write_base(recording, identity, reader),
+                PANORAMA_LAYER: lambda recording: self.write_panorama(recording, targets[paths.BASE_LAYER]),
+                CUBE_LAYER: lambda recording: self.write_cube(recording, targets[paths.BASE_LAYER]),
+                CUBE_VIEW_LAYER: lambda recording: self.write_cube_view(recording, targets[paths.BASE_LAYER]),
+            }
+            noise: insta360_io.ImuNoise | None = reader.rig.imu_noise
+            if noise is None:  # an unprofiled body has no noise model, so slam-rs refuses it; nothing to write
+                pending = [layer for layer in pending if layer != paths.SENSOR_METADATA_LAYER]
+            else:
+                writers[paths.SENSOR_METADATA_LAYER] = functools.partial(write_sensor_metadata, noise=noise)
             self.write_layers(
                 identity,
                 targets,
                 pending,
-                {
-                    paths.BASE_LAYER: lambda recording: self.write_base(recording, identity, reader),
-                    PANORAMA_LAYER: lambda recording: self.write_panorama(recording, targets[paths.BASE_LAYER]),
-                    CUBE_LAYER: lambda recording: self.write_cube(recording, targets[paths.BASE_LAYER]),
-                    CUBE_VIEW_LAYER: lambda recording: self.write_cube_view(recording, targets[paths.BASE_LAYER]),
-                },
+                writers,
                 base_blueprint=segment_layout(panorama=PANORAMA_LAYER in pending, view_faces=CUBE_VIEW_LAYER in pending),
             )
         return targets[paths.BASE_LAYER]
 
     def write_base(self, recording: rr.RecordingStream, identity: SequenceIdentity, reader: insta360_io.InsvReader) -> None:
         """The reader's chunks (cameras at the stored size, exposure, IMU), the lens videos re-encoded, then the exoego:v2
-        tags, the IMU noise and the capture properties."""
+        tags and the capture properties."""
         rig: insta360_io.InsvRig = reader.rig
         width, height = rig.resolution
         stored: tuple[int, int] = reader.stored_size
@@ -433,23 +491,7 @@ class Insta360Dataset(DataforgeDataset[Insta360Config, ClipSource]):
         # Without a device profile the IMU has no pose in the rig (the reader logged the reason), so no sensor is the
         # rig frame and the IMU gets no noise model: slam-rs refuses such a rig instead of running VIO on it.
         log_rig_node(recording, RIG, reference="imu_00" if profiled else None, num_cameras=2, name=rig.camera_type)
-        imu_node: str = schema.imu_path(RIG, 0)
-        recording.log(imu_node, rr.AnyValues(name="imu", kind="imu"), static=True)
-        noise: insta360_io.ImuNoise | None = rig.imu_noise
-        if noise is not None:
-            recording.log(
-                imu_node,
-                ImuCalibration(
-                    gyro_noise_density=noise.gyro_noise_density,
-                    accel_noise_density=noise.accel_noise_density,
-                    gyro_bias_random_walk=noise.gyro_bias_random_walk,
-                    accel_bias_random_walk=noise.accel_bias_random_walk,
-                    rate_hz=noise.rate_hz,
-                    source=noise.source,
-                ),
-                static=True,
-            )
-            recording.log(imu_node, rr.AnyValues(applied_time_shift_ns=0, time_shift_source="none: frames carry the profile's time model"), static=True)
+        recording.log(schema.imu_path(RIG, 0), rr.AnyValues(name="imu", kind="imu"), static=True)
         for cam in range(2):
             name: str = f"lens{cam}"
             recording.log(schema.cam_path(RIG, cam), rr.AnyValues(name=name, kind="rgb"), static=True)
@@ -646,6 +688,6 @@ class Insta360Dataset(DataforgeDataset[Insta360Config, ClipSource]):
             2,
             rig=RIG,
             run_source=RUN_SOURCE,
-            eye_controls=blueprints.follow_eye_controls((0.0, -1.0, 0.0), (-1.0, 0.0, 0.0)),
+            chase=blueprints.ChaseEye("+z", 3.0),
             front_pane=blueprints.camera_view("lens0", RIG, 0, contents=[schema.video_path(RIG, 0)]),
         )

@@ -14,7 +14,7 @@ use crate::{
 use cubecl::prelude::*;
 use kornia_staging_3d::camera::{
     BrownConrady, CameraModel, CameraModelKind, DoubleSphere, Equirectangular, Eucm,
-    KannalaBrandt4, Mei, MeiDistortion, ProjectionReject, UnprojectError,
+    KannalaBrandt4, Mei, MeiDistortion, Pinhole, ProjectionReject, UnprojectError,
 };
 
 /// Values per output record: pixel or bearing, the 2x3 Jacobian, then the status.
@@ -196,6 +196,7 @@ fn assert_projection(cpu: &CameraModelKind<f32>, points: &[[f32; 3]]) -> (f32, f
                 m.project_with_jacobians(*point, Some(&mut jp), None)
             }
             CameraModelKind::Mei(m) => m.project_with_jacobians(*point, Some(&mut jp), None),
+            CameraModelKind::Pinhole(m) => m.project_with_jacobians(*point, Some(&mut jp), None),
             other => panic!("no device camera for {other:?}"),
         };
         let status = projection_status(got[8]);
@@ -307,7 +308,7 @@ fn assert_inverse(cpu: &CameraModelKind<f32>, pixels: &[[f32; 2]]) -> (f32, usiz
     (worst, valid)
 }
 
-/// RoboCap cam 0 KB4 `fx fy cx cy k1 k2 k3 k4`, copied from slam-rs `configs/robocap_calib_downscale3.json`.
+/// RoboCap cam 0 KB4 `fx fy cx cy k1 k2 k3 k4`: Cap A at 640x360 (slam-rs `configs/robocap/f408193e6447b3b0.json` to float32 rounding).
 #[allow(clippy::excessive_precision)]
 const ROBOCAP_KB4: [f64; 8] = [
     212.14536598347505,
@@ -467,7 +468,14 @@ fn device_camera_packs_cpu_constants_and_refuses_general_models() {
     let device = DeviceCamera::from_model(&CameraModelKind::DoubleSphere(ds)).unwrap();
     assert_eq!(device.device_parameters()[6], ds.domain_bound());
     let pinhole = kornia_staging_3d::camera::Pinhole::new([400.0, 400.0, 320.0, 240.0]).unwrap();
-    assert!(DeviceCamera::from_model(&CameraModelKind::Pinhole(pinhole)).is_none());
+    let device = DeviceCamera::from_model(&CameraModelKind::Pinhole(pinhole)).unwrap();
+    assert_eq!(device.model_id(), crate::camera::MODEL_PINHOLE);
+    assert_eq!(device.device_parameters(), pinhole.params());
+    let mut prism = [0.0; 18];
+    prism[..4].copy_from_slice(&[400.0, 400.0, 320.0, 240.0]);
+    prism[12] = 1e-4;
+    let brown_prism = BrownConrady::new(prism, None).unwrap();
+    assert!(DeviceCamera::from_model(&CameraModelKind::BrownConrady(brown_prism)).is_none());
 }
 
 /// X4 Air lens 0 at 1920 px, V3 string: `fx fy cx cy xi`, then `k1 k2 k3 p1 p2`.
@@ -606,4 +614,34 @@ fn mei_v3_and_v6_match_cpu_to_the_field_edge() {
             far.len()
         );
     }
+}
+
+#[test]
+fn pinhole_matches_cpu_projection_jacobian_and_inverse() {
+    let camera = Pinhole::new([207.54301, 207.54301, 232.89363, 228.92879]).unwrap();
+    let cpu = CameraModelKind::Pinhole(camera);
+    let mut points = Vec::new();
+    for iy in -10..=10 {
+        for ix in -12..=12 {
+            points.push([ix as f32 * 0.25, iy as f32 * 0.25, 1.0]);
+            points.push([ix as f32 * 0.1, iy as f32 * 0.1, 0.2]);
+        }
+    }
+    points.extend([
+        [0.0, 0.0, 0.0],
+        [0.1, -0.2, -1.0],
+        [0.0, 0.0, 1e-6],
+        [f32::NAN, 0.0, 1.0],
+        [0.0, f32::INFINITY, 1.0],
+        [0.0, 0.0, f32::NEG_INFINITY],
+    ]);
+    let (pixel, jacobian, valid) = assert_projection(&cpu, &points);
+    assert!(valid > 800, "valid points: {valid}");
+    let mut pixels = image_pixels(544.0, 448.0);
+    pixels.extend([[f32::NAN, 100.0], [100.0, f32::INFINITY]]);
+    let (bearing, inverse_valid) = assert_inverse(&cpu, &pixels);
+    assert!(inverse_valid > 1000, "inverse valid: {inverse_valid}");
+    println!(
+        "Pinhole: pixel {pixel:e} px, Jacobian {jacobian:e} rel ({valid} points), bearing {bearing:e} px ({inverse_valid} pixels)"
+    );
 }

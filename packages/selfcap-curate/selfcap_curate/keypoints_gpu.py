@@ -194,7 +194,7 @@ def open_chunk_sources(video: ChunkedVideoDecoder, chunks: list[Int64[ndarray, "
     """One decoder per time chunk over the phone's reader: the chunks advance in lockstep, so each keeps its own place, and
     walks forward, so one open chunk each."""
     return [
-        decode_wanted(ChunkedVideoDecoder(video.reader, video.stream, video.device, max_open=1), chunk, batch=TRACK_DECODE_BATCH)
+        decode_wanted(ChunkedVideoDecoder(video.reader, video.stream, video.device), chunk, batch=TRACK_DECODE_BATCH)
         for chunk in chunks
     ]
 

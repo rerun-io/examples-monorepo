@@ -1,6 +1,6 @@
 //! Encoder presets, Rerun payload ownership, and Linux process telemetry.
 use kornia_image::ImageSize;
-use kornia_staging_io::video::{EncoderConfig, EncoderStats, VideoError};
+use kornia_staging_io::video::{Codec, EncoderConfig, EncoderStats, VideoError};
 use std::str::FromStr;
 
 /// One encoded camera frame, shared by the save stream and preview.
@@ -11,7 +11,7 @@ pub struct VideoSample {
     /// Input timestamp in nanoseconds.
     pub t_ns: i64,
     /// Shared Annex-B bytes; cloning does not copy pixels.
-    pub data: rerun::datatypes::Blob,
+    pub data: rerun::encodings::Blob,
     /// Whether this access unit contains an IDR slice.
     pub keyframe: bool,
 }
@@ -91,6 +91,7 @@ pub fn mpp(size: ImageSize, fps: u32, bps: u32, gop: u32) -> Result<EncoderConfi
     EncoderConfig::gst(
         size,
         fps,
+        Codec::H264,
         &[
             "mpph264enc",
             &bps,
@@ -116,6 +117,7 @@ pub fn openh264(
     EncoderConfig::gst(
         size,
         fps,
+        Codec::H264,
         &[
             "videoconvert",
             "!",
@@ -197,7 +199,7 @@ pub fn process_cpu_seconds(pid: u32) -> Option<f64> {
 mod tests {
     use super::*;
     use kornia_image::Image;
-    use kornia_staging_io::video::{H264Encoder, has_nal};
+    use kornia_staging_io::video::{ProcessEncoder, has_nal};
     use std::process::{Command, Stdio};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -273,7 +275,7 @@ mod tests {
         };
         let samples = Arc::new(Mutex::new(Vec::new()));
         let collected = samples.clone();
-        let mut encoder = H264Encoder::spawn(&config, move |sample| {
+        let mut encoder = ProcessEncoder::spawn(&config, move |sample| {
             if let Ok(mut s) = collected.lock() {
                 s.push(sample);
             }

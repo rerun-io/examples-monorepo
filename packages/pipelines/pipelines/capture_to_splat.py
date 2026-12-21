@@ -2,7 +2,8 @@
 
 Each step is a stage package's pixi task, which reads its inputs from the catalog and writes, registers and records one
 layer of the segment. The flow passes only the catalog URL, the segment and an output directory. The catalog dataset is
-the segment's prefix (``insta360__<clip>``: dataset ``insta360``), which is also how slam-rs finds its rig.
+``dataforge-`` and the segment's prefix (``insta360__<clip>``: dataset ``dataforge-insta360``), as ``dataforge-register``
+names it; slam-rs finds its rig the same way. RoboCap keeps the shared catalog's ``robocap``.
 """
 
 from pathlib import Path
@@ -16,8 +17,10 @@ masks, colsfm on the six faces). ``robocap``: the cap's fisheye cameras, no mask
 
 
 def dataset_of(segment: str) -> str:
-    """The catalog dataset of a segment: its prefix before ``__``."""
-    return segment.split("__", 1)[0]
+    """The catalog dataset of a segment: ``dataforge-<prefix>``, as ``dataforge-register`` names it; RoboCap keeps the
+    shared catalog's ``robocap``."""
+    prefix: str = segment.split("__", 1)[0]
+    return prefix if prefix == "robocap" else f"dataforge-{prefix}"
 
 
 def flow_steps(profile: InputProfile, *, segment: str, catalog_url: str, output_root: Path) -> tuple[Step, ...]:
@@ -56,7 +59,7 @@ def flow_steps(profile: InputProfile, *, segment: str, catalog_url: str, output_
         Step("lens_masks", "lens_mask", dataset, segment, (Task("posekit", "posekit-lens-masks", lens_masks),)),
         # The lens masks are the cameras' people_mask entities in the lens_mask layer; the face masks, the faces' in masks.
         Step("slam", "slam_rs", dataset, segment, (Task("slam-rs-cuda", "slam-rs-catalog-layer", (*slam, "--mask-entity", "people_mask")),)),
-        Step("face_masks", "masks", dataset, segment, (Task("dataforge-cuda", "dataforge-insta360-face-masks",
+        Step("face_masks", "masks", dataset, segment, (Task("dataforge", "dataforge-insta360-face-masks",
              ("--segment", segment, "--catalog-url", catalog_url, "--output-dir", str(root / "masks"))),)),
         Step("colsfm", "colsfm", dataset, segment, (Task("colsfm", "colsfm-catalog", (
             *colsfm, "--source.cameras", "cube6_front0", "cube6_front1", "cube6_left", "cube6_right", "cube6_up", "cube6_down",

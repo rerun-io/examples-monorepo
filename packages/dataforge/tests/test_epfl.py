@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from conftest import assert_raw_root_guarded
 
-from dataforge.datasets.epfl_source import CAMERA_NAMES, read_timestamps
+from dataforge.datasets.epfl_source import CAMERA_NAMES, Fit, FitBatch, PoseBatch, PoseRow, read_timestamps
 
 
 def test_camera_order_and_device_clock(tmp_path: Path) -> None:
@@ -80,7 +80,7 @@ def test_hololens_dropout_and_frame_sequence(tmp_path: Path) -> None:
     import csv
     import json
 
-    from dataforge.datasets.epfl_source import holo_batches, pose_batches
+    from dataforge.datasets.epfl_source import holo_batches, pose_column_batches
 
     path = tmp_path / "holo.csv"
     with path.open("w", newline="") as handle:
@@ -101,11 +101,12 @@ def test_hololens_dropout_and_frame_sequence(tmp_path: Path) -> None:
             writer.writerow(row)
             writer.writerow(row)
     with pytest.raises(ValueError, match="consecutive"):
-        list(pose_batches(tmp_path, 2, total=None))
+        list(pose_column_batches(tmp_path, 2, total=None))
 
 
 def test_full_rational_projection_and_visibility() -> None:
-    from dataforge.datasets.epfl_layers import project_keypoints
+    from dataforge import projections
+    from dataforge.datasets.epfl_layers import exo_projection_camera
     from dataforge.datasets.epfl_source import ExoCamera
 
     camera = ExoCamera(
@@ -115,7 +116,7 @@ def test_full_rational_projection_and_visibility() -> None:
     )
     points = np.full((1, 133, 3), np.nan, dtype=np.float32)
     points[0, :3] = [[1, 0, 1], [0, 0, -1], [0, 0, 1]]
-    pixels = project_keypoints(camera, points)
+    pixels = projections.project_points(exo_projection_camera(camera), points)
     # k4=1 divides x=1 by two: ignoring the rational denominator gives 740.
     np.testing.assert_allclose(pixels[0, 0], [690, 360])
     assert np.isnan(pixels[0, 1]).all()
@@ -131,7 +132,7 @@ def test_pose_rrd_preserves_residuals_and_layer_ownership(tmp_path: Path) -> Non
     from dataforge.datasets.epfl_source import FITS, parse_pose_row
 
     mano, smpl = pose_cells()
-    row = parse_pose_row(mano, smpl)
+    batch = pose_batch([parse_pose_row(mano, smpl)])
     times = np.array([29300000000], dtype=np.int64)
     frames = np.array([0], dtype=np.int64)
     for body in (False, True):
@@ -139,7 +140,7 @@ def test_pose_rrd_preserves_residuals_and_layer_ownership(tmp_path: Path) -> Non
         with writing.atomic_recording(target, recording_id="epfl-test", send_properties=False) as recording:
             specs = FITS[2:] if body else FITS[:2]
             start_parameters(recording, specs)
-            (write_pose if body else write_hand_pose)(recording, [row], times, frames, specs=specs)
+            (write_pose if body else write_hand_pose)(recording, batch, times, frames, specs=specs)
         chunks = read_chunks(target)
         assert any(c.entity_path == "/world/gt/coco133_xyz" for c in chunks) == (not body)
         residuals = [c.to_record_batch().column("Scalars:scalars").to_pylist()[0][0] for c in chunks if str(c.entity_path).endswith("/l2_dist")]
@@ -167,55 +168,6 @@ def test_blueprint_and_discovery_missing_assets(tmp_path: Path, capsys: pytest.C
     session.mkdir(parents=True)
     assert dataset.discover() == []
     assert "pose3d_mano.csv" in capsys.readouterr().out
-
-
-def test_rejected_meshes_actions_and_projection_rrds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from conftest import read_chunks
-
-    from dataforge import writing
-    from dataforge.actions import Segment
-    from dataforge.datasets.epfl_layers import write_actions, write_projections
-    from dataforge.datasets.epfl_mesh import MeshWriter
-    from dataforge.datasets.epfl_source import EXO_CAMERAS, FITS, ExoCamera, parse_pose_row
-
-    mano, smpl = pose_cells()
-    mano["l2_dist_left"] = mano["l2_dist_right"] = smpl["l2_dist"] = ""
-    row = parse_pose_row(mano, smpl)
-    times = np.array([29300000000], dtype=np.int64)
-    frames = np.array([0], dtype=np.int64)
-    camera = ExoCamera(np.eye(3), np.zeros(8), np.eye(4))
-    # Rejected rows never evaluate a model; only the asset-path checks need fixtures.
-    import simplecv
-
-    monkeypatch.setattr(simplecv, "__file__", str(tmp_path / "__init__.py"))
-    (tmp_path / "data").mkdir()
-    for side in ("LEFT", "RIGHT"):
-        (tmp_path / "data" / f"MANO_{side}.pkl").touch()
-    (tmp_path / "smpl").mkdir()
-    (tmp_path / "smpl/SMPL_NEUTRAL.pkl").touch()
-    target = tmp_path / "derived.rrd"
-    with writing.atomic_recording(target, recording_id="derived", send_properties=False) as recording:
-        MeshWriter(tmp_path).write(recording, [row], times, frames, specs=FITS[:2])
-        write_actions(recording, {"fine": [Segment(0, 1, "Grab")]}, times)
-        write_projections(recording, {name: camera for name in EXO_CAMERAS}, [row], times, frames)
-    chunks = read_chunks(target)
-    vertex_batches = [c.to_record_batch() for c in chunks if "Mesh3D:vertex_positions" in c.to_record_batch().schema.names]
-    assert len(vertex_batches) == 2
-    assert all(b.column("Mesh3D:vertex_positions").to_pylist() == [[]] for b in vertex_batches)
-    action = next(c.to_record_batch() for c in chunks if str(c.entity_path) == "/task/actions/fine")
-    assert action.column("TextDocument:text").to_pylist() == [["Grab"]]
-    assert len({str(c.entity_path) for c in chunks if str(c.entity_path).endswith("/coco133_uv_projected")}) == 9
-
-
-def test_missing_smpl_fails_before_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from dataforge.datasets.epfl import EpflConfig
-    from dataforge.identity import SequenceIdentity
-
-    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
-    dataset = EpflConfig(root=tmp_path / "raw", smpl_model_root=tmp_path / "absent").setup()
-    with pytest.raises(FileNotFoundError, match="official neutral SMPL"):
-        dataset.convert(SequenceIdentity("epfl", ("train", "subject", "session")), "train/subject/session", force=True)
-    assert not (tmp_path / "out").exists()
 
 
 def test_action_end_at_clock_length_keeps_last_frame_active() -> None:
@@ -267,7 +219,7 @@ def test_calibration_separates_static_and_moving_cameras(tmp_path: Path) -> None
 def test_readers_check_full_count_but_allow_prefix(tmp_path: Path) -> None:
     import csv
 
-    from dataforge.datasets.epfl_source import holo_batches, pose_batches
+    from dataforge.datasets.epfl_source import holo_batches, pose_column_batches
 
     holo = tmp_path / "holo.csv"
     holo.write_text("world2holo\n[]\n[]\n")
@@ -282,29 +234,12 @@ def test_readers_check_full_count_but_allow_prefix(tmp_path: Path) -> None:
             writer.writeheader()
             writer.writerow(row)
             writer.writerow({**row, "rgb_frameid": "871"})
-    assert sum(len(batch) for batch in pose_batches(tmp_path, 1, total=2)) == 1
-    assert sum(len(batch) for batch in pose_batches(tmp_path, 2, total=2)) == 2
+    assert sum(len(batch) for batch in pose_column_batches(tmp_path, 1, total=2)) == 1
+    assert sum(len(batch) for batch in pose_column_batches(tmp_path, 2, total=2)) == 2
     with pytest.raises(ValueError, match="expected count"):
-        list(pose_batches(tmp_path, 1))
+        list(pose_column_batches(tmp_path, 1))
     with pytest.raises(ValueError, match="expected count"):
-        list(pose_batches(tmp_path, 3))
-
-
-def test_missing_mano_fails_before_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import simplecv
-
-    from dataforge.datasets.epfl import EpflConfig
-    from dataforge.identity import SequenceIdentity
-
-    model_root = tmp_path / "models"
-    (model_root / "smpl").mkdir(parents=True)
-    (model_root / "smpl/SMPL_NEUTRAL.npz").touch()
-    monkeypatch.setattr(simplecv, "__file__", str(tmp_path / "__init__.py"))
-    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
-    dataset = EpflConfig(root=tmp_path / "raw", smpl_model_root=model_root).setup()
-    with pytest.raises(FileNotFoundError, match=str(tmp_path / "data/MANO_LEFT.pkl")):
-        dataset.convert(SequenceIdentity("epfl", ("train", "subject", "session")), "train/subject/session", force=True)
-    assert not (tmp_path / "out").exists()
+        list(pose_column_batches(tmp_path, 3))
 
 
 @pytest.mark.parametrize("unsupported", ["shared_strings", "extra_sheet", "formula", "boolean"])
@@ -337,3 +272,174 @@ def test_default_root_is_the_dataset_directory_under_the_raw_root(monkeypatch: p
 
     monkeypatch.setenv("DATAFORGE_RAW_ROOT", "/raw")
     assert EpflConfig().root == Path("/raw/epfl")
+
+
+def test_the_card_never_reads_the_meshes_older_conversions_registered() -> None:
+    """Older EPFL segments still hold per-frame SMPL and MANO meshes (~5.8 GB per session); the preview card must skip them."""
+    from dataforge import preview, schema
+    from dataforge.datasets.epfl import EpflConfig
+
+    card = EpflConfig().setup().table_blueprint()
+    meshes = [schema.body_path("mesh"), schema.hand_mesh_path("left"), schema.hand_mesh_path("right")]
+    entities = [*meshes, schema.body_path("smpl"), schema.hand_mano_path("left"), "/world/gt/coco133_xyz"]
+    selected = preview.card_entities(preview.entity_placeholders(entities), card, preview.pane_camera(card) or preview.PreviewCamera(0, 0))
+    assert not set(meshes) & selected
+    assert {schema.hand_mano_path("left"), "/world/gt/coco133_xyz"} <= selected
+
+
+def test_pose_column_batches_matches_per_row_parser(tmp_path: Path) -> None:
+    """Direct Arrow CSV columnar parsing agrees bit-for-bit with parse_pose_row across NaNs, rejections and errors."""
+    import csv
+
+    from dataforge.datasets.epfl_source import parse_pose_row, pose_column_batches
+
+    mano0, smpl0 = pose_cells()
+    mano1, smpl1 = pose_cells()
+    mano1["rgb_frameid"] = "871"
+    smpl1["rgb_frameid"] = "871"
+    mano1["l2_dist_left"] = ""  # empty residual rejects left
+    mano1["l2_dist_right"] = "0.06"  # at threshold rejects right
+    smpl1["kp3ds"] = smpl1["kp3ds"].replace("1, 2, 3", "nan, 2, 3", 1)
+    smpl1["kp3ds_conf"] = smpl1["kp3ds_conf"].replace("0.8", "nan", 1)
+
+    for model, rows in (("mano", [mano0, mano1]), ("smpl", [smpl0, smpl1])):
+        with (tmp_path / f"pose3d_{model}.csv").open("w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+
+    expected = pose_batch([parse_pose_row(mano0, smpl0), parse_pose_row(mano1, smpl1)])
+    actual = next(pose_column_batches(tmp_path, 2, total=None))
+    np.testing.assert_array_equal(actual.rgb_frameid, expected.rgb_frameid)
+    np.testing.assert_array_equal(actual.positions, expected.positions)
+    np.testing.assert_array_equal(actual.confidence, expected.confidence)
+    for name in ("left", "right", "body"):
+        a_fit, e_fit = actual.fits[name], expected.fits[name]
+        np.testing.assert_array_equal(a_fit.poses, e_fit.poses)
+        np.testing.assert_array_equal(a_fit.Rh, e_fit.Rh)
+        np.testing.assert_array_equal(a_fit.Th, e_fit.Th)
+        np.testing.assert_array_equal(a_fit.shapes, e_fit.shapes)
+        np.testing.assert_array_equal(a_fit.l2_dist, e_fit.l2_dist)
+
+    # Non-consecutive rgb_frameid must still raise
+    mano1["rgb_frameid"] = "873"
+    smpl1["rgb_frameid"] = "873"
+    for model, rows in (("mano", [mano0, mano1]), ("smpl", [smpl0, smpl1])):
+        with (tmp_path / f"pose3d_{model}.csv").open("w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+    with pytest.raises(ValueError, match="consecutive"):
+        list(pose_column_batches(tmp_path, 2, total=None))
+
+
+def test_pose_column_batches_handles_embedded_newlines_and_checks_every_cell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H4: Arrow parses embedded newlines natively, rejects per-cell nested shifts, and reports exact bad row index."""
+    import csv
+    import json
+
+    from dataforge.datasets import epfl_source
+
+    monkeypatch.setattr(epfl_source, "BATCH_SIZE", 2)
+    mano_rows = []
+    smpl_rows = []
+    for i in range(4):
+        m, s = pose_cells()
+        m["rgb_frameid"] = str(870 + i)
+        s["rgb_frameid"] = str(870 + i)
+        if i == 2:
+            # Valid quoted JSON with embedded newline parses natively in Arrow without fallback or warnings.
+            s["Rh"] = "[0.0,\n 0.0, 0.0]"
+        mano_rows.append(m)
+        smpl_rows.append(s)
+    for model, rows in (("mano", mano_rows), ("smpl", smpl_rows)):
+        with (tmp_path / f"pose3d_{model}.csv").open("w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+
+    batches = list(epfl_source.pose_column_batches(tmp_path, 4, total=4))
+    assert [b.rgb_frameid.tolist() for b in batches] == [[870, 871], [872, 873]]
+
+    # Malformed cell on row 2 must raise with exact row index 2 after batch 0 without re-yielding batch 0.
+    smpl_rows[2]["Rh"] = "[0.0, 0.0]"
+    with (tmp_path / "pose3d_smpl.csv").open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(smpl_rows[0]))
+        writer.writeheader()
+        writer.writerows(smpl_rows)
+    stream = epfl_source.pose_column_batches(tmp_path, 4, total=4)
+    first = next(stream)
+    assert first.rgb_frameid.tolist() == [870, 871]
+    with pytest.raises(ValueError, match="invalid pose row 2"):
+        next(stream)
+
+    # Shifted nested cell widths (41 triples + 43 triples = same 84-triple total) must fail per-cell check.
+    smpl_rows[2]["Rh"] = "[0.0, 0.0, 0.0]"
+    mano_rows[0]["kp3ds"] = json.dumps([[1, 2, 3]] * 41)
+    mano_rows[1]["kp3ds"] = json.dumps([[1, 2, 3]] * 43)
+    for model, rows in (("mano", mano_rows[:2]), ("smpl", smpl_rows[:2])):
+        with (tmp_path / f"pose3d_{model}.csv").open("w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+    with pytest.raises(ValueError, match="invalid pose row 0"):
+        list(epfl_source.pose_column_batches(tmp_path, 2, total=2))
+
+
+def test_an_empty_rgb_frameid_is_the_named_row_error_not_a_nan(tmp_path: Path) -> None:
+    import csv
+
+    from dataforge.datasets.epfl_source import pose_column_batches
+
+    mano0, smpl0 = pose_cells()
+    mano1, smpl1 = pose_cells()
+    mano1["rgb_frameid"] = smpl1["rgb_frameid"] = ""
+    for model, rows in (("mano", [mano0, mano1]), ("smpl", [smpl0, smpl1])):
+        with (tmp_path / f"pose3d_{model}.csv").open("w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+    with pytest.raises(ValueError, match="invalid pose row 1: empty rgb_frameid"):
+        list(pose_column_batches(tmp_path, 2, total=None))
+
+
+def pose_batch(rows: list[PoseRow]) -> PoseBatch:
+    """Pack per-row ``parse_pose_row`` results into the columnar ``PoseBatch`` the Arrow reader returns."""
+
+    def pack(fits: list[Fit]) -> FitBatch:
+        return FitBatch(
+            poses=np.stack([fit.parameters.poses for fit in fits]),
+            Rh=np.stack([fit.parameters.Rh for fit in fits]),
+            Th=np.stack([fit.parameters.Th for fit in fits]),
+            shapes=np.stack([fit.parameters.shapes for fit in fits]),
+            l2_dist=np.array([fit.parameters.l2_dist for fit in fits], dtype=np.float64),
+        )
+
+    return PoseBatch(
+        rgb_frameid=np.array([row.rgb_frameid for row in rows], dtype=np.int64),
+        positions=np.stack([row.positions for row in rows]),
+        confidence=np.stack([row.confidence for row in rows]),
+        fits={"left": pack([row.left for row in rows]), "right": pack([row.right for row in rows]), "body": pack([row.body for row in rows])},
+    )
+
+
+def test_a_spaced_empty_holo_cell_is_an_absent_pose_and_an_empty_cell_is_the_named_row_error(tmp_path: Path) -> None:
+    import csv
+    import json
+
+    from dataforge.datasets.epfl_source import holo_batches
+
+    def holo(path: Path, cells: list[str]) -> Path:
+        with path.open("w", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["world2holo"])
+            writer.writerows([cell] for cell in cells)
+        return path
+
+    matrix: str = json.dumps(np.eye(4).tolist())
+    transforms = next(holo_batches(holo(tmp_path / "spaced.csv", [matrix, "[ ]"]), 2, total=None))
+    assert np.array_equal(transforms[0], np.eye(4)) and np.isnan(transforms[1]).all()
+    with pytest.raises(ValueError, match="row 1: empty world2holo cell"):
+        next(holo_batches(holo(tmp_path / "empty.csv", [matrix, ""]), 2, total=None))

@@ -22,7 +22,7 @@ from dataforge.datasets.harmony4d_layers import EGO_RIG_OFFSET, LAYERS, Clock, w
 from dataforge.datasets.harmony4d_source import ARIA_MODES, FPS, ZipSequenceFiles, read_sequence, sequences_in
 from dataforge.identity import SequenceIdentity
 from dataforge.smpl import fetch_smpl_neutral, smpl_faces
-from dataforge.transports import FetchReport, HfFileInfo, hf_fetch_verified, hf_list_files
+from dataforge.transports import FetchReport, HfFileInfo, RemoteFiles, hf_fetch_verified_many, hf_jobs, hf_list_files
 
 SOURCE_REPO: str = "Jyun-Ting/Harmony4D"
 SOURCE_REVISION: str = "3fedb23fd9d1a92541d98ccbce025c695bd752e4"
@@ -39,7 +39,8 @@ def scene_view(*, card: bool = False) -> rrb.Spatial3DView:
     """The scene, z up, for takes of up to ``EXO_SLOTS`` GoPros and the glasses on ``EGO_PANES`` (rules on absent entities do nothing).
 
     Lens-projected keypoints and boxes stay in the panes; a card drops every video, a layout hides them (a hidden video is
-    not decoded). The default grid is off: the world origin is aria01's first head pose, ~1.5 m above the floor.
+    not decoded). A card also drops both people's SMPL meshes and shows their skeletons: Pablo, 2026-12-01, meshes later
+    (they made the preview layer 28.9 MB). The default grid is off: the world origin is aria01's first head pose, ~1.5 m above the floor.
     """
     slots: list[tuple[int, int]] = [(rig, 0) for rig in range(1, EXO_SLOTS + 1)] + [(rig, cam) for rig in EGO_PANES for cam in range(len(ARIA_MODES))]
     return rrb.Spatial3DView(
@@ -50,6 +51,7 @@ def scene_view(*, card: bool = False) -> rrb.Spatial3DView:
             *(f"- {schema.coco133_uv_projected_path(rig, cam)}/**" for rig, cam in slots),
             *(f"- {schema.pinhole_path(rig, cam)}/boxes/**" for rig, cam in slots),
             *(blueprints.video_exclusions(slots) if card else []),
+            *((f"- {schema.person_body_path(person, 'mesh')}/**" for person in range(len(EGO_PANES))) if card else ()),
         ],
         overrides=None if card else {schema.video_path(rig, cam): rrb.EntityBehavior(visible=False) for rig, cam in slots},
         eye_controls=rrb.EyeControls3D(kind=rrb.Eye3DKind.Orbital),  # no pose: the viewer fits the eye to each take's camera ring
@@ -72,7 +74,7 @@ class Harmony4dConfig(FrameLimitedConfig):
     """The release as ``dataforge-download harmony4d`` lays it out: ``<root>/<split>/<scene>.zip``."""
 
     command: ClassVar[str] = "harmony4d"
-    """CLI and catalog dataset name."""
+    """CLI name."""
     _target: type = field(default_factory=lambda: Harmony4dDataset)
     """Dataset constructor."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "harmony4d")
@@ -85,6 +87,14 @@ class Harmony4dConfig(FrameLimitedConfig):
     @property
     def smpl_root(self) -> Path:
         return self.smpl_model_root or self.root / "body_models"
+
+    @property
+    def smoke_segments(self) -> tuple[str, ...]:
+        """One sequence each of the two smallest zips (4.0 GB together)."""
+        return (
+            "test/01_hugging/002_hugging",  # the smallest zip (1.7 GB), the hugging activity
+            "test/15_mma4/016_mma4",  # second smallest zip (2.3 GB), the mma activity
+        )
 
     def selects(self, key: str) -> bool:
         """Whether ``sequences`` names this archive or sequence key, or one that contains it."""
@@ -99,7 +109,20 @@ def archive_key(path: str) -> str:
 class Harmony4dDataset(DataforgeDataset[Harmony4dConfig, Harmony4dSequence]):
     """Download the release zips, then convert each sequence from its zip in place."""
 
+    trail_rigs: ClassVar[tuple[int, ...]] = EGO_PANES
+    """Both Aria wearers: the moving rig(s) whose head trail ``dataforge-trail`` derives."""
+
+    selects_in_discover = True
+    """``discover()`` applies ``Harmony4dConfig.selects`` (archive or sequence keys) without opening an unselected zip."""
+    download_selects = True
+    """``download()`` fetches only the zips the selection names."""
+
     layers = LAYERS
+    final_per_raw = 0.12
+    """The full run of 2026-10-13 (22 zips, 208 sequences, 351.6 GB -> 40.7 GB of base, body_mesh, body_pose and projections in
+    ``dataforge-harmony4d-rrd``); 0.13 on the 2026-12-01 smoke run (2 zips, ``dataforge-rrd/smoke/harmony4d/timing``)."""
+    segments_per_row = 208 / 22
+    """208 converted sequences across 22 release zips (~9.5 segments per listed zip)."""
     _open: tuple[Path, dict[str, ZipSequenceFiles]] | None = None
     """The zip the last sequence came from, kept open with every sequence of it listed: discover sorts a zip's sequences
     together, and parsing a 40 GB zip's central directory takes seconds."""
@@ -110,22 +133,38 @@ class Harmony4dDataset(DataforgeDataset[Harmony4dConfig, Harmony4dSequence]):
 
     def remote_sequences(self) -> list[RemoteSequence]:
         """One entry per zip: the release packs a scene's sequences into one archive, so a zip is the unit to fetch and prune."""
-        return [RemoteSequence(archive_key(file.path), file.size_bytes, (file.path,)) for file in self.archives()]
+        # Grouped by activity (``hugging``, ``sword``, ``mma`` ... from ``test/05_sword2.zip``): a zip is one scene of one split.
+        return [
+            RemoteSequence(archive_key(file.path), file.size_bytes, (file.path,), group=re.sub(r"\d*(_part\d+)?$", "", archive_key(file.path).split("_", 1)[1]))
+            for file in self.archives()
+        ]
+
+    def _selected_archives(self) -> list[HfFileInfo]:
+        """Selected release zips, in ``config.sequences`` order when explicitly named."""
+        archives: list[HfFileInfo] = self.archives()
+        by_key: dict[str, HfFileInfo] = {archive_key(file.path): file for file in archives}
+        if self.config.sequences is None:
+            return archives
+        unknown: list[str] = [key for key in self.config.sequences if "/".join(key.split("/")[:2]) not in by_key]
+        if unknown:
+            raise ValueError(f"harmony4d: no archive for {unknown} at {SOURCE_REPO}@{SOURCE_REVISION[:8]}; see `dataforge-download harmony4d --list-remote`")
+        ordered_keys: list[str] = list(dict.fromkeys("/".join(key.split("/")[:2]) for key in self.config.sequences))
+        return [by_key[key] for key in ordered_keys]
 
     def download(self) -> None:
         """Fetch the selected zips (size and LFS sha256 checked) and the SMPL model unless in place; never deletes a raw file."""
-        archives: list[HfFileInfo] = self.archives()
-        known: set[str] = {archive_key(file.path) for file in archives}
-        if self.config.sequences is not None:
-            unknown: list[str] = [key for key in self.config.sequences if "/".join(key.split("/")[:2]) not in known]
-            if unknown:
-                raise ValueError(f"harmony4d: no archive for {unknown} at {SOURCE_REPO}@{SOURCE_REVISION[:8]}; see `dataforge-download harmony4d --list-remote`")
+        selected: list[HfFileInfo] = self._selected_archives()
         report: FetchReport = FetchReport()
-        for file in archives:
-            if self.config.selects(archive_key(file.path)):
-                report.count(hf_fetch_verified(SOURCE_REPO, file, local_dir=self.config.root, revision=SOURCE_REVISION), file.size_bytes)
+        hf_fetch_verified_many(SOURCE_REPO, selected, local_dir=self.config.root, revision=SOURCE_REVISION, report=report)
         fetch_smpl_neutral(self.config.root, self.config.smpl_model_root)
         print(f"harmony4d download: {report.summary()}")
+
+    def remote_files(self) -> RemoteFiles:
+        """Each selected zip is one row (``test/01_hugging``), signed lazily on the Hub's CDN; the SMPL model is fetched first."""
+        fetch_smpl_neutral(self.config.root, self.config.smpl_model_root)
+        return RemoteFiles(
+            {archive_key(file.path): hf_jobs(SOURCE_REPO, [file], local_dir=self.config.root, revision=SOURCE_REVISION) for file in self._selected_archives()}
+        )
 
     def discover(self) -> list[tuple[SequenceIdentity, Harmony4dSequence]]:
         """Every sequence directory (one with an ``exo/`` tree) inside the local zips; zips not yet downloaded are skipped."""
@@ -146,6 +185,10 @@ class Harmony4dDataset(DataforgeDataset[Harmony4dConfig, Harmony4dSequence]):
             if missing:
                 raise ValueError(f"harmony4d: {missing} not under {self.config.root}; download the archive first")
         return found
+
+    def raw_files(self, identity: SequenceIdentity, source: Harmony4dSequence) -> tuple[Path, ...]:
+        """The scene's zip, shared by its sequences; the SMPL model stays (a model, not a sequence's data)."""
+        return (source.archive,)
 
     def sequence_files(self, source: Harmony4dSequence) -> ZipSequenceFiles:
         """``source``'s files, from the zip already open when the last sequence came from the same one."""

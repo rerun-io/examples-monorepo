@@ -1,9 +1,14 @@
 """Behavior checks for the lossless uint8 normal-map representation."""
 
+from io import BytesIO
+
 import numpy as np
 import pytest
-from jaxtyping import Float32
+import torch
+from jaxtyping import Float32, UInt8
 from numpy import ndarray
+from PIL import Image
+from torch import Tensor
 
 pytest.importorskip("rerun.catalog", reason="requires the rerun.catalog dependency in this environment")
 pytest.importorskip("rerun.experimental.dataloader", reason="requires the rerun.experimental.dataloader dependency in this environment")
@@ -47,3 +52,33 @@ def test_moge_toward_camera_normals_are_negated_for_gaussurf_training() -> None:
 
     np.testing.assert_array_equal(away_hw3, -toward_hw3)
     assert float(np.mean(away_hw3[..., 2] > 0.0)) == 1.0
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.integration)])
+def test_moge_codes_match_reference_png_pixels(device: str) -> None:
+    from gauss_surf.normals_encoding import quantize_moge_normals
+    from gauss_surf.render_io import decode_rgb_image, encode_rgb_png
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required for device parity")
+    toward: Float32[ndarray, "3 64 255 3"] = np.random.default_rng(23).uniform(-1, 1, (3, 64, 255, 3)).astype(np.float32)
+    toward[0, 0] = [-1.0, 0.0, 1.0]
+    toward[1, 0] = (1.0 - (np.arange(255, dtype=np.float32) + 0.5) / 127.5)[:, None]
+    codes: UInt8[Tensor, "3 64 255 3"] = quantize_moge_normals(torch.from_numpy(toward).to(device))
+    assert codes.device.type == device
+    for frame, rgb in zip(toward, codes.cpu().numpy(), strict=True):
+        expected: bytes = encode_normals_png(to_away_from_camera(frame))
+        encoded: bytes = encode_rgb_png(rgb)
+        with Image.open(BytesIO(encoded)) as image:
+            assert (image.format, image.mode, image.size) == ("PNG", "RGB", (255, 64))
+            np.testing.assert_array_equal(np.asarray(image), decode_rgb_image(expected))
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("nan"), -1.00001, 1.00001])
+def test_moge_codes_reject_invalid_normals(bad: float) -> None:
+    from gauss_surf.normals_encoding import quantize_moge_normals
+
+    normals: Float32[Tensor, "2 3 4 3"] = torch.zeros((2, 3, 4, 3), dtype=torch.float32)
+    normals[-1, -1, -1, -1] = bad
+    with pytest.raises(ValueError, match="finite|within"):
+        quantize_moge_normals(normals)

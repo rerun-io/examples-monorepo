@@ -26,7 +26,7 @@ preview = ["pixi-build"]
 
 [pypi-options.dependency-overrides]
 iopath = ">=0.1.10"
-fsspec = ">=2025.3,<=2026.2.0"
+fsspec = ">=2025.3"
 
 # ─── common feature (shared loose base deps) ───────────────────────────────
 # osx-arm64 lets mac-targeting packages compose `common`; an env solves for
@@ -35,33 +35,33 @@ fsspec = ">=2025.3,<=2026.2.0"
 platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
 
 [feature.common.dependencies]
+depth-png = { path = "packages/depth-png" }  # simplecv.segmentation_media: class-ID PNGs
 av = "*"
 py-opencv = "*"
 numpy = "*"
-pyserde = ">=0.31.2,<0.32"
+pyserde = ">=0.31.2"
 tomli-w = ">=1.2,<2"
-orjson = ">=3.11,<4"
+orjson = { version = ">=3.13.0", build-number = ">=2" }
 jaxtyping = "*"
-typing_extensions = ">=4.1.0,<4.16.0"
 hf-transfer = "*"
 scipy = "*"
 huggingface_hub = "*"
 tqdm = "*"
 transformers = ">=5.0.0"
 jupyterlab = "*"
-# pin-bump: hold — gradio-rerun-canonical's exact rerun-sdk pin (below) must match.
+# gradio-rerun-canonical (below) needs the same rerun-sdk version.
 # Named channel: ai-demos carries its own rerun-sdk builds, which channel priority would pick.
-rerun-sdk = { version = "==0.44.0", channel = "https://prefix.dev/conda-forge" } # pin-bump: hold
+rerun-sdk = { version = "0.46.*", channel = "https://prefix.dev/conda-forge" }
 python-dateutil = "<3"  # conda rerun-sdk (ipykernel -> jupyter_client) and pandas would take 4.x; PyPI s3fs -> aiobotocore needs <3
 # The PyPI `catalog` extra, spelled out (rerun-sdk[catalog] == datafusion + pandas);
 # datafusion stays on PyPI (below).
 pandas = ">=2"
-gradio = "==6.32.0"                                        # pin-bump: hold
-# gradio-rerun 0.44.0 with the canonical web viewer embedded (every viewer extension; packages/canonical-viewer): ai-demos
+gradio = "==6.32.0"
+# gradio-rerun 0.46.1 with the canonical web viewer embedded (every viewer extension; packages/canonical-viewer): ai-demos
 # builds it from this repository's recipes/gradio-rerun-src at a pinned commit. conda-pypi-map-ai-demos.json
 # maps it to the PyPI name gradio-rerun, so nothing installs PyPI's copy. Version and build are pinned; the build string
 # names the monorepo commit. ci/tests/test_one_rerun_viewer.py checks every env takes it, with one pin.
-gradio-rerun-canonical = { version = "==0.44.0", build = "canonical_c1c81d0_4", channel = "https://prefix.dev/ai-demos" }  # pin-bump: hold
+gradio-rerun-canonical = { version = "==0.46.1", build = "canonical_c5bfde7_8", channel = "https://prefix.dev/ai-demos" }
 
 [feature.common.target.linux-aarch64.dependencies]
 xorg-libx11 = "*"
@@ -84,14 +84,14 @@ simplecv = { path = "packages/simplecv", editable = true }
 platforms = ["linux-64", "linux-aarch64"]
 
 [feature.catalog-common.dependencies]
+depth-png = { path = "packages/depth-png" }
 av = "*"
 py-opencv = "*"
 numpy = "*"
-pyserde = ">=0.31.2,<0.32"
+pyserde = ">=0.31.2"
 tomli-w = ">=1.2,<2"
-orjson = ">=3.11,<4"
+orjson = { version = ">=3.13.0", build-number = ">=2" }
 jaxtyping = "*"
-typing_extensions = ">=4.1.0,<4.16.0"
 hf-transfer = "*"
 scipy = "*"
 huggingface_hub = "*"
@@ -112,7 +112,7 @@ simplecv = { path = "packages/simplecv", editable = true }
 platforms = ["linux-64", "linux-aarch64"]
 
 [feature.rerun-prerelease.dependencies]
-rerun-sdk = { version = "==0.44.0", channel = "https://prefix.dev/conda-forge" }
+rerun-sdk = { version = "0.46.*", channel = "https://prefix.dev/conda-forge" }
 python-dateutil = "<3"  # conda rerun-sdk (ipykernel -> jupyter_client) and pandas would take 4.x; PyPI s3fs -> aiobotocore needs <3
 # The PyPI `catalog` + `dataloader` extras, spelled out (torch comes from the env;
 # datafusion is on PyPI, see [feature.common.pypi-dependencies]).
@@ -200,15 +200,15 @@ LD_LIBRARY_PATH = "$CONDA_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 platforms = ["linux-64", "linux-aarch64"]
 
 [feature.torchcodec.dependencies]
-torchcodec = "0.14.*"
+torchcodec = ">=1.0"
 
 [feature.ffmpeg]
 platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
 
 # A constraint: applies only where an environment already pulls ffmpeg.
 [feature.ffmpeg.constraints]
-# torchcodec 0.14 needs ffmpeg < 9.
-ffmpeg = "8.1.*"
+# 9.0, not 9.1: ffmpeg 9.1 builds need libjxl 0.13; libopencv 5.0 and colmap-caspar (on torch 2.12's abseil) hold 0.12.
+ffmpeg = "9.0.*"
 
 # ─── ide feature (standalone dev env for Zed/IDE tooling) ────────────────────
 # Explicit platforms required — see AGENTS.md "Platforms & lockfile".
@@ -290,6 +290,9 @@ ci-lock-check = { cmd = "pixi lock --check", cwd = ".", env = { CONDA_OVERRIDE_C
 ci = { depends-on = ["ci-lint", "ci-structure", "ci-lock-check"] }
 # Reads the PR body from $PR_BODY; the workflow's pr-gate-line job is its only caller besides humans.
 ci-gate-line = { cmd = "bash ci/check_gate_line.sh", cwd = "." }
+# Not in `ci` (hosted Linux runners have neither): swiftc, or ssh to the Mac mini, and playwright-cli with Chromium.
+ios-screen-shape-test = { cmd = "bash scripts/ios/test-screen-shape.sh", cwd = "." }
+robocap-live-app-screen-shape-test = { cmd = "bash packages/robocap-live-app/tests/run-screen-shape-test.sh", cwd = "." }
 
 # ═══════════════════════════════════════════════════════════════════════════
 # simplecv
@@ -573,9 +576,6 @@ platforms = ["linux-64", "linux-aarch64"]
 [feature.monoprior-catalog.dependencies]
 # The rerun dataloader extra comes from rerun-prerelease.
 av = ">=18"
-# conda-forge anyio 4.15.0 declares typing_extensions >=4.5 but imports typing_extensions.sentinel (4.16),
-# which the workspace's <4.16 cap excludes; gradio's fastapi then fails at import.
-anyio = "<4.15"
 
 [feature.monoprior-catalog.tasks.monoprior-stereo-catalog]
 cmd = "python tools/apps/stereo_catalog.py"
@@ -664,15 +664,8 @@ description = "Run the gradio app in dev mode"
 platforms = ["linux-64"]
 
 [feature.prompt-da-stream.dependencies]
-# arkitscenes_download and the depth PNG writers here use depth_png (packages/depth-png).
-depth-png = { path = "packages/depth-png" }
-imagecodecs = ">=2024.9.22"
-# arkitscenes_download.ingest imports these at package load.
-trimesh = "*"
-pillow = "*"
-av = ">=18"
-# ffmpeg <902 links libjxl 0.11 and dlopen-fails beside the env's 0.12.
-ffmpeg = { version = ">=8.1", build-number = ">=902" }
+# The ARKitScenes PromptDA layer fuses its depth into a sparse colour TSDF, marching-cubes mesh (packages/tsdf-rs).
+tsdf-rs = { path = "packages/tsdf-rs" }
 
 [feature.prompt-da-stream.pypi-dependencies]
 arkitscenes-download = { path = "packages/arkitscenes-download", editable = true }
@@ -687,19 +680,13 @@ description = "Run PromptDA over ARKitScenes catalog segments and stream the res
 cmd = "python tools/prompt_da_arkitscenes.py"
 cwd = "packages/prompt-da"
 env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1", OMP_WAIT_POLICY = "PASSIVE", KMP_BLOCKTIME = "0" }
-description = "Ingest: run PromptDA over local ARKitScenes segments with NVDEC and register the promptda layer — writes an RRD, shows nothing (needs arkitscenes-download-serve running)"
+description = "Ingest: run PromptDA over local ARKitScenes segments with NVDEC and register the promptda layer — writes an RRD, shows nothing (needs dataforge-serve running)"
 
 [feature.prompt-da-stream.tasks.prompt-da-arkitscenes-chosen]
 cmd = "python tools/prompt_da_chosen.py"
 cwd = "packages/prompt-da"
 env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1", OMP_WAIT_POLICY = "PASSIVE", KMP_BLOCKTIME = "0" }
 description = "Ingest: run PromptDA only at frame selection's chosen wide frames and register the promptda layer (needs the segment's frame_selection layer)"
-
-[feature.prompt-da-stream.tasks.prompt-da-arkitscenes-register-raw]
-cmd = "python tools/prompt_da_arkitscenes_raw.py"
-cwd = "packages/prompt-da"
-env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
-description = "Ingest: same as prompt-da-arkitscenes-register but decodes the raw .mov with torchcodec, registering the promptda_raw layer (needs arkitscenes-download-serve running)"
 
 # ═══════════════════════════════════════════════════════════════════════════
 # zipdepth — training / eval / export for ZipDepth; the network is vendored in
@@ -756,14 +743,6 @@ description = "Export, build, parity-check, and benchmark static-batch fp16 ZipD
 platforms = ["linux-64"]
 
 [feature.zipdepth-catalog.dependencies]
-# arkitscenes_download.ingest imports these at package load.
-imagecodecs = ">=2024.9.22"
-depth-png = { path = "packages/depth-png" }
-trimesh = "*"
-pillow = "*"
-av = ">=18"
-# ffmpeg <902 links libjxl 0.11 and dlopen-fails beside the env's 0.12.
-ffmpeg = { version = ">=8.1", build-number = ">=902" }
 # torch.cuda.utilization() backend for the IO-vs-GPU training instrumentation.
 nvidia-ml-py = "*"
 
@@ -917,7 +896,7 @@ PACKAGE_DIR = "packages/mv-api"
 [feature.mv-api-catalog.tasks.mv-api-catalog-prediction-layer]
 cmd = "python tools/apps/catalog_prediction_layer.py"
 cwd = "packages/mv-api"
-description = "Generate and register the catalog-native MVAPI COCO133 prediction layer (needs a running catalog: simplecv-catalog-serve + dataforge-register --catalog-url rerun+http://127.0.0.1:9988 assembly101)"
+description = "Generate and register the catalog-native MVAPI COCO133 prediction layer (needs a running catalog: simplecv-catalog-serve + dataforge-register --catalog-url rerun+http://127.0.0.1:9988 --catalog-name assembly101 assembly101)"
 
 [feature.mv-api-catalog.tasks.mv-api-catalog-tests]
 cmd = "python -m pytest -q tests/test_catalog_prediction_layer.py"
@@ -928,9 +907,10 @@ description = "Run focused catalog-native MVAPI prediction-layer tests"
 platforms = ["osx-arm64"]
 
 [feature.mv-api-catalog-register-mac.dependencies]
+depth-png = { path = "packages/depth-png" }
 av = "*"
-# pin-bump: hold — the macOS lane restates `common`'s exact pin; see AGENTS.md.
-rerun-sdk = { version = "==0.44.0", channel = "https://prefix.dev/conda-forge" } # pin-bump: hold
+# The macOS lane restates `common`'s rerun-sdk pin.
+rerun-sdk = { version = "0.46.*", channel = "https://prefix.dev/conda-forge" }
 python-dateutil = "<3"  # conda rerun-sdk (ipykernel -> jupyter_client) and pandas would take 4.x; PyPI s3fs -> aiobotocore needs <3
 pandas = ">=2"
 datasets = ">=4.0.0"
@@ -954,7 +934,7 @@ PACKAGE_DIR = "packages/mv-api"
 [feature.mv-api-catalog-register-mac.tasks.mv-api-catalog-register]
 cmd = "python tools/apps/register_catalog_with_predictions.py"
 cwd = "packages/mv-api"
-description = "Register existing prediction RRD layers into a running catalog on macOS (needs a running catalog: simplecv-catalog-serve + dataforge-register --catalog-url rerun+http://127.0.0.1:9988 assembly101)"
+description = "Register existing prediction RRD layers into a running catalog on macOS (needs a running catalog: simplecv-catalog-serve + dataforge-register --catalog-url rerun+http://127.0.0.1:9988 --catalog-name assembly101 assembly101)"
 
 # ═══════════════════════════════════════════════════════════════════════════
 # sam3-rerun
@@ -1016,6 +996,58 @@ onnx = "*"
 PACKAGE_DIR = "packages/trtkit"
 
 # ═══════════════════════════════════════════════════════════════════════════
+# k1-stereo — Booster K1 stereo depth (QCS8550 Hexagon HTP v73 + calibration/eval)
+# ═══════════════════════════════════════════════════════════════════════════
+[feature.k1-stereo]
+platforms = ["linux-64", "linux-aarch64"]
+
+[feature.k1-stereo.dependencies]
+python = "3.12.*"
+tyro = ">=0.9.1,<0.10"
+# Runtime host tests (runtime/k1_stereo_qnn): make and jq drive them; the host C++ compiler comes from cuda.
+make = "*"
+jq = "*"
+
+# The x86 QNN SDK libraries the host runtime tests load need libc++ and libc++abi.
+[feature.k1-stereo.target.linux-64.dependencies]
+libcxx = "*"
+libcxxabi = "*"
+
+[feature.k1-stereo.pypi-dependencies]
+k1-stereo = { path = "packages/k1-stereo", editable = true }
+
+[feature.k1-stereo.activation.env]
+PACKAGE_DIR = "packages/k1-stereo"
+PYREFLY_TARGET = "k1_stereo tools tests"
+
+# The Qualcomm QNN SDK is licensed and external: these tasks need QNN_SDK_ROOT set to its root.
+[feature.k1-stereo.tasks.k1-stereo-runtime-test]
+cmd = "make test"
+cwd = "packages/k1-stereo/runtime/k1_stereo_qnn"
+description = "Build and run the K1 runtime host unit and QNN CPU chain tests (needs QNN_SDK_ROOT and the NAS K1 clips)"
+
+[feature.k1-stereo.tasks.k1-stereo-runtime-integration]
+cmd = "make integration"
+cwd = "packages/k1-stereo/runtime/k1_stereo_qnn"
+description = "Run the K1 runtime QNN CPU engine and serial/pipeline replay tests (needs QNN_SDK_ROOT and the NAS K1 clips)"
+
+# Cross toolchain for the on-robot runner in its own environment: the conda cross compiler's activation
+# sets CXX for aarch64, which would break host builds in k1-stereo-dev.
+[feature.k1-stereo-cross]
+platforms = ["linux-64"]
+
+[feature.k1-stereo-cross.dependencies]
+gxx_linux-aarch64 = "*"
+make = "*"
+binutils = "*"
+file = "*"
+
+[feature.k1-stereo-cross.tasks.k1-stereo-runtime-build]
+cmd = "make k1_stereo_qnn verify"
+cwd = "packages/k1-stereo/runtime/k1_stereo_qnn"
+description = "Cross-compile the aarch64 K1 runner and check its ELF (GLIBC <= 2.34, build id, no RPATH); needs QNN_SDK_ROOT"
+
+# ═══════════════════════════════════════════════════════════════════════════
 # posekit
 # ═══════════════════════════════════════════════════════════════════════════
 [feature.posekit]
@@ -1051,8 +1083,6 @@ platforms = ["linux-64", "linux-aarch64"]
 
 [feature.posekit-egohand.dependencies]
 hydra-core = "*"
-python-dateutil = "<3"
-anyio = "<4.15"
 
 [feature.posekit-egohand.pypi-dependencies]
 warp-lang = "==1.11.1"
@@ -1072,15 +1102,6 @@ platforms = ["linux-64", "linux-aarch64"]
 
 [feature.posekit-yolo.pypi-dependencies]
 ultralytics = "==8.4.52"
-
-# NVDEC decode of 8-bit 4:4:4 video (simplecv.nvdec_444 through PyNvVideoCodec): torchcodec's CUDA decoders take
-# 4:2:0 only. Opt-in: composed by environments that decode 4:4:4 (mamma's iPhone videos); without it simplecv's
-# reader keeps the CPU fallback.
-[feature.nvdec444]
-platforms = ["linux-64", "linux-aarch64"]
-
-[feature.nvdec444.pypi-dependencies]
-pynvvideocodec = "==2.2.4"
 
 # Transformers types its wrappers' .to() as a decorated function that pyrefly misbinds as an unbound method,
 # and Sam3Config.vision_config as `dict | PreTrainedConfig | None`; every posekit lane uses this baseline.
@@ -1113,17 +1134,12 @@ warp-lang = "==1.11.*"
 platforms = ["linux-64"]
 
 [feature.posekit-body.dependencies]
-# The posekit-egohand holds: s3fs needs python-dateutil <3, AnyIO <4.15 keeps typing_extensions.
-python-dateutil = "<3"
-anyio = "<4.15"
 # SAM2-streaming (the posekit feature) passes version_base="1.2", which Hydra 1.4 rejects; this solve picked 1.4.0rc1.
 hydra-core = "<1.4"
-tomlkit = "==0.12.0"
 audioop-lts = "*"
 pydub = "*"
 open3d = ">=0.19.0,<0.20"
 h5py = ">=3.11"
-fsspec = ">=2025.3,<=2026.2.0"
 
 [feature.posekit-body.pypi-dependencies]
 monopriors = { path = "packages/monoprior", editable = true }
@@ -1342,7 +1358,7 @@ env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
 description = "Track people with LAMP in a four-camera Robocap catalog segment"
 
 [feature.soma-runtime]
-platforms = ["linux-64", "linux-aarch64", "linux-64-cuda13", "linux-aarch64-cuda13"]
+platforms = ["linux-64", "linux-aarch64", "linux-64-cuda13", "linux-aarch64-cuda13", "osx-arm64"]
 
 [feature.soma-runtime.pypi-dependencies]
 # posekit's _CudaMHRHand and _CudaHandSkinning (models/egohand_soma.py) read about 12 private
@@ -1354,25 +1370,30 @@ py-soma-x = "==0.3.0"
 platforms = ["linux-64-cuda13", "linux-aarch64-cuda13"]
 
 [feature.selfcap-soma.dependencies]
+depth-png = { path = "packages/depth-png" }
 python = "3.12.*"
 py-opencv = "*"
 pytorch-gpu = ">=2.12,<2.13"
 cuda-version = "13.0.*"
 numpy = "*"
 scipy = "*"
-pyserde = ">=0.31.2,<0.32"
+pyserde = ">=0.31.2"
 tomli-w = ">=1.2,<2"
-orjson = ">=3.11,<4"
+orjson = { version = ">=3.13.0", build-number = ">=2" }
 jaxtyping = "*"
 tyro = ">=0.9.1,<0.10"
 # selfcap_soma.assets downloads SOMA-X from a pinned HF revision.
 huggingface_hub = "*"
-rerun-sdk = { version = "==0.44.0", channel = "https://prefix.dev/conda-forge" } # pin-bump: hold
+rerun-sdk = { version = "0.46.*", channel = "https://prefix.dev/conda-forge" }
 pandas = ">=2"
+# simplecv's PyPI s3fs -> aiobotocore 3.10 / botocore 1.43 require python-dateutil <3 (conda would take 4.0).
+python-dateutil = "<3"
 
 [feature.selfcap-soma.pypi-dependencies]
 datafusion = "==54.0.0"  # rerun-sdk[catalog]; PyPI, see [feature.common.pypi-dependencies]
 dataforge = { path = "packages/dataforge", editable = true }
+# dataforge imports simplecv (dataforge.writing); editable like every workspace package.
+simplecv = { path = "packages/simplecv", editable = true }
 selfcap-soma = { path = "packages/selfcap-soma", editable = true }
 
 [feature.selfcap-soma.activation.env]
@@ -1398,12 +1419,8 @@ egohand-src = { path = "recipes/egohand-src" }
 dinov3-src = { path = "recipes/dinov3-src" }
 sapiens2-src = { path = "recipes/sapiens2-src" }
 python = "3.12.*"
-# dataforge.datasets imports its HTTP transport at module load.
+# dataforge.datasets.selfcap imports dataforge's HTTP transport at module load.
 requests = "*"
-# dataforge.datasets also imports these two at module load (gen_humanego_depth, insta360); without them
-# every selfcap-curate module that reaches dataforge.datasets fails to import.
-depth-png = { path = "packages/depth-png" }
-insta360-io = { path = "packages/insta360-io" }
 tyro = ">=0.9.1,<0.10"
 # The EgoHand loader reads pinned HF safetensors.
 huggingface_hub = "*"
@@ -1462,11 +1479,6 @@ cwd = "packages/selfcap-curate"
 # links tracks frame pairs on a thread pool; multi-threaded MKL inside each pair oversubscribes the CPU (5x slower).
 env = { OMP_NUM_THREADS = "1" }
 description = "Align explicit fresh-base episodes of one session into local copies (no catalog writes)"
-
-[feature.selfcap-curate.tasks.selfcap-preview]
-cmd = "python tools/apps/preview.py"
-cwd = "packages/selfcap-curate"
-description = "Write one preview layer rrd per segment from a catalog (no shipping, no registration)"
 
 [feature.selfcap-curate.tasks.selfcap-run]
 cmd = "python tools/apps/run.py"
@@ -1556,7 +1568,7 @@ python = "3.12.*"
 cmake = ">=4.0.3,<5"
 open3d = ">=0.19.0,<0.20"
 scikit-learn = ">=1.7.1,<2"
-nodejs = ">=25.7.0,<26"
+nodejs = ">=25.7.0"
 torchmetrics = "*"
 icecream = ">=2.1.3,<2.2"
 einops = ">=0.8.0,<0.9"
@@ -1710,7 +1722,7 @@ depth-png = { path = "packages/depth-png" }
 # The map surface: keyframes re-fused into a sparse colour TSDF, marching-cubes mesh (packages/tsdf-rs).
 tsdf-rs = { path = "packages/tsdf-rs" }
 python = "3.12.*"
-ffmpeg = ">=7.1.0"
+ffmpeg = "*"  # simplecv.rerun_log_utils.log_video transcodes through the FFmpeg CLI
 open3d = ">=0.19.0,<0.20"
 # mkl 2026 (forced by cuda13/torch-2.12) breaks faiss's mkl builds (.so.2 vs
 # .so.3 soname clash). Routing BLAS through OpenBLAS drops mkl entirely; GPU
@@ -1871,6 +1883,7 @@ description = "Launch MASt3R-SLAM Gradio web UI"
 platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
 
 [feature.gsplat-rust-renderer.dependencies]
+depth-png = { path = "packages/depth-png" }
 brush-src = { path = "recipes/brush-src" }
 python = "3.12.*"
 # Pinned Rerun and Brush crates share this Rust toolchain.
@@ -1879,18 +1892,17 @@ cmake = "*"
 pkg-config = "*"
 numpy = "*"
 jaxtyping = "*"
-typing_extensions = ">=4.1.0,<4.16.0"
 av = "*"
 py-opencv = "*"
 huggingface_hub = "*"
 hf-transfer = "*"
 tyro = ">=0.9.1,<0.10"
-pyserde = ">=0.31.2,<0.32"
+pyserde = ">=0.31.2"
 tomli-w = ">=1.2,<2"
-orjson = ">=3.11,<4"
+orjson = { version = ">=3.13.0", build-number = ">=2" }
 scipy = "*"
 pillow = "*"
-rerun-sdk = { version = "==0.44.0", channel = "https://prefix.dev/conda-forge" }  # matches the custom viewer's 0.44.0 re_viewer crates; moves with their Rust port
+rerun-sdk = { version = "0.46.*", channel = "https://prefix.dev/conda-forge" }
 python-dateutil = "<3"  # conda rerun-sdk (ipykernel -> jupyter_client) and pandas would take 4.x; PyPI s3fs -> aiobotocore needs <3
 # simplecv asks for pandas; take it from conda beside the conda pyarrow that rerun-sdk brings.
 pandas = ">=2.3.3"
@@ -1903,6 +1915,8 @@ nasm = "*"
 # gilrs (via re_viewer) links libudev through pkg-config at build time.
 libudev = "257.*"
 libxkbcommon = "*"
+# 2.34 is the first conda-forge sysroot above 2.28 (cubecl-common links gettid, glibc >= 2.30).
+sysroot_linux-64 = ">=2.34"
 wayland = "*"
 xorg-libx11 = "*"
 xorg-libxcursor = "*"
@@ -1914,6 +1928,8 @@ xorg-libxrandr = "*"
 clang = "*"
 libudev = "257.*"
 libxkbcommon = "*"
+# 2.34 is the first conda-forge sysroot above 2.28 (cubecl-common links gettid, glibc >= 2.30).
+sysroot_linux-aarch64 = ">=2.34"
 wayland = "*"
 xorg-libx11 = "*"
 xorg-libxcursor = "*"
@@ -1922,14 +1938,14 @@ xorg-libxinerama = "*"
 xorg-libxrandr = "*"
 
 # The wasm32 toolchain of the web viewer build (canonical-viewer-web): wasm32 std for the
-# pinned rust, wasm-bindgen-cli pinned to Rerun 0.44's wasm-bindgen =0.2.129, wasm-opt from binaryen. Each env's clang
+# pinned rust, wasm-bindgen-cli pinned to Rerun 0.46's wasm-bindgen 0.2.130, wasm-opt from binaryen. Each env's clang
 # compiles the C deps for wasm32.
 [feature.rust-wasm32]
 platforms = ["linux-64", "linux-aarch64"]
 
 [feature.rust-wasm32.dependencies]
 rust-std-wasm32-unknown-unknown = "1.98.1.*"
-wasm-bindgen-cli = "==0.2.129"
+wasm-bindgen-cli = "==0.2.130"
 binaryen = "*"
 
 [feature.gsplat-rust-renderer.pypi-dependencies]
@@ -1949,6 +1965,13 @@ CARGO_INCREMENTAL = "0"
 # Make pixi's pkg-config files (libudev.pc) visible to cargo builds.
 PKG_CONFIG_PATH = "${CONDA_PREFIX}/lib/pkgconfig"
 
+# C dependencies compile with the env's gcc: see [feature.canonical-viewer.target.linux-64.activation.env].
+[feature.gsplat-rust-renderer.target.linux-64.activation.env]
+CC_x86_64_unknown_linux_gnu = "x86_64-conda-linux-gnu-cc"
+
+[feature.gsplat-rust-renderer.target.linux-aarch64.activation.env]
+CC_aarch64_unknown_linux_gnu = "aarch64-conda-linux-gnu-cc"
+
 # ── Download tasks ───────────────────────────────────────────────────────
 # nerfbaselines HF data: datasets from nerfbaselines/nerfbaselines-data
 # (blender/<scene>.zip), pretrained from nerfbaselines/nerfbaselines
@@ -1965,7 +1988,7 @@ cwd = "packages/gsplat-rust-renderer"
 description = "Build the gsplat CLI and the trainer"
 
 [feature.gsplat-rust-renderer.tasks.gsplat-brush-cli-build]
-cmd = "cargo install --git https://github.com/ArthurBrussee/brush --rev 1388f74c6fe0236f68ee4915564bf00e9d2e3747 brush-cli --locked --root .brush"
+cmd = "cargo install --git https://github.com/ArthurBrussee/brush --rev 94ee1d8fdf540fcb2eae984ac993d9699cf6594b brush-cli --locked --root .brush"
 cwd = "packages/gsplat-rust-renderer"
 env = { CARGO_TARGET_DIR = "target/brush-cli" }
 description = "Build the pinned, unpatched Brush CLI for training comparisons"
@@ -1984,7 +2007,7 @@ cwd = "packages/gsplat-rust-renderer"
 description = "Render and evaluate Blender test splits; --checkpoint-only checks bundled predictions"
 
 # Call the env's cargo-fmt/cargo-clippy directly: unless $CARGO_HOME/bin is on PATH, `cargo <sub>` searches it
-# first, where a rustup proxy may run an older toolchain than the pinned rust (Rerun 0.44 requires rustc 1.98).
+# first, where a rustup proxy may run an older toolchain than the pinned rust (Rerun 0.46 requires rustc 1.98).
 [feature.gsplat-rust-renderer.tasks.gsplat-rust-check]
 cmd = "cargo-fmt -p gsplat-core -p gsplat-viewer -p gsplat-cli -p gsplat-train -- --check && cargo-clippy clippy --locked --workspace --all-targets --all-features -- -D warnings && cargo test --locked --workspace --all-features"
 cwd = "packages/gsplat-rust-renderer"
@@ -2000,6 +2023,68 @@ cwd = "packages/gsplat-rust-renderer"
 # The viewer pixel tests run the canonical viewer with this package's extension: build it from the current sources.
 depends-on = [{ task = "canonical-viewer-build", environment = "canonical-viewer" }]
 description = "Run Python and whole-target Rust integration contracts"
+
+# ═══════════════════════════════════════════════════════════════════════════
+# live-splat
+# ═══════════════════════════════════════════════════════════════════════════
+[feature.live-splat]
+platforms = ["linux-64", "linux-aarch64"]
+
+[feature.live-splat.dependencies]
+brush-src = { path = "recipes/brush-src" }
+python = "3.12.*"
+rust = "1.98.*"
+cmake = "*"
+pkg-config = "*"
+numpy = "*"
+jaxtyping = "*"
+tyro = "*"
+rerun-sdk = { version = "0.46.*", channel = "https://prefix.dev/conda-forge" }
+# render-layer encodes AV1 with libsvtav1 (and its encoder test decodes it back).
+ffmpeg = "*"
+
+[feature.live-splat.target.linux-64.dependencies]
+clang = "*"
+nasm = "*"
+sysroot_linux-64 = ">=2.34"
+
+[feature.live-splat.target.linux-aarch64.dependencies]
+clang = "*"
+sysroot_linux-aarch64 = ">=2.34"
+
+[feature.live-splat.pypi-dependencies]
+live-splat = { path = "packages/live-splat", editable = true }
+
+[feature.live-splat.activation]
+scripts = ["packages/live-splat/activate.sh"]
+
+[feature.live-splat.activation.env]
+PACKAGE_DIR = "packages/live-splat"
+PYREFLY_TARGET = "live_splat tools tests"
+CARGO_PROFILE_DEV_DEBUG = "0"
+CARGO_PROFILE_TEST_DEBUG = "0"
+CARGO_INCREMENTAL = "0"
+PKG_CONFIG_PATH = "${CONDA_PREFIX}/lib/pkgconfig"
+
+[feature.live-splat.target.linux-64.activation.env]
+CC_x86_64_unknown_linux_gnu = "x86_64-conda-linux-gnu-cc"
+
+[feature.live-splat.target.linux-aarch64.activation.env]
+CC_aarch64_unknown_linux_gnu = "aarch64-conda-linux-gnu-cc"
+
+[feature.live-splat.tasks.live-splat-build]
+cmd = "cargo build --release --workspace"
+cwd = "packages/live-splat"
+description = "Build the pure-Rust live-splat CLI and core"
+
+[feature.live-splat.tasks.live-splat-rust-check]
+cmd = "cargo-fmt -p live-splat-core -p live-splat-cli -- --check && cargo-clippy clippy --workspace --all-targets -- -D warnings && cargo test --release --workspace"
+cwd = "packages/live-splat"
+description = "Check Rust formatting, Clippy (-D warnings), and release unit tests"
+
+[feature.live-splat.tasks.gate]
+depends-on = ["lint", "typecheck", "deadcode", "tests", "live-splat-rust-check"]
+description = "Run Python and Rust author checks for live-splat"
 
 [feature.gsplat-rust-renderer.tasks.tests-golden]
 cmd = "pytest -q -ra -m golden"
@@ -2030,15 +2115,32 @@ cwd = "packages/gsplat-rust-renderer"
 description = "Log a Brush PLY and a hexel PLY side by side on one orbit camera with the per-scene metrics table"
 
 # ═══════════════════════════════════════════════════════════════════════════
+# exoego-schema (stdlib-only exoego:v2 entity paths and timelines)
+# ═══════════════════════════════════════════════════════════════════════════
+[feature.exoego-schema]
+platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
+
+[feature.exoego-schema.dependencies]
+python = "3.12.*"
+
+[feature.exoego-schema.pypi-dependencies]
+exoego-schema = { path = "packages/exoego-schema", editable = true }
+
+[feature.exoego-schema.activation.env]
+PACKAGE_DIR = "packages/exoego-schema"
+PYREFLY_TARGET = "exoego_schema tests"
+
+# ═══════════════════════════════════════════════════════════════════════════
 # depth-video-viewer — out-of-tree Rerun viewer that draws DepthVideoStream (AV1 10-bit depth)
 # ═══════════════════════════════════════════════════════════════════════════
-# Same pattern as the gsplat-rust-renderer viewer: the Rerun 0.44.0 tag's crates, no fork.
+# Same pattern as the gsplat-rust-renderer viewer, but built against the canonical viewer's patched Rerun 0.46.1 checkout.
 [feature.depth-video-viewer]
 platforms = ["linux-64", "linux-aarch64"]
 
 [feature.depth-video-viewer.dependencies]
+depth-png = { path = "packages/depth-png" }
 python = "3.12.*"
-# Pinned Rerun crates share this Rust toolchain (Rerun 0.44 requires rustc 1.98).
+# Pinned Rerun crates share this Rust toolchain (Rerun 0.46 requires rustc 1.98).
 rust = "1.98.*"
 clang = "*"
 cmake = "*"
@@ -2051,7 +2153,7 @@ numpy = "*"
 jaxtyping = "*"
 pillow = "*"
 tyro = ">=0.9.1,<0.10"
-rerun-sdk = { version = "==0.44.0", channel = "https://prefix.dev/conda-forge" }  # pin-bump: hold — matches the viewer's 0.44.0 re_viewer crates
+rerun-sdk = { version = "0.46.*", channel = "https://prefix.dev/conda-forge" }
 python-dateutil = "<3"  # conda rerun-sdk (ipykernel -> jupyter_client) would take 4.x
 # gilrs (via re_viewer) links libudev through pkg-config at build time.
 libudev = "257.*"
@@ -2071,15 +2173,26 @@ canonical-viewer = { path = "packages/canonical-viewer", editable = true }
 [feature.depth-video-viewer.activation.env]
 PACKAGE_DIR = "packages/depth-video-viewer"
 PYREFLY_TARGET = "depth_video_viewer tools tests"
+# tests/test_viewer_hover.py imports its sibling test_viewer_pixels by name (pytest puts tests/ on the path), as dataforge does.
+PYREFLY_EXTRA_ARGS = "--search-path tests"
 CARGO_PROFILE_DEV_DEBUG = "0"
 CARGO_PROFILE_TEST_DEBUG = "0"
 CARGO_INCREMENTAL = "0"
 PKG_CONFIG_PATH = "${CONDA_PREFIX}/lib/pkgconfig"
 
-# Call the env's cargo-fmt/cargo-clippy directly (see gsplat-rust-check for why).
+# C dependencies compile with the env's gcc: see [feature.canonical-viewer.target.linux-64.activation.env].
+[feature.depth-video-viewer.target.linux-64.activation.env]
+CC_x86_64_unknown_linux_gnu = "x86_64-conda-linux-gnu-cc"
+
+[feature.depth-video-viewer.target.linux-aarch64.activation.env]
+CC_aarch64_unknown_linux_gnu = "aarch64-conda-linux-gnu-cc"
+
+# Call the env's cargo-fmt/cargo-clippy directly (see gsplat-rust-check for why). The crate builds against the canonical
+# viewer's patched Rerun checkout (its Cargo.toml `[patch]` sections), which canonical-viewer-prepare writes.
 [feature.depth-video-viewer.tasks.depth-video-viewer-rust-check]
 cmd = "cargo-fmt -- --check && cargo-clippy clippy --locked --all-targets -- -D warnings && cargo test --locked"
 cwd = "packages/depth-video-viewer"
+depends-on = [{ task = "canonical-viewer-prepare", environment = "canonical-viewer" }]
 description = "Check Rust formatting, run Clippy and the Rust unit tests"
 
 # The pixel goldens run the canonical viewer with this package's extension: build it from the current sources.
@@ -2103,7 +2216,7 @@ platforms = ["linux-64", "linux-aarch64"]
 # packages/gsplat-rust-renderer/target/brush-src, as the gsplat envs do, so this env builds rerun-canonical on its own.
 brush-src = { path = "recipes/brush-src" }
 python = "3.12.*"
-# Pinned Rerun crates share this Rust toolchain (Rerun 0.44 requires rustc 1.98).
+# Pinned Rerun crates share this Rust toolchain (Rerun 0.46 requires rustc 1.98).
 rust = "1.98.*"
 clang = "*"
 cmake = "*"
@@ -2115,7 +2228,7 @@ numpy = "*"
 jaxtyping = "*"
 pillow = "*"
 tyro = ">=0.9.1,<0.10"
-rerun-sdk = { version = "==0.44.0", channel = "https://prefix.dev/conda-forge" }  # pin-bump: hold — the stock viewer the parity golden compares against; moves with the canonical viewer's Rerun tag
+rerun-sdk = { version = "0.46.*", channel = "https://prefix.dev/conda-forge" }
 python-dateutil = "<3"  # conda rerun-sdk (ipykernel -> jupyter_client) would take 4.x
 # gilrs (via re_viewer) links libudev through pkg-config at build time.
 libudev = "257.*"
@@ -2141,10 +2254,25 @@ CARGO_PROFILE_TEST_DEBUG = "0"
 CARGO_INCREMENTAL = "0"
 PKG_CONFIG_PATH = "${CONDA_PREFIX}/lib/pkgconfig"
 
+# The C dependencies (aws-lc-sys, via Rerun's TLS since 0.46) compile with the env's gcc, against the same glibc sysroot
+# that links them: the cc crate's default `cc` is the host gcc, whose glibc 2.38+ headers emit __isoc23_sscanf, a
+# symbol the env's older sysroot glibc lacks at link time.
+[feature.canonical-viewer.target.linux-64.activation.env]
+CC_x86_64_unknown_linux_gnu = "x86_64-conda-linux-gnu-cc"
+
+[feature.canonical-viewer.target.linux-aarch64.activation.env]
+CC_aarch64_unknown_linux_gnu = "aarch64-conda-linux-gnu-cc"
+
 [feature.canonical-viewer.tasks.canonical-viewer-prepare]
 cmd = "python tools/prepare_rerun.py"
 cwd = "packages/canonical-viewer"
 description = "Check out the Rerun tag into target/patch/ and apply patches/ (skipped when unchanged)"
+
+[feature.canonical-viewer.tasks.canonical-viewer-prepare-sdk]
+args = ["target_dir"]
+cmd = "python tools/prepare_rerun.py --patch-set sdk --target-dir {{ target_dir }}"
+cwd = "packages/canonical-viewer"
+description = "Check out the Rerun tag into target_dir/patch/ with SDK patches only"
 
 # The prepare step is in the command, not in depends-on: other environments call this task (gsplat's tests), and pixi
 # resolves a called task's depends-on in the caller's environment.
@@ -2161,7 +2289,7 @@ description = "Run rerun-canonical; any `rerun` arguments follow (an .rrd path, 
 
 # Call the env's cargo-fmt/cargo-clippy directly (see gsplat-rust-check for why).
 [feature.canonical-viewer.tasks.canonical-viewer-rust-check]
-cmd = "cargo-fmt --manifest-path rust/Cargo.toml -p canonical-viewer -p canonical-viewer-extension -p viewer-probe -- --check && cargo-clippy clippy --locked --manifest-path rust/Cargo.toml --target-dir target --all-targets -- -D warnings && cargo test --locked --manifest-path rust/Cargo.toml --target-dir target"
+cmd = "cargo-fmt --manifest-path rust/Cargo.toml -p canonical-viewer -p canonical-viewer-extension -p rerun-ios -p rfd-ios-stub -p viewer-probe -- --check && cargo-clippy clippy --locked --manifest-path rust/Cargo.toml --target-dir target --all-targets -- -D warnings && cargo test --locked --manifest-path rust/Cargo.toml --target-dir target"
 depends-on = ["canonical-viewer-prepare"]
 cwd = "packages/canonical-viewer"
 description = "Check Rust formatting, run Clippy and the Rust unit tests"
@@ -2174,7 +2302,53 @@ platforms = ["linux-64", "linux-aarch64"]
 args = ["stock_dir", "out_dir"]
 cmd = "python tools/build_web.py --stock-dir {{ stock_dir }} --out-dir {{ out_dir }}"
 cwd = "packages/canonical-viewer"
-description = "Build the canonical viewer for the web (wasm32) into a copy of a stock Rerun 0.44.0 web viewer directory"
+description = "Build the canonical viewer for the web (wasm32) into a copy of a stock Rerun 0.46.1 web viewer directory"
+
+# The canonical viewer as an iOS static library (rust/crates/ios) for native apps (SlamViewer, RoboCap).
+# macOS with Xcode only; pure conda deps (no editable PyPI dep) so linux-64 whole-workspace locking stays clean.
+[feature.canonical-viewer-ios]
+platforms = ["osx-arm64"]
+
+[feature.canonical-viewer-ios.dependencies]
+python = "3.12.*"
+tyro = ">=0.9.1,<0.10"
+git = "*"
+rust = "1.98.*"
+rust-std-aarch64-apple-ios = "1.98.*"
+rust-std-aarch64-apple-ios-sim = "1.98.*"
+
+[feature.canonical-viewer-ios.tasks.canonical-viewer-ios-prepare]
+cmd = "PYTHONPATH=. python tools/prepare_rerun.py"
+cwd = "packages/canonical-viewer"
+description = "Prepare patched Rerun + crates.io trees for iOS builds"
+
+[feature.canonical-viewer-ios.tasks.canonical-viewer-ios-check]
+cmd = "IPHONEOS_DEPLOYMENT_TARGET=17.0 CC_aarch64_apple_ios_sim=$(xcrun --sdk iphonesimulator -f clang) CXX_aarch64_apple_ios_sim=$(xcrun --sdk iphonesimulator -f clang++) cargo clippy --locked --manifest-path rust/Cargo.toml --target aarch64-apple-ios-sim -p rerun-ios -- -D warnings && cargo test --manifest-path ../kornia-staging/Cargo.toml -p kornia-staging-vt"
+depends-on = ["canonical-viewer-ios-prepare"]
+cwd = "packages/canonical-viewer"
+description = "Clippy rerun-ios for aarch64-apple-ios-sim and run kornia-staging-vt tests on macOS"
+
+[feature.canonical-viewer-ios.tasks.canonical-viewer-ios-build]
+args = [{ arg = "target", default = "device" }]
+cmd = "tools/build_ios.sh {{ target }}"
+depends-on = ["canonical-viewer-ios-prepare"]
+cwd = "packages/canonical-viewer"
+description = "Build librerun_ios.a for `device` (aarch64-apple-ios) or `sim` (aarch64-apple-ios-sim)"
+
+# The catalog server A/B (canonical_viewer.apis.server_ab, tests/test_server_parity.py), in canonical-viewer-dev only:
+# rerun-sdk's `catalog` extra spelled out (pandas; datafusion from PyPI, see [feature.common.pypi-dependencies]) and
+# pyserde for the A/B's TOML input and JSON report.
+[feature.canonical-viewer-server-ab]
+platforms = ["linux-64", "linux-aarch64"]
+
+[feature.canonical-viewer-server-ab.dependencies]
+pandas = ">=2"
+pyserde = ">=0.31.2"
+tomli-w = ">=1.2,<2"
+orjson = { version = ">=3.13.0", build-number = ">=2" }
+
+[feature.canonical-viewer-server-ab.pypi-dependencies]
+datafusion = "==54.0.0"  # rerun-sdk[catalog]; PyPI, see [feature.common.pypi-dependencies]
 
 [feature.canonical-viewer.tasks.gate]
 depends-on = ["lint", "typecheck", "deadcode", "tests", "canonical-viewer-rust-check", "canonical-viewer-build", "tests-integration"]
@@ -2199,9 +2373,9 @@ hexels-src = { path = "recipes/hexels-src" }
 hexel-kernel = { path = "recipes/hexels-src" }
 image-gs = { path = "recipes/hexels-src" }
 tyro = ">=0.9.1,<0.10"
-pyserde = ">=0.31.2,<0.32"
+pyserde = ">=0.31.2"
 tomli-w = ">=1.2,<2"
-orjson = ">=3.11,<4"
+orjson = { version = ">=3.13.0", build-number = ">=2" }
 jaxtyping = "*"
 numpy = "*"
 pillow = "*"
@@ -2214,7 +2388,7 @@ lpips = "*"
 # Arrow tables of the surface recordings (hexels_bench.surface_frames).
 pyarrow = "*"
 # Rerun recordings (2D Figure 2 rows, surface recordings); same pin as the gsplat-rust-renderer viewer.
-rerun-sdk = { version = "==0.44.0", channel = "https://prefix.dev/conda-forge" }
+rerun-sdk = { version = "0.46.*", channel = "https://prefix.dev/conda-forge" }
 
 [feature.hexels.pypi-dependencies]
 hexels-bench = { path = "packages/hexels", editable = true }
@@ -2391,7 +2565,7 @@ description = "Build the lietorch-mojo extension (CPU + GPU kernels for the loca
 # Upstream lietorch stays out of the lock: a throwaway `pixi exec` env (needs a CUDA GPU) freezes its
 # outputs into the parity tests' reference .rrd. Re-run only when the reference inputs or ops change.
 [feature.lietorch-mojo-pkg.tasks.lietorch-mojo-freeze-references]
-cmd = "pixi exec -c https://prefix.dev/ai-demos -c https://prefix.dev/conda-forge -s 'python 3.11.*' -s \"lietorch[version='==1.0',build_number='>=2']\" -s 'pytorch-gpu 2.12.*' -s 'cuda-version 13.0.*' -s 'rerun-sdk ==0.44.0' -s numpy python -I tools/freeze_lietorch_references.py"
+cmd = "pixi exec -c https://prefix.dev/ai-demos -c https://prefix.dev/conda-forge -s 'python 3.11.*' -s \"lietorch[version='==1.0',build_number='>=2']\" -s 'pytorch-gpu 2.12.*' -s 'cuda-version 13.0.*' -s 'rerun-sdk 0.46.*' -s numpy python -I tools/freeze_lietorch_references.py"
 cwd = "packages/lietorch-mojo"
 description = "Freeze upstream lietorch's outputs into tests/fixtures/lietorch_references.rrd (pixi exec env; lietorch is not in the lock)"
 
@@ -2449,8 +2623,7 @@ numba = ">=0.60.0"
 plyfile = ">=1.0.3,<1.1"
 tyro = ">=0.9.1,<0.10"
 # The source video is logged once as an H.264 VideoStream (simplecv log_video, FFmpeg re-encode).
-# ffmpeg <902 links libjxl 0.11 and dlopen-fails beside 0.12.
-ffmpeg = { version = ">=8.1", build-number = ">=902" }
+ffmpeg = "*"
 
 [feature.dpvo.pypi-dependencies]
 dpvo = { path = "packages/dpvo", editable = true }
@@ -2570,7 +2743,7 @@ platforms = ["linux-64", "linux-aarch64"]
 [feature.slam-evals.dependencies]
 python = "3.12.*"
 pyyaml = "*"
-pyarrow = ">=20.0.0,<21"
+pyarrow = "*"
 tqdm = "*"
 pandas = "*"
 
@@ -2613,24 +2786,11 @@ python = "3.12.*"
 # pure-Rust crate needs nothing else. Same pin as gsplat-rust-renderer.
 rust = "1.98.*"
 tyro = ">=0.9.1,<0.10"
+# AV1 decoding in the catalog CLI: headers at build time, libdav1d at runtime (macOS too).
+dav1d = "1.2.*"
 
 [feature.slam-rs.pypi-dependencies]
 slam-rs = { path = "packages/slam-rs", editable = true }
-
-[feature.slam-rs.target.linux-64.dependencies]
-dav1d = "1.2.*"
-# dataforge (below) imports these at module load (transports, gen_humanego_depth, insta360), and slam-rs-register runs its register tool.
-requests = "*"
-httpx = "*"
-depth-png = { path = "packages/depth-png" }
-insta360-io = { path = "packages/insta360-io" }
-
-[feature.slam-rs.target.linux-aarch64.dependencies]
-dav1d = "1.2.*"
-requests = "*"
-httpx = "*"
-depth-png = { path = "packages/depth-png" }
-insta360-io = { path = "packages/insta360-io" }
 
 # Catalog result-layer publishing imports dataforge; dataforge is a linux-only
 # member, so the osx lane leaves it out.
@@ -2657,13 +2817,8 @@ cwd = "packages/slam-rs"
 description = "Start the local in-memory Rerun catalog on :51235 (own shell; keep it running)"
 
 [feature.slam-rs.tasks.slam-rs-register]
-# dataforge owns registration; the download mirrors its layer-major layout, so its
-# register tool works on the tree unchanged (Linux: dataforge is a linux-only dep).
-# A headset with no downloaded files is skipped; dataforge refuses an empty device.
-cmd = "bash -c 'for d in index g2 odyssey; do compgen -G \"data/msd-rrd/base/msd-${d}__*.rrd\" > /dev/null || continue; python ../dataforge/tools/apps/register.py msd --device $d || exit 1; done'"
-cwd = "packages/slam-rs"
-depends-on = ["slam-rs-catalog-up"]
-env = { DATAFORGE_OUTPUT_ROOT = "data/msd-rrd", RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
+# Delegate registration to dataforge's own env so slam-rs does not pull dataforge's dataset deps.
+depends-on = ["slam-rs-catalog-up", { task = "_dataforge-register-msd", environment = "dataforge" }]
 description = "Register downloaded MSD recordings in the catalog (dataforge-register per headset)"
 
 [feature.slam-rs.tasks.slam-rs-gate]
@@ -2676,8 +2831,9 @@ description = "Build the core, then score catalog segments against ground truth 
 [feature.slam-rs.tasks.slam-rs-replay]
 cmd = "python tools/apps/replay.py"
 cwd = "packages/slam-rs"
-depends-on = [{ task = "slam-rs-build", environment = "slam-rs-cuda" }]
-# NVDEC decode by default: `pixi run slam-rs-replay` takes slam-rs-cuda; `-e slam-rs` keeps the CPU decoder.
+depends-on = ["slam-rs-build"]
+# NVDEC decode by default: `pixi run slam-rs-replay` takes slam-rs-cuda; `-e slam-rs` keeps the CPU decoder
+# and builds the core there, so it never installs the CUDA env.
 default-environment = "slam-rs-cuda"
 description = "Build the core, then replay a segment in the viewer (GPU frontend when available)"
 
@@ -2685,8 +2841,9 @@ description = "Build the core, then replay a segment in the viewer (GPU frontend
 [feature.slam-rs.tasks.slam-rs-insv-calibrate]
 cmd = "python tools/apps/insv_calibrate.py"
 cwd = "packages/slam-rs"
-depends-on = [{ task = "slam-rs-build", environment = "slam-rs-cuda" }]
-# NVDEC decode by default: `pixi run slam-rs-insv-calibrate` takes slam-rs-cuda; `-e slam-rs` keeps the CPU decoder.
+depends-on = ["slam-rs-build"]
+# NVDEC decode by default: `pixi run slam-rs-insv-calibrate` takes slam-rs-cuda; `-e slam-rs` keeps the CPU decoder
+# and builds the core there, so it never installs the CUDA env.
 default-environment = "slam-rs-cuda"
 description = "Build the core, then measure a converted Insta360 recording's R_P_imu, frame time offset and rolling-shutter readout from its own pixels (prints the converter flags)"
 
@@ -2712,14 +2869,18 @@ description = "Build the core, then time Vio.track on a dumped segment, lane aga
 # All three layers must be present. Adding a clip and updating the count
 # re-downloads for everyone; hf download reconciles what is already there.
 # The two smoke-tier clips plus MGO07_mapping_easy, the four-camera clip the demo replays, about 50 MB in total.
-cmd = "bash -c 'test \"$(ls data/msd-rrd/{base,gt,sensor_metadata}/*{MIO10_short_2_panorama,MGO09_short_1_updown,MGO07_mapping_easy}* 2>/dev/null | wc -l)\" -ge 9 || hf download pablovela5620/msd-rrd --repo-type dataset --local-dir data/msd-rrd --include \"*MIO10_short_2_panorama*\" --include \"*MGO09_short_1_updown*\" --include \"*MGO07_mapping_easy*\"'"
+# sensor_metadata (a few KB per clip) is re-checked on every run: hf download replaces a file the Hub changed, so a cache
+# from before the typed IMU records (simplecv.ImuTimeShift) picks up the rewritten layers; offline, the cache stays.
+# A running slam-rs-serve keeps what it registered: restart it (registrations are in memory) after a refresh.
+cmd = "bash -c '(test \"$(ls data/msd-rrd/{base,gt,sensor_metadata}/*{MIO10_short_2_panorama,MGO09_short_1_updown,MGO07_mapping_easy}* 2>/dev/null | wc -l)\" -ge 9 || hf download pablovela5620/msd-rrd --repo-type dataset --local-dir data/msd-rrd --include \"*MIO10_short_2_panorama*\" --include \"*MGO09_short_1_updown*\" --include \"*MGO07_mapping_easy*\") && (hf download pablovela5620/msd-rrd --repo-type dataset --local-dir data/msd-rrd --include \"sensor_metadata/*MIO10_short_2_panorama*\" --include \"sensor_metadata/*MGO09_short_1_updown*\" --include \"sensor_metadata/*MGO07_mapping_easy*\" > /dev/null || echo \"warning: could not refresh sensor_metadata from the Hub; using the cached layers\")'"
 cwd = "packages/slam-rs"
 description = "Download the sample: the two smoke clips and the demo clip"
 
 [feature.slam-rs.tasks.slam-rs-download-all]
 # All three layers must be present. Adding a clip and updating the count
 # re-downloads for everyone; hf download reconciles what is already there.
-cmd = "bash -c 'test \"$(ls data/msd-rrd/{base,gt,sensor_metadata}/*.rrd 2>/dev/null | wc -l)\" -ge 192 || hf download pablovela5620/msd-rrd --repo-type dataset --local-dir data/msd-rrd'"
+# sensor_metadata is re-checked on every run, as in slam-rs-download-sample.
+cmd = "bash -c '(test \"$(ls data/msd-rrd/{base,gt,sensor_metadata}/*.rrd 2>/dev/null | wc -l)\" -ge 192 || hf download pablovela5620/msd-rrd --repo-type dataset --local-dir data/msd-rrd) && (hf download pablovela5620/msd-rrd --repo-type dataset --local-dir data/msd-rrd --include \"sensor_metadata/*\" > /dev/null || echo \"warning: could not refresh sensor_metadata from the Hub; using the cached layers\")'"
 cwd = "packages/slam-rs"
 description = "Download every MSD recording (about 15.5 GB)"
 
@@ -2734,7 +2895,7 @@ description = "Run catalog VIO on the GPU (wgpu frontend, NVDEC decode) and repl
 [feature.slam-rs.tasks.slam-rs-import-imu-calibration]
 cmd = "python tools/import_imu_calibration.py"
 cwd = "packages/slam-rs"
-description = "Import a known Basalt IMU model as catalog metadata without rewriting recordings"
+description = "Backfill: a Basalt IMU model as the sensor_metadata layer of segments that have none"
 
 [feature.slam-rs-cpu]
 platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
@@ -2751,13 +2912,23 @@ PACKAGE_DIR = "packages/slam-rs"
 PYREFLY_TARGET = "slam_rs tools tests"
 # `tests/fixture_types.py` is what the suites share and is not a test module, so
 # pytest finds it through `tests/` on sys.path and pyrefly needs the same
-# directory on its search path.
-PYREFLY_EXTRA_ARGS = "--search-path tests"
+# directory on its search path. The mono gates' test imports its sibling
+# `mono_gates.py` the same way.
+PYREFLY_EXTRA_ARGS = "--search-path tests --search-path tools/mono_eval/gates"
 # cargo decides the cdylib's prefix and suffix from the target and no rustflag
 # renames it, so the one filename that differs per platform is a variable rather
 # than a second copy of the build task. Not a `lib_core.*` glob: that would also
 # match the `lib_core.d` dep-info file cargo writes beside it.
 CORE_CDYLIB = "lib_core.so"
+
+# C dependencies compile with the env's gcc: see [feature.canonical-viewer.target.linux-64.activation.env].
+[feature.slam-rs.target.linux-64.activation.env]
+CC_x86_64_unknown_linux_gnu = "x86_64-conda-linux-gnu-cc"
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-Wl,--build-id=sha1"
+
+[feature.slam-rs.target.linux-aarch64.activation.env]
+CC_aarch64_unknown_linux_gnu = "aarch64-conda-linux-gnu-cc"
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-Wl,--build-id=sha1"
 
 # macOS writes the cdylib as `lib_core.dylib`; the import name keeps the `.so`
 # suffix, which is what CPython looks for on macOS as well as on Linux. A
@@ -2806,6 +2977,14 @@ cmd = "cargo test --locked --offline --workspace -- --nocapture"
 cwd = "packages/slam-rs"
 description = "Run the Rust test suite (unit tests + proptest)"
 
+# The back end is a default feature; this lane builds without it and proves Vio refuses a config that asks for it.
+# Only the config and refusal tests run here: every other estimator test starts a back-end-on Vio, which this build refuses by design.
+[feature.slam-rs.tasks.slam-rs-nobackend-test]
+depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }]
+cmd = "cargo-clippy clippy --locked --offline -p slam-rs --no-default-features --all-targets -- -D warnings && cargo test --locked --offline -p slam-rs --no-default-features --lib -- config:: pipeline::tests::a_back_end_the_build_lacks_is_refused"
+cwd = "packages/slam-rs"
+description = "Clippy and the refusal test for slam-rs built without the back end"
+
 [feature.slam-rs.tasks.slam-rs-recorder-test]
 depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }]
 cmd = "cargo test --locked --offline -p robocap-recorder --features live-slam -- --nocapture"
@@ -2827,8 +3006,8 @@ cwd = "packages/slam-rs"
 description = "Run native catalog tests and explicitly select fixture parity when its assets are configured"
 
 [feature.slam-rs.tasks.gate]
-depends-on = ["lint", "typecheck", "deadcode", "tests", "tests-integration", "slam-rs-rust-test", "slam-rs-recorder-test", "slam-rs-clippy", "slam-rs-wgpu-clippy"]
-description = "Run Python, core native and recorder live-slam author checks; catalog and wgpu have named lanes"
+depends-on = ["lint", "typecheck", "deadcode", "tests", "tests-integration", "slam-rs-rust-test", "slam-rs-recorder-test", "slam-rs-nobackend-test", "slam-rs-clippy", "slam-rs-wgpu-clippy", "slam-rs-wgpu-test"]
+description = "Run Python, core native, wgpu GPU and recorder live-slam author checks; catalog has its own lane"
 
 [feature.slam-rs.tasks.slam-rs-fmt]
 cmd = "cargo-fmt --all"
@@ -2867,7 +3046,7 @@ description = "Build the core, then run the package golden reference tests"
 # does not compile these optional modules.
 [feature.slam-rs.tasks.slam-rs-wgpu-clippy]
 depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }]
-cmd = "cargo-clippy clippy -p slam-rs --features gpu-wgpu,gpu-test-support --all-targets -- -D warnings"
+cmd = "cargo-clippy clippy -p slam-rs --features gpu-wgpu --all-targets -- -D warnings"
 cwd = "packages/slam-rs"
 description = "Lint the portable wgpu lane, tests included, with warnings denied"
 
@@ -2883,9 +3062,9 @@ description = "Lint the portable wgpu lane, tests included, with warnings denied
 # runs separately because each binary shares one CubeCL client.
 [feature.slam-rs.tasks.slam-rs-wgpu-test]
 depends-on = ["slam-rs-build"]
-cmd = "cargo test --locked --offline -p slam-rs --features gpu-wgpu --test gpu_kernels -- --list | grep -c ': test' && cargo test --locked --offline -p slam-rs --features gpu-wgpu --test frame_allocations -- --list | grep -c ': test' && cargo test --locked --offline -p slam-rs --features gpu-wgpu --test gpu_pool -- --list | grep -c ': test' && cargo test --locked --offline -p slam-rs --features gpu-wgpu --test gpu_capabilities -- --list | grep -c ': test' && cargo test --locked --offline -p slam-rs --features gpu-wgpu,gpu-test-support --test gba_probe_fallback -- --list | grep -c ': test' && cargo test --locked --offline --workspace --features slam-rs/gpu-wgpu,slam-rs/gpu-test-support -- --nocapture && python -m pytest -q -ra -m integration tests/test_metal_python_host.py"
+cmd = "cargo test --locked --offline -p slam-rs --features gpu-wgpu --test gpu_kernels -- --list | grep -c ': test' && cargo test --locked --offline -p slam-rs --features gpu-wgpu --test frame_allocations -- --list | grep -c ': test' && cargo test --locked --offline -p slam-rs --features gpu-wgpu --test gpu_pool -- --list | grep -c ': test' && cargo test --locked --offline -p slam-rs --features gpu-wgpu --test gpu_capabilities -- --list | grep -c ': test' && cargo test --locked --offline --workspace --features slam-rs/gpu-wgpu -- --nocapture && python -m pytest -q -ra -m integration tests/test_metal_python_host.py"
 cwd = "packages/slam-rs"
-description = "Run workspace tests with wgpu, checking that all five GPU integration binaries contain tests"
+description = "Run workspace tests with wgpu, checking that all four GPU integration binaries contain tests"
 
 [feature.slam-rs.tasks.slam-rs-wgpu-doc]
 depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }]
@@ -2906,7 +3085,7 @@ gstreamer = "1.24.*"
 gst-plugins-base = "1.24.*"
 gst-plugins-good = "1.24.*"
 gst-plugins-bad = "1.24.*"
-# Not the shared 8.1 (no `ffmpeg` feature): gst-plugins-bad 1.24 needs libxml2 2.13, which no ffmpeg 8.1 build accepts.
+# Not the shared 9.0 (no `ffmpeg` feature): GStreamer 1.24 needs lame 3.100 and libxml2 2.13; ffmpeg 9 needs lame 4.0.
 ffmpeg = "7.*"
 pkg-config = "*"
 
@@ -2935,6 +3114,8 @@ sysroot_linux-aarch64 = "2.34.*"
 
 [feature.robocap-cross.activation.env]
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER = "aarch64-conda-linux-gnu-gcc"
+# CubeCL keys its kernel cache on the GNU build-id; robocap-recorder/scripts/build-arm.sh replaces it (CARGO_ENCODED_RUSTFLAGS, no GPU).
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-Wl,--build-id=sha1"
 CC_aarch64_unknown_linux_gnu = "aarch64-conda-linux-gnu-gcc"
 CXX_aarch64_unknown_linux_gnu = "aarch64-conda-linux-gnu-g++"
 
@@ -2947,7 +3128,7 @@ description = "Build the ARM catalog replay CLI with dav1d headers and static Op
 [feature.robocap-cross.tasks.robocap-live-build-arm]
 cmd = "bash scripts/build-arm.sh"
 cwd = "packages/robocap-live"
-depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }]
+depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }, { task = "canonical-viewer-prepare-sdk", environment = "canonical-viewer", args = ["../robocap-live/target"] }]
 description = "Build robocap-live and robocap-panel for this host and for the caps (aarch64), and check the cap binary"
 
 [feature.robocap-cross.tasks.robocap-live-deploy]
@@ -2966,6 +3147,16 @@ cwd = "packages/slam-rs"
 depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }]
 description = "Build the release ARM recorder; pass the cap runtime sysroot directory"
 
+[feature.robocap-cross.tasks.qualcomm-adreno-shim-build]
+cmd = "bash platforms/qualcomm/adreno-headless/build.sh"
+cwd = "packages/kornia-staging"
+description = "Build the Adreno headless Vulkan shim, the API version probe and the launcher for aarch64 Qualcomm boards"
+
+[feature.robocap-cross.tasks.qualcomm-adreno-shim-test]
+cmd = "bash platforms/qualcomm/adreno-headless/test.sh"
+cwd = "packages/kornia-staging"
+description = "Check the Adreno shim, probe and launcher on the host's lavapipe"
+
 # ── the macOS lane ───────────────────────────────────────────────────────
 # The linux environments get their runtime stack from `catalog-common` and
 # `rerun-prerelease`, and both are linux-only on purpose: eighteen of the twenty
@@ -2980,21 +3171,20 @@ description = "Build the release ARM recorder; pass the cap runtime sysroot dire
 platforms = ["osx-arm64"]
 
 [feature.slam-rs-osx.dependencies]
+depth-png = { path = "packages/depth-png" }
 av = "*"
 py-opencv = "*"
 numpy = "*"
-pyserde = ">=0.31.2,<0.32"
+pyserde = ">=0.31.2"
 tomli-w = ">=1.2,<2"
-orjson = ">=3.11,<4"
+orjson = { version = ">=3.13.0", build-number = ">=2" }
 jaxtyping = "*"
-typing_extensions = ">=4.1.0,<4.16.0"
 scipy = "*"
 tqdm = "*"
 # simplecv declares it, and the conda build spares uv a Rust source build.
 hf-transfer = "*"
-# pin-bump: hold — the macOS lane restates `common`'s exact pin, so a Rerun bump
-# that misses this line leaves the Mac a release behind with no gate to say so.
-rerun-sdk = { version = "==0.44.0", channel = "https://prefix.dev/conda-forge" } # pin-bump: hold
+# The macOS lane restates `common`'s rerun-sdk pin: no linux gate sees a missed bump here.
+rerun-sdk = { version = "0.46.*", channel = "https://prefix.dev/conda-forge" }
 python-dateutil = "<3"  # conda rerun-sdk (ipykernel -> jupyter_client) and pandas would take 4.x; PyPI s3fs -> aiobotocore needs <3
 pandas = ">=2"
 
@@ -3013,9 +3203,8 @@ platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
 
 [feature.slam-rs-pkg.dependencies]
 python = "3.12.*"
-# The recipe's run dependency asks for rerun-sdk ==0.44.0; name the channel, as every
-# other pin does, so the ai-demos rerun-sdk builds do not shadow conda-forge's.
-rerun-sdk = { version = "==0.44.0", channel = "https://prefix.dev/conda-forge" }
+# Named channel, as every other pin: the ai-demos rerun-sdk builds would shadow conda-forge's.
+rerun-sdk = { version = "0.46.*", channel = "https://prefix.dev/conda-forge" }
 slam-rs = { path = "packages/slam-rs" }
 slam-rs-catalog = { path = "packages/slam-rs" }
 
@@ -3196,71 +3385,34 @@ depends-on = ["mvs-download-depth-model"]
 description = "Predict metric depth for catalog segments and log it to Rerun"
 
 
-# ─── arkitscenes-download (ARKitScenes → layered Rerun recordings) ──────────
-# linux-64 only: the video transcode prefers av1_nvenc with a libsvtav1 CPU fallback.
+# ─── arkitscenes-download (CA-1M laser GT for the dataforge arkitscenes dataset) ──
+# The ingest moved to dataforge (dataforge-download/convert/register arkitscenes). What stays: the CA-1M tool, the GT-clean
+# sub-dataset, and the layer contract dataforge / prompt-da / gauss-surf / zipdepth import.
 [feature.arkitscenes-download]
 platforms = ["linux-64"]
 
 [feature.arkitscenes-download.dependencies]
 python = "3.12.*"
-# Depth PNG encode/decode (Up filter, Rust): packages/depth-png.
+# CA-1M depth PNGs: validated with depth_png's decode (packages/depth-png).
 depth-png = { path = "packages/depth-png" }
-ffmpeg = ">=8.1"
-imagecodecs = ">=2024.9.22"
-trimesh = "*"
-pillow = "*"
-curl = "*"
-rich = "*"
+curl = "*"  # CA-1M downloads
 
 [feature.arkitscenes-download.pypi-dependencies]
 arkitscenes-download = { path = "packages/arkitscenes-download", editable = true }
 tyro = ">=0.9,<1"
-modal = ">=1.0"
 
 [feature.arkitscenes-download.activation.env]
 PACKAGE_DIR = "packages/arkitscenes-download"
-# Modal's decorated-function stubs (ParamSpec) and the container-only boto3
-# import are unavoidable false positives; baseline them.
-PYREFLY_EXTRA_ARGS = "--baseline pyrefly-baseline.json"
-
-[feature.arkitscenes-download.tasks.arkitscenes-download-sample]
-cmd = "python tools/apps/download.py --download-dir data --num-random 5 --seed 42 --no-include-point-clouds"
-cwd = "packages/arkitscenes-download"
-description = "Download a 5-sequence ARKitScenes sample (mov + depth + calibration, no point clouds)"
-
-[feature.arkitscenes-download.tasks.arkitscenes-download-ingest]
-cmd = "python tools/apps/ingest_batch.py --workers 2"
-cwd = "packages/arkitscenes-download"
-depends-on = ["arkitscenes-download-sample"]
-description = "Ingest every downloaded sequence into layered .rrd files under data/rrd/"
 
 [feature.arkitscenes-download.tasks.arkitscenes-download-ca1m]
 cmd = "python tools/apps/ca1m_ingest.py"
 cwd = "packages/arkitscenes-download"
-description = "Ingest CA-1M laser GT into stackable gt_poses and gt_depth layer RRDs"
+description = "Ingest CA-1M laser GT into the gt_poses and gt_depth layers that stack on the dataforge arkitscenes base layer (--output, --dataset-root)"
 
 [feature.arkitscenes-download.tasks.arkitscenes-download-gt-subdataset]
 cmd = "python tools/apps/make_gt_subdataset.py"
 cwd = "packages/arkitscenes-download"
-description = "Create the GT-clean sub-dataset (laser GT present, bounded interior gaps) on the local catalog"
-
-[feature.arkitscenes-download.tasks.arkitscenes-download-serve]
-# Rerun keeps one handle open per registered RRD. One full corpus has
-# 5015 segments * 8 layers = 40120 RRDs, so 65536 cannot hold two corpora.
-cmd = "bash -c 'ulimit -n 524288 && exec rerun server --port 51235'"
-cwd = "packages/arkitscenes-download"
-description = "Serve a Rerun catalog for registered ARKitScenes recordings"
-
-[feature.arkitscenes-download.tasks.arkitscenes-download-register]
-cmd = "python tools/apps/register_catalog.py --rrd-dir data/rrd"
-cwd = "packages/arkitscenes-download"
-env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
-description = "Register ingested layer .rrds into the catalog on :51235"
-
-[feature.arkitscenes-download.tasks.arkitscenes-download-view]
-cmd = "rerun rerun+http://127.0.0.1:51235"
-cwd = "packages/arkitscenes-download"
-description = "Open the native Rerun viewer on the local catalog"
+description = "Create the GT-clean sub-dataset of dataforge-arkitscenes (laser GT present, bounded interior gaps) on the local catalog"
 
 # ═══════════════════════════════════════════════════════════════════════════
 # gauss-surf — GausSurf splat pipeline over ARKitScenes catalog segments
@@ -3272,26 +3424,20 @@ description = "Open the native Rerun viewer on the local catalog"
 platforms = ["linux-64", "linux-aarch64"]
 
 [feature.gauss-surf.dependencies]
-# arkitscenes_download and the depth PNG writers here use depth_png (packages/depth-png).
+# The depth PNG writers here use depth_png (packages/depth-png).
 depth-png = { path = "packages/depth-png" }
 # Pinned to match the pyrefly site-package-path registration (python3.12).
 python = "3.12.*"
 # Open3D RaycastingScene renders ultrawide depth from the PromptDA TSDF mesh.
 open3d = ">=0.19.0,<0.20"
-imagecodecs = ">=2024.9.22"
-# arkitscenes_download.ingest imports these at package load.
-trimesh = "*"
 pillow = "*"
-av = ">=18"
-# ffmpeg <902 links libjxl 0.11 and dlopen-fails beside the env's 0.12.
-ffmpeg = { version = ">=8.1", build-number = ">=902" }
 einops = "*"
 # gsplat 1.6.0 (upstream v1.6.0 commit c3d59bbb, not on PyPI) prebuilt on the ai-demos channel
 # for cuda 13.0 / torch 2.12 / py312, linux-64 and linux-aarch64: no source build at install,
 # and `pixi lock` no longer needs torch present (the git pin forced no-build-isolation).
 gsplat = "==1.6.0"
-# Direct gsplat seed initialization uses sklearn's three-neighbor search.
-scikit-learn = "*"
+# Seed 3-NN scale initialization (KDTree) and ultrawide geometry helpers use SciPy.
+scipy = "*"
 # Direct holdout evaluation computes SSIM through torchmetrics.
 torchmetrics = "*"
 
@@ -3300,6 +3446,8 @@ gauss-surf = { path = "packages/gauss-surf", editable = true }
 arkitscenes-download = { path = "packages/arkitscenes-download", editable = true }
 monopriors = { path = "packages/monoprior", editable = true }
 trtkit = { path = "packages/trtkit", editable = true }
+# Shared fused 11x11 Mojo SSIM kernel (1.6-1.8x faster than Triton and 12.8x faster cold start).
+hexels-mojo = { path = "packages/hexels-mojo", editable = true }
 plyfile = ">=1.1,<2"
 
 [feature.gauss-surf.pypi-options.dependency-overrides]
@@ -3308,10 +3456,11 @@ sam3 = { path = "packages/sam3", editable = true }
 
 [feature.gauss-surf.activation.env]
 PACKAGE_DIR = "packages/gauss-surf"
-PYREFLY_TARGET = "src/gauss_surf/apis src/gauss_surf/train_gsplat src/gauss_surf/catalog.py src/gauss_surf/frame_selection.py src/gauss_surf/gaussurf_geometry.py src/gauss_surf/gaussurf_losses.py src/gauss_surf/gsplat_schedule.py src/gauss_surf/normals_encoding.py src/gauss_surf/render_io.py src/gauss_surf/uw_geometry.py src/gauss_surf/__init__.py tools"
-# The pinned gsplat fork accepts extra_signals, but another workspace gsplat
-# install wins Pyrefly's global site-package resolution and lacks those kwargs.
-PYREFLY_EXTRA_ARGS = "--baseline pyrefly-baseline.json"
+PYREFLY_TARGET = "src/gauss_surf/apis src/gauss_surf/train_gsplat src/gauss_surf/catalog.py src/gauss_surf/frame_selection.py src/gauss_surf/normals_encoding.py src/gauss_surf/render_io.py src/gauss_surf/uw_geometry.py src/gauss_surf/__init__.py tools"
+
+[feature.gauss-surf.tasks.gauss-surf-build-publisher]
+depends-on = [{ task = "live-splat-build", environment = "live-splat" }]
+description = "Build the release live-splat Rust SOG v2 publisher binary"
 
 [feature.gauss-surf.tasks.gauss-surf-serve]
 cmd = "bash -c 'ulimit -n 524288 && exec rerun server --port 51236'"
@@ -3346,23 +3495,25 @@ description = "Write the depth-only ultrawide_depth layer RRDs for one shard of 
 cmd = "python tools/apps/register_segment.py"
 cwd = "packages/gauss-surf"
 env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
-description = "Reseed one ARKitScenes segment and the v2 blueprints on the development catalog"
+description = "Reseed one dataforge ARKitScenes segment (--video-id arkitscenes__<id> --dataset-root <dataforge output root>) on the development catalog"
 
 [feature.gauss-surf.tasks.gauss-surf-train-gsplat]
+depends-on = ["gauss-surf-build-publisher", "_hexels-mojo-build"]
 cmd = "python tools/apps/train_gsplat.py"
 cwd = "packages/gauss-surf"
 env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
-description = "Train the direct gsplat recipe and fused-publish all three splat layers"
+description = "Train with batched Triton PGSR gsplat + Mojo fused SSIM and publish all three splat layers via Rust SOG v2"
 
 [tasks.gauss-surf-segment-pipeline]
 args = ["video_id", "dataset_name", "timestamp"]
 depends-on = [
+    { task = "gauss-surf-build-publisher", environment = "gauss-surf" },
     { task = "gauss-surf-frame-selection", environment = "gauss-surf", args = ["--video-id", "{{ video_id }}", "--dataset-name", "{{ dataset_name }}"] },
     { task = "gauss-surf-moge-normals", environment = "gauss-surf", args = ["--video-id", "{{ video_id }}", "--dataset-name", "{{ dataset_name }}"] },
     { task = "gauss-surf-ultrawide-signals", environment = "gauss-surf", args = ["--video-id", "{{ video_id }}", "--dataset-name", "{{ dataset_name }}"] },
     { task = "gauss-surf-train-gsplat", environment = "gauss-surf", args = ["--video-id", "{{ video_id }}", "--dataset-name", "{{ dataset_name }}", "--timestamp", "{{ timestamp }}"] },
 ]
-description = "Run signal preparation, two-call gsplat training, and fused in-process publication"
+description = "Run signal preparation, batched Triton PGSR training, and Rust SOG v2 publication"
 
 # ════════════════════════════════════════════════════════════════════════════
 # pose-app — unified SAM3 + 2D pose Gradio playground
@@ -3380,6 +3531,96 @@ cwd = "packages/posekit"
 description = "Launch the unified SAM3 + 2D pose Gradio playground"
 
 # ═══════════════════════════════════════════════════════════════════════════
+# somafit — dataforge's SOMA-X hand fit as one Mojo source for NVIDIA and Apple GPUs and the CPU
+# ═══════════════════════════════════════════════════════════════════════════
+# Hybrid packaging, as slam-rs (AGENTS.md, "Pixi-build packages"): every development and prod environment installs
+# somafit editable and builds its extension in place (_somafit-build), so a Python edit rebuilds nothing; only
+# somafit-pkg and outside repos install the conda package of packages/somafit/recipe.yaml.
+[feature.somafit]
+channels = ["https://conda.modular.com/max/"]
+platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
+
+[feature.somafit.dependencies]
+python = "3.12.*"
+# The Mojo toolchain of every somafit lane. The pins of [feature.lietorch-mojo] and of packages/somafit/recipe.yaml:
+# bump them together.
+mojo = { version = "==1.2.0", channel = "https://conda.modular.com/max/" }
+max-core = { version = "==26.7.0", channel = "https://conda.modular.com/max/" }
+numpy = "*"
+scipy = "*"
+jaxtyping = "*"
+safetensors = "*"
+pyserde = ">=0.31.2"
+orjson = { version = ">=3.13.0", build-number = ">=2" }
+tomli-w = ">=1.2,<2"
+
+[feature.somafit.pypi-dependencies]
+somafit = { path = "packages/somafit", editable = true }
+
+# The extension lands beside the Python sources, where the editable install looks. No GPU needed: the runtime compiles
+# the GPU kernels for the device it finds, on first use. On a Mac, Mojo emits Metal 4 kernels (AIR 2.8); a macOS 11
+# deployment target makes air-lld link for AIR 2.3 and drop them (the recipe unsets it too).
+[feature.somafit.tasks._somafit-build]
+cmd = "env -u MACOSX_DEPLOYMENT_TARGET mojo build --emit shared-lib -I somafit/mojo -o somafit/_somafit_mojo.so somafit/mojo/_somafit_mojo.mojo"
+cwd = "packages/somafit"
+description = "Build the somafit extension (GPU and CPU kernels) in place"
+inputs = ["packages/somafit/somafit/mojo/*.mojo"]
+outputs = ["packages/somafit/somafit/_somafit_mojo.so"]
+
+# Package-only settings and tasks live in their own feature (as lietorch-mojo-pkg's): dataforge-soma-x composes
+# [feature.somafit] and keeps dataforge's PACKAGE_DIR and tests.
+[feature.somafit-package]
+platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
+
+[feature.somafit-package.activation.env]
+PACKAGE_DIR = "packages/somafit"
+# The tests import their sibling helper modules (helpers, assets, band, upstream) as pytest puts tests/ on sys.path.
+PYREFLY_EXTRA_ARGS = "--search-path tests"
+
+# The test lanes build the extension first: a missing or stale .so must not skip or pass silently.
+[feature.somafit-package.tasks.tests]
+cmd = "cd $PACKAGE_DIR && pytest -q"
+depends-on = ["_somafit-build"]
+description = "Build somafit, then run its unit tests"
+
+[feature.somafit-package.tasks.tests-integration]
+cmd = "cd $PACKAGE_DIR && sh -c 'pytest -q -m integration \"$@\" || test $? -eq 5' _"
+depends-on = ["_somafit-build"]
+description = "Build somafit, then run its integration tests (assets; the GPU where present)"
+
+[feature.somafit-package.tasks.tests-golden]
+cmd = "cd $PACKAGE_DIR && sh -c 'pytest -q -m golden \"$@\" || test $? -eq 5' _"
+depends-on = ["_somafit-build"]
+description = "Build somafit, then run its golden reference tests"
+
+# somafit on a Mac: the CPU fitter (NEON) and the Apple GPU (device="gpu": identity on the CPU, frame kernels on Metal),
+# with upstream py-soma-x on the CPU torch as the reference of its tests.
+[feature.somafit-mac]
+platforms = ["osx-arm64"]
+
+[feature.somafit-mac.dependencies]
+pytorch = ">=2.8"
+
+# ── Package consumer lane ─────────────────────────────────────────────────
+# Installs the pixi-build package of packages/somafit (recipe.yaml) the way an outside repo does, from the package
+# directory as a source dependency, and fits once on the CPU with it. The other somafit environments keep the editable
+# install: pixi rebuilds a source package whenever any file under the package changes.
+[feature.somafit-pkg]
+# The max channel: the package's run dependencies (the Mojo runtime libraries).
+channels = ["https://conda.modular.com/max/"]
+platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
+
+[feature.somafit-pkg.dependencies]
+python = "3.12.*"
+huggingface_hub = "*"
+somafit = { path = "packages/somafit" }
+
+[feature.somafit-pkg.tasks.somafit-pkg-check]
+cmd = "python packages/somafit/tests/check_installed.py"
+cwd = "."
+description = "Import the installed somafit package (not this tree) and fit once on the CPU"
+
+# ═══════════════════════════════════════════════════════════════════════════
 # dataforge
 # ═══════════════════════════════════════════════════════════════════════════
 # Explicit platforms required — see AGENTS.md "Platforms & lockfile".
@@ -3395,20 +3636,20 @@ insta360-io = { path = "packages/insta360-io" }
 tyro = ">=0.9.1,<0.10"
 # transports.http_fetch streams and resumes LaMAria's Apache-served files with it.
 requests = "*"
-# CPU torch here (simplecv imports it at module load); dataforge-cuda swaps in the CUDA build.
-pytorch = ">=2.8.0"
 # 7zz: the only extractor that reads MSD's Info-ZIP multi-volume archives
 # (<seq>.z01/.z02/.zip), which Python's zipfile refuses outright.
 7zip = ">=24.09"
 # The AV1 encoder every image-sequence dataset goes through. conda-forge's build
 # carries av1_nvenc, so the default resolve_ffmpeg() works without DATAFORGE_FFMPEG.
-# ffmpeg <902 links libjxl 0.11 and dlopen-fails beside the env's 0.12.
-ffmpeg = { version = ">=8.1", build-number = ">=902" }
+ffmpeg = "*"
 # libturbojpeg for PyTurboJPEG (pypi), which dlopens it from the env.
 libjpeg-turbo = ">=3.0.0,<4"
+# The image readers (ARKitScenes depth and confidence PNGs, Gen-HumanEgo, HOT3D, ...) import PIL.
+pillow = "*"
 
-# The GPU lane of the Insta360 cube layer: CUDA torch, so torchcodec decodes on NVDEC, remaps in CUDA and feeds NVENC
-# from device memory. Same code as the plain env; the cube device picks the lane.
+# CUDA torch for every dataforge env (simplecv imports torch at module load): torchcodec decodes on NVDEC, and the
+# Insta360 cube layer remaps in CUDA and feeds NVENC from device memory. dataforge has no CPU-only env: a decode that
+# cannot run on NVDEC is an error, never a silent CPU fallback.
 [feature.dataforge-cuda]
 platforms = ["linux-64-cuda13", "linux-aarch64-cuda13"]
 
@@ -3416,12 +3657,69 @@ platforms = ["linux-64-cuda13", "linux-aarch64-cuda13"]
 pytorch-gpu = ">=2.12,<2.13"
 cuda-version = "13.0.*"
 
+[feature.dataforge-soma-x]
+# The SOMA-X step of dataforge: a GPU step that reads a segment's pose layer and writes its hand_mesh layer
+# (SOMA-X hands fitted to the source's MANO meshes). The fit is somafit, installed
+# editable with its Mojo toolchain by [feature.somafit]: every task that imports it builds the extension first.
+platforms = ["linux-64-cuda13", "linux-aarch64-cuda13"]
+
+[feature.dataforge-soma-x.tasks.dataforge-soma-x]
+cmd = "python tools/apps/soma_x.py"
+cwd = "packages/dataforge"
+depends-on = ["_somafit-build"]
+description = "Write the hand_mesh layer (SOMA-X hands at XLO, joints, parameters, fit errors) of segments from their pose layers"
+env = { OMP_NUM_THREADS = "2", MKL_NUM_THREADS = "2" }
+
+[feature.dataforge-soma-x.tasks.dataforge-form-hoi-body]
+cmd = "python tools/apps/form_hoi_body.py"
+cwd = "packages/dataforge"
+description = "Write the soma layer (SOMA forward at xlo: mesh, joints, parameters) of FORM-HOI episodes from their extracted raw (--sequences ...)"
+
+[feature.dataforge-soma-x.tasks.dataforge-form-hoi-check]
+cmd = "python tools/apps/form_hoi_check.py"
+cwd = "packages/dataforge"
+description = "Measure FORM-HOI body alignment (SOMA vs the raw mhr_mesh_mv.pt, masks, depth; writes nothing) on episodes from their extracted raw (--sequences ...)"
+
+[feature.dataforge-soma-x.tasks.dataforge-soma-x-bench]
+cmd = "python tools/apps/soma_x_bench.py"
+cwd = "packages/dataforge"
+depends-on = ["_somafit-build"]
+description = "Time somafit (GPU, CPU) against py-soma-x's PoseInversion on the hands of GSI pose layers, and check the accuracy band"
+env = { OMP_NUM_THREADS = "2", MKL_NUM_THREADS = "2" }
+
+[feature.dataforge-soma-x.tasks.dataforge-ingest]
+cmd = "python tools/apps/ingest.py"
+cwd = "packages/dataforge"
+depends-on = ["_somafit-build"]
+description = "A dataset's whole ingest as one overlapped pipeline per episode (GSI RoboCap-10k): download into RAM, convert, SOMA-X, publish to the output root, register in batches (--catalog-url <url> [flags] gsi-robocap --episodes-file <file>)"
+env = { OMP_NUM_THREADS = "2", MKL_NUM_THREADS = "2", RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
+
+# dataforge's tests import somafit (tests/test_soma_x_fit.py): build the extension first, as the somafit lanes do.
+[feature.dataforge-soma-x.tasks.tests]
+cmd = "cd $PACKAGE_DIR && pytest -q"
+depends-on = ["_somafit-build"]
+description = "Build somafit, then run dataforge's unit tests"
+
+[feature.dataforge-soma-x.tasks.tests-integration]
+cmd = "cd $PACKAGE_DIR && sh -c 'pytest -q -m integration \"$@\" || test $? -eq 5' _"
+depends-on = ["_somafit-build"]
+description = "Build somafit, then run dataforge's integration tests"
+
+[feature.dataforge-soma-x.tasks.tests-golden]
+cmd = "cd $PACKAGE_DIR && sh -c 'pytest -q -m golden \"$@\" || test $? -eq 5' _"
+depends-on = ["_somafit-build"]
+description = "Build somafit, then run dataforge's golden reference tests"
+
 [feature.dataforge.pypi-dependencies]
 dataforge = { path = "packages/dataforge", editable = true }
+# The arkitscenes dataset writes the layer contract in arkitscenes_download.paths; only the verbs' dataset registry imports
+# it, so it is declared here rather than in dataforge's pyproject (a pyproject change re-solves every env that installs
+# dataforge PyPI-only, and pixi 0.83 then drops conda source records: prefix-dev/pixi#7215).
+arkitscenes-download = { path = "packages/arkitscenes-download", editable = true }
 # Decodes the JPEG bytes of VRS image records straight to YUV planes (HOT3D);
 # loads the conda libjpeg-turbo's libturbojpeg.
 PyTurboJPEG = ">=2.0.0,<3"
-# SMPL skinning for the EPFL body_mesh layer, through simplecv's SmplxLayerTorch
+# The SMPL faces of Harmony4D's body_mesh layer (dataforge.smpl), through simplecv's SmplxLayerTorch
 # (same pin as [feature.simplecv] and [feature.lamp]).
 smplx = ">=0.1.28"
 
@@ -3430,7 +3728,8 @@ PACKAGE_DIR = "packages/dataforge"
 # tests/conftest.py holds the shared fixtures and read-back helpers, and test
 # modules import them by module name the way pytest puts them on sys.path;
 # pyrefly needs the same directory on its search path to resolve that import.
-PYREFLY_EXTRA_ARGS = "--search-path tests"
+# The SOMA-X bench imports somafit's test oracle (band, upstream) from packages/somafit/tests the same way.
+PYREFLY_EXTRA_ARGS = "--search-path tests --search-path ../somafit/tests"
 # huggingface_hub reads its transfer knobs once, at import, so hf_fetch cannot turn
 # this on from inside the call; it has to be in the environment dataforge launches with.
 HF_XET_HIGH_PERFORMANCE = "1"
@@ -3443,18 +3742,47 @@ description = "Fetch (or verify, for local corpora) a dataset's raw tree"
 [feature.dataforge.tasks.dataforge-insta360-face-masks]
 cmd = "python tools/apps/insta360_face_masks.py"
 cwd = "packages/dataforge"
-description = "Join an Insta360 segment's lens_mask layer into its cube faces and register the masks layer (--segment --catalog-url --output-dir; env dataforge-cuda)"
+description = "Join an Insta360 segment's lens_mask layer into its cube faces and register the masks layer (--segment --catalog-url --output-dir)"
+
+[feature.dataforge.tasks.dataforge-check-paths]
+cmd = "python tools/apps/check_paths.py"
+cwd = "packages/dataforge"
+description = "Check a dataset output root's layer files against the exoego:v2 entity-path rules (--root <dir>, --segments ...)"
 
 [feature.dataforge.tasks.dataforge-convert]
 cmd = "python tools/apps/convert.py"
 cwd = "packages/dataforge"
-description = "Convert discovered sequences into their layer rrds (--sequence, --force)"
+description = "Convert discovered sequences into their layer rrds (<dataset> --sequences <key> ..., --force)"
+
+[feature.dataforge.tasks.dataforge-preview]
+cmd = "python tools/apps/preview.py"
+cwd = "packages/dataforge"
+env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
+description = "Write the preview layer (a short low-res card copy) of a dataset's registered segments (<dataset> --sequences <key> ...; decodes on NVDEC)"
+
+[feature.dataforge.tasks.dataforge-trail]
+cmd = "python tools/apps/trail.py"
+cwd = "packages/dataforge"
+description = "Derive a worn dataset's head trails (the trail layer) from its converted layer files (<dataset> --sequences <key> ...)"
 
 [feature.dataforge.tasks.dataforge-register]
 cmd = "python tools/apps/register.py"
 cwd = "packages/dataforge"
 env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
-description = "Register every layer's rrds into a local Rerun catalog"
+description = "Register every layer's rrds into a local Rerun catalog (<dataset> --sequences <key> ... for a subset)"
+
+[feature.dataforge.tasks._dataforge-register-msd]
+# A headset with no downloaded files is skipped; dataforge refuses an empty device.
+cmd = "bash -c 'for d in index g2 odyssey; do compgen -G \"data/msd-rrd/base/msd-${d}__*.rrd\" > /dev/null || continue; python ../dataforge/tools/apps/register.py msd --device $d || exit 1; done'"
+cwd = "packages/slam-rs"
+env = { DATAFORGE_OUTPUT_ROOT = "data/msd-rrd", RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
+description = "Register downloaded MSD recordings in packages/slam-rs/data/msd-rrd (invoked by slam-rs-register)"
+
+[feature.dataforge.tasks.dataforge-tier]
+cmd = "python tools/apps/tier.py"
+cwd = "packages/dataforge"
+env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
+description = "Download, convert and register one size tier of a dataset (--catalog-url <own catalog> --tier smoke|small|<N>gb <dataset>; DATAFORGE_OUTPUT_ROOT=.../dataforge-<tier>/<name>)"
 
 [feature.dataforge.tasks.dataforge-swap-layer]
 cmd = "python tools/apps/swap_layer.py"
@@ -3477,15 +3805,21 @@ description = "Backfill factory calibration and applied timing metadata on legac
 cmd = "python tools/apps/view.py"
 cwd = "packages/dataforge"
 env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
-description = "Open one converted recording — every layer of it — in the viewer (--rr-config.headless in a bare shell)"
+description = "Open one converted recording — every layer of it — in the viewer (<dataset> --sequences <key> picks it; --rr-config.headless in a bare shell)"
 
 [feature.dataforge.tasks.robocap-live-display]
 cmd = "python tools/apps/robocap_live_display.py"
 cwd = "packages/dataforge"
 description = "Prepare DataForge's calibrated RoboCap scene and live blueprint for the Rust recorder"
 
+[feature.dataforge.tasks.robocap-layouts]
+args = [{ arg = "output_dir" }]
+cmd = "python tools/apps/robocap_layouts.py --output-dir {{ output_dir }}"
+cwd = "packages/dataforge"
+description = "Write the RoboCap layout for every screen shape (robocap-<shape>.rbl) that robocap-live-app ships (scripts/build-ios.sh runs it)"
+
 [feature.dataforge.tasks.dataforge-serve]
-# One open fd per registered rrd; the default 1024 overflows fast (see arkitscenes-download-serve).
+# One open fd per registered rrd; the default 1024 overflows fast (AGENTS.md, "OSS catalog file-descriptor limits").
 cmd = "bash -c 'ulimit -n 524288 && exec rerun server --port 51235'"
 cwd = "packages/dataforge"
 description = "Start the local in-memory Rerun catalog on :51235 (own shell; keep running to register/view)"
@@ -3516,11 +3850,11 @@ platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
 [feature.agent-traces.dependencies]
 python = "3.12.*"
 pyserde = "*"
-orjson = "*"
+orjson = { version = ">=3.13.0", build-number = ">=2" }
 tomli-w = "*"
 tyro = ">=0.9.1,<0.10"
-# pin-bump: hold — this torch-free lane restates `common`'s exact pin; see AGENTS.md.
-rerun-sdk = { version = "==0.44.0", channel = "https://prefix.dev/conda-forge" } # pin-bump: hold
+# This torch-free lane restates `common`'s rerun-sdk pin.
+rerun-sdk = { version = "0.46.*", channel = "https://prefix.dev/conda-forge" }
 pandas = ">=2"
 zstandard = "*"
 
@@ -3629,24 +3963,25 @@ description = "Regenerate the SymForce residual/Jacobian Rust code"
 # handtrack
 # ═══════════════════════════════════════════════════════════════════════════
 # MEgATrack's hand tracker (DetNet-F, KeyNet-F, the LM pose fit, the tracker), trained on
-# UmeTrack + SHOW3D streamed from the local Rerun catalog. linux-64 only: NVDEC decode
-# through torchcodec, like zipdepth-catalog. Explicit platforms — see AGENTS.md.
+# UmeTrack + SHOW3D streamed from the local Rerun catalog, NVDEC decode through torchcodec
+# like zipdepth-catalog. linux-64, plus linux-aarch64 for training on the Spark (GB10).
+# Explicit platforms — see AGENTS.md.
 [feature.handtrack]
-platforms = ["linux-64"]
+platforms = ["linux-64", "linux-aarch64"]
 
 [feature.handtrack.dependencies]
 python = "3.12.*"
 tyro = ">=0.9.1,<0.10"
 einops = ">=0.8.0,<0.9"
 av = ">=18"
-# ffmpeg <902 links libjxl 0.11 and dlopen-fails beside the env's 0.12.
-ffmpeg = { version = ">=8.1", build-number = ">=902" }
 # torch.cuda.utilization() backend for the data-vs-GPU training instrumentation.
 nvidia-ml-py = "*"
 
 [feature.handtrack.pypi-dependencies]
 handtrack = { path = "packages/handtrack", editable = true }
 dataforge = { path = "packages/dataforge", editable = true }
+# export_detnet writes DetNet's INT8 calibration record (trtkit.calibration_rrd, trtkit.onnx_calibration)
+trtkit = { path = "packages/trtkit", editable = true }
 
 [feature.handtrack.activation.env]
 PACKAGE_DIR = "packages/handtrack"
@@ -3684,11 +4019,21 @@ robocap-live = { path = "packages/robocap-live", editable = true }
 PACKAGE_DIR = "packages/robocap-live"
 PYREFLY_TARGET = "robocap_live tools/apps tests"
 
+[feature.robocap-live.target.linux-64.activation.env]
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-Wl,--build-id=sha1"
+
+[feature.robocap-live.target.linux-aarch64.activation.env]
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-Wl,--build-id=sha1"
+
+[feature.robocap-live.tasks.robocap-live-patch-deps]
+depends-on = [{ task = "canonical-viewer-prepare-sdk", environment = "canonical-viewer", args = ["../robocap-live/target"] }]
+description = "Materialize the patched Rerun 0.46.1 checkout (single-source proxy slow-reader patch)"
+
 # cargo never runs during `pixi lock`/`pixi install`: the extension is built here and dropped beside the Python sources
 # (the slam-rs-build pattern). robocap-live path-depends on slam-rs, whose shared CubeCL patches kornia-staging-patch-deps
 # prepares.
 [feature.robocap-live.tasks.robocap-live-build]
-depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }]
+depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }, "robocap-live-patch-deps"]
 cmd = "PYO3_BUILD_EXTENSION_MODULE=1 cargo build --release -p robocap-live-py && cp target/release/lib_core.so robocap_live/_core.so.new && mv robocap_live/_core.so.new robocap_live/_core.so"
 cwd = "packages/robocap-live"
 inputs = [
@@ -3697,6 +4042,8 @@ inputs = [
     "packages/robocap-live/crates/*/Cargo.toml",
     "packages/robocap-live/crates/*/build.rs",
     "packages/robocap-live/crates/*/src/**",
+    "packages/canonical-viewer/canonical_viewer/apis/prepare_rerun.py",
+    "packages/canonical-viewer/patches/rerun-0.46.1-proxy-slow-reader.patch",
     "packages/slam-rs/Cargo.toml",
     "packages/slam-rs/Cargo.lock",
     "packages/slam-rs/crates/*/Cargo.toml",
@@ -3719,13 +4066,14 @@ description = "Build the Rust hands-layer core and install robocap_live._core in
 # The binding's test embeds this environment's Python: libpython from its lib dir, the standard library from its prefix.
 [feature.robocap-live.tasks.robocap-live-rust-test]
 cmd = "LD_LIBRARY_PATH=$CONDA_PREFIX/lib PYTHONHOME=$CONDA_PREFIX cargo test --locked --offline --workspace -- --nocapture"
-depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }]
+depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }, "robocap-live-patch-deps"]
 cwd = "packages/robocap-live"
 description = "Run native scheduler, layer, SLAM and panel tests"
 
 # Call the env's cargo-fmt/cargo-clippy directly (see gsplat-rust-check for why).
 [feature.robocap-live.tasks.robocap-live-clippy]
 cmd = "cargo-clippy clippy --locked --workspace --all-targets -- -D warnings"
+depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }, "robocap-live-patch-deps"]
 cwd = "packages/robocap-live"
 description = "Lint the Rust capture workspace with warnings denied"
 
@@ -3749,7 +4097,7 @@ description = "Download the 5 s replay clip, the hand nets (KeyNet; both DetNet 
 
 [feature.robocap-live.tasks.robocap-live-build-host]
 cmd = "cargo build --release -p robocap-live --features ort --bin robocap-live"
-depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }]
+depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }, "robocap-live-patch-deps"]
 cwd = "packages/robocap-live"
 description = "Build robocap-live for this host with the ONNX Runtime hand nets"
 
@@ -3778,6 +4126,21 @@ cmd = "sh -c 'pytest -q -ra -m golden \"$@\" || test $? -eq 5' _"
 depends-on = ["robocap-live-build"]
 cwd = "packages/robocap-live"
 description = "Build the core, then run the package golden reference tests"
+
+[feature.robocap-live.tasks.robocap-live-app-deploy-cap]
+cmd = "bash scripts/deploy-cap.sh"
+cwd = "packages/robocap-live-app"
+description = "Copy robocap-live and robocap-panel to a cap (--cap a|b) and restart robocap-panel on :8090"
+
+[feature.robocap-live.tasks.robocap-live-app-ios-build]
+cmd = "bash scripts/build-ios.sh"
+cwd = "packages/robocap-live-app"
+description = "Build RoboCapLive.app on the Mac mini (Xcode + Apple Development signing)"
+
+[feature.robocap-live.tasks.robocap-live-app-ios-install]
+cmd = "bash scripts/build-ios.sh --install"
+cwd = "packages/robocap-live-app"
+description = "Build RoboCapLive.app on the Mac mini and install it on the iPad"
 
 # ═══════════════════════════════════════════════════════════════════════════
 # depth-png (Rust core + PyO3 module; dataforge takes the conda build)
@@ -3863,6 +4226,12 @@ tyro = ">=0.9.1,<0.10"
 PACKAGE_DIR = "packages/kornia-staging"
 PYREFLY_TARGET = "scripts tests"
 
+[feature.kornia-staging.target.linux-64.activation.env]
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-Wl,--build-id=sha1"
+
+[feature.kornia-staging.target.linux-aarch64.activation.env]
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-Wl,--build-id=sha1"
+
 [feature.kornia-staging.tasks.kornia-staging-patch-deps]
 cmd = "python -m scripts.prepare_patched_deps"
 cwd = "packages/kornia-staging"
@@ -3888,9 +4257,9 @@ description = "Test the patched CubeCL channel wakeup protocol"
 
 [feature.kornia-staging.tasks.kornia-staging-wgpu-poll-test]
 depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }]
-cmd = "cargo test --locked --offline --manifest-path target/patch/cubecl-wgpu-0.11.0-pre.3/Cargo.toml --lib compute::poll::_impl::tests --no-default-features --features std,spirv"
+cmd = "cargo test --locked --offline --manifest-path target/patch/cubecl-wgpu-0.11.0-pre.3/Cargo.toml --lib compute:: --no-default-features --features std,spirv"
 cwd = "packages/kornia-staging"
-description = "Test idle blocking, retained wakeups and poll worker shutdown"
+description = "Test patched WgpuPoll targeted wakeups and persistent VkPipelineCache helpers"
 
 # Call the env's cargo-fmt/cargo-clippy directly (see gsplat-rust-check for why).
 [feature.kornia-staging.tasks.kornia-staging-gpu-test]
@@ -3923,7 +4292,7 @@ cwd = "packages/kornia-staging"
 description = "Run Rust workspace tests and doctests"
 
 # Golden parity against third-party reference outputs stored as .rrd on the NAS. `golden/` is a Cargo workspace of its
-# own: the Rerun 0.44 decoder it needs stays out of the staging lock and the gate's build. The env's cargo-clippy is
+# own: the Rerun decoder it needs stays out of the staging lock and the gate's build. The env's cargo-clippy is
 # called directly, as `cargo clippy` would pick a rustup one from CARGO_HOME. Skips, naming the asset, when absent.
 [feature.kornia-staging.tasks.kornia-staging-golden]
 cmd = """bash -c 'export CARGO_TARGET_DIR=../target/golden; golden=${KORNIA_STAGING_BASALT_BRIEF:-/mnt/nas/ssd-8tb/scratch/slam-rs-rootslam/fixtures/b1/basalt_brief.rrd}; cargo fmt --check && "$CONDA_PREFIX/bin/cargo-clippy" clippy --locked --all-targets -- -D warnings && if [[ -f $golden ]]; then KORNIA_STAGING_BASALT_BRIEF=$golden cargo test --locked --release -- --ignored --nocapture; else echo "SKIP kornia-staging-golden: Basalt BRIEF golden $golden is absent (set KORNIA_STAGING_BASALT_BRIEF)"; fi'"""
@@ -3939,8 +4308,8 @@ cwd = "packages/kornia-staging"
 description = "Run the global-BA golden lanes against rootba bal (MGO07, TM1)"
 
 [feature.kornia-staging.tasks.gate]
-depends-on = ["lint", "typecheck", "deadcode", "kornia-staging-fmt-check", "kornia-staging-clippy", "kornia-staging-test", "kornia-staging-patch-test", "kornia-staging-patch-integration", "bow-vocab-rust-check"]
-description = "Run the Rust author checks for staged Kornia code"
+depends-on = ["lint", "typecheck", "deadcode", "kornia-staging-fmt-check", "kornia-staging-clippy", "kornia-staging-test", "kornia-staging-gpu-test", "kornia-staging-patch-test", "kornia-staging-patch-integration", "bow-vocab-rust-check"]
+description = "Run the Rust and GPU author checks for staged Kornia code"
 
 # ═══════════════════════════════════════════════════════════════════════════
 # metrictrail — NVIDIA MetricTrail (ViPE @ ead2e00, recipes/vipe-src) + our benchmark/eval/catalog code
@@ -3963,8 +4332,7 @@ vipe-src = { path = "recipes/vipe-src" }
 # vipe-src's run dependency (patch 0002: MetricTrail's frozen DINOv3 ViT-S/16); a sibling recipe solves only when listed.
 dinov3-src = { path = "recipes/dinov3-src" }
 tyro = ">=0.9.1,<0.10"
-# ffmpeg <902 links libjxl 0.11 and dlopen-fails beside 0.12 (as in the dpvo feature).
-ffmpeg = { version = ">=8.1", build-number = ">=902" }
+ffmpeg = "*"
 # The default surface: a sparse colour TSDF (Rust, rayon) fused from every tracked frame, marching-cubes mesh.
 tsdf-rs = { path = "packages/tsdf-rs" }
 # Depth persists as millimetre PNG EncodedDepthImages (pass_<k>.rrd, run outputs, catalog layers).
@@ -4097,13 +4465,15 @@ platforms = ["linux-64", "linux-aarch64"]
 
 [feature.colsfm.dependencies]
 python = "3.12.*"
-colmap-caspar = { version = "==4.3.0.dev0", build = "c137f216_cu130_sm*_py312_0", channel = "https://prefix.dev/ai-demos" }
+colmap-caspar = { version = "==4.3.0.dev0", build = "c137f216_cu130_sm*_py312_1", channel = "https://prefix.dev/ai-demos" }
+# Compiled C++ bulk COLMAP accessors (_colsfm_bulk): scans Reconstruction::Points3D and Image::Points2D without per-item Python wrappers.
+colsfm-bulk = { path = "packages/colsfm-bulk" }
 # COLMAP's ONNX Runtime: the same feedstock build as [feature.cuda]'s Python bindings (ci/tests/test_one_onnxruntime.py).
 onnxruntime-cpp = { version = "==1.30.0", build = "*_201_cuda130" }
 # The RaCo-ALIKED and LightGlue+ torch modules the ONNX export (colsfm-raco-export) reads.
 lightglue-onnx-src = { path = "recipes/lightglue-onnx-src" }
-# Pose-graph optimisation and the regularised extrinsic refinement: pycolmap ships cost functions but no PGO driver.
-pyceres = "2.6.*"
+# Pose-graph optimisation, extrinsic refinement, and VI-BA: built with pybind11 v3.1 (ABI 12) to share ceres::Problem with colmap-caspar.
+pyceres-src = { path = "recipes/pyceres-src" }
 # cuSFM's protobuf-text configs and the vendored descriptor set (colsfm.schema).
 protobuf = "*"
 pyarrow = "*"
@@ -4208,11 +4578,12 @@ description = "Run Galileo stage by stage and write the Rerun walkthrough to pac
 platforms = ["linux-64", "linux-aarch64"]
 
 [feature.fdanyone-rerun.dependencies]
+depth-png = { path = "packages/depth-png" }
 python = "3.12.*"
 # The app's viewer, so the 4D person plays in the app: gradio and gradio-rerun-canonical restate [feature.common]'s pins,
 # which these envs do not compose.
-gradio-rerun-canonical = { version = "==0.44.0", build = "canonical_c1c81d0_4", channel = "https://prefix.dev/ai-demos" }  # pin-bump: hold
-gradio = "==6.32.0"  # pin-bump: hold
+gradio-rerun-canonical = { version = "==0.46.1", build = "canonical_c5bfde7_8", channel = "https://prefix.dev/ai-demos" }
+gradio = "==6.32.0"
 gvhmr-src = { path = "recipes/gvhmr-src" }
 # Prebuilt, so a new worktree does not compile SageAttention's CUDA kernels again; d1a57a5 is the first commit with
 # sm_121 (the Spark). The build glob keeps the solve on the CUDA 13 / torch 2.12 build if ai-demos adds others.
@@ -4406,6 +4777,111 @@ cwd = "packages/open4dgs"
 description = "What Animated SOG costs a trained run (--run <run dir>, --settings): the held-out cameras rendered from the checkpoint as trained and from the decoded ASOG (and at the .asog cut 0.05), scored and compared; needs the GPU and the catalog; writes nothing but --png-dir"
 
 # ═══════════════════════════════════════════════════════════════════════════
+# viewnext-src: the ViewNeXt upstream sources (recipes/*-src) and what they import
+# ═══════════════════════════════════════════════════════════════════════════
+# The recipes declare python only; this feature supplies the libraries the upstream code imports.
+# torch, torchvision, av, pillow and pandas come from the `cuda` and `rerun-prerelease` features.
+[feature.viewnext-src]
+platforms = ["linux-64", "linux-aarch64"]
+
+[feature.viewnext-src.dependencies]
+python = "3.12.*"
+viewnext-src = { path = "recipes/viewnext-src" }
+viewnext-space-src = { path = "recipes/viewnext-space-src" }
+map-anything-src = { path = "recipes/map-anything-src" }
+uniception-src = { path = "recipes/uniception-src" }
+dinov2-src = { path = "recipes/dinov2-src" }
+py-opencv = "*"
+numpy = "<2.5"
+scipy = "*"
+tqdm = "*"
+huggingface_hub = ">=2.4,<3"
+accelerate = "*"
+safetensors = ">=0.8"
+einops = ">=0.8,<1"
+ftfy = "*"
+modelscope = "*"
+imageio = ">=2.34,<3"
+imageio-ffmpeg = "*"
+timm = "*"
+fastapi = "*"
+uvicorn = "*"
+python-multipart = "*"
+pydantic = ">=2"
+hydra-core = ">=1.3,<1.4"
+omegaconf = "*"
+natsort = "*"
+orjson = ">=3.11,<4"
+pillow-heif = "*"
+plyfile = "*"
+python-box = "*"
+trimesh = "*"
+requests = "*"
+tokenizers = ">=0.23.1,<0.24"
+regex = ">=2025.10.22"
+tomlkit = ">=0.13.3"
+matplotlib-base = "*"
+
+[feature.viewnext-src.target.linux-aarch64.dependencies]
+xorg-libx11 = "*"
+xorg-xorgproto = "*"
+
+[feature.viewnext-src.pypi-dependencies]
+transformers = "==5.26.0"
+peft = "==0.22.0"
+onnx = "*"
+
+[feature.viewnext-src.tasks]
+viewnext-src-check = { cmd = "python -c \"import os, pathlib, diffsynth, inference, mapanything, uniception; share = pathlib.Path(os.environ['CONDA_PREFIX'], 'share'); assert (share / 'dinov2' / 'hubconf.py').is_file(); assert (share / 'viewnext-space' / 'app.py').is_file(); print('viewnext-src ok')\"", description = "Import the ViewNeXt upstream packages and check the DINOv2 and Space trees are installed" }
+
+# ═══════════════════════════════════════════════════════════════════════════
+# viewnext-rerun: ViewNeXt novel-view synthesis streamed into Rerun
+# ═══════════════════════════════════════════════════════════════════════════
+# The upstream sources and their imports are the `viewnext-src` feature; this feature adds the package and its own libraries.
+[feature.viewnext-rerun]
+platforms = ["linux-64", "linux-aarch64"]
+
+[feature.viewnext-rerun.dependencies]
+tyro = ">=0.9.1,<0.10"
+rich = "*"
+pyserde = ">=0.31.2"
+tomli-w = ">=1.2,<2"
+orjson = ">=3.11,<4"
+# simplecv requires hf-transfer; the conda build keeps it off PyPI.
+hf-transfer = "*"
+jaxtyping = "*"
+httpx = "*"
+torchmetrics = "*"
+
+[feature.viewnext-rerun.target.linux-64.dependencies]
+sageattention = { version = "==2.2.0.d1a57a5", build = "py312_torch212_cuda130_*", channel = "https://prefix.dev/ai-demos" }
+
+[feature.viewnext-rerun.pypi-dependencies]
+simplecv = { path = "packages/simplecv", editable = true }
+viewnext-rerun = { path = "packages/viewnext-rerun", editable = true }
+
+[feature.viewnext-rerun.activation.env]
+PACKAGE_DIR = "packages/viewnext-rerun"
+VIEWNEXT_MODELS = "${VIEWNEXT_MODELS:-$PIXI_PROJECT_ROOT/packages/viewnext-rerun/data/models}"
+VIEWNEXT_DATA = "${VIEWNEXT_DATA:-$PIXI_PROJECT_ROOT/packages/viewnext-rerun/data/outputs}"
+DIFFSYNTH_SKIP_DOWNLOAD = "True"
+DIFFSYNTH_ATTENTION_IMPLEMENTATION = "torch"
+HF_HUB_DISABLE_TELEMETRY = "1"
+USE_HUB_KERNELS = "NO"
+
+[feature.viewnext-rerun.tasks]
+_viewnext-download = { cmd = "python tools/download.py", cwd = "packages/viewnext-rerun" }
+# huggingface_hub reads HF_HUB_OFFLINE when it is imported, so the variable has to be set before Python starts.
+# It is on the serve task only: the download task before it needs the network.
+viewnext-serve = { cmd = "python tools/apps/serve.py", cwd = "packages/viewnext-rerun", env = { HF_HUB_OFFLINE = "1" }, depends-on = ["_viewnext-download"] }
+viewnext-start = { cmd = "python tools/apps/launch.py start", cwd = "packages/viewnext-rerun", depends-on = ["_viewnext-download"] }
+viewnext-tailnet = { cmd = "python tools/apps/launch.py tailnet", cwd = "packages/viewnext-rerun" }
+viewnext-status = { cmd = "python tools/apps/launch.py status", cwd = "packages/viewnext-rerun" }
+viewnext-stop = { cmd = "python tools/apps/launch.py stop", cwd = "packages/viewnext-rerun" }
+viewnext-run = { cmd = "python tools/demos/run.py", cwd = "packages/viewnext-rerun" }
+viewnext-compare = { cmd = "python tools/demos/compare.py", cwd = "packages/viewnext-rerun" }
+
+# ═══════════════════════════════════════════════════════════════════════════
 # Environments
 # ═══════════════════════════════════════════════════════════════════════════
 [environments]
@@ -4545,8 +5021,8 @@ prompt-da-stream = { features = [
     "catalog-common",
     "rerun-prerelease",
     "cuda",
-    "prompt-da",
     "prompt-da-stream",
+    "prompt-da",
     "torchcodec",
     "ffmpeg",
 ], solve-group = "prompt-da-stream", no-default-feature = true }
@@ -4554,8 +5030,8 @@ prompt-da-stream-dev = { features = [
     "catalog-common",
     "rerun-prerelease",
     "cuda",
-    "prompt-da",
     "prompt-da-stream",
+    "prompt-da",
     "dev",
     "torchcodec",
     "ffmpeg",
@@ -4821,12 +5297,22 @@ gsplat-rust-renderer-dev = { features = [
     "dev",
     "ffmpeg",
 ], solve-group = "gsplat-rust-renderer", no-default-feature = true }
+live-splat = { features = [
+    "live-splat",
+    "ffmpeg",
+], solve-group = "live-splat", no-default-feature = true }
+live-splat-dev = { features = [
+    "live-splat",
+    "dev",
+    "ffmpeg",
+], solve-group = "live-splat", no-default-feature = true }
 canonical-viewer = { features = [
     "canonical-viewer",
     "ffmpeg",
 ], solve-group = "canonical-viewer", no-default-feature = true }
 canonical-viewer-dev = { features = [
     "canonical-viewer",
+    "canonical-viewer-server-ab",
     "dev",
     "ffmpeg",
 ], solve-group = "canonical-viewer", no-default-feature = true }
@@ -4836,6 +5322,19 @@ canonical-viewer-web = { features = [
     "rust-wasm32",
     "ffmpeg",
 ], solve-group = "canonical-viewer", no-default-feature = true }
+canonical-viewer-ios = { features = [
+    "canonical-viewer-ios",
+    "ffmpeg",
+], solve-group = "canonical-viewer-ios", no-default-feature = true }
+exoego-schema = { features = [
+    "exoego-schema",
+    "ffmpeg",
+], solve-group = "exoego-schema", no-default-feature = true }
+exoego-schema-dev = { features = [
+    "exoego-schema",
+    "dev",
+    "ffmpeg",
+], solve-group = "exoego-schema", no-default-feature = true }
 depth-video-viewer = { features = [
     "depth-video-viewer",
     "ffmpeg",
@@ -4892,34 +5391,51 @@ fdanyone-rerun-dev = { features = [
     "dev",
     "ffmpeg",
 ], solve-group = "fdanyone-rerun", no-default-feature = true }
+# Only the upstream sources; packages/viewnext-rerun's environments share its solve group.
+viewnext-src = { features = ["rerun-prerelease", "cuda", "viewnext-src", "torchcodec", "ffmpeg"], solve-group = "viewnext-rerun", no-default-feature = true }
+viewnext-rerun = { features = ["rerun-prerelease", "cuda", "viewnext-src", "viewnext-rerun", "torchcodec", "ffmpeg"], solve-group = "viewnext-rerun", no-default-feature = true }
+viewnext-rerun-dev = { features = ["rerun-prerelease", "cuda", "viewnext-src", "viewnext-rerun", "torchcodec", "dev", "ffmpeg"], solve-group = "viewnext-rerun", no-default-feature = true }
+# The one dataforge env (and its dev twin) is the CUDA one; there is no CPU-only dataforge env.
 dataforge = { features = [
     "common",
     "dataforge",
+    "dataforge-cuda",
     "ffmpeg",
     "torchcodec",
-], solve-group = "dataforge", no-default-feature = true }
+], solve-group = "stages", no-default-feature = true }
 dataforge-dev = { features = [
     "common",
     "dataforge",
-    "dev",
-    "ffmpeg",
-    "torchcodec",
-], solve-group = "dataforge", no-default-feature = true }
-dataforge-cuda = { features = [
-    "common",
-    "dataforge",
-    "dataforge-cuda",
-    "ffmpeg",
-    "torchcodec",
-], solve-group = "stages", no-default-feature = true }
-dataforge-cuda-dev = { features = [
-    "common",
-    "dataforge",
     "dataforge-cuda",
     "dev",
     "ffmpeg",
     "torchcodec",
 ], solve-group = "stages", no-default-feature = true }
+dataforge-soma-x = { features = [
+    "common",
+    "dataforge",
+    "dataforge-cuda",
+    "soma-runtime",
+    "somafit",
+    "dataforge-soma-x",
+    "ffmpeg",
+    "torchcodec",
+], solve-group = "dataforge-soma-x", no-default-feature = true }
+dataforge-soma-x-dev = { features = [
+    "common",
+    "dataforge",
+    "dataforge-cuda",
+    "soma-runtime",
+    "somafit",
+    "dataforge-soma-x",
+    "dev",
+    "ffmpeg",
+    "torchcodec",
+], solve-group = "dataforge-soma-x", no-default-feature = true }
+somafit = { features = ["somafit", "somafit-package", "ffmpeg"], solve-group = "somafit", no-default-feature = true }
+somafit-dev = { features = ["somafit", "somafit-package", "dataforge-cuda", "soma-runtime", "dev", "ffmpeg"], solve-group = "somafit-dev", no-default-feature = true }
+somafit-mac = { features = ["somafit", "somafit-package", "somafit-mac", "soma-runtime", "dev", "ffmpeg"], solve-group = "somafit-mac", no-default-feature = true }
+somafit-pkg = { features = ["somafit-pkg", "ffmpeg"], solve-group = "somafit-pkg", no-default-feature = true }
 handtrack = { features = [
     "catalog-common",
     "rerun-prerelease",
@@ -5047,7 +5563,6 @@ mamma = { features = [
     "cuda",
     "mamma",
     "posekit-yolo",
-    "nvdec444",
     "torchcodec",
     "ffmpeg",
 ], solve-group = "mamma", no-default-feature = true }
@@ -5056,7 +5571,6 @@ mamma-dev = { features = [
     "cuda",
     "mamma",
     "posekit-yolo",
-    "nvdec444",
     "dev",
     "torchcodec",
     "ffmpeg",
@@ -5091,6 +5605,8 @@ gauss-surf = { features = [
     "catalog-common",
     "rerun-prerelease",
     "cuda",
+    "lietorch-mojo",
+    "hexels-mojo-kernels",
     "gauss-surf",
     "torchcodec",
     "ffmpeg",
@@ -5099,6 +5615,9 @@ gauss-surf-dev = { features = [
     "catalog-common",
     "rerun-prerelease",
     "cuda",
+    "lietorch-mojo",
+    "hexels-mojo-kernels",
+    "hexels-mojo-kernels-tests",
     "gauss-surf",
     "dev",
     "torchcodec",
@@ -5121,3 +5640,17 @@ mvs-dev = { features = [
     "torchcodec",
     "ffmpeg",
 ], solve-group = "mvs", no-default-feature = true }
+k1-stereo = { features = [
+    "common",
+    "cuda",
+    "k1-stereo",
+    "ffmpeg",
+], solve-group = "k1-stereo", no-default-feature = true }
+k1-stereo-dev = { features = [
+    "common",
+    "cuda",
+    "k1-stereo",
+    "dev",
+    "ffmpeg",
+], solve-group = "k1-stereo", no-default-feature = true }
+k1-stereo-cross = { features = ["k1-stereo-cross", "ffmpeg"], no-default-feature = true }

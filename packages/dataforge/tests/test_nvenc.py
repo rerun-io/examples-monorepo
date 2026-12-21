@@ -1,5 +1,6 @@
 """NVENC scheduling and file transcode contracts without a GPU."""
 
+import re
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -7,6 +8,7 @@ from threading import Event
 from typing import Literal
 
 import pytest
+from simplecv import nvenc
 
 from dataforge import video_encoding as video
 
@@ -14,7 +16,7 @@ from dataforge import video_encoding as video
 @pytest.fixture(name="cuda_filter_available", autouse=True)
 def fixture_cuda_filter_available(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
     if request.node.get_closest_marker("integration") is None:
-        monkeypatch.setattr(video, "has_scale_cuda", lambda binary: True)
+        monkeypatch.setattr(video, "ffmpeg_cuda_filters", lambda binary: frozenset({"scale_cuda"}))
 
 
 @pytest.mark.parametrize("value", ["0", "-1", "bad", "1.5"])
@@ -23,7 +25,7 @@ def test_invalid_slot_counts(value: str, entry: str, monkeypatch: pytest.MonkeyP
     monkeypatch.setenv("DATAFORGE_NVENC_SLOTS", value)
     with pytest.raises(ValueError, match="DATAFORGE_NVENC_SLOTS"):
         if entry == "parser":
-            video.nvenc_slot_count()
+            nvenc.nvenc_slot_count()
         else:
             with video.nvenc_slot():
                 pytest.fail("invalid slot count accepted")
@@ -31,7 +33,7 @@ def test_invalid_slot_counts(value: str, entry: str, monkeypatch: pytest.MonkeyP
 
 def test_slots_bound_concurrent_holders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DATAFORGE_NVENC_SLOTS", "2")
-    monkeypatch.setattr(video, "NVENC_SLOT_DIR", tmp_path)
+    monkeypatch.setattr(nvenc, "NVENC_SLOT_DIR", tmp_path)
     entered = Event()
     waiting = Event()
 
@@ -50,11 +52,16 @@ def test_slots_bound_concurrent_holders(tmp_path: Path, monkeypatch: pytest.Monk
         future.result(timeout=2)
 
 
-@pytest.mark.parametrize("error", ["OpenEncodeSessionEx failed", "incompatible client key", "No capable devices found", "bad input"])
+ENCODER_CONTEXT_OOM: str = "dl_fn->cuda_dl->cuCtxCreate(&ctx->cu_context_internal, 0, cu_device) failed -> CUDA_ERROR_OUT_OF_MEMORY: out of memory"
+DECODER_CONTEXT_OOM: str = "cu->cuCtxCreate(&hwctx->cuda_ctx, desired_flags, hwctx->internal->cuda_device) failed -> CUDA_ERROR_OUT_OF_MEMORY: out of memory"
+PERMANENT: tuple[str, ...] = ("No capable devices found", "bad input", DECODER_CONTEXT_OOM, "cuCtxCreate(&ctx->cu_context_internal ok\nCUDA_ERROR_OUT_OF_MEMORY later")
+
+
+@pytest.mark.parametrize("error", ["OpenEncodeSessionEx failed", "incompatible client key", ENCODER_CONTEXT_OOM, *PERMANENT])
 def test_session_retry_only(error: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setattr(video, "NVENC_SLOT_DIR", tmp_path)
+    monkeypatch.setattr(nvenc, "NVENC_SLOT_DIR", tmp_path)
     waits = []
-    monkeypatch.setattr(video.time, "sleep", waits.append)
+    monkeypatch.setattr(nvenc.time, "sleep", waits.append)
     calls = []
 
     def run(fds: tuple[int, ...]) -> subprocess.CompletedProcess[str]:
@@ -64,8 +71,8 @@ def test_session_retry_only(error: str, monkeypatch: pytest.MonkeyPatch, tmp_pat
 
     result = video.run_nvenc(run)
     assert result.stderr == error
-    assert len(calls) == (1 if error in ("bad input", "No capable devices found") else 6)
-    assert waits == ([] if error in ("bad input", "No capable devices found") else [2, 4, 8, 16, 32])
+    assert len(calls) == (1 if error in PERMANENT else 6)
+    assert waits == ([] if error in PERMANENT else [2, 4, 8, 16, 32])
 
 
 @pytest.mark.parametrize("decode", ["cpu", "cuda"])
@@ -75,7 +82,7 @@ def test_gray_transcode_command(
     monkeypatch.setenv("DATAFORGE_FFMPEG", "/fake/ffmpeg")
     monkeypatch.setattr(video, "require_av1_nvenc", lambda binary: None)
     monkeypatch.setattr(video, "mp4_frame_count", lambda path: 4)
-    monkeypatch.setattr(video, "NVENC_SLOT_DIR", tmp_path / "slots")
+    monkeypatch.setattr(nvenc, "NVENC_SLOT_DIR", tmp_path / "slots")
     commands = []
 
     def run(command: list[str], *, pass_fds: tuple[int, ...], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -102,7 +109,7 @@ def test_gray_transcode_command(
         "-c:v",
         "av1_nvenc",
         "-preset",
-        "p4",
+        nvenc.NVENC_PRESET,
         "-rc",
         "vbr",
         "-cq",
@@ -111,8 +118,6 @@ def test_gray_transcode_command(
         "0",
         "-g",
         "60",
-        "-movflags",
-        "+faststart",
         "-frames:v",
         "4",
         "out.mp4",
@@ -126,7 +131,7 @@ def ffmpeg_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[lis
     monkeypatch.setenv("DATAFORGE_FFMPEG", "/fake/ffmpeg")
     monkeypatch.setattr(video, "require_av1_nvenc", lambda binary: None)
     monkeypatch.setattr(video, "mp4_frame_count", lambda path: 4)
-    monkeypatch.setattr(video, "NVENC_SLOT_DIR", tmp_path / "slots")
+    monkeypatch.setattr(nvenc, "NVENC_SLOT_DIR", tmp_path / "slots")
     commands: list[list[str]] = []
 
     def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -160,22 +165,21 @@ def test_keep_selects_source_frames_before_any_other_filter(decode: Literal["cpu
     assert command[command.index("-frames:v") + 1] == "4"
 
 
-def test_nvdec_failure_falls_back(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+@pytest.mark.parametrize("stderr", ["decoder failed", DECODER_CONTEXT_OOM])
+def test_nvdec_failure_raises_without_a_cpu_retry(stderr: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(video, "require_av1_nvenc", lambda binary: None)
     monkeypatch.setattr(video, "mp4_frame_count", lambda path: 4)
-    monkeypatch.setattr(video, "NVENC_SLOT_DIR", tmp_path)
+    monkeypatch.setattr(nvenc, "NVENC_SLOT_DIR", tmp_path)
     commands = []
 
     def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         commands.append(command)
-        return subprocess.CompletedProcess(command, int("-hwaccel" in command), "", "decoder failed")
+        return subprocess.CompletedProcess(command, int("-hwaccel" in command), "", stderr)
 
     monkeypatch.setattr(video.subprocess, "run", run)
-    video.transcode_mp4(Path("in.mp4"), Path("out.mp4"), gop=60, cq=36, fps=60, frames=4, gray=True, decode="cuda")
-    assert len(commands) == 2
-    assert "-hwaccel" in commands[0] and commands[0][commands[0].index("-vf") + 1] == "scale_cuda=format=nv12"
-    assert "-hwaccel" not in commands[1] and "format=gray" in commands[1][commands[1].index("-vf") + 1]
-    assert "NVDEC path failed (decoder failed); CPU decode" in capsys.readouterr().out
+    with pytest.raises(RuntimeError, match=f"(?s)NVDEC decode of in.mp4 failed.*{re.escape(stderr)}"):
+        video.transcode_mp4(Path("in.mp4"), Path("out.mp4"), gop=60, cq=36, fps=60, frames=4, gray=True, decode="cuda")
+    assert len(commands) == 1 and "-hwaccel" in commands[0]
 
 
 def test_encoder_check_cached(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -207,10 +211,10 @@ else:
     sys.exit(1)
 """)
     script.chmod(0o700)
-    monkeypatch.setattr(video, "NVENC_SLOT_DIR", tmp_path / "slots")
+    monkeypatch.setattr(nvenc, "NVENC_SLOT_DIR", tmp_path / "slots")
     monkeypatch.setenv("DATAFORGE_NVENC_SLOTS", "1")
     waits = []
-    monkeypatch.setattr(video.time, "sleep", waits.append)
+    monkeypatch.setattr(nvenc.time, "sleep", waits.append)
     with pytest.raises(RuntimeError, match="OpenEncodeSessionEx failed"):
         video.encode_frames_to_mp4(iter([b"a", b"b"]), tmp_path / "clip.mp4", source=video.FrameSource("png"), fps=30, ffmpeg=script)
     assert waits == []
@@ -219,11 +223,11 @@ else:
 
 
 @pytest.mark.integration
-def test_cuda_gray_matches_cpu(tmp_path: Path, nvenc_ffmpeg: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cuda_gray_matches_cpu(tmp_path: Path, nvenc_ffmpeg: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import av
     import numpy as np
 
-    if not video.has_scale_cuda(nvenc_ffmpeg):
+    if "scale_cuda" not in (video.ffmpeg_cuda_filters(nvenc_ffmpeg) or ()):
         pytest.skip("ffmpeg lacks scale_cuda; the NVDEC path is unavailable")
 
     monkeypatch.setenv("DATAFORGE_FFMPEG", str(nvenc_ffmpeg))
@@ -253,8 +257,6 @@ def test_cuda_gray_matches_cpu(tmp_path: Path, nvenc_ffmpeg: Path, monkeypatch: 
         assert video.transcode_mp4(source, target, fps=30, gop=60, cq=36, frames=12, gray=True, decode=mode) == 12
         with av.open(str(target)) as container:
             decoded.append(np.stack([frame.to_ndarray(format="gray") for frame in container.decode(video=0)]).astype(np.float64))
-    if "NVDEC path failed" in capsys.readouterr().out:
-        pytest.skip("NVDEC unavailable; CPU fallback ran")
     assert decoded[0].shape == decoded[1].shape == (12, 160, 256)
     mse = np.mean((decoded[0] - decoded[1]) ** 2)
     assert mse == 0.0 or 10 * np.log10(255**2 / mse) >= 40.0
@@ -285,9 +287,9 @@ def test_keep_keeps_exactly_the_selected_frames(decode: Literal["cpu", "cuda"], 
 
 
 def test_session_failure_never_falls_back_to_cpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(video, "NVENC_SLOT_DIR", tmp_path)
+    monkeypatch.setattr(nvenc, "NVENC_SLOT_DIR", tmp_path)
     monkeypatch.setattr(video, "require_av1_nvenc", lambda binary: None)
-    monkeypatch.setattr(video.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(nvenc.time, "sleep", lambda seconds: None)
     commands = []
 
     def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -304,7 +306,7 @@ def test_session_failure_never_falls_back_to_cpu(tmp_path: Path, monkeypatch: py
 def test_slot_released_after_exception(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import fcntl
 
-    monkeypatch.setattr(video, "NVENC_SLOT_DIR", tmp_path)
+    monkeypatch.setattr(nvenc, "NVENC_SLOT_DIR", tmp_path)
     monkeypatch.setenv("DATAFORGE_NVENC_SLOTS", "1")
     with pytest.raises(RuntimeError, match="encoder failed"), video.nvenc_slot():
         raise RuntimeError("encoder failed")
@@ -324,8 +326,10 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from simplecv import nvenc
+
 from dataforge import video_encoding as video
-video.NVENC_SLOT_DIR = Path(sys.argv[1])
+nvenc.NVENC_SLOT_DIR = Path(sys.argv[1])
 with video.nvenc_slot() as fds:
     subprocess.Popen(
         [sys.executable, "-c", "import os, sys; os.read(int(sys.argv[1]), 1); print('done', flush=True)", sys.argv[2]],
@@ -364,12 +368,12 @@ with open(sys.argv[1], "a+b") as slot:
 
 
 @pytest.mark.integration
-def test_cuda_color_rescale_matches_cpu(tmp_path: Path, nvenc_ffmpeg: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cuda_color_rescale_matches_cpu(tmp_path: Path, nvenc_ffmpeg: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A 4K H.264 source with B-frames (GoPro-like) comes out 1080p, every frame, with no reordered samples."""
     import av
     import numpy as np
 
-    if not video.has_scale_cuda(nvenc_ffmpeg):
+    if "scale_cuda" not in (video.ffmpeg_cuda_filters(nvenc_ffmpeg) or ()):
         pytest.skip("ffmpeg lacks scale_cuda; the NVDEC path is unavailable")
 
     monkeypatch.setenv("DATAFORGE_FFMPEG", str(nvenc_ffmpeg))
@@ -389,25 +393,9 @@ def test_cuda_color_rescale_matches_cpu(tmp_path: Path, nvenc_ffmpeg: Path, monk
         with av.open(str(target)) as container:
             pts = [packet.pts for packet in container.demux(video=0) if packet.pts is not None]
         assert pts == sorted(pts)
-    if "NVDEC path failed" in capsys.readouterr().out:
-        pytest.skip("NVDEC unavailable; CPU fallback ran")
     assert decoded[0].shape == decoded[1].shape == (12, 1080, 1920, 3)
     mse = np.mean((decoded[0] - decoded[1]) ** 2)
     assert 10 * np.log10(255**2 / mse) >= 30.0
-
-
-def test_missing_cuda_filters_choose_cpu_without_fallback_noise(
-    ffmpeg_commands: list[list[str]], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Builds without CUDA scaling skip NVDEC entirely, including for grayscale streams."""
-    monkeypatch.setattr(video, "has_scale_cuda", lambda binary: False)
-    for gray in (False, True):
-        video.transcode_mp4(Path("in.mp4"), Path("out.mp4"), gop=60, cq=36, fps=30, frames=4, gray=gray, size=(1920, 1080), decode="cuda")
-    assert len(ffmpeg_commands) == 2
-    for command in ffmpeg_commands:
-        assert "-hwaccel" not in command
-        assert "scale=1920:1080" in command[command.index("-vf") + 1]
-    assert "NVDEC path failed" not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("slots,expected_inputs", [("4", 1), ("3", 2), ("1", 4)])
@@ -451,7 +439,7 @@ def test_mosaic_packets_match_separate_crops(tmp_path: Path, nvenc_ffmpeg: Path,
 def test_shared_decode_reserves_every_encoder_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DATAFORGE_NVENC_SLOTS", "2")
     monkeypatch.setenv("DATAFORGE_FFMPEG", "/fake/ffmpeg")
-    monkeypatch.setattr(video, "NVENC_SLOT_DIR", tmp_path)
+    monkeypatch.setattr(nvenc, "NVENC_SLOT_DIR", tmp_path)
     monkeypatch.setattr(video, "require_av1_nvenc", lambda binary: None)
     monkeypatch.setattr(video, "mp4_frame_count", lambda path: 4)
     entered: Event = Event()
@@ -478,7 +466,7 @@ def test_mosaic_retries_refused_sessions(ffmpeg_commands: list[list[str]], monke
     """A shared decode retries the whole batch after an external encoder takes a session."""
     monkeypatch.setenv("DATAFORGE_NVENC_SLOTS", "2")
     waits: list[float] = []
-    monkeypatch.setattr(video.time, "sleep", waits.append)
+    monkeypatch.setattr(nvenc.time, "sleep", waits.append)
     attempts: list[tuple[int, ...]] = []
 
     def run(command: list[str], *, pass_fds: tuple[int, ...], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -490,3 +478,17 @@ def test_mosaic_retries_refused_sessions(ffmpeg_commands: list[list[str]], monke
     video.transcode_crops(Path("mosaic.mp4"), [Path("a.mp4"), Path("b.mp4")], crops=[(192, 160, 0, 0), (192, 160, 192, 0)], fps=30, frames=4, gop=60, cq=36)
     assert len(attempts) == 2
     assert waits == [2.0]
+
+
+def test_ivf_frames_split_into_one_sample_each_whatever_the_header_length() -> None:
+    import struct
+
+    from dataforge.video_encoding import split_ivf
+
+    frames = [b"abc", b"", b"defgh"]
+    body = b"".join(struct.pack("<IQ", len(f), i) + f for i, f in enumerate(frames))
+    for header_length in (32, 40):
+        header = b"DKIF" + struct.pack("<HH", 0, header_length) + bytes(header_length - 8)
+        assert split_ivf(header + body) == frames
+    with pytest.raises(ValueError, match="IVF"):
+        split_ivf(b"RIFF" + bytes(28))

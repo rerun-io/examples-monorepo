@@ -11,7 +11,7 @@ use slam_rs::types::KeypointId;
 
 mod common;
 
-use common::flow::{failing_frontend_with_ratio, frontend};
+use common::flow::failing_frontend_with_ratio;
 use common::{
     FLOW_HEIGHT as HEIGHT, FLOW_WIDTH as WIDTH, dotted_image, flow_config as config,
     flow_rig as rig,
@@ -26,12 +26,12 @@ fn gated_frontend(cameras: usize, ratio: f32) -> FrameToFrameOpticalFlow<Pattern
     FrameToFrameOpticalFlow::new(gated, &rig(cameras), FrontendOptions::default()).unwrap()
 }
 
-/// At the default survivor ratio, detection runs every frameset (D75).
+/// At survivor ratio 0.0, detection runs every frameset (D75).
 /// This control distinguishes gated detection from a scene with no new corners.
 #[test]
-fn the_default_config_detects_on_every_frameset() {
-    assert_eq!(VioConfig::default().port_redetect_survivor_ratio, 0.0);
-    let mut flow: FrameToFrameOpticalFlow<Pattern51> = frontend(2, FrontendOptions::default());
+fn zero_survivor_ratio_detects_on_every_frameset() {
+    assert_eq!(VioConfig::default().port_redetect_survivor_ratio, 0.9);
+    let mut flow: FrameToFrameOpticalFlow<Pattern51> = gated_frontend(2, 0.0);
     let mut watermark: u64 = 0;
     for shift in 0..6 {
         let images: [Image<u16, 1>; 2] = [dotted_image(shift), dotted_image(shift)];

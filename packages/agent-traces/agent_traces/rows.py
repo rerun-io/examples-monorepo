@@ -21,9 +21,11 @@ from agent_traces.events import (
     TimedRecord,
     ToolCall,
     ToolResult,
+    Usage,
     UsageSample,
 )
-from agent_traces.turns import Turn, TurnTimeline, aggregate_turns
+from agent_traces.sources import AgentForest, fold_agent_tree
+from agent_traces.turns import Turn, TurnTimeline, aggregate_assigned_turns
 
 TURN_TOKEN_KEYS: tuple[str, ...] = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens", "thinking_tokens")
 
@@ -100,14 +102,14 @@ class ImageRow:
 
 @dataclass(frozen=True, slots=True)
 class AgentRow:
-    """One recording-local child ordinal and its source identity."""
+    """One recording-local child ordinal and its lineage."""
 
     n: int
     """Zero-based order by first timestamp, then ID; empty children sort last."""
     agent_id: str
     """Original provider child identity."""
     metadata: AgentMetadata
-    """Optional provider labels."""
+    """Lineage and optional provider labels."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,8 +126,6 @@ class Rows:
     """Markdown documents by entity."""
     scalars: dict[str, list[ScalarRow]]
     """Finite scalar rows by entity."""
-    series_names: dict[str, str]
-    """Static legend labels for scalar entities."""
     images: dict[str, list[ImageRow]]
     """Encoded image rows by entity."""
     properties: dict[str, Scalar | None]
@@ -149,10 +149,15 @@ def provenance(timed: TimedRecord) -> dict[str, Scalar]:
     }}
 
 
+def content_values(timed: TimedRecord) -> dict[str, Scalar | None]:
+    """Merge provider extras with typed provenance, letting typed fields win."""
+    return {**timed.extras, **provenance(timed)}
+
+
 def tool_call_row(timed: TimedRecord, call: ToolCall) -> TextRow:
     """Render a model invocation and its uninterpreted input."""
     return TextRow(timed.timestamp_ns, f"▶ {call.display_name or call.name}  {call.input_json}", color=CALL_COLOR,
-                   values={**timed.extras, **provenance(timed), "call_id": call.call_id,
+                   values={**content_values(timed), "call_id": call.call_id,
                            "tool": call.name, "phase": "call", "is_error": False, "input_json": call.input_json, "kind": call.kind,
                            "tool_use_result_json": None, "elapsed_ms": None})
 
@@ -162,7 +167,7 @@ def tool_result_row(timed: TimedRecord, result: ToolResult) -> TextRow:
     elapsed: float | None = result.elapsed_ms
     label: str = f" {elapsed:.0f} ms" if elapsed is not None else ""
     return TextRow(timed.timestamp_ns, f"◀ {result.name}{label}  {result.text}", "ERROR" if result.is_error else "INFO",
-                   {**timed.extras, **provenance(timed), "call_id": result.call_id,
+                   {**content_values(timed), "call_id": result.call_id,
                     "tool": result.name, "phase": "result", "tool_use_result_json": result.raw_json, "is_error": result.is_error,
                     "elapsed_ms": elapsed, "input_json": None, "child_agent_id": result.agent_id, "kind": result.kind})
 
@@ -170,27 +175,44 @@ def tool_result_row(timed: TimedRecord, result: ToolResult) -> TextRow:
 def execution_row(timed: TimedRecord, execution: Execution) -> TextRow:
     """Render native execution details with only explicit call joins."""
     return TextRow(timed.timestamp_ns, execution.text or execution.raw_json, "ERROR" if execution.is_error else "INFO",
-                   {**timed.extras, **provenance(timed), "item_id": execution.item_id, "input_json": execution.input_json,
+                   {**content_values(timed), "item_id": execution.item_id, "input_json": execution.input_json,
                     "native_json": execution.raw_json, "is_error": execution.is_error,
                     **({"call_id": execution.call_id} if execution.call_id else {})})
 
 
-def child_turn_ids(session: Session, timeline: TurnTimeline) -> dict[str, str]:
-    """Resolve explicit spawn links, including children spawned by another child."""
-    records: dict[str, list[TimedRecord]] = {"": session.main, **session.subagents}
-    calls: dict[tuple[str, str], TimedRecord] = {(agent, row.payload.call_id): row for agent, batch in records.items()
-                                               for row in batch if isinstance(row.payload, ToolCall)}
-    links: dict[str, tuple[str, TimedRecord]] = {row.payload.agent_id: (agent, calls.get((agent, row.payload.call_id), row))
-        for agent, batch in records.items() for row in batch if isinstance(row.payload, ToolResult) and row.payload.agent_id}
+def resolve_spawn_turns(session: Session, timeline: TurnTimeline, child_ids: list[str]) -> dict[str, str]:
+    """Resolve each child's owning main turn once via fold_agent_tree over AgentMetadata."""
+    main_calls: dict[str, TimedRecord] = {
+        row.payload.call_id: row
+        for row in session.main
+        if isinstance(row.payload, ToolCall) and row.payload.call_id
+    }
+    first_ts: dict[str, int | None] = {
+        agent_id: min((row.timestamp_ns for row in batch), default=None)
+        for agent_id, batch in session.subagents.items()
+    }
+    known: set[str] = set(child_ids)
 
-    def resolve(agent: str, visited: set[str]) -> str:
-        """Follow parent links without looping on malformed source relationships."""
-        if agent in visited or agent not in links:
-            return ""
-        parent, call = links[agent]
-        return (resolve(parent, visited | {agent}) if parent else call.turn_id) or timeline.turn_id_at(call.timestamp_ns)
+    def parent_of(agent_id: str) -> str | None:
+        parent: str = session.agent_metadata.get(agent_id, AgentMetadata()).parent_agent_id
+        return parent if parent and parent in known else None
 
-    return {agent: resolve(agent, set()) for agent in session.subagents if agent in links}
+    forest: AgentForest[str] = fold_agent_tree(child_ids, parent_of)
+    turns: dict[str, str] = {}
+    for root, members in forest.trees.items():
+        meta: AgentMetadata = session.agent_metadata.get(root, AgentMetadata())
+        call: TimedRecord | None = main_calls.get(meta.spawn_call_id) if not meta.parent_agent_id and meta.spawn_call_id else None
+        if call is not None:
+            turns[root] = call.turn_id or timeline.turn_id_at(call.timestamp_ns)
+        else:
+            start: int | None = first_ts.get(root)
+            turns[root] = timeline.turn_id_at(start) if start is not None else ""
+        for member in members[1:]:
+            turns[member] = turns[session.agent_metadata[member].parent_agent_id]
+    for member in forest.cycles:
+        start = first_ts.get(member)
+        turns[member] = timeline.turn_id_at(start) if start is not None else ""
+    return turns
 
 
 Row = TypeVar("Row", TextRow, ScalarRow, ImageRow)
@@ -200,7 +222,9 @@ def collect_rows(session: Session) -> Rows:
     """Collect provider-neutral rows without I/O or Rerun calls."""
     timeline: TurnTimeline = TurnTimeline.from_records(session.main)
     session = replace(session, main=timeline.assign(session.main))
-    spawn_turns: dict[str, str] = child_turn_ids(session, timeline)
+    child_ids: list[str] = sorted(session.subagents, key=lambda identity: (
+        min((row.timestamp_ns for row in session.subagents[identity]), default=2**63 - 1), identity))
+    spawn_turns: dict[str, str] = resolve_spawn_turns(session, timeline, child_ids)
     texts: dict[str, list[TextRow]] = {}
     documents: dict[str, list[TextRow]] = {}
     scalars: dict[str, list[ScalarRow]] = {}
@@ -212,24 +236,23 @@ def collect_rows(session: Session) -> Rows:
         family.setdefault(entity, []).append(replace(row, event=emission_order))
         emission_order += 1
 
-    child_ids: list[str] = sorted(session.subagents, key=lambda identity: (
-        min((row.timestamp_ns for row in session.subagents[identity]), default=2**63 - 1), identity))
     agents: list[AgentRow] = [AgentRow(n, identity, session.agent_metadata.get(identity, AgentMetadata()))
                               for n, identity in enumerate(child_ids)]
     def add_conversation(timed: TimedRecord, text: str, role: str, agent_id: str) -> None:
         """Add a role-colored message and, for main messages, the current document."""
         row: TextRow = TextRow(timed.timestamp_ns, text, "DEBUG" if role == "thinking" else "INFO",
-                               {**timed.extras, **provenance(timed)}, ROLE_COLORS[role])
+                               content_values(timed), ROLE_COLORS[role])
         add(texts, f"conversation/{role}", row)
         if not agent_id and role != "thinking":
             stamp: str = datetime.fromtimestamp(timed.timestamp_ns / 1_000_000_000, UTC).isoformat()
             add(documents, "conversation/current", TextRow(timed.timestamp_ns, f"{role} | {stamp}\n\n{text}", values=row.values))
 
     n_tool_calls: int = 0
+    session_usage: Usage = Usage()
     for agent_id, records in {"": session.main, **session.subagents}.items():
         for timed in records:
             if agent_id:
-                timed = replace(timed, agent_id=agent_id, turn_id=spawn_turns.get(agent_id) or timeline.turn_id_at(timed.timestamp_ns))
+                timed = replace(timed, agent_id=agent_id, turn_id=spawn_turns.get(agent_id, ""))
             match timed.payload:
                 case Prompt(text=text, role=role):
                     add_conversation(timed, text, "user" if role == "human" else role, agent_id)
@@ -238,8 +261,9 @@ def collect_rows(session: Session) -> Rows:
                 case Thinking(text=text):
                     add_conversation(timed, text, "thinking", agent_id)
                 case Lifecycle() as lifecycle if lifecycle.name:
-                    add(texts, f"lifecycle/{lifecycle.name}", TextRow(timed.timestamp_ns, lifecycle.text, lifecycle.level, {**timed.extras, **provenance(timed)}))
+                    add(texts, f"lifecycle/{lifecycle.name}", TextRow(timed.timestamp_ns, lifecycle.text, lifecycle.level, content_values(timed)))
                 case UsageSample(usage=usage):
+                    session_usage = session_usage.add(usage)
                     for counter in fields(usage):
                         value: int | None = getattr(usage, counter.name)
                         if value is not None:
@@ -255,12 +279,12 @@ def collect_rows(session: Session) -> Rows:
                     add(images, "media/images", ImageRow(timed.timestamp_ns, image.blob, image.media_type,
                                  {**timed.extras, **provenance(timed), "call_id": image.call_id, "source": image.source}))
                 case ContextText() as context:
-                    add(texts, f"context/{context.kind}", TextRow(timed.timestamp_ns, context.text, values={**timed.extras, **provenance(timed)}))
+                    add(texts, f"context/{context.kind}", TextRow(timed.timestamp_ns, context.text, values=content_values(timed)))
                 case InterAgent(text=text):
                     add_conversation(timed, text, "inter_agent", agent_id)
                 case Execution() as execution:
                     add(texts, f"executions/{execution.kind}", execution_row(timed, execution))
-    turns: list[Turn] = aggregate_turns(session.main)
+    turns: list[Turn] = aggregate_assigned_turns(session.main, timeline)
     for turn in turns:
         turn_provenance: dict[str, Scalar] = {"turn_id": turn.turn_id, "model": turn.model, "effort": turn.effort, "agent_id": "",
                       "prompt_id": turn.prompt_id, "file_index": turn.file_index}
@@ -298,7 +322,13 @@ def collect_rows(session: Session) -> Rows:
             batch.clear()
     for event, (row, destination) in enumerate(ordered):
         destination.append(replace(row, event=event))
-    series_names: dict[str, str] = {entity: scalar_series_name(entity) for entity in scalar_series}
+    derived_totals: dict[str, int | None] = {
+        "total_input_tokens": session_usage.input_tokens,
+        "total_output_tokens": session_usage.output_tokens,
+        "total_cache_read_tokens": session_usage.cache_read_tokens,
+        "total_cache_creation_tokens": session_usage.cache_creation_tokens,
+        "total_thinking_tokens": session_usage.thinking_tokens,
+    }
     properties: dict[str, Scalar | None] = {
         **session.properties, "session_id": session.session_id, "profile": session.profile, "agent": session.agent,
         "source_path": str(session.source_path), "source_sha256": session.source_sha256,
@@ -306,5 +336,8 @@ def collect_rows(session: Session) -> Rows:
         "n_tool_calls": n_tool_calls,
         "n_images": sum(len(batch) for batch in images.values()),
     }
+    for total_key, total_value in derived_totals.items():
+        if total_value is not None:
+            properties[total_key] = total_value
     name: str = f"{session.agent} {session.session_id[:8]} {session.properties.get('title') or session.properties.get('cwd', '')}"
-    return Rows(session.session_id, name, texts, documents, scalar_series, series_names, images, properties, dict(session.skipped), agents)
+    return Rows(session.session_id, name, texts, documents, scalar_series, images, properties, dict(session.skipped), agents)

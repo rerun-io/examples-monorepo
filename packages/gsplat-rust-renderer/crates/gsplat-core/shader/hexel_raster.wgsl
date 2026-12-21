@@ -1,6 +1,8 @@
 #import <./hexel_common.wgsl>
 #import <./raster_common.wgsl>
 
+@group(0) @binding(3) var<storage, read> projected: array<Hexel>;
+fn load_primitive(id: u32) -> Hexel { return projected[id]; }
 // Upstream render_hexels3d: intersect the ray with the hexel plane (h = k x l), evaluate the soft hexagon
 // and the linear colour field; the shared loop composites front to back.
 

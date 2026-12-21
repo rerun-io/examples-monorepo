@@ -5,6 +5,7 @@ from io import BytesIO
 import numpy as np
 import open3d as o3d
 import pytest
+import torch
 from jaxtyping import Float32, UInt8, UInt16
 from numpy import ndarray
 from PIL import Image
@@ -12,7 +13,6 @@ from PIL import Image
 pytest.importorskip("rerun.catalog", reason="requires the rerun.catalog dependency in this environment")
 pytest.importorskip("rerun.experimental.dataloader", reason="requires the rerun.experimental.dataloader dependency in this environment")
 pytest.importorskip("torchcodec", reason="requires the torchcodec dependency in this environment")
-pytest.importorskip("imagecodecs", reason="requires the imagecodecs dependency in this environment")
 
 import depth_png
 
@@ -21,8 +21,10 @@ from gauss_surf.uw_geometry import (
     compose_world_from_ultrawide,
     depth_meters_to_uint16_mm,
     pose_indices_at_or_before,
+    raycast_batch_z_depth,
     raycast_z_depth,
     undistort_rgb,
+    world_from_pose,
 )
 
 REAL_ULTRAWIDE_COEFFICIENTS_14: Float32[ndarray, "14"] = np.array(
@@ -145,6 +147,12 @@ def test_raycast_returns_camera_z_depth_at_oblique_pixels_and_zero_on_miss() -> 
     np.testing.assert_allclose(depth_hw[1, 1:3], 2.0, atol=1e-4, rtol=0.0)
     assert depth_hw[0, 0] == 0.0
 
+    tilted: Float32[ndarray, "4 4"] = world_from_pose(np.zeros(3, dtype=np.float32), np.array([0.1, -0.15, 0.05, 1.0], dtype=np.float32))
+    poses: Float32[ndarray, "2 4 4"] = np.stack((world_from_camera_44, tilted))
+    expected: Float32[ndarray, "2 4 4"] = np.stack([raycast_z_depth(scene, K_33, pose, (4, 4)) for pose in poses])
+    actual: Float32[ndarray, "2 4 4"] = raycast_batch_z_depth(scene, K_33, poses, (4, 4), rescale_to_camera_z=True)
+    np.testing.assert_array_equal(actual, expected)
+
 
 def test_pose_composition_places_camera_ray_in_world_coordinates() -> None:
     """The rig pose composes with wide-from-ultrawide before rays enter the world."""
@@ -216,3 +224,23 @@ def test_depth_png_preserves_zero_sentinel_and_clamps_uint16_overflow() -> None:
         decoded_mm_hw: UInt16[ndarray, "h=2 w=3"] = np.asarray(image, dtype=np.uint16)
 
     np.testing.assert_array_equal(decoded_mm_hw, [[0, 1234, 1235], [0, 0, 65535]])
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.integration)])
+def test_batched_undistortion_matches_opencv_exactly(device: str) -> None:
+    from gauss_surf.uw_geometry import BatchedUndistortion, Undistortion
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required for device parity")
+    rng: np.random.Generator = np.random.default_rng(42)
+    frames: UInt8[ndarray, "2 480 640 3"] = rng.integers(0, 256, size=(2, 480, 640, 3), dtype=np.uint8)
+    source_x: Float32[ndarray, "480 640"] = rng.uniform(-1, 640, size=(480, 640)).astype(np.float32)
+    source_y: Float32[ndarray, "480 640"] = rng.uniform(-1, 480, size=(480, 640)).astype(np.float32)
+    source_x[0, :4] = [0.0, 639.0, 0.5, 1.0 / 64.0]
+    source_y[0, :4] = [0.0, 479.0, 0.5, 3.0 / 64.0]
+    remap: Undistortion = Undistortion(np.eye(3, dtype=np.float32), source_x, source_y)
+    expected: UInt8[ndarray, "2 480 640 3"] = np.stack([undistort_rgb(frame, remap) for frame in frames])
+
+    actual: UInt8[torch.Tensor, "2 480 640 3"] = BatchedUndistortion(remap, torch.device(device))(torch.from_numpy(frames).to(device))
+    assert actual.device.type == device
+    np.testing.assert_array_equal(actual.cpu().numpy(), expected)

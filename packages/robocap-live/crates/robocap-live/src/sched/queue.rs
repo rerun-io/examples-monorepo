@@ -74,6 +74,11 @@ impl<T> StageQueue<T> {
         true
     }
 
+    /// Every waiting item, oldest first, without waiting.
+    pub fn drain(&self) -> Vec<T> {
+        lock(&self.state).items.drain(..).collect()
+    }
+
     /// The oldest item, waiting for one; `None` once the queue is closed and empty.
     pub fn pop(&self) -> Option<T> {
         let mut state = lock(&self.state);

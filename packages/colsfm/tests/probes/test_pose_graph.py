@@ -2,12 +2,10 @@
 
 pycolmap has no pose-graph optimiser.  It has `PoseGraph`/`PoseGraphEdge`, but
 those are a *container* used by the incremental mapper's view graph, with no
-`optimize` entry point.  It also has `pycolmap.cost_functions.RelativePosePriorCost`,
-which looks like the missing piece — and is unusable from Python in this build
-(see `test_cost_functions_cannot_reach_pyceres`).
+`optimize` entry point.  The local ABI overlay makes its Ceres cost factories
+available to pyceres. The probe keeps its own residuals for the solver comparison.
 
-So the pose graph must be written here, and the question is only which solver
-drives it.  This module builds one synthetic loop (odometry edges plus a single
+This module builds one synthetic loop (odometry edges plus a single
 loop closure) and runs it through both candidates at the same problem size.
 """
 
@@ -303,26 +301,14 @@ def test_pycolmap_has_no_pose_graph_optimiser() -> None:
     assert not any("pose_graph" in name and ("optim" in name or "solve" in name) for name in dir(pycolmap))
 
 
-def test_cost_functions_cannot_reach_pyceres() -> None:
-    """`pycolmap.cost_functions` is unusable with the standalone `pyceres` build.
-
-    Every factory returns a `ceres::CostFunction*` whose concrete type
-    (`ceres::AutoDiffCostFunction<...>`) is registered in neither pybind11
-    registry: pycolmap's embedded `pyceres` omits `CostFunction`, and the conda
-    `pyceres` extension has its own separate registry.  Constructing one raises
-    `TypeError: Unregistered type`, whatever the import order.
-
-    That rules out `RelativePosePriorCost` / `AbsolutePosePriorCost` as the
-    pose-graph residuals and is why this module implements its own.
-    """
-    for factory in (
-        lambda: colmap_costs.RelativePosePriorCost(pycolmap.Rigid3d()),
-        lambda: colmap_costs.AbsolutePosePriorCost(pycolmap.Rigid3d()),
-        lambda: colmap_costs.ReprojErrorCost(pycolmap.CameraModelId.PINHOLE, np.zeros(2)),
+def test_cost_functions_reach_pyceres() -> None:
+    """The local pyceres build shares pycolmap's pybind11 type registry."""
+    for cost in (
+        colmap_costs.RelativePosePriorCost(pycolmap.Rigid3d()),
+        colmap_costs.AbsolutePosePriorCost(pycolmap.Rigid3d()),
+        colmap_costs.ReprojErrorCost(pycolmap.CameraModelId.PINHOLE, np.zeros(2)),
     ):
-        with pytest.raises(TypeError, match="Unable to convert function return value") as caught:
-            factory()
-        assert "Unregistered type" in str(caught.value.__cause__)
+        assert isinstance(cost, pyceres.CostFunction)
 
 
 LOOP_PROBE_NODES: int = 200

@@ -50,8 +50,6 @@ class Hot3dConfig(FrameLimitedConfig):
     """The device's signed URL file from projectaria.com (Hot3DAria_download_urls*.json or Hot3DQuest_...); download needs it."""
     assets_url_file: Path | None = None
     """Hot3DAssets_download_urls*.json, for the object GLBs; download needs it until assets/ is complete."""
-    sequences: tuple[str, ...] | None = None
-    """Sequence names to download or convert, or every one (download: the URL file's; convert: the complete local ones)."""
 
 
 @dataclass
@@ -59,9 +57,19 @@ class Hot3dAriaConfig(Hot3dConfig):
     """Read-only HOT3D Aria source selection."""
 
     command: ClassVar[str] = "hot3d-aria"
-    """CLI and catalog name."""
+    """CLI name."""
     device: ClassVar[Device] = "aria"
     """Source device."""
+    _target: type = field(default_factory=lambda: Hot3dAriaDataset)
+    """The Aria reader."""
+
+    @property
+    def smoke_segments(self) -> tuple[str, ...]:
+        """Two of the 198 Aria sequences (sizes of ``--list-remote``, 2026-12-07): train (every layer) and test (base only)."""
+        return (
+            "P0015_179e1b84",  # the smallest sequence (0.55 GB), training split: every layer
+            "P0016_d0f1e62b",  # the smallest test-split sequence: no hand or object ground truth, so base only
+        )
 
 
 @dataclass
@@ -69,13 +77,31 @@ class Hot3dQuest3Config(Hot3dConfig):
     """Read-only HOT3D Quest 3 source selection."""
 
     command: ClassVar[str] = "hot3d-quest3"
-    """CLI and catalog name."""
+    """CLI name."""
     device: ClassVar[Device] = "quest3"
     """Source device."""
+    _target: type = field(default_factory=lambda: Hot3dQuest3Dataset)
+    """The Quest 3 reader."""
+
+    @property
+    def smoke_segments(self) -> tuple[str, ...]:
+        """Two of the 226 Quest 3 sequences (sizes of ``--list-remote``, 2026-12-07): train and test (base only)."""
+        return (
+            "P0003_cae067da",  # the smallest (0.19 GB); its camera 0 looks along -x of the device frame, unlike most (FOLLOW_EYE)
+            "P0005_97c0603a",  # the smallest test-split sequence: no hand or object ground truth, so base only
+        )
 
 
 class Hot3dDataset(DataforgeDataset[Hot3dConfig, Hot3dSource]):
     """Native clocks and one recording identity across all available layers."""
+
+    trail_rigs: ClassVar[tuple[int, ...]] = (0,)
+    """The headset: the moving rig(s) whose head trail ``dataforge-trail`` derives."""
+
+    selects_in_discover = True
+    """``discover()`` keeps the complete local sequences whose name is selected; one not on disk drops out."""
+    download_selects = True
+    """``download()`` fetches only the selected sequences from the URL file."""
 
     layers: tuple[str, ...] = (
         paths.BASE_LAYER,
@@ -116,14 +142,14 @@ class Hot3dDataset(DataforgeDataset[Hot3dConfig, Hot3dSource]):
         }
         return list(self.sources.items())
 
-    def targets(self, identity: SequenceIdentity) -> dict[str, Path]:
+    def targets(self, identity: SequenceIdentity, *, force: bool = False) -> dict[str, Path]:
         """Every layer, or the base alone for a sequence whose metadata ships no hand/object ground truth.
 
         ``discover`` and ``convert`` record each source; a sequence neither has seen gets every layer.
         """
+        targets: dict[str, Path] = super().targets(identity, force=force)
         source: Hot3dSource | None = self.sources.get(identity)
-        layers: tuple[str, ...] = self.layers if source is None or source.metadata.have_hand_object_pose_gt else (paths.BASE_LAYER,)
-        return paths.layer_targets(identity, layers, frame_limit=self.config.frame_limit)
+        return targets if source is None or source.metadata.have_hand_object_pose_gt else {paths.BASE_LAYER: targets[paths.BASE_LAYER]}
 
     def convert(self, identity: SequenceIdentity, source: Hot3dSource, *, force: bool) -> Path:
         """Publish all layers atomically, without touching the raw tree."""
@@ -195,3 +221,18 @@ class Hot3dDataset(DataforgeDataset[Hot3dConfig, Hot3dSource]):
             writing.TableField("property:capture:num_frames", "frames"),
         )
         return writing.TableFields(cards=fields, table=fields)
+
+
+class Hot3dAriaDataset(Hot3dDataset):
+    """HOT3D Aria: the shared reader with the Aria output ratio."""
+
+    final_per_raw: ClassVar[float] = 1.0
+    """Unmeasured (2026-12-07): no converted HOT3D Aria output exists."""
+
+
+class Hot3dQuest3Dataset(Hot3dDataset):
+    """HOT3D Quest 3: the shared reader with the Quest 3 output ratio."""
+
+    final_per_raw: ClassVar[float] = 0.058
+    """Measured 2026-12-07 on all 226 sequences (NAS ``dataforge-rrd/hot3d-quest3``, written 2026-09-26 to 2026-11-09): 22.3 GB of
+    base, hand_pose, projections and soma_x (no object layers then) from 386.6 GB of listed download."""

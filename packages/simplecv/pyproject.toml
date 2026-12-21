@@ -17,7 +17,7 @@ dependencies = [
     "einops>=0.8.0",
     "icecream>=2.1.3",
     "opencv-python>=4.10.0",
-    "pyserde>=0.31.2,<0.32",
+    "pyserde>=0.31.2",
     "typing-extensions>=4.1.0",
     # Root Pixi lanes select the catalog and optional dataloader extras.
     "rerun-sdk>=0.36.3",
@@ -84,6 +84,6 @@ sort_by_size = true
 # SimpleCV exposes many public APIs and schema fields that Vulture reports at 60%.
 min_confidence = 80
 # Monkeypatched rr.send_columns lambdas must keep the API's keyword parameter names.
-# pts/dts/duration: av.Packet timing attributes set during the in-memory MP4 wrap.
+# pts/dts/duration: av frame and packet timing attributes set in the encoders and test encoders.
 # decode: ColumnDecoder hook invoked by the Rerun dataloader, not by package code.
 ignore_names = ["indexes", "pts", "dts", "duration", "decode"]

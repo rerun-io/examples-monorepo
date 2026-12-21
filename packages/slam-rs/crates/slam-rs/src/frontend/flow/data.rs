@@ -127,6 +127,13 @@ impl Keypoints {
 
     /// `transforms->keypoints[cam][id] = kp`: insert or overwrite.
     pub(super) fn set(&mut self, id: KeypointId, transform: &AffineCompact2f, response: f32) {
+        // Recovered tracks and fresh detections arrive in ascending order.
+        if self.ids.last().is_none_or(|last| *last < id) {
+            self.ids.push(id);
+            self.transforms.push(transform);
+            self.responses.push(response);
+            return;
+        }
         match self.ids.binary_search(&id) {
             Ok(index) => {
                 self.transforms.set(index, transform);
@@ -190,6 +197,8 @@ pub struct FlowTimings {
     pub gpu_one_wait: bool,
     /// This frameset consumed its timestamp-bound image hint.
     pub gpu_lookahead: bool,
+    /// Consumed a temporal and stereo readback submitted during the previous call.
+    pub gpu_presubmitted: bool,
     /// Building this frame's pyramids, every camera.
     pub pyramid_ns: u64,
     /// `detectKeypointsWithCells`, every camera.

@@ -172,11 +172,13 @@ def test_the_shipped_tool_moves_the_base_rig_only_without_ground_truth(
     ``/world/rig_00`` for the ground truth; a RoboCap session (no ``gt``) still has its rig animated by the final run.
     The masks are read from the segment's layers, by the entity name the tool is given."""
     dataset: MagicMock = MagicMock(spec=DatasetEntry)
-    resolved: CatalogSegment = CatalogSegment("rerun+http://catalog", segment_id.split("__")[0], segment_id, dataset, ground_truth_uri)
+    expected: str = "robocap" if segment_id.startswith("robocap__") else "dataforge-msd-g2"
+    resolved: CatalogSegment = CatalogSegment("rerun+http://catalog", expected, segment_id, dataset, ground_truth_uri)
+    requested: list[tuple[CatalogSegment, ...]] = []
     feed: SimpleNamespace = SimpleNamespace(
         export_offset_ns=0, video_time_offset_ns=0, imu=SimpleNamespace(cam_time_offset_ns=0), cameras=(), frame_t_ns=run.estimate.t_ns, camera_positions=(0, 1),
     )
-    monkeypatch.setattr(catalog_layer_api, "resolve_catalog_segments", lambda _sources: (resolved,))
+    monkeypatch.setattr(catalog_layer_api, "resolve_catalog_segments", lambda sources: requested.append(tuple(sources)) or (resolved,))
     monkeypatch.setattr(catalog_layer_api, "select_decode_device", lambda _request: "cpu")
     opened: dict[str, object] = {}
 
@@ -198,6 +200,7 @@ def test_the_shipped_tool_moves_the_base_rig_only_without_ground_truth(
         catalog_layer_api.Config(segment=segment_id, output_dir=tmp_path, catalog="rerun+http://catalog", detail="poses", mask_entity="people_mask")
     )
     assert opened["mask_entity"] == "people_mask"
+    assert [(source.dataset_name, source.segment_id) for (source,) in requested] == [(expected, segment_id)]
 
     output: Path = tmp_path / f"{segment_id}.rrd"
     entities: set[str] = {chunk.entity_path for chunk in rrc.RrdReader(output).stream().collect().stream()}
@@ -276,3 +279,40 @@ def test_drop_reasons_keep_their_serialized_strings() -> None:
         encoded = to_json(Record(reason))
         assert encoded == '{"reason":"' + text + '"}'
         assert from_json(Record, encoded).reason is reason
+
+
+class _Resolved(Exception):
+    """Raised by the stand-in resolver so ``main`` stops once it knows which dataset to read."""
+
+
+def test_the_tool_reads_the_named_catalog_dataset(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """``--dataset`` names the catalog dataset that holds the segment when the catalog names it differently from
+    slam.toml (e.g. a ``-small`` copy); the VIO config still follows the segment's prefix."""
+    requested: list[CatalogSegment] = []
+
+    def resolve(sources: tuple[CatalogSegment, ...]) -> tuple[CatalogSegment, ...]:
+        requested.extend(sources)
+        raise _Resolved
+
+    monkeypatch.setattr(catalog_layer_api, "resolve_catalog_segments", resolve)
+    segment_id: str = "euroc__MH_01_easy"
+    with pytest.raises(_Resolved):
+        catalog_layer_api.main(
+            catalog_layer_api.Config(segment=segment_id, output_dir=tmp_path, catalog="rerun+http://catalog", dataset="dataforge-euroc-small")
+        )
+    assert [(source.dataset_name, source.segment_id) for source in requested] == [("dataforge-euroc-small", segment_id)]
+
+
+def test_the_tools_share_one_feed_choice() -> None:
+    """replay and catalog-layer read a dataset alike: slam.toml's section where one exists, ``--cameras`` over it."""
+    from slam_rs.catalog_feed import FeedOptions
+    from slam_rs.catalog_layer import feed_options
+    from slam_rs.config import load_slam_config
+
+    settings = load_slam_config()
+    assert feed_options(settings, "dataforge-euroc") == FeedOptions()
+    assert feed_options(settings, "robocap") == FeedOptions(camera_names=settings.robocap.cameras, downscale=settings.robocap.downscale)
+    assert feed_options(settings, "dataforge-arkitscenes").imu_noise == settings.arkitscenes.imu_noise
+    assert feed_options(settings, "dataforge-arkitscenes", ("cam_01",), decode_threads=4) == FeedOptions(
+        camera_names=("cam_01",), downscale=3, decode_threads=4, imu_noise=settings.arkitscenes.imu_noise, imu_time_shift_ns=0, capture_start_time_ns=0
+    )

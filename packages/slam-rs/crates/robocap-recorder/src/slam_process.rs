@@ -3,7 +3,7 @@ use crate::{
     DeviceProfile, ImuChannel, LiveSlam, LiveSlamOptions, SLAM_CPUS, SLAM_PIXELS, SlamInput,
     SlamReport, SlamStatus, monotonic_ns,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     path::Path,
@@ -180,21 +180,12 @@ impl Drop for SlamProcess {
 
 pub fn slam_worker() -> Result<()> {
     // Refuse to run anywhere but a verified cap, like the capture parent does.
-    DeviceProfile::from_this_device()?;
+    let device = DeviceProfile::from_this_device()?;
     // Only this child and its subsequently created frontend threads use the
     // reserved cores.
-    unsafe {
-        let mut cpus: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_ZERO(&mut cpus);
-        for cpu in SLAM_CPUS {
-            libc::CPU_SET(cpu, &mut cpus);
-        }
-        ensure!(
-            libc::sched_setaffinity(0, std::mem::size_of_val(&cpus), &cpus) == 0,
-            "SLAM CPU affinity failed"
-        );
-    }
-    let mut slam = LiveSlam::cap_a_fast_profile(LiveSlamOptions {
+    let cpus: Vec<usize> = SLAM_CPUS.collect();
+    slam_rs::sched::pin_current_thread(&cpus).context("SLAM CPU affinity failed")?;
+    let mut slam = LiveSlam::fast_profile(&device.calibration()?.document, LiveSlamOptions {
         profile: std::env::var_os("ROBOCAP_SLAM_PROFILE").is_some(),
         joint: std::env::var_os("ROBOCAP_SLAM_JOINT").is_some(),
     })?;
@@ -206,6 +197,11 @@ pub fn slam_worker() -> Result<()> {
             output.write_all(b"\n")?;
             output.flush()?;
         }
+    }
+    if let Some(report) = slam.flush(monotonic_ns()?)? {
+        serde_json::to_writer(&mut output, &report)?;
+        output.write_all(b"\n")?;
+        output.flush()?;
     }
     Ok(())
 }

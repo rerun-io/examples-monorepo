@@ -1,24 +1,20 @@
-"""The catalog's ``VideoStream:codec`` component, and the MP4 wrapper its samples are decoded through.
+"""The catalog's ``VideoStream:codec`` component, and the PyAV packet decoder of the CPU lanes without torchcodec.
 
 Rerun stores the codec as a big-endian FourCC integer (``rr.VideoCodec``). Both
-video paths in the workspace — simplecv's segment-wide NVDEC decoder and rerun's
-``VideoFrameDecoder`` — accept the same three names, and both reach their
-decoder through :func:`wrap_mp4`. This module is deliberately light: a CPU lane
-that wants the muxer must not be made to install torchcodec and torchvision to
-get it, which is why it lives here and not beside the GPU decoder that also
-calls it.
+video paths in the workspace — simplecv's packet decoder (:mod:`simplecv.packet_decode`)
+and rerun's ``VideoFrameDecoder`` — accept the same three names. This module is
+deliberately light: a CPU lane must not be made to install torchcodec and
+torchvision to decode, which is why :func:`decode_on_cpu` lives here.
 """
 
-from collections.abc import Buffer, Sequence
-from fractions import Fraction
-from io import BytesIO
+from collections.abc import Buffer, Iterable, Iterator
 from typing import Literal, TypeAlias
 
 import av
 import rerun as rr
 
 CatalogCodecName: TypeAlias = Literal["av1", "h264", "hevc"]
-"""Codec names shared by PyAV muxing and ``VideoFrameDecoder`` (which aliases ``hevc`` to its H.265 decoder)."""
+"""Codec names shared by PyAV, torchcodec and ``VideoFrameDecoder`` (which aliases ``hevc`` to its H.265 decoder)."""
 
 _CODEC_NAME: dict[rr.VideoCodec, CatalogCodecName] = {rr.VideoCodec.AV1: "av1", rr.VideoCodec.H264: "h264", rr.VideoCodec.H265: "hevc"}
 
@@ -52,41 +48,26 @@ def video_codec(name: str | None) -> rr.VideoCodec:
     return codecs[name]
 
 
-def wrap_mp4(samples: Sequence[Buffer], keyframes: list[bool], fps: int, codec: CatalogCodecName) -> bytes:
-    """Mux pre-encoded samples into an in-memory MP4 with positional pts (no re-encode).
+def decode_on_cpu(samples: Iterable[Buffer], codec: CatalogCodecName, threads: int = 1) -> Iterator[av.VideoFrame]:
+    """Decode access units on the CPU with PyAV, one ``av.Packet`` each and no container, then drain.
 
-    ``add_mux_stream`` muxes without instantiating an encoder. The nominal 16x16
-    stream dimensions are irrelevant: decoders read the real dimensions from the
-    bitstream (parameter sets travel in-band).
+    For the CPU lanes that run without torchcodec (slam-rs's reference gray, robocap-live's luma, the Insta360 CPU lane):
+    every other catalog path decodes through :mod:`simplecv.packet_decode`.
 
     Args:
-        samples: Encoded video samples in decode order; the first must be a
-            keyframe. Anything with a buffer — ``bytes``, or a view into the
-            column they were read from — because ``av.Packet`` copies into its
-            own buffer either way, and a ``bytes`` copy on the way in is one
-            full copy of a window's encoded bytes per camera for nothing.
-        keyframes: Keyframe flag per sample.
-        fps: Frame rate for the muxed track and its time base.
-        codec: Codec name of the pre-encoded samples.
+        samples: Access units in decode order from a keyframe, read lazily; anything with a buffer (``av.Packet`` copies it).
+        codec: Codec of the samples; decoded by :data:`SOFTWARE_DECODERS`.
+        threads: Decoder threads; above one, frame threading (the same pixels, more latency).
 
-    Returns:
-        The complete MP4 file as bytes.
+    Yields:
+        The decoded frames, in order.
     """
-    buffer: BytesIO = BytesIO()
-    # Pin the mp4 track timescale to fps: the muxer otherwise picks its own (15360)
-    # without rescaling our positional pts, and the track then claims a ~0.1s
-    # duration. Index-seeking decoders never notice; timestamp readers do.
-    with av.open(buffer, "w", format="mp4", options={"video_track_timescale": str(fps)}) as container:
-        stream = container.add_mux_stream(codec, rate=fps, width=16, height=16)
-        stream.time_base = Fraction(1, fps)
-        for sample_index, (sample, is_keyframe) in enumerate(zip(samples, keyframes, strict=True)):
-            # PyAV's stub says `bytes`; the constructor takes any buffer and
-            # copies into the packet's own (`av.Packet(memoryview)` is documented).
-            packet: av.Packet = av.Packet(sample)  # pyrefly: ignore[bad-argument-type]
-            packet.pts = packet.dts = sample_index
-            packet.duration = 1
-            packet.time_base = stream.time_base
-            packet.stream = stream
-            packet.is_keyframe = is_keyframe
-            container.mux(packet)
-    return buffer.getvalue()
+    decoder = av.CodecContext.create(SOFTWARE_DECODERS[codec], "r")
+    if not isinstance(decoder, av.VideoCodecContext):
+        raise TypeError(f"{codec} is not a video codec")
+    decoder.thread_count = threads
+    decoder.thread_type = "NONE" if threads == 1 else "FRAME"
+    for sample in samples:
+        # PyAV's stub says `bytes`; the constructor takes any buffer and copies it into the packet.
+        yield from decoder.decode(av.Packet(sample))  # pyrefly: ignore[bad-argument-type]
+    yield from decoder.decode(None)

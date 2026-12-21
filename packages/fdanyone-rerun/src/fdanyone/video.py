@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import math
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -10,11 +9,9 @@ from fractions import Fraction
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-
 from fdanyone.config import INFERENCE
 from fdanyone.errors import VideoContractError
 
-LOGGER = logging.getLogger("fdanyone")
 
 if TYPE_CHECKING:
     from simplecv.video_io import TorchCodecVideoReader
@@ -189,11 +186,6 @@ def decode_canonical_clip(
 
     try:
         reader = TorchCodecVideoReader(path, device=decode_device, seek_mode="exact")
-        if reader.backend == "NVDEC 4:4:4":
-            # The 4:4:4 decoder reports no presentation times, which the sampler needs: decode on the CPU, frames uploaded.
-            LOGGER.warning("%s is 4:4:4: the CPU decodes it (no NVDEC presentation times), slower", path)
-            reader.close()
-            reader = TorchCodecVideoReader(path, device="cpu", seek_mode="exact")
     except (RuntimeError, ValueError) as exc:
         raise VideoContractError(f"Cannot decode {path}: {exc}") from exc
     try:

@@ -183,6 +183,29 @@ class RunArtifacts:
         """
         return np.asarray([point.color for point in self.reconstruction.points3D.values()], dtype=np.int64).reshape(-1, 3)
 
+    @classmethod
+    def from_run(
+        cls,
+        *,
+        name: str,
+        run_dir: Path,
+        reconstruction: pycolmap.Reconstruction,
+        frames_meta: FramesMeta,
+        runtime_seconds_by_stage: dict[Stage, float],
+        every_frame: FramesMeta | None = None,
+    ) -> RunArtifacts:
+        """Assemble `RunArtifacts` using the canonical registration-filtering convention."""
+        registered_names: set[str] = registered_image_names(reconstruction)
+        return cls(
+            name=name,
+            run_dir=run_dir,
+            reconstruction=reconstruction,
+            frames_meta=frames_meta,
+            track=rig_track_from_frames_meta(frames_meta, keep_image_names=registered_names),
+            runtime_seconds_by_stage=runtime_seconds_by_stage,
+            every_frame=every_frame,
+        )
+
 
 def read_run(run_dir: Path, name: str) -> RunArtifacts:
     """Read one cuSFM-layout run directory.
@@ -220,14 +243,11 @@ def read_run(run_dir: Path, name: str) -> RunArtifacts:
     # kpmap_to_colmap hardcodes ERROR = 2.0 (export.md §3.5); recompute from the tracks.
     reconstruction.update_point_3d_errors()
     frames_meta: FramesMeta = read_frames_meta(meta_path)
-
-    registered_names: set[str] = registered_image_names(reconstruction)
-    return RunArtifacts(
+    return RunArtifacts.from_run(
         name=name,
         run_dir=run_dir,
         reconstruction=reconstruction,
         frames_meta=frames_meta,
-        track=rig_track_from_frames_meta(frames_meta, keep_image_names=registered_names),
         runtime_seconds_by_stage=read_stage_runtimes(run_dir / RUNTIME_CSV_NAME),
         every_frame=read_frames_meta(run_dir / EVERY_FRAME_METADATA_SUBPATH) if (run_dir / EVERY_FRAME_METADATA_SUBPATH).is_file() else None,
     )

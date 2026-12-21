@@ -8,8 +8,10 @@ release frame number as ``frame_index``.
 
 from __future__ import annotations
 
+import io
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from functools import partial
 from itertools import chain
 from pathlib import Path
 from typing import Any
@@ -19,10 +21,10 @@ import pyarrow as pa
 import rerun as rr
 from jaxtyping import Bool, Float32, Float64, Int64, UInt32
 from numpy import ndarray
+from PIL import Image
 from simplecv.camera_parameters import Extrinsics, Fisheye62Parameters, Fisheye624Parameters, Intrinsics, KannalaBrandtDistortion
-from simplecv.sensors.camera.fisheye62 import project_fisheye62
 
-from dataforge import hands, meshes, paths, schema, writing
+from dataforge import hands, meshes, paths, projections, schema, writing
 from dataforge.clocks import frame_times
 from dataforge.datasets.harmony4d_source import (
     ARIA_MODES,
@@ -49,14 +51,31 @@ from dataforge.logging_toolkit import (
     time_column,
 )
 from dataforge.timing import SequenceTimer
-from dataforge.video_encoding import AV1_CQ, AV1_GOP, MAX_STORED_PIXELS, FrameSource, encode_frames_to_mp4, halvings, parallel_clips, work_dir
+from dataforge.video_encoding import (
+    AV1_CQ,
+    AV1_GOP,
+    MAX_STORED_PIXELS,
+    ClipInput,
+    FrameSource,
+    encode_clips_to_mp4s,
+    halvings,
+    parallel_clips,
+    work_dir,
+)
 
 EGO_RIG_OFFSET: int = 90
 """``ariaNN`` is ``rig_(90+NN)``, so exo ``camNN`` keeps ``rig_NN`` whether a take has glasses or not."""
 MESH_STRIDE: int = FPS // 10
 """body_mesh keeps every second 20 fps frame (10 Hz), the display rate of every dataforge body mesh (``meshes.BODY_MESH_STRIDE``)."""
-ENCODE_WORKERS: int = 4
-"""Cameras encoded at once; each decodes its JPEGs on 8 threads and holds one NVENC session."""
+ENCODE_WORKERS: int = 2
+"""Batched ffmpeg sessions a single sequence runs at once: large geometry groups split into up to ``ENCODE_WORKERS``
+contiguous batches so a single sequence can use two NVENC slots during ramp-up and tail."""
+MIN_CLIPS_PER_BATCH: int = 4
+"""Minimum clips per ffmpeg session when splitting a geometry group across ``ENCODE_WORKERS``.
+
+Keeps small groups (1-4 clip Aria RGB/SLAM) in one batched session so each ffmpeg spawn amortizes its ~465 ms CUDA and
+NVENC startup, while splitting 20-camera exo rigs into ``ENCODE_WORKERS`` contiguous halves for sequential zip reads.
+"""
 BODY_SOURCE: str = "release SMPL fit (neutral, 10 betas); vertices and joints as shipped"
 LAYERS: tuple[str, ...] = (paths.BASE_LAYER, paths.BODY_POSE_LAYER, paths.BODY_MESH_LAYER, paths.PROJECTIONS_LAYER)
 WORLD_FRAMES: dict[WorldSource, str] = {
@@ -129,31 +148,21 @@ def aria_camera(glasses: AriaGlasses, index: int) -> Fisheye62Parameters:
     return upright.to_fisheye62(rig_T_upright)
 
 
-def encode_job(
-    files: ZipSequenceFiles, directory: str, frames: Int64[ndarray, "t"], clip: Path, scaling: tuple[int, int], logged: Fisheye62Parameters
-) -> Callable[[], None]:
-    """Encode ``directory/NNNNN.jpg`` of ``frames`` into ``clip`` (AV1, 20 fps), decoding at ``scaling`` to the ``logged`` lens's size."""
+def _validated_jpegs(files: ZipSequenceFiles, directory: str, frames: Int64[ndarray, "t"], halved: int, size: tuple[int, int]) -> Iterator[bytes]:
+    """Eagerly read frame 0 of ``directory/NNNNN.jpg`` to validate its dimensions against ``size``, then yield all frames."""
+    images: Iterator[bytes] = (files.read(f"{directory}/{frame:05d}.jpg") for frame in frames)
+    first: bytes = next(images)
+    width, height = Image.open(io.BytesIO(first)).size  # the header only
+    if (width >> halved, height >> halved) != size:
+        raise ValueError(f"{directory}: {width}x{height} frames halved {halved} times are not the logged lens's {size[0]}x{size[1]}")
+    return chain([first], images)
 
-    def encode() -> None:
-        # Imported here: PyTurboJPEG is a dataforge-env dependency, and the registry imports this module everywhere.
-        from dataforge.jpeg import decode_jpeg_frames, jpeg_frame_source
 
-        images: Iterator[bytes] = (files.read(f"{directory}/{frame:05d}.jpg") for frame in frames)
-        first: bytes = next(images)
-        source: FrameSource = jpeg_frame_source(first, scaling_factor=scaling)
-        if (source.width, source.height) != (logged.intrinsics.width, logged.intrinsics.height):
-            raise ValueError(f"{directory}: frames decode to {source.width}x{source.height}, the logged lens is {logged.intrinsics.width}x{logged.intrinsics.height}")
-        encode_frames_to_mp4(
-            decode_jpeg_frames(chain([first], images), source=source, scaling_factor=scaling),
-            clip,
-            source=source,
-            fps=FPS,
-            gop=AV1_GOP,
-            cq=AV1_CQ,
-            filter_threads=1,
-        )
-
-    return encode
+def _split_batches(clips: list[ClipInput]) -> list[list[ClipInput]]:
+    """Keep small groups in one batched session; split larger groups into ``ENCODE_WORKERS`` contiguous chunks."""
+    n_batches: int = min(ENCODE_WORKERS, max(1, len(clips) // MIN_CLIPS_PER_BATCH))
+    chunk_size: int = (len(clips) + n_batches - 1) // n_batches
+    return [clips[start : start + chunk_size] for start in range(0, len(clips), chunk_size)]
 
 
 def write_base(
@@ -172,8 +181,10 @@ def write_base(
     rr.log("/", annotation_context(), static=True, recording=recording)
     frustum_m: float = layout_frustum_m(np.array([camera.world_T_cam[:2, 3] for camera in sequence.exo]))
     resolutions: list[str] = []
-    jobs: list[tuple[Path, Callable[[], None]]] = []
-    slots: list[tuple[int, int]] = []
+    # Group same-geometry (source + stored size) and color-kind clips so one shared ffmpeg + NVENC session encodes many clips without per-clip startup.
+    grouped_clips: dict[tuple[bool, tuple[int, int], tuple[int, int]], list[ClipInput]] = {}
+    slot_by_clip: dict[Path, tuple[int, int]] = {}
+    n_frames: int = len(clock.frames)
     with work_dir("harmony4d-") as work:
         for camera in sequence.exo:
             rig: int = camera.number
@@ -196,8 +207,12 @@ def write_base(
                 )
             )
             clip: Path = work / f"{camera.name}.mp4"
-            jobs.append((clip, encode_job(files, f"exo/{camera.name}/images", clock.frames, clip, (1, 1 << halvings(camera.width, camera.height)), stored)))
-            slots.append((rig, 0))
+            size: tuple[int, int] = (stored.intrinsics.width, stored.intrinsics.height)
+            halved: int = halvings(camera.width, camera.height)
+            grouped_clips.setdefault((False, (camera.width, camera.height), size), []).append(
+                ClipInput(_validated_jpegs(files, f"exo/{camera.name}/images", clock.frames, halved, size), clip, n_frames)
+            )
+            slot_by_clip[clip] = (rig, 0)
         for glasses in sequence.glasses:
             rig = ego_rig(glasses)
             log_rig_node(recording, rig, reference=None, num_cameras=len(ARIA_MODES), name=glasses.name, kind="ego")
@@ -229,20 +244,34 @@ def write_base(
                     )
                 )
                 clip = work / f"{glasses.name}-{mode}.mp4"
-                jobs.append((clip, encode_job(files, f"ego/{glasses.name}/images/{mode}", clock.frames, clip, (1, 1), stored_aria)))
-                slots.append((rig, index))
+                aria_src: tuple[int, int] = (glasses.cameras[index].width, glasses.cameras[index].height)
+                aria_size: tuple[int, int] = (stored_aria.intrinsics.width, stored_aria.intrinsics.height)
+                grouped_clips.setdefault((mode != "rgb", aria_src, aria_size), []).append(
+                    ClipInput(_validated_jpegs(files, f"ego/{glasses.name}/images/{mode}", clock.frames, 0, aria_size), clip, n_frames)
+                )
+                slot_by_clip[clip] = (rig, index)
             log_dense_pose_track(
                 recording, schema.rig_path(rig), times_ns=clock.times_ns, frame_indices=clock.frames, transforms=glasses.world_T_rig[: len(clock.frames)]
             )
+
+        jobs: list[tuple[tuple[Path, ...], Callable[[], object]]] = [
+            (
+                tuple(clip_spec.output for clip_spec in chunk),
+                partial(encode_clips_to_mp4s, chunk, source=FrameSource("jpeg"), fps=FPS, gop=AV1_GOP, cq=AV1_CQ, size=batch_size),
+            )
+            for (_, _, batch_size), clips_in_group in grouped_clips.items()
+            for chunk in _split_batches(clips_in_group)
+        ]
         with parallel_clips(jobs, timer, workers=ENCODE_WORKERS) as encoded:
-            for (rig, cam), clip in zip(slots, encoded, strict=True):
+            for clip in encoded:
+                rig, cam = slot_by_clip[clip]
                 with timer.stage("write:video"):
                     log_video_stream(recording, clip, schema.video_path(rig, cam), times_ns=clock.times_ns, frame_indices=clock.frames)
     writing.send_capture_properties(
         recording,
         identity,
         num_frames=len(clock.frames),
-        num_cameras=len(slots),
+        num_cameras=len(slot_by_clip),
         source_num_frames=len(sequence.frames),
         fps=FPS,
         source_revision=source_revision,
@@ -338,51 +367,56 @@ def write_body_mesh(recording: rr.RecordingStream, sequence: Sequence, clock: Cl
         )
 
 
-def projected(sequence: Sequence, person: PersonTrack, clock: Clock) -> Iterator[tuple[tuple[int, int], Float32[ndarray, "t 133 2"]]]:
-    """``person``'s COCO-133 keypoints through every camera's full lens, in stored pixels, one camera at a time.
-
-    The GoPros project through the very lens base logs (``project_fisheye62``: its fold bound, rear rays and the image edge give
-    NaN); only the 17 shipped COCO slots are projected, the rest stay NaN.
-    """
-    rows: int = len(clock.frames)
-    body: Float64[ndarray, "t 17 3"] = person.coco17[:rows].astype(np.float64)
-    pixels: Float32[ndarray, "t 133 2"] = np.full((rows, 133, 2), np.nan, dtype=np.float32)
-    for camera in sequence.exo:
-        stored: Fisheye62Parameters = exo_camera(camera)
-        cam_T_world: Float64[ndarray, "4 4"] = stored.extrinsics.cam_T_world
-        flat: Float64[ndarray, "n 3"] = body.reshape(-1, 3)
-        pixels[:, :COCO17] = project_fisheye62(flat @ cam_T_world[:3, :3].T + cam_T_world[:3, 3], stored).reshape(rows, COCO17, 2)
-        yield (camera.number, 0), pixels.copy()
-    for glasses in sequence.glasses:
-        for index, aria in enumerate(glasses.cameras):
-            for row in range(rows):  # each frame has its own lens and pose
-                pixels[row, :COCO17] = aria.project(row, body[row])
-            yield (ego_rig(glasses), index), pixels.copy()
-
-
 def write_projections(recording: rr.RecordingStream, sequence: Sequence, clock: Clock) -> None:
     """Each person's COCO-133 keypoints through every lens, and the release's person boxes as shipped."""
-    recording.send_property(
-        paths.PROJECTIONS_LAYER,
-        rr.AnyValues(
-            derived_from="coco133_xyz",
-            camera_model="OPENCV_FISHEYE as Kannala-Brandt (exo, at the stored size), FISHEYE624 per frame (Aria, turned upright)",
-            calibration_source="COLMAP cameras/images.txt and the per-frame Aria calib files",
-        ),
+    rows: int = len(clock.frames)
+    cameras: list[tuple[int, int, projections.ProjectionCamera]] = []
+    for camera in sequence.exo:
+        stored: Fisheye62Parameters = exo_camera(camera)
+        cameras.append(
+            (
+                camera.number,
+                0,
+                projections.ProjectionCamera(
+                    pose=projections.StaticPose(cam_T_world=stored.extrinsics.cam_T_world),
+                    lens=projections.Fisheye62Lens(stored),
+                ),
+            )
+        )
+    for glasses in sequence.glasses:
+        rig: int = ego_rig(glasses)
+        for index, aria in enumerate(glasses.cameras):
+            world_T_upright, upright_base, upright_params = aria.upright_poses_and_params(rows)
+            cameras.append(
+                (
+                    rig,
+                    index,
+                    projections.ProjectionCamera(
+                        pose=projections.MovingPose(world_T_cam=world_T_upright),
+                        lens=projections.Fisheye624Lens(upright_base, frame_params=upright_params),
+                    ),
+                )
+            )
+
+    hands.log_projections_property(
+        recording,
+        camera_model="OPENCV_FISHEYE as Kannala-Brandt (exo, at the stored size), FISHEYE624 per frame (Aria, turned upright)",
+        calibration_source="COLMAP cameras/images.txt and the per-frame Aria calib files",
     )
     for person in sequence.people:
-        for (rig, cam), pixels in projected(sequence, person, clock):
-            hands.log_keypoints2d(
-                recording,
-                schema.person_projection_path(rig, cam, person_index(person)),
-                times_ns=clock.times_ns,
-                frame_indices=clock.frames,
-                positions=pixels,
-                confidence=None,  # 1 where the lens put the point, 0 where it is NaN
-            )
+        p_idx: int = person_index(person)
+        coco133: Float32[ndarray, "t 133 3"] = np.full((rows, 133, 3), np.nan, dtype=np.float32)
+        coco133[:, :COCO17] = person.coco17[:rows]
+        projections.write_projections_layer(
+            recording,
+            [(schema.person_projection_path(rig, cam, p_idx), cam_geom) for rig, cam, cam_geom in cameras],
+            coco133,
+            times_ns=clock.times_ns,
+            frame_indices=clock.frames,
+            confidence=None,  # 1 where the lens put the point, 0 where it is NaN
+        )
     slots: dict[str, tuple[int, int, float]] = {camera.name: (camera.number, 0, exo_scale(camera)) for camera in sequence.exo}
     slots |= {f"{glasses.name}/{mode}": (ego_rig(glasses), index, 1.0) for glasses in sequence.glasses for index, mode in enumerate(ARIA_MODES)}
-    rows: int = len(clock.frames)
     for camera_boxes in sequence.boxes:
         rig, cam, scale = slots[camera_boxes.camera]
         for person in sequence.people:

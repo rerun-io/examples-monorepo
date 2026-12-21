@@ -9,21 +9,19 @@ recording identity. A declared layer with no files is not registered.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 from socket import gethostname
 from time import perf_counter
-from typing import Any
-from urllib.parse import unquote, urlparse
 
-import rerun.blueprint as rrb
 from rerun.catalog import CatalogClient, DatasetEntry, OnDuplicateSegmentLayer
-from simplecv.catalog_layers import register_named_blueprint
 
-from dataforge import paths, schema, writing
-from dataforge.datasets import AnnotatedDatasetUnion, RobocapConfig
-from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig
+from dataforge import paths, preview, tiers
+from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, select_recordings
+from dataforge.datasets.registry import AnnotatedDatasetUnion
+from dataforge.datasets.robocap import RobocapConfig
+from dataforge.registration import register_sources, republish_blueprints
 from dataforge.timing import RegisterRecord, SequenceTimer, append_record
+from dataforge.trail import TRAIL_LAYER
 
 
 @dataclass
@@ -31,13 +29,19 @@ class Config:
     """Register a dataset's converted recordings into a catalog."""
 
     dataset: AnnotatedDatasetUnion = field(default_factory=RobocapConfig)
-    """Dataset whose rrds get registered; its registry key is the catalog dataset name."""
+    """Dataset whose rrds get registered, into the catalog dataset ``dataforge-<name>``. ``<dataset> --sequences a b`` registers only
+    the files those entries name by the generic rule (``select_recordings``: recording id, key or one part), whatever rule the
+    dataset's own ``discover`` applies."""
+    tier: str = "full"
+    """smoke, bench, small, full or ``<N>gb`` (``dataforge.tiers``): registers the tier's output root, every segment in it, into
+    ``dataforge-<name>-<tier>`` (full: ``dataforge-<name>``)."""
     catalog_url: str = "rerun+http://127.0.0.1:51235"
     """gRPC URL of a locally running ``rerun server`` catalog."""
     catalog_name: str | None = None
-    """Override the catalog name without changing file identities."""
-    sequences: tuple[str, ...] | None = None
-    """Register only these recording IDs."""
+    """Override the catalog name (default from ``--tier``) without changing file identities."""
+    blueprints: bool = True
+    """Publish the segment and card blueprints. ``--no-blueprints`` before a ``dataforge-preview`` step: a viewer keeps the card it
+    first loads, so the card is published once, by the register after the preview layer exists."""
     replace: bool = False
     """Re-register a layer the catalog already holds for a segment, instead of skipping it.
 
@@ -58,16 +62,17 @@ def main(config: Config) -> None:
     dataset: DataforgeDataset = dataset_config.setup()
     name: str = dataset_config.name
     output_root: Path = paths.output_root()
-    paths_by_layer: dict[str, list[Path]] = {layer: sorted((output_root / layer).glob(f"{name}__*.rrd")) for layer in dataset.layers}
-    if config.sequences is not None:
-        missing: set[str] = set(config.sequences) - {path.stem for path in paths_by_layer[paths.BASE_LAYER]}
-        if missing:
-            raise ValueError(f"Unknown recording IDs: {sorted(missing)}")
-        paths_by_layer = {layer: [path for path in files if path.stem in config.sequences] for layer, files in paths_by_layer.items()}
+    tiers.require_tier_root(config.tier, output_root)
+    # dataforge-trail and dataforge-preview write the derived trail and preview layers
+    layers: tuple[str, ...] = tuple(dict.fromkeys((*dataset.layers, TRAIL_LAYER, preview.PREVIEW_LAYER)))
+    paths_by_layer: dict[str, list[Path]] = {layer: paths.layer_files(output_root / layer, name) for layer in layers}
+    if dataset_config.sequences is not None:
+        wanted: set[str] = {path.stem for path in select_recordings(paths_by_layer[paths.BASE_LAYER], name, dataset_config.sequences)}
+        paths_by_layer = {layer: [path for path in files_of_layer if path.stem in wanted] for layer, files_of_layer in paths_by_layer.items()}
     if not paths_by_layer[paths.BASE_LAYER]:
         raise FileNotFoundError(f"no {paths.BASE_LAYER}-layer rrds for {name} under {output_root / paths.BASE_LAYER}")
 
-    catalog_name: str = config.catalog_name or dataset_config.name
+    catalog_name: str = config.catalog_name or tiers.catalog_name(name, config.tier)
     client: CatalogClient = CatalogClient(config.catalog_url)
     entry: DatasetEntry = client.create_dataset(catalog_name, exist_ok=True)
     on_duplicate: OnDuplicateSegmentLayer = OnDuplicateSegmentLayer.REPLACE if config.replace else OnDuplicateSegmentLayer.SKIP
@@ -77,9 +82,11 @@ def main(config: Config) -> None:
         with timer.stage(layer):
             entry.register([path.resolve().as_uri() for path in rrd_paths], layer_name=layer, on_duplicate=on_duplicate).wait()
 
-    dataset.register_assets(entry, output_root)
+    register_sources(entry, dataset, [path.stem for path in paths_by_layer[paths.BASE_LAYER]], on_duplicate, timer)
     started: float = perf_counter()
-    republish_blueprints(entry, dataset, catalog_name, output_root)
+    if config.blueprints:
+        dataset.register_assets(entry, output_root)
+        republish_blueprints(entry, dataset, catalog_name, output_root)
     blueprint_s: float = perf_counter() - started
     counted: str = ", ".join(f"{len(found)} {layer}" for layer, found in paths_by_layer.items() if found)
     how: str = "replacing duplicates" if config.replace else "skipping duplicates"
@@ -97,42 +104,3 @@ def main(config: Config) -> None:
             host=gethostname(),
         ),
     )
-
-
-def republish_blueprints(entry: DatasetEntry, dataset: DataforgeDataset, catalog_name: str, output_root: Path) -> None:
-    """Publish fresh default blueprints and retire their previous catalog entries."""
-    # Every run republishes the blueprints from the current code, so a new layer's columns and a changed
-    # layout both land without a separate step. A live server holds registered files open (never overwrite
-    # them), so the run writes new stamped files and registers them under the dataset's two names, which retires
-    # the entries that held them. It then also retires every other entry the blueprint dataset listed before it
-    # (unnamed ones from Rerun < 0.44, leftovers of an interrupted run) and deletes the files of all of them.
-    blueprint_entries: DatasetEntry | None = entry.blueprint_dataset()  # None while the dataset has no blueprints
-    retiring: dict[str, Path] = {}
-    if blueprint_entries is not None:
-        listed: list[dict[str, Any]] = (
-            blueprint_entries.segment_table().select("rerun_segment_id", "rerun_storage_urls").to_arrow_table().to_pylist()
-        )
-        retiring = {row["rerun_segment_id"]: Path(unquote(urlparse(row["rerun_storage_urls"][0]).path)) for row in listed}
-    stamp: str = datetime.now().strftime("%Y%m%d-%H%M%S-%f")  # microseconds: back-to-back runs never share a file name
-    blueprint_path: Path = paths.blueprint_path(output_root, catalog_name, stamp=stamp).resolve()
-    segment_layout, table_layout = dataset.catalog_blueprints(entry)
-    with writing.atomic_write(blueprint_path) as temp_path:
-        segment_layout.save(catalog_name, str(temp_path))
-    register_named_blueprint(entry, blueprint_path.as_uri(), catalog_name)
-    table_path: Path = paths.blueprint_path(output_root, catalog_name, segment_table=True, stamp=stamp).resolve()
-    if isinstance(table_layout, rrb.table.TableBlueprint):  # a dataset's own table, complete with its timeline and columns
-        with writing.atomic_write(table_path) as temp_path:
-            table_layout.save(catalog_name, str(temp_path))
-    else:
-        columns: list[str] = entry.segment_table().schema().names
-        writing.save_table_blueprint(table_layout, table_path, timeline=schema.TIMELINE, fields=dataset.table_fields(), columns=columns)
-    register_named_blueprint(entry, table_path.as_uri(), f"{catalog_name} table", table=True)
-    if blueprint_entries is not None and retiring:
-        blueprint_entries.unregister(segments_to_drop=list(retiring), layers_to_drop=[]).wait()
-        # Only this dataset's own .rbl files in its blueprint directory (both resolved) are deleted: an entry can point anywhere.
-        ours: list[Path] = [
-            path for path in retiring.values() if path.parent == blueprint_path.parent and path.suffix == ".rbl" and path.name.startswith(catalog_name)
-        ]
-        for path in ours:
-            path.unlink(missing_ok=True)
-        print(f"retired {len(retiring)} older blueprint entries of '{catalog_name}' and deleted {len(ours)} of their files")

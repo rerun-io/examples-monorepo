@@ -149,16 +149,15 @@ impl Drop for FrameBatch {
 
 pub(super) use kornia_staging_gpu::transfer::read_failed;
 
-/// Submit the current readback, then queue independent work before its wait.
+/// The tracker flushes launches before collecting handles. Submit their readback,
+/// then queue independent work before waiting.
 #[cfg(feature = "gpu-core")]
 pub(super) fn read_with_lookahead<R: cubecl::prelude::Runtime>(
     client: &cubecl::prelude::ComputeClient<R>,
-    launches: &LaunchList,
     handles: Vec<cubecl::server::Handle>,
     what: &'static str,
     after_copy: impl FnOnce() -> Result<(), GpuError>,
 ) -> Result<Vec<cubecl::bytes::Bytes>, GpuError> {
-    launches.flush(client)?;
     #[cfg(test)]
     if super::runtime::armed(super::runtime::BLOCKING_READ) {
         return Err(GpuError::DeviceReadFailed { what });

@@ -7,9 +7,11 @@ ffmpeg has no ``av1_nvenc``.
 
 from __future__ import annotations
 
+import io
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Literal
 
 import av
 import numpy as np
@@ -17,11 +19,14 @@ import pytest
 from conftest import gray_frame, png_frame
 from jaxtyping import UInt8
 from numpy import ndarray
+from PIL import Image
 
 from dataforge import writing
 from dataforge.logging_toolkit import log_video_stream
 from dataforge.video_encoding import (
+    ClipInput,
     FrameSource,
+    encode_clips_to_mp4s,
     encode_frames_to_mp4,
     remux_prefix,
     require_av1_nvenc,
@@ -217,10 +222,26 @@ def mean_abs_error(left: UInt8[ndarray, "height width"], right: UInt8[ndarray, "
     return float(np.abs(left.astype(np.int32) - right.astype(np.int32)).mean())
 
 
+def encoded_frame(source: UInt8[ndarray, "height width"], kind: Literal["gray8", "gray-jpeg", "rgb-jpeg-2x"]) -> tuple[bytes, FrameSource, tuple[int, int] | None]:
+    """``source`` as one frame of ``kind``: raw planes, a gray JPEG, or an RGB 4:2:0 JPEG at twice the size (scaled back on the GPU)."""
+    if kind == "gray8":
+        return source.tobytes(), FrameSource("gray8", width=ROTATE_WIDTH, height=ROTATE_HEIGHT), None
+    image: Image.Image = Image.fromarray(source)
+    if kind == "rgb-jpeg-2x":
+        image = image.convert("RGB").resize((2 * ROTATE_WIDTH, 2 * ROTATE_HEIGHT), Image.Resampling.NEAREST)
+    buffer: io.BytesIO = io.BytesIO()
+    image.save(buffer, format="JPEG", quality=95)
+    return buffer.getvalue(), FrameSource("jpeg"), (ROTATE_WIDTH, ROTATE_HEIGHT) if kind == "rgb-jpeg-2x" else None
+
+
 @pytest.mark.integration
+@pytest.mark.parametrize("kind", ["gray8", "gray-jpeg", "rgb-jpeg-2x"])
 @pytest.mark.parametrize("turns", [0, 1, 2, 3])
-def test_a_rotated_encode_turns_every_frame_that_many_quarters_clockwise(tmp_path: Path, nvenc_ffmpeg: Path, turns: int) -> None:
-    """``rotate_cw_quarter_turns=k`` must land exactly where ``np.rot90(frame, k=-k)`` does.
+def test_a_rotated_encode_turns_every_frame_that_many_quarters_clockwise(
+    tmp_path: Path, nvenc_ffmpeg: Path, turns: int, kind: Literal["gray8", "gray-jpeg", "rgb-jpeg-2x"]
+) -> None:
+    """``rotate_cw_quarter_turns=k`` must land exactly where ``np.rot90(frame, k=-k)`` does, for raw planes and for JPEGs,
+    which turn, scale and leave full range on the GPU.
 
     ``np.rot90`` with a negative k is the clockwise direction, and it is the
     reference ``dataforge.basalt``'s calibration roll was derived against — so
@@ -233,13 +254,9 @@ def test_a_rotated_encode_turns_every_frame_that_many_quarters_clockwise(tmp_pat
     """
     source: UInt8[ndarray, "height width"] = marked_frame()
     output: Path = tmp_path / f"cw{turns}.mp4"
+    encoded: tuple[bytes, FrameSource, tuple[int, int] | None] = encoded_frame(source, kind)
     fed: int = encode_frames_to_mp4(
-        [source.tobytes()] * ROTATE_FRAMES,
-        output,
-        source=FrameSource("gray8", width=ROTATE_WIDTH, height=ROTATE_HEIGHT),
-        fps=FPS,
-        rotate_cw_quarter_turns=turns,
-        ffmpeg=nvenc_ffmpeg,
+        [encoded[0]] * ROTATE_FRAMES, output, source=encoded[1], fps=FPS, rotate_cw_quarter_turns=turns, ffmpeg=nvenc_ffmpeg, size=encoded[2]
     )
     assert fed == ROTATE_FRAMES
 
@@ -385,3 +402,48 @@ def test_work_dir_is_private_under_the_work_root_and_removed_on_exit(tmp_path: P
         assert first.name.startswith("clips-")
         (first / "a.mp4").write_bytes(b"clip")
     assert list((tmp_path / "rrd/work").iterdir()) == []
+
+
+# ── encode_clips_to_mp4s ──────────────────────────────────────────────────
+
+
+def test_encode_clips_rejects_short_clip_iterator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from simplecv import nvenc
+
+    monkeypatch.setattr(nvenc, "NVENC_SLOT_DIR", tmp_path / "slots")
+    fake: Path = tmp_path / "ffmpeg"
+    fake.write_text('#!/bin/sh\ncase "$*" in *-encoders*) echo " V....D av1_nvenc";; *) cat >/dev/null;; esac\n')
+    fake.chmod(0o755)
+    clips: list[ClipInput] = [
+        ClipInput([b"a", b"b"], tmp_path / "c0.mp4", 2),
+        ClipInput([b"c"], tmp_path / "c1.mp4", 2),
+    ]
+    with pytest.raises(ValueError, match="yielded 1 frames, expected 2"):
+        encode_clips_to_mp4s(clips, source=FrameSource("png"), fps=FPS, gop=60, ffmpeg=fake)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("counts", [[NUM_FRAMES, NUM_FRAMES, NUM_FRAMES], [NUM_FRAMES, NUM_FRAMES - 1, NUM_FRAMES]], ids=["equal", "unequal"])
+def test_encode_clips_to_mp4s_splits_at_forced_idr_keyframes(tmp_path: Path, nvenc_ffmpeg: Path, counts: list[int]) -> None:
+    """Multiple clips encoded in one NVENC session each land in the right output, start on an IDR keyframe, keep per-clip GOPs, and decode standalone."""
+    levels: tuple[int, ...] = (32, 128, 224)
+
+    def solid_png(level: int) -> bytes:
+        buf = io.BytesIO()
+        Image.fromarray(np.full((HEIGHT, WIDTH, 3), level, dtype=np.uint8)).save(buf, format="PNG")
+        return buf.getvalue()
+
+    clips: list[ClipInput] = [
+        ClipInput([solid_png(level)] * count, tmp_path / f"clip_{i}.mp4", count) for i, (count, level) in enumerate(zip(counts, levels, strict=True))
+    ]
+    encode_clips_to_mp4s(clips, source=FrameSource("png"), fps=FPS, gop=4, cq=32, ffmpeg=nvenc_ffmpeg)
+    for clip, expected_level in zip(clips, levels, strict=True):
+        assert video_stream_facts(clip.output)[:2] == ("av1", clip.count)
+        with av.open(str(clip.output)) as container:
+            keyframes: list[int] = [
+                idx for idx, pkt in enumerate(p for p in container.demux(container.streams.video[0]) if p.pts is not None) if pkt.is_keyframe
+            ]
+        assert keyframes == list(range(0, clip.count, 4))
+        with av.open(str(clip.output)) as container:
+            first_rgb: UInt8[ndarray, "h w 3"] = next(container.decode(video=0)).to_ndarray(format="rgb24")
+        assert abs(float(first_rgb.mean()) - expected_level) < 10.0

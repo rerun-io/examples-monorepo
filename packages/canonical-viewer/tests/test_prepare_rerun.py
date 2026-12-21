@@ -1,10 +1,23 @@
 """The patched-checkout preparation: patches applied in order, the tree reused until the commit or a patch changes."""
 
 import io
+import re
 import tarfile
 from pathlib import Path
 
-from canonical_viewer.apis.prepare_rerun import PACKAGE_DIR, PATCHED_CRATES, PATCHED_GIT_CRATES, RERUN_PATCHES, RERUN_TAG, prepare_tree
+from canonical_viewer.apis.prepare_rerun import (
+    APPROVED_LARGE_PATCHES,
+    PACKAGE_DIR,
+    PATCHED_CRATES,
+    RERUN_PATCHES,
+    RERUN_TAG,
+    SDK_PATCHES,
+    PrepareRerunConfig,
+    prepare_tree,
+)
+from canonical_viewer.apis.prepare_rerun import (
+    main as prepare_main,
+)
 
 
 def tar_of(files: dict[str, str]) -> bytes:
@@ -56,7 +69,31 @@ def test_crate_patches_name_their_crate_version_and_exist() -> None:
         assert (PACKAGE_DIR / crate.patch).is_file()
 
 
-def test_git_crate_patches_name_their_crate_and_exist() -> None:
-    for crate in PATCHED_GIT_CRATES:
-        assert crate.patch.startswith(f"patches/{crate.name}-"), f"{crate.patch}: a crate patch names its crate"
-        assert (PACKAGE_DIR / crate.patch).is_file()
+ALL_PATCHES: list[str] = [*RERUN_PATCHES, *(crate.patch for crate in PATCHED_CRATES)]
+
+
+def test_every_patch_has_one_registry_row() -> None:
+    rows: list[str] = re.findall(r"^\| `([^`]+\.patch)`", (PACKAGE_DIR / "README.md").read_text(), flags=re.MULTILINE)
+    assert sorted(rows) == sorted(patch.removeprefix("patches/") for patch in ALL_PATCHES), "README 'Rerun patches': one row per patch file"
+
+
+def test_patches_over_100_added_lines_are_approved() -> None:
+    assert set(APPROVED_LARGE_PATCHES) <= set(ALL_PATCHES), "an approved exception names a patch that is not applied"
+    for patch in ALL_PATCHES:
+        lines: list[str] = (PACKAGE_DIR / patch).read_text().splitlines()
+        added: int = sum(line.startswith("+") and not line.startswith("+++") for line in lines)
+        assert added <= 100 or patch in APPROVED_LARGE_PATCHES, (
+            f"{patch} adds {added} lines: a hook, build fix or dependency swap, or an approved exception"
+        )
+
+
+def test_sdk_patch_set_prepares_only_rerun_with_sdk_patches(tmp_path: Path, monkeypatch) -> None:
+    calls: list[tuple[Path, list[Path]]] = []
+
+    def fake_prepare_tree(destination: Path, archive, *, source_id: str, patches: list[Path]) -> bool:
+        calls.append((destination, patches))
+        return True
+
+    monkeypatch.setattr("canonical_viewer.apis.prepare_rerun.prepare_tree", fake_prepare_tree)
+    prepare_main(PrepareRerunConfig(target_dir=tmp_path, patch_set="sdk"))
+    assert calls == [(tmp_path / "patch" / f"rerun-{RERUN_TAG}", [PACKAGE_DIR / p for p in SDK_PATCHES])]

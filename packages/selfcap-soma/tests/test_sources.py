@@ -68,7 +68,7 @@ def test_read_views_thresholds_the_uncensored_entity_itself(tmp_path: Path, monk
         recording.save(path)
         rr.log(camera, rr.Transform3D(translation=[0.0, 0.0, 0.0], mat3x3=np.eye(3)), static=True, recording=recording)
         rr.log(f"{camera}/pinhole", rr.Pinhole(image_from_camera=np.eye(3), resolution=[1920, 1080]), static=True, recording=recording)
-        # The columns dataforge.hands.log_keypoints2d writes; this environment has no simplecv.
+        # The columns dataforge.hands.log_keypoints2d writes.
         rr.send_columns(
             f"{camera}/pinhole/pred/rtmw/coco133_uv",
             indexes=[rr.TimeColumn("video_time", duration=[1.0])],

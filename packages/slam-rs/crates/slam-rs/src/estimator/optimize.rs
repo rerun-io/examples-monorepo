@@ -14,6 +14,7 @@ use kornia_staging_algebra::Scalar;
 use kornia_staging_sensors::imu::CombinedImuSample;
 use kornia_staging_sensors::imu::IntegratedImuMeasurement;
 use std::collections::BTreeMap;
+use std::ops::AddAssign;
 
 use kornia_staging_algebra::optim::solvers::solve_scaled_damped;
 use nalgebra::{DMatrix, DVector, Vector3};
@@ -24,7 +25,7 @@ use super::{
 use crate::duration_ns;
 use crate::frontend::parallel::WorkPool;
 use crate::imu::ImuLinData;
-use crate::lie::{eigen_maxi};
+use crate::lie::eigen_maxi;
 use crate::linearize::{
     DenseSystem, ImuInput, LinearizationAbsQR, LinearizationInputs, LinearizationOptions,
 };
@@ -36,6 +37,65 @@ use crate::types::{
 /// `max_num_iter` for the damped solve.
 const MAX_SOLVE_ATTEMPTS: u32 = 3;
 
+/// Frozen marginalization prior normal matrix `(H_p, b_p)` cached across LM iterations of a frame.
+/// `H_p` depends only on the frozen prior Jacobian and is built on the first iteration; later
+/// iterations refresh only `b_p` at the updated state delta.
+#[derive(Debug, Clone)]
+struct FrozenPrior<S: Scalar> {
+    h: DMatrix<S>,
+    b: DVector<S>,
+    ready: bool,
+}
+
+impl<S: Scalar> Default for FrozenPrior<S> {
+    fn default() -> Self {
+        Self {
+            h: DMatrix::zeros(0, 0),
+            b: DVector::zeros(0),
+            ready: false,
+        }
+    }
+}
+
+impl<S: Scalar> FrozenPrior<S> {
+    fn reset(&mut self) {
+        self.ready = false;
+    }
+
+    fn refresh(
+        &mut self,
+        ba: &crate::ba_base::BundleAdjustmentBase<S>,
+        marg_data: &crate::types::MargLinData<S>,
+        aom: &AbsOrderMap,
+    ) -> Result<(), EstimatorError> {
+        let width = marg_data.order.total_size();
+        if self.b.len() == width {
+            self.b.fill(S::zero());
+        } else {
+            self.b = DVector::zeros(width);
+        }
+        if self.ready {
+            let delta = ba.compute_delta(&marg_data.order)?;
+            crate::ba_base::marg_prior(marg_data, &delta)?.add_rhs(&mut self.b);
+        } else {
+            if self.h.nrows() == width {
+                self.h.fill(S::zero());
+            } else {
+                self.h = DMatrix::zeros(width, width);
+            }
+            ba.linearize_marg_prior(marg_data, aom, &mut self.h, &mut self.b)?;
+            self.ready = true;
+        }
+        Ok(())
+    }
+
+    fn add_to(&self, h: &mut DMatrix<S>, b: &mut DVector<S>) {
+        let width = self.b.len();
+        b.rows_mut(0, width).add_assign(&self.b);
+        h.view_mut((0, 0), (width, width)).add_assign(&self.h);
+    }
+}
+
 /// Everything one `optimize` call works in that outlives the call.
 ///
 /// The estimator holds one and hands it to the loop, so the buffers survive
@@ -46,9 +106,12 @@ const MAX_SOLVE_ATTEMPTS: u32 = 3;
 /// the top of [`SqrtKeypointVio::optimize`] stays one line.
 #[derive(Debug, Clone)]
 pub(super) struct OptimizeScratch<S: Scalar> {
+    /// Rebuild the full window in place, retaining observation and Jacobian buffers.
+    window: Option<LinearizationAbsQR<S>>,
     /// The dense accumulator and per-landmark transpose scratch.
     pub(super) dense: DenseSystem<S>,
-    /// Reused double-precision storage for the scaled, damped normal matrix.
+    /// Frozen prior normal matrix, refreshed on the first assembly of each frame.
+    prior: FrozenPrior<S>,
     /// The increment [`damped_solve`] writes and the loop then negates.
     pub(super) increment: DVector<S>,
 }
@@ -59,7 +122,9 @@ impl<S: Scalar> Default for OptimizeScratch<S> {
     /// not.
     fn default() -> Self {
         Self {
+            window: None,
             dense: DenseSystem::default(),
+            prior: FrozenPrior::default(),
             increment: DVector::zeros(0),
         }
     }
@@ -68,7 +133,7 @@ impl<S: Scalar> Default for OptimizeScratch<S> {
 /// The two hard-coded convergence constants, which are **not**
 /// config fields.
 pub(super) const FUNCTION_TOLERANCE: f64 = 1e-6;
-/// See [`FUNCTION_TOLERANCE`].
+/// Step infinity-norm convergence threshold for both `f32` and `f64` solves.
 pub(super) const STEP_TOLERANCE: f64 = 1e-4;
 
 /// `H.diagonal().segment<POSE_SIZE>(idx).array() = 1e20`, the value
@@ -151,6 +216,20 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         t_ns: i64,
         pool: Option<&WorkPool>,
     ) -> Result<SolveOutcome<S>, EstimatorError> {
+        // Enter the estimator pool once for the whole LM solve so each iteration's parallel
+        // linearize/QR, SYRK, and error passes run inline without cross-thread futex wakeups.
+        if let Some(tp) = pool.and_then(WorkPool::thread_pool) {
+            tp.install(|| self.optimize_inner(t_ns, pool))
+        } else {
+            self.optimize_inner(t_ns, pool)
+        }
+    }
+
+    fn optimize_inner(
+        &mut self,
+        t_ns: i64,
+        pool: Option<&WorkPool>,
+    ) -> Result<SolveOutcome<S>, EstimatorError> {
         let mut lm: Vec<LmIteration<S>> = Vec::new();
         let mut timings: StageTimings = StageTimings::default();
         // five states have to accumulate before the first
@@ -159,6 +238,9 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             return Ok((lm, LmTermination::NotStarted, timings));
         }
         self.opt_started = true;
+        // Most windows use five trials. Reserve the usual eight-step budget
+        // once, while leaving larger configured budgets free to grow.
+        lm.reserve(8);
 
         let imu_lin: ImuLinData<S> = self.imu_lin_data();
         // Borrow estimator fields separately so the linearizer can mutate `ba` while
@@ -174,7 +256,9 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             ..
         } = *self;
         let OptimizeScratch {
+            ref mut window,
             ref mut dense,
+            ref mut prior,
             ref mut increment,
         } = *scratch;
 
@@ -227,28 +311,46 @@ impl<S: Scalar> SqrtKeypointVio<S> {
 
         // one linearizer for the whole frame; the outer loop
         // re-linearizes into it rather than rebuilding it.
-        let mut lqr: LinearizationAbsQR<S> =
-            LinearizationAbsQR::new(ba, &aom, LinearizationOptions::default(), &inputs)?;
+        let lqr = LinearizationAbsQR::new_or_reuse(
+            window,
+            ba,
+            &aom,
+            LinearizationOptions::default(),
+            &inputs,
+        )?;
 
         let gyro_bias_weight: Vector3<S> = imu_lin.gyro_bias_weight_sqrt.map(|w| w * w);
         let accel_bias_weight: Vector3<S> = imu_lin.accel_bias_weight_sqrt.map(|w| w * w);
 
         let mut it: i32 = 0;
+        prior.reset();
         let mut termination: Option<LmTermination> = None;
 
         while it <= config.vio_max_iterations && termination.is_none() {
             let mark: std::time::Instant = std::time::Instant::now();
-            let (error_total, numerically_valid) = lqr.linearize_problem(ba, &inputs, pool)?;
+            let (error_total, numerically_valid) = lqr.linearize_and_qr(ba, &inputs, pool)?;
             if !numerically_valid {
                 return Err(EstimatorError::NumericallyInvalid { t_ns });
             }
-            lqr.perform_qr(pool)?;
             timings.linearize_ns += duration_ns(mark);
 
             // A rejected trial restores the state and leaves the factors unchanged.
             // Assemble once; retries change only damping and solve scratch.
             let mark: std::time::Instant = std::time::Instant::now();
-            let (h, b) = lqr.get_dense_h_b_into(ba, &inputs, dense)?;
+            // The prior Jacobian is frozen for this window. Form its contribution
+            // independently while workers assemble the vision and IMU blocks.
+            let without_prior = LinearizationInputs {
+                marg: None,
+                ..inputs
+            };
+            let (system, prior_res) = WorkPool::join_opt(
+                pool,
+                || lqr.get_dense_h_b_into_with_pool(ba, &without_prior, dense, pool),
+                || prior.refresh(ba, marg_data, &aom),
+            );
+            let (h, b) = system?;
+            prior_res?;
+            prior.add_to(h, b);
             // The reduced system is the ordering's: every `(idx, size)` in
             // `aom` is a block of it, and every frame of the two maps has
             // an entry, because `aom` was built from those maps above and
@@ -291,13 +393,16 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                 }
                 timings.solver_ns += duration_ns(mark);
 
-                ba.backup();
+                // Rejection restores this same linearization point without consuming the backup.
+                if backtrack == 0 {
+                    ba.backup();
+                }
 
                 // D13: negate, then back-substitute.
                 let mark: std::time::Instant = std::time::Instant::now();
                 increment.neg_mut();
                 let inc: &DVector<S> = increment;
-                let l_diff: S = lqr.back_substitute(ba, &inputs, inc)?;
+                let l_diff: S = lqr.back_substitute_with_pool(ba, &inputs, inc, pool)?;
                 timings.back_substitution_ns += duration_ns(mark);
 
                 for (frame_id, state) in &mut ba.frame_poses {
@@ -330,16 +435,27 @@ impl<S: Scalar> SqrtKeypointVio<S> {
 
                 // the true cost at the new state.
                 let mark: std::time::Instant = std::time::Instant::now();
-                let (vision_error, _) = ba.compute_error(None, S::zero(), pool)?;
-                let marg_prior_error: S = ba.compute_marg_prior_error(marg_data)?;
-                let (imu_error, bias_gyro_error, bias_accel_error) = compute_imu_error(
-                    &aom,
-                    &ba.frame_states,
-                    imu_meas,
-                    &gyro_bias_weight,
-                    &accel_bias_weight,
-                    &Vector3::from(imu_lin.g),
-                )?;
+                // The solve already runs inside the explicit pool. Overlap
+                // independent costs, then check and add them in the original order.
+                let (vision, (prior_err, imu)) = WorkPool::join_opt(
+                    pool,
+                    || lqr.compute_error(ba, pool),
+                    || {
+                        let prior_err = ba.compute_marg_prior_error(marg_data);
+                        let imu = compute_imu_error(
+                            &aom,
+                            &ba.frame_states,
+                            imu_meas,
+                            &gyro_bias_weight,
+                            &accel_bias_weight,
+                            &Vector3::from(imu_lin.g),
+                        );
+                        (prior_err, imu)
+                    },
+                );
+                let (vision_error, _) = vision?;
+                let marg_prior_error = prior_err?;
+                let (imu_error, bias_gyro_error, bias_accel_error) = imu?;
                 // `vision += ((imu + bg) + ba)`, in that association.
                 let vision_and_inertial: S =
                     vision_error + ((imu_error + bias_gyro_error) + bias_accel_error);

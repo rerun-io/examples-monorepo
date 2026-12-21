@@ -25,14 +25,14 @@ from serde import coerce, serde
 from serde.json import to_json
 
 from slam_rs import _core
-from slam_rs.catalog_feed import CatalogSegment, Frameset, dataset_rig, open_segment
+from slam_rs.catalog_feed import CatalogSegment, Frameset, open_segment
 from slam_rs.config import SlamConfig, load_slam_config
 from slam_rs.reference import Benchmarks, DecodePath, ReferenceSegment, load_benchmarks, resolved_flow_config
 
 FIXTURES: Path = Path(__file__).resolve().parents[2] / "crates/slam-rs/tests/fixtures"
 """Directory holding MSD calibration JSON files."""
 
-DEVICE_CALIBRATION: dict[str, str] = {"msd-index": "msdmi_calib.json", "msd-g2": "msdmg_calib.json"}
+DEVICE_CALIBRATION: dict[str, str] = {"dataforge-msd-index": "msdmi_calib.json", "dataforge-msd-g2": "msdmg_calib.json"}
 """Catalog dataset to its calibration JSON with double-precision values."""
 
 
@@ -126,7 +126,6 @@ def main(config: Config) -> None:
 
     with open_segment(
         CatalogSegment(settings.catalog_url, segment.dataset_name, segment.segment_id),
-        profile=dataset_rig(settings.dataset(segment.dataset_name)),
         window_s=config.window_s,
     ) as feed:
         calibration_text: str

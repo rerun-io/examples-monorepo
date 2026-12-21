@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 import torch
-from arkitscenes_download.ingest.paths import FRAME_SELECTION_WIDE
+from arkitscenes_download.paths import FRAME_SELECTION_WIDE
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from hypothesis.strategies import DrawFn

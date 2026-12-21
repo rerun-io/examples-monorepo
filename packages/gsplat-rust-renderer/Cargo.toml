@@ -17,8 +17,9 @@ pollster = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-wgpu = "=30.0.0"
-burn = { git = "https://github.com/tracel-ai/burn", branch = "main", version = "=0.22.0-pre.3", default-features = false, features = ["std", "wgpu"] }
+wgpu = "30"
+# Must match brush-src/Cargo.toml's `branch = "main"` source; exact rev bb4d9ddd is pinned in Cargo.lock.
+burn = { git = "https://github.com/tracel-ai/burn", branch = "main", default-features = false, features = ["std", "wgpu"] }
 tokio = { version = "1.50", features = ["macros", "rt-multi-thread", "fs", "sync"] }
 brush-render = { path = "target/brush-src/crates/brush-render" }
 brush-serde = { path = "target/brush-src/crates/brush-serde" }
@@ -28,25 +29,22 @@ brush-process = { path = "target/brush-src/crates/brush-process" }
 brush-train = { path = "target/brush-src/crates/brush-train" }
 brush-dataset = { path = "target/brush-src/crates/brush-dataset" }
 
-# Rerun 0.44.0 is not on crates.io (it builds against unreleased egui): its release tag, with the egui family patched
-# below to the revisions Rerun's own 0.44.0 Cargo.lock uses.
-rerun = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0", default-features = false }
-re_build_info = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0" }
-re_byte_size = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0" }
-re_chunk = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0" }
-re_format = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0" }
-re_log_encoding = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0" }
-re_log_msg = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0" }
-re_log_types = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0" }
-re_renderer = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0" }
-re_sdk_types = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0" }
-re_tracing = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0" }
-re_types_core = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0" }
+rerun = { version = "0.46", default-features = false }
+re_build_info = "0.46"
+re_byte_size = "0.46"
+re_chunk = "0.46"
+re_format = "0.46"
+re_log_encoding = "0.46"
+re_log_msg = "0.46"
+re_log_types = "0.46"
+re_renderer = "0.46"
+re_sdk_types = "0.46"
+re_tracing = "0.46"
+re_types_core = "0.46"
 # Without default features (no analytics): the canonical viewer chooses Rerun's features.
-re_viewer = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0", default-features = false }
+re_viewer = { version = "0.46", default-features = false }
 
 # Burn and CubeCL are pinned to Brush revisions in Cargo.lock.
-# Rerun 0.44.0 pins wasm-bindgen =0.2.129; registry wgpu 30.0.0 still resolves with it.
 # Match Brush: thin LTO; codegen-units keeps Cargo's release default (16).
 # Lint policy copied from Rerun main (Cargo.toml `[workspace.lints.*]`, rerun-io/rerun@151102d); see also clippy.toml.
 [workspace.lints.rust]
@@ -206,25 +204,38 @@ significant_drop_tightening = "allow" # An update of parking_lot made this trigg
 lto = "thin"
 codegen-units = 16
 
+[patch.crates-io]
+wgpu                 = { git = "https://github.com/ArthurBrussee/wgpu", rev = "de4d137a5303486913156e094ccf68491fe745af" }
+wgpu-core            = { git = "https://github.com/ArthurBrussee/wgpu", rev = "de4d137a5303486913156e094ccf68491fe745af" }
+wgpu-hal             = { git = "https://github.com/ArthurBrussee/wgpu", rev = "de4d137a5303486913156e094ccf68491fe745af" }
+wgpu-types           = { git = "https://github.com/ArthurBrussee/wgpu", rev = "de4d137a5303486913156e094ccf68491fe745af" }
+naga                 = { git = "https://github.com/ArthurBrussee/wgpu", rev = "de4d137a5303486913156e094ccf68491fe745af" }
+
+[patch."https://github.com/tracel-ai/cubecl"]
+cubecl                 = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-common          = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-core            = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-cpp             = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-cpu             = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-cuda            = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-environment     = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-hip             = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-ir              = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-llvm            = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-macros          = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-macros-internal = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-metal           = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-monitoring      = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-opt             = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-runtime         = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-server          = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-spirv           = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-std             = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-tile            = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-wgpu            = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-zspace          = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+
 # Brush sources and observer patch: recipes/brush-src/recipe.yaml.
 # Bump the recipe rev, rebase its patch, re-lock/install Pixi, then resolve Cargo offline.
 # The reference brush-cli task uses its own unpatched upstream workspace.
 
-# The egui family, egui_crates and re_mp4 at the revisions in Rerun's 0.44.0 Cargo.lock (Rerun patches them to their
-# main branches). Bump these with the rerun tag.
-[patch.crates-io]
-ecolor = { git = "https://github.com/emilk/egui.git", rev = "90431d979ab1faae2de6d9f736e9d33ca0d31956" }
-eframe = { git = "https://github.com/emilk/egui.git", rev = "90431d979ab1faae2de6d9f736e9d33ca0d31956" }
-egui = { git = "https://github.com/emilk/egui.git", rev = "90431d979ab1faae2de6d9f736e9d33ca0d31956" }
-egui-wgpu = { git = "https://github.com/emilk/egui.git", rev = "90431d979ab1faae2de6d9f736e9d33ca0d31956" }
-egui-winit = { git = "https://github.com/emilk/egui.git", rev = "90431d979ab1faae2de6d9f736e9d33ca0d31956" }
-egui_extras = { git = "https://github.com/emilk/egui.git", rev = "90431d979ab1faae2de6d9f736e9d33ca0d31956" }
-egui_glow = { git = "https://github.com/emilk/egui.git", rev = "90431d979ab1faae2de6d9f736e9d33ca0d31956" }
-egui_inspection = { git = "https://github.com/emilk/egui.git", rev = "90431d979ab1faae2de6d9f736e9d33ca0d31956" }
-egui_kittest = { git = "https://github.com/emilk/egui.git", rev = "90431d979ab1faae2de6d9f736e9d33ca0d31956" }
-egui_system_font_provider = { git = "https://github.com/emilk/egui.git", rev = "90431d979ab1faae2de6d9f736e9d33ca0d31956" }
-emath = { git = "https://github.com/emilk/egui.git", rev = "90431d979ab1faae2de6d9f736e9d33ca0d31956" }
-epaint = { git = "https://github.com/emilk/egui.git", rev = "90431d979ab1faae2de6d9f736e9d33ca0d31956" }
-egui_table = { git = "https://github.com/rerun-io/egui_crates.git", rev = "54b452e2b09e748511132d7be179c5d5b2ae566d" }
-egui_tiles = { git = "https://github.com/rerun-io/egui_crates.git", rev = "54b452e2b09e748511132d7be179c5d5b2ae566d" }
-re_mp4 = { git = "https://github.com/rerun-io/re_mp4.git", rev = "dd10225b0bcd192e0acaa4efa7d6e41682481d72" }

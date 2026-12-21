@@ -1,10 +1,10 @@
 //! Observation input and per-frame results reported by the estimator.
 
-use kornia_staging_algebra::Scalar;
 #[cfg(doc)]
 use super::SqrtKeypointVio;
 use super::{FrameUpdateOutcome, LmIteration, LmTermination, MarginalizationStats};
 use crate::types::{FrameId, KeypointId};
+use kornia_staging_algebra::Scalar;
 use nalgebra::Vector2;
 use std::collections::BTreeMap;
 
@@ -69,6 +69,20 @@ pub struct StageTimings {
     pub measure_ns: u64,
 }
 
+impl std::ops::AddAssign<&Self> for StageTimings {
+    fn add_assign(&mut self, rhs: &Self) {
+        self.predict_ns += rhs.predict_ns;
+        self.keyframe_ns += rhs.keyframe_ns;
+        self.optimize_ns += rhs.optimize_ns;
+        self.linearize_ns += rhs.linearize_ns;
+        self.solver_ns += rhs.solver_ns;
+        self.back_substitution_ns += rhs.back_substitution_ns;
+        self.error_ns += rhs.error_ns;
+        self.marginalize_ns += rhs.marginalize_ns;
+        self.measure_ns += rhs.measure_ns;
+    }
+}
+
 /// Everything one frame decided, in one value.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrameStats<S: Scalar> {
@@ -117,4 +131,32 @@ pub struct FrameStats<S: Scalar> {
     /// marginalization pending (D84): its pose is the frame update's, and
     /// [`SqrtKeypointVio::finish_deferred_keyframe`] reports the rest.
     pub keyframe_deferred: bool,
+}
+
+#[cfg(test)]
+impl<S: Scalar> FrameStats<S> {
+    pub(crate) fn for_recovery_test(visually_supported: bool, opt_started: bool) -> Self {
+        Self {
+            t_ns: 0,
+            connected: Vec::new(),
+            unconnected: Vec::new(),
+            took_keyframe: false,
+            keyframe_vote: false,
+            frames_after_kf: 0,
+            num_points_added: 0,
+            kf_ids: Vec::new(),
+            ltkfs: Vec::new(),
+            num_landmarks: 0,
+            num_observations: 0,
+            num_lost_landmarks: 0,
+            opt_started,
+            visually_supported,
+            lm: Vec::new(),
+            termination: LmTermination::NotStarted,
+            marginalization: None,
+            frame_update: FrameUpdateOutcome::NotAttempted,
+            timings: StageTimings::default(),
+            keyframe_deferred: false,
+        }
+    }
 }

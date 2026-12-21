@@ -9,9 +9,8 @@ from typing import ClassVar
 import numpy as np
 import rerun as rr
 import rerun.blueprint as rrb
-from jaxtyping import Int64
 
-from dataforge import blueprints, meshes, paths, schema, writing
+from dataforge import blueprints, paths, schema, writing
 from dataforge.datasets.base import DataforgeDataset, FrameLimitedConfig, RemoteSequence
 from dataforge.datasets.epfl_actions import read_actions
 from dataforge.datasets.epfl_download import (
@@ -22,8 +21,15 @@ from dataforge.datasets.epfl_download import (
     fetch,
     session_files,
 )
-from dataforge.datasets.epfl_layers import start_parameters, write_actions, write_base, write_hand_pose, write_pose, write_projections
-from dataforge.datasets.epfl_mesh import MeshWriter
+from dataforge.datasets.epfl_layers import (
+    exo_projection_targets,
+    start_parameters,
+    write_actions,
+    write_base,
+    write_hand_pose,
+    write_pose,
+    write_projections,
+)
 from dataforge.datasets.epfl_source import (
     EGO_RIG,
     EXO_CAMERAS,
@@ -31,13 +37,12 @@ from dataforge.datasets.epfl_source import (
     FITS,
     SOURCE_REVISION,
     FitSpec,
-    pose_batches,
+    pose_column_batches,
     read_cameras,
     read_timestamps,
 )
 from dataforge.identity import SequenceIdentity
-from dataforge.smpl import fetch_smpl_neutral
-from dataforge.transports import FetchReport, hf_list_files
+from dataforge.transports import FetchReport, RemoteFiles, hf_jobs, hf_list_files
 
 KITCHEN_UP: tuple[float, float, float] = (-0.03, -0.81, -0.58)
 """World up in output0's camera frame. The world frame moves between sessions, but the nine
@@ -46,24 +51,22 @@ SCENE_EYE: rrb.EyeControls3D = blueprints.eye_controls_from_pose((0.63, -0.53, -
 """Tightest oblique eye with all nine exo cameras and the walking area (a standing person) in a 2:1 card, in output0's frame."""
 KITCHEN_GRID: rrb.LineGrid3D = rrb.LineGrid3D(visible=True, plane=rr.components.Plane3D(normal=KITCHEN_UP, distance=-1.82))
 """The floor (shipped ankle height) in output0's frame."""
+OLD_MESHES: tuple[str, ...] = (schema.body_path("mesh"), schema.hand_mesh_path("left"), schema.hand_mesh_path("right"))
+"""The per-frame SMPL and MANO meshes EPFL no longer logs; catalogs converted before still hold them, and the card skips them."""
 
 
 @dataclass
 class EpflConfig(FrameLimitedConfig):
-    """Raw tree as `dataforge-download epfl` lays it out under root; videos and SMPL may live elsewhere."""
+    """Raw tree as `dataforge-download epfl` lays it out under root; videos may live elsewhere."""
 
     command: ClassVar[str] = "epfl"
-    """CLI and catalog dataset name."""
+    """CLI name."""
     _target: type = field(default_factory=lambda: EpflDataset)
     """Dataset constructor."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "epfl")
-    """Raw root: Public_release_pose (and by default Public_release_videos and body_models), as download() writes it."""
+    """Raw root: Public_release_pose (and by default Public_release_videos), as download() writes it."""
     video_root: Path | None = None
     """Root containing Public_release_videos; defaults to root. download() fetches videos here too."""
-    sequences: tuple[str, ...] | None = None
-    """Split/subject/session selections."""
-    smpl_model_root: Path | None = None
-    """Official neutral SMPL model root, containing smpl/SMPL_NEUTRAL.pkl; defaults to root/body_models."""
 
     @property
     def pose_root(self) -> Path:
@@ -76,9 +79,12 @@ class EpflConfig(FrameLimitedConfig):
         return (self.video_root or self.root) / VIDEO_DIR
 
     @property
-    def smpl_root(self) -> Path:
-        """smpl_model_root, falling back to root/body_models (where download() puts the model)."""
-        return self.smpl_model_root or self.root / "body_models"
+    def smoke_segments(self) -> tuple[str, ...]:
+        """Two short sessions from two subjects and both splits (durations from the 2026-09-26 full run's ``capture_s``)."""
+        return (
+            "train/YH2040/2023_09_12_09_50_41",  # the shortest session (13.0 min, 0.70 GB), converted by the 2026-12-01 smoke run
+            "test/YH2025/2023_06_09_09_17_42",  # a test-split session (18.2 min, 1.02 GB) that also ships as a byte-identical train copy
+        )
 
     def local_root(self, repo_path: str) -> Path:
         """Directory a mirror path lives under: video_root for videos, root for everything else."""
@@ -88,25 +94,37 @@ class EpflConfig(FrameLimitedConfig):
 class EpflDataset(DataforgeDataset[EpflConfig, str]):
     """Session discovery and atomic multi-layer conversion with one pose CSV pass."""
 
+    trail_rigs: ClassVar[tuple[int, ...]] = (EGO_RIG,)
+    """The HoloLens: the moving rig(s) whose head trail ``dataforge-trail`` derives."""
+
+    selects_in_discover = True
+    """``discover()`` takes exact sequence keys and fails on one it cannot find."""
+    download_selects = True
+    """``download()`` fetches only the selected sequences."""
+
     layers = (
         paths.BASE_LAYER,
         paths.HAND_POSE_LAYER,
         paths.BODY_POSE_LAYER,
-        paths.HAND_MESH_LAYER,
-        paths.BODY_MESH_LAYER,
         paths.PROJECTIONS_LAYER,
         paths.ACTIONS_LAYER,
     )
 
-    optimized_layers = (paths.HAND_POSE_LAYER, paths.BODY_POSE_LAYER)
+    final_per_raw = 0.87
+    """0.87 on the 2026-12-08 smoke run without meshes (3 sessions, 2.78 GB raw -> 2.43 GB); with the SMPL body and MANO hand
+    meshes it was 2.37-2.51 (2026-12-01 smoke, 2026-09-26 full run)."""
 
     def remote_sequences(self) -> list[RemoteSequence]:
         """One entry per session the pinned mirror ships complete; one Hub listing call, nothing downloaded."""
         sessions = complete_sessions(hf_list_files(SOURCE_REPO, SOURCE_REVISION))
-        return [RemoteSequence(key, sum(file.size_bytes for file in files), tuple(file.path for file in files)) for key, files in sessions.items()]
+        # Grouped by subject (``<split>/<subject>/<session>``): a smoke run sees three people and kitchens' set-ups.
+        return [
+            RemoteSequence(key, sum(file.size_bytes for file in files), tuple(file.path for file in files), group=key.split("/")[1])
+            for key, files in sessions.items()
+        ]
 
     def download(self) -> None:
-        """Fetch the selected sessions' files, then the SMPL model unless it is in place; never deletes a raw file.
+        """Fetch the selected sessions' files; never deletes a raw file.
 
         Files already complete are skipped. Failures are collected and raised once, after every other file ran.
         """
@@ -127,13 +145,25 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
                 report.count(fetch(*job), job[2].size_bytes)
             except FetchError as error:
                 failures.append(str(error))
-        try:
-            fetch_smpl_neutral(self.config.root, self.config.smpl_model_root)
-        except FileNotFoundError as error:
-            failures.append(str(error))
         print(f"epfl download: {len(keys)} sessions; {report.summary()}")
         if failures:
             raise ValueError(f"epfl download: {len(failures)} failed, rerun to retry:\n" + "\n".join(failures))
+
+    def remote_files(self) -> RemoteFiles:
+        """One row per session: its pose, label and video files, each under its local root."""
+        sessions = complete_sessions(hf_list_files(SOURCE_REPO, SOURCE_REVISION))
+        keys = list(sessions) if self.config.sequences is None else list(self.config.sequences)
+        unknown = sorted(set(keys) - set(sessions))
+        if unknown:
+            raise ValueError(f"{self.config.command}: unknown sequence(s) {unknown} at {SOURCE_REPO}@{SOURCE_REVISION[:8]}")
+        return RemoteFiles(
+            {key: [job for file in sessions[key] for job in hf_jobs(SOURCE_REPO, [file], local_dir=self.config.local_root(file.path), revision=SOURCE_REVISION)] for key in keys}
+        )
+
+    def raw_files(self, identity: SequenceIdentity, source: str) -> tuple[Path, ...]:
+        """The session's files under ``root``; videos under a separate ``--video-root``."""
+        files: list[Path] = [self.config.local_root(path) / path for path in session_files(source)]
+        return tuple(path for path in files if path.resolve().is_relative_to(self.config.root.resolve()))
 
     def discover(self) -> list[tuple[SequenceIdentity, str]]:
         """Sessions whose raw files are all present; others (absent, partial, or pruned after conversion) are skipped."""
@@ -162,7 +192,6 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
         )
         if not pending:
             return targets[paths.BASE_LAYER]
-        writer: MeshWriter | None = MeshWriter(self.config.smpl_root) if any(layer in pending for layer in (paths.HAND_MESH_LAYER, paths.BODY_MESH_LAYER)) else None
         pose = self.config.pose_root / source
         video = self.config.videos_root / source
         with self.timer.stage("fetch"):
@@ -173,7 +202,7 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
         times = timestamps[: self.config.frame_limit]
         frames = np.arange(len(times), dtype=np.int64)
         self.timer.capture_s = float((times[-1] - times[0]) / 1e9 + 1 / 30)
-        layer_specs: dict[str, tuple[FitSpec, ...]] = {paths.HAND_POSE_LAYER: FITS[:2], paths.BODY_POSE_LAYER: FITS[2:], paths.HAND_MESH_LAYER: FITS[:2], paths.BODY_MESH_LAYER: FITS[2:]}
+        layer_specs: dict[str, tuple[FitSpec, ...]] = {paths.HAND_POSE_LAYER: FITS[:2], paths.BODY_POSE_LAYER: FITS[2:]}
 
         def write_pose_layers(recordings: dict[str, rr.RecordingStream]) -> None:
             """Every pose-fed layer from one pass over the pose CSVs, batch by batch."""
@@ -183,13 +212,9 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
                     case paths.HAND_POSE_LAYER | paths.BODY_POSE_LAYER:
                         start_parameters(recording, layer_specs[layer])
                         layer_writers[layer] = partial(write_hand_pose if layer == paths.HAND_POSE_LAYER else write_pose, recording, specs=layer_specs[layer])
-                    case paths.HAND_MESH_LAYER | paths.BODY_MESH_LAYER:
-                        assert writer is not None
-                        writer.start(recording, layer_specs[layer])
-                        layer_writers[layer] = partial(writer.write, recording, specs=layer_specs[layer])
                     case _:
-                        layer_writers[layer] = partial(write_projections, recording, cameras)
-            batches = iter(pose_batches(pose / "pose_3d", len(times), total=source_count))
+                        layer_writers[layer] = partial(write_projections, recording, exo_projection_targets(cameras))
+            batches = iter(pose_column_batches(pose / "pose_3d", len(times), total=source_count))
             start: int = 0
             while True:
                 with self.timer.stage("fetch:poses"):
@@ -199,10 +224,7 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
                 stop: int = start + len(rows)
                 for layer, write in layer_writers.items():
                     with self.timer.stage(f"write:{layer}"):
-                        if layer == paths.BODY_MESH_LAYER:
-                            keep: Int64[np.ndarray, "k"] = np.flatnonzero(frames[start:stop] % meshes.BODY_MESH_STRIDE == 0)
-                            write([rows[i] for i in keep], times[start:stop][keep], frames[start:stop][keep])
-                        elif layer in (paths.HAND_POSE_LAYER, paths.PROJECTIONS_LAYER):
+                        if layer in (paths.HAND_POSE_LAYER, paths.PROJECTIONS_LAYER):
                             write(rows, times[start:stop], frames[start:stop], describe=start == 0)
                         else:
                             write(rows, times[start:stop], frames[start:stop])
@@ -230,18 +252,12 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
                     "HoloLens (shipped pose drift)", EGO_RIG, 0, contents=["+ /world/gt/**", f"+ {schema.pinhole_path(EGO_RIG, 0)}/**"]
                 )
             ],
-            # Exo panes also draw the meshes, through Rerun's pinhole despite the lens model: off by 1-4 px
-            # mid-image, up to ~30 px at the edges (decision, 2026-09-25). The skeleton stays lens-projected.
             exo_panes=[
                 blueprints.camera_view(
                     name,
                     rig,
                     0,
-                    contents=[
-                        f"+ {schema.video_path(rig, 0)}",
-                        f"+ {schema.coco133_uv_projected_path(rig, 0)}",
-                        *(f"+ {spec.mesh_path}" for spec in FITS),
-                    ],
+                    contents=[f"+ {schema.video_path(rig, 0)}", f"+ {schema.coco133_uv_projected_path(rig, 0)}"],
                 )
                 for rig, name in enumerate(EXO_CAMERAS)
             ],
@@ -255,6 +271,8 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
                 origin=schema.cam_path(0, 0),
                 contents=[
                     "+ /world/**",
+                    # Datasets converted before the meshes were dropped still hold them (~5.8 GB per session): never copy them.
+                    *(f"- {path}" for path in OLD_MESHES),
                     *(f"- {schema.coco133_uv_projected_path(rig, 0)}" for rig in EXO_RIGS),
                     *blueprints.video_exclusions((rig, 0) for rig in (*EXO_RIGS, EGO_RIG)),
                 ],
@@ -265,11 +283,7 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
                 "output0",
                 0,
                 0,
-                contents=[
-                    f"+ {schema.video_path(0, 0)}",
-                    f"+ {schema.coco133_uv_projected_path(0, 0)}",
-                    *(f"+ {spec.mesh_path}" for spec in FITS),
-                ],
+                contents=[f"+ {schema.video_path(0, 0)}", f"+ {schema.coco133_uv_projected_path(0, 0)}"],
             ),
         )
 

@@ -14,16 +14,14 @@ const CEILING_M: f64 = 3.0;
 /// Texture lattice pitch on the ceiling, metres (6 px at 3 m).
 const CELL_M: f64 = 0.06;
 pub const FRAME_NS: i64 = 33_333_333;
-const IMU_NS: i64 = 5_000_000;
+pub const IMU_NS: i64 = 5_000_000;
 pub const FRAMES: i64 = 180;
 /// Sideways excursion and period: `x(t) = A (1 - cos(2 pi t / T))`, from rest.
 const AMPLITUDE_M: [f64; 2] = [0.6, 0.25];
 const PERIOD_S: [f64; 2] = [4.0, 3.0];
 
 pub fn calibration() -> Calibration<f64> {
-    let mut calibration: Calibration<f64> = Calibration::from_json_str(include_str!(
-        "../../../../configs/robocap_calib_downscale3.json"
-    ))
+    let mut calibration: Calibration<f64> = Calibration::from_json_str(slam_rs::robocap::CAP_A_CALIBRATION)
     .unwrap();
     for camera in 0..4 {
         calibration.t_i_c[camera] =
@@ -67,6 +65,19 @@ pub fn acceleration(t_s: f64) -> Vector3<f64> {
     Vector3::new(axis(0), axis(1), 0.0)
 }
 
+/// What the accelerometer reads at `t_s` seconds after the first frameset: gravity alone
+/// while the rig rests before it, then the slide. The estimator averages the samples
+/// before the first frameset as a calm start, so they must not carry the slide's
+/// acceleration.
+pub fn specific_force(t_s: f64) -> Vector3<f64> {
+    let gravity = Vector3::new(0.0, 0.0, 9.81);
+    if t_s < 0.0 {
+        gravity
+    } else {
+        acceleration(t_s) + gravity
+    }
+}
+
 /// Bilinear value noise on a `CELL_M` lattice: smooth enough to track, cornered enough to detect.
 fn texture(x: f64, y: f64) -> u8 {
     let (gx, gy) = (x / CELL_M, y / CELL_M);
@@ -83,8 +94,7 @@ fn texture(x: f64, y: f64) -> u8 {
     (top * (1.0 - fy) + bottom * fy).round() as u8
 }
 
-pub fn render(t_s: f64, camera: usize) -> Vec<u8> {
-    let centre = position(t_s) + Vector3::new(camera as f64 * 0.08, 0.0, 0.0);
+pub fn render_at(centre: Vector3<f64>) -> Vec<u8> {
     let depth = CEILING_M - centre.z;
     let mut pixels = vec![0u8; WIDTH * HEIGHT];
     for (v, row) in pixels.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
@@ -95,6 +105,10 @@ pub fn render(t_s: f64, camera: usize) -> Vec<u8> {
         }
     }
     pixels
+}
+
+pub fn render(t_s: f64, camera: usize) -> Vec<u8> {
+    render_at(position(t_s) + Vector3::new(camera as f64 * 0.08, 0.0, 0.0))
 }
 
 pub struct Run {
@@ -127,8 +141,7 @@ pub fn run(frames: &[[Vec<u8>; 4]], vio: &mut Vio<f32>) -> Run {
     for (index, images) in frames.iter().enumerate() {
         let t_ns: i64 = t0 + index as i64 * FRAME_NS;
         while imu_t <= t_ns + IMU_NS {
-            let t_s = ((imu_t - t0) as f64 / 1e9).max(0.0);
-            let accel = acceleration(t_s) + Vector3::new(0.0, 0.0, 9.81);
+            let accel = specific_force((imu_t - t0) as f64 / 1e9);
             vio.push_imu(imu_t, [0.0; 3], [accel.x, accel.y, accel.z])
                 .unwrap();
             imu_t += IMU_NS;

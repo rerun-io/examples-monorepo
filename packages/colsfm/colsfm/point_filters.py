@@ -19,6 +19,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import pycolmap
+from _colsfm_bulk import range_candidates  # pyrefly: ignore[missing-import]
 from jaxtyping import Bool, Float64
 from numpy import ndarray
 
@@ -129,24 +130,19 @@ def _degenerate_point_ids(reconstruction: pycolmap.Reconstruction, depth_thresho
         x, y, z = (float(v) for v in reconstruction.image(image_id).projection_center())
         if np.isfinite((x, y, z)).all():
             centres[image_id] = (x, y, z)
-    point3D_ids: list[int] = list(reconstruction.points3D.keys())
-    points: list[pycolmap.Point3D] = list(reconstruction.points3D.values())
-    candidates: Sequence[int] = range(len(points))  # a range, not a list: 80 MiB at 2.3 M points
-    if points and centres and len(centres) == reconstruction.num_images():
+    candidates: Sequence[int]
+    if centres and len(centres) == reconstruction.num_images():
         centre_xyz: Float64[ndarray, "c 3"] = np.asarray(list(centres.values()), dtype=np.float64)
         c0: Float64[ndarray, "3"] = centre_xyz.mean(axis=0)
         spread: float = float(np.linalg.norm(centre_xyz - c0, axis=1).max())
-        xyz: Float64[ndarray, "n 3"] = np.asarray([point.xyz for point in points], dtype=np.float64)
-        tracked: Bool[ndarray, "n"] = np.fromiter((point.track.length() > 0 for point in points), dtype=bool, count=len(points))
-        with np.errstate(invalid="ignore", over="ignore"):
-            sure_keep: Bool[ndarray, "n"] = tracked & (np.linalg.norm(xyz - c0, axis=1) + spread <= depth_threshold * (1.0 - 1e-9))
-        candidates = np.flatnonzero(~sure_keep).tolist()
+        candidates = range_candidates(reconstruction, c0, depth_threshold * (1.0 - 1e-9) - spread)
+    else:
+        candidates = list(reconstruction.points3D)
     limit_sq: float = depth_threshold * depth_threshold
     doomed: list[int] = []
     unposed: list[int] = []
-    for index in candidates:
-        point3D_id: int = point3D_ids[index]
-        point: pycolmap.Point3D = points[index]
+    for point3D_id in candidates:
+        point: pycolmap.Point3D = reconstruction.point3D(point3D_id)
         image_ids: list[int] = [element.image_id for element in point.track.elements]
         if not any(image_id in registered for image_id in image_ids):
             unposed.append(point3D_id)
@@ -307,6 +303,29 @@ def filter_past_rational_pole(observation_manager: pycolmap.ObservationManager, 
             if image.point2D(point2D_idx).has_point3D():
                 observation_manager.delete_observation(image_id, point2D_idx)
     return before - reconstruction.compute_num_observations()
+
+
+def filter_after_bundle_adjustment(
+    observation_manager: pycolmap.ObservationManager,
+    reconstruction: pycolmap.Reconstruction,
+    depth_threshold: float,
+) -> tuple[int, int]:
+    """Run every post-BA point guard in canonical order and refresh stored 3D point errors.
+
+    Args:
+        observation_manager: Bookkeeping bound to `reconstruction`.
+        reconstruction: Solved model to guard in place.
+        depth_threshold: Range bound for `filter_degenerate_points`, metres.
+
+    Returns:
+        `(num_diverged, num_past_pole_after)` counts removed by the guards.
+    """
+    num_diverged: int = filter_degenerate_points(observation_manager, reconstruction, depth_threshold) + filter_projection_failures(
+        observation_manager, reconstruction
+    )
+    num_past_pole_after: int = filter_past_rational_pole(observation_manager, reconstruction)
+    reconstruction.update_point_3d_errors()
+    return num_diverged, num_past_pole_after
 
 
 def _filter_points(

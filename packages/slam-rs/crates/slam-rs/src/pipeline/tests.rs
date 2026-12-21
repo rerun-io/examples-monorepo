@@ -75,7 +75,10 @@ fn a_rig_wider_than_the_full_resolution_limit_tracks_at_half_resolution() {
     );
     let full: Vec<u8> = vec![0; 3840 * 3840];
     let views = [image(&full, 3840, 3840), image(&full, 3840, 3840)];
-    assert_eq!(vio.track(1_000, &views).unwrap().status, VioStatus::NeedMoreImu);
+    assert_eq!(
+        vio.track(1_000, &views).unwrap().status,
+        VioStatus::NeedMoreImu
+    );
     let half: Vec<u8> = vec![0; 1920 * 1920];
     let views = [image(&half, 1920, 1920), image(&half, 1920, 1920)];
     assert!(vio.track(2_000, &views).is_err());
@@ -101,6 +104,29 @@ fn realtime_frame_dropping_is_refused() {
             estimator::EstimatorError::EnforceRealtime
         ))
     );
+}
+
+/// The map runs by default; a build without the `backend` feature refuses a
+/// config that leaves it on, and starts once the config turns it off.
+#[test]
+fn a_back_end_the_build_lacks_is_refused() {
+    let calibration: calib::Calibration<f64> =
+        calib::Calibration::from_json_str(MSDMI_CALIB).unwrap();
+    let start = |config: config::VioConfig| {
+        Vio::<f32>::new(
+            config,
+            calibration.clone(),
+            frontend::flow::FrontendOptions::default(),
+        )
+        .err()
+    };
+    let config: config::VioConfig = config::VioConfig::from_json_str(MSDMI_CONFIG).unwrap();
+    assert!(config::VioConfig::default().backend_enabled);
+    let mut enabled = config.clone();
+    enabled.backend_enabled = true;
+    let refusal = (!cfg!(feature = "backend")).then_some(VioError::BackendUnavailable);
+    assert_eq!(start(enabled), refusal);
+    assert_eq!(start(config.with_backend(None)), None);
 }
 
 #[test]
@@ -393,9 +419,7 @@ fn kb4_rig_one_wait_framesets(any_model: bool) -> usize {
         ..config::VioConfig::from_json_str(include_str!("../../../../configs/msdmo_config.json"))
             .unwrap()
     };
-    let calibration = calib::Calibration::from_json_str(include_str!(
-        "../../../../configs/robocap_calib_downscale3.json"
-    ))
+    let calibration = calib::Calibration::from_json_str(crate::robocap::CAP_A_CALIBRATION)
     .unwrap();
     let mut vio = Vio::<f32>::with_backend(
         config,
@@ -419,8 +443,8 @@ fn kb4_rig_one_wait_framesets(any_model: bool) -> usize {
                     .map(|pixel| {
                         let x = (pixel % 640 + frame + camera * 2) as u32;
                         let y = (pixel / 640) as u32;
-                        let value = (x / 3).wrapping_mul(374_761_393)
-                            ^ (y / 3).wrapping_mul(668_265_263);
+                        let value =
+                            (x / 3).wrapping_mul(374_761_393) ^ (y / 3).wrapping_mul(668_265_263);
                         (value.wrapping_mul(1_274_126_177) >> 24) as u8
                     })
                     .collect()
@@ -437,7 +461,10 @@ fn kb4_rig_one_wait_framesets(any_model: bool) -> usize {
             .collect();
         vio.track((frame as i64 + 1) * 50_000_000, &views).unwrap();
         let flow = vio.frontend_timings().flow;
-        assert!(frame > 0 || !flow.gpu_one_wait, "the first frameset has no temporal pass");
+        assert!(
+            frame > 0 || !flow.gpu_one_wait,
+            "the first frameset has no temporal pass"
+        );
         one_wait += usize::from(flow.gpu_one_wait);
     }
     one_wait
@@ -448,14 +475,200 @@ fn kb4_rig_one_wait_framesets(any_model: bool) -> usize {
 #[test]
 #[ignore = "requires a GPU; run explicitly on the RTX validation host"]
 fn gpu_kb4_rig_takes_one_wait() {
-    assert!(kb4_rig_one_wait_framesets(true) > 0, "KB4 one-wait never ran");
+    assert!(
+        kb4_rig_one_wait_framesets(true) > 0,
+        "KB4 one-wait never ran"
+    );
 }
 
-/// With the default config a RoboCap rig keeps the host stereo guesses: only
-/// Brown8 rigs take the one-wait path unless the config asks for it.
+/// With `optical_flow_gpu_one_wait_any_model` explicitly disabled, a RoboCap
+/// rig keeps the host stereo guesses instead of taking the one-wait stage.
 #[cfg(feature = "gpu-wgpu")]
 #[test]
 #[ignore = "requires a GPU; run explicitly on the RTX validation host"]
-fn gpu_kb4_rig_skips_one_wait_by_default() {
-    assert_eq!(kb4_rig_one_wait_framesets(false), 0, "KB4 took one-wait by default");
+fn gpu_kb4_rig_skips_one_wait_when_disabled() {
+    assert_eq!(
+        kb4_rig_one_wait_framesets(false),
+        0,
+        "KB4 took one-wait when disabled"
+    );
+}
+
+#[cfg(feature = "backend")]
+fn run_stalled_backend(
+    mode: crate::config::BackendMode,
+    queued: usize,
+) -> (Vio<f32>, crate::backend::LoopCounts) {
+    use std::collections::BTreeMap;
+
+    use crate::estimator::{KeyframeImages, KeyframeStamp, MapStamp};
+    use crate::lie::Se3;
+
+    let mut config: config::VioConfig = config::VioConfig::from_json_str(MSDMI_CONFIG).unwrap();
+    config.backend_enabled = true;
+    config.backend_mode = mode;
+    config.backend_loop_closing.enabled = true;
+    assert_eq!(config.backend_realtime_max_queued_queries.get(), 4);
+    let calibration: calib::Calibration<f64> =
+        calib::Calibration::from_json_str(MSDMI_CALIB).unwrap();
+    let mut vio: Vio<f32> = Vio::new(
+        config,
+        calibration,
+        frontend::flow::FrontendOptions {
+            threads: 1,
+            ..frontend::flow::FrontendOptions::default()
+        },
+    )
+    .unwrap();
+
+    let stall_handle = vio.map_runner.as_ref().unwrap().stall_handle_for_test();
+    {
+        let _stall = stall_handle.stall();
+        for i in 1..=(queued as i64) {
+            let t_ns = i * 1_000_000_000;
+            let images = KeyframeImages::from_u16_images(&[
+                kornia_image::Image::from_size_val([16, 16].into(), 128u16).unwrap(),
+                kornia_image::Image::from_size_val([16, 16].into(), 128u16).unwrap(),
+            ]);
+            vio.keyframe_images.insert(t_ns, images);
+            let mut keyframe_poses = BTreeMap::new();
+            keyframe_poses.insert(t_ns, Se3::identity());
+            let stamp = MapStamp::Keyframe(Box::new(KeyframeStamp {
+                t_ns,
+                keyframe_poses,
+                landmarks: Vec::new(),
+                keypoints: vec![Vec::new(), Vec::new()],
+                images: None,
+            }));
+            vio.submit_map_stamp(stamp);
+        }
+    }
+    vio.flush_backend();
+    let counts = vio
+        .read_map(|map_backend| {
+            let loops = map_backend.loop_closing().unwrap();
+            assert_eq!(loops.held_images(), 0);
+            loops.counts()
+        })
+        .unwrap();
+    (vio, counts)
+}
+
+/// Regression test for #1024: a stalled Offline worker with more than
+/// `backend_realtime_max_queued_queries` (default 4) queued keyframe stamps
+/// must not lose any keyframe images (`images_stripped == 0`, `without_images == 0`).
+#[cfg(feature = "backend")]
+#[test]
+fn a_stalled_offline_worker_loses_no_keyframe_images() {
+    let queued: usize = 10; // strictly > 4 (query_cap) and <= OFFLINE_QUEUE_BOUND (32)
+    let (vio, counts) = run_stalled_backend(crate::config::BackendMode::Offline, queued);
+    assert_eq!(
+        counts.images_stripped, 0,
+        "Offline mode must never strip keyframe images: {counts:?}"
+    );
+    assert_eq!(
+        counts.without_images, 0,
+        "Offline mode must never run a query without images: {counts:?}"
+    );
+    assert_eq!(
+        counts.indexed, queued as u64,
+        "every Offline keyframe must be indexed: {counts:?}"
+    );
+    assert_eq!(vio.offline_unexpected_without_images(), 0);
+}
+
+/// Companion check: Realtime mode keeps `ImageSlots` capped at
+/// `backend_realtime_max_queued_queries` so an unbounded Realtime queue bounds RAM.
+#[cfg(feature = "backend")]
+#[test]
+fn a_stalled_realtime_worker_still_evicts_images_past_query_cap() {
+    let queued: usize = 10;
+    let (_vio, counts) = run_stalled_backend(crate::config::BackendMode::Realtime, queued);
+    assert_eq!(
+        counts.images_stripped,
+        (queued - 4) as u64,
+        "Realtime mode must still strip queued images past query_cap: {counts:?}"
+    );
+}
+
+/// Inertial-bootstrap keyframes replayed before the bootstrap commit timestamp
+/// intentionally carry no images and must not trigger `offline_unexpected_without_images`;
+/// post-bootstrap keyframes without images must.
+#[cfg(feature = "backend")]
+#[test]
+fn offline_unexpected_without_images_excludes_bootstrap_replay_only() {
+    use std::collections::BTreeMap;
+
+    use crate::config::BackendMode;
+    use crate::estimator::{KeyframeStamp, MapStamp};
+    use crate::lie::Se3;
+
+    let mut config: config::VioConfig = config::VioConfig::from_json_str(MSDMI_CONFIG).unwrap();
+    config.backend_enabled = true;
+    config.backend_mode = BackendMode::Offline;
+    config.backend_loop_closing.enabled = true;
+    let calibration: calib::Calibration<f64> =
+        calib::Calibration::from_json_str(MSDMI_CALIB).unwrap();
+    let mut vio: Vio<f32> = Vio::new(
+        config,
+        calibration,
+        frontend::flow::FrontendOptions {
+            threads: 1,
+            ..frontend::flow::FrontendOptions::default()
+        },
+    )
+    .unwrap();
+
+    let commit_t_ns: i64 = 5_000_000_000;
+    vio.bootstrap_unimaged_before_t_ns = Some(commit_t_ns);
+    let submit_unimaged = |vio: &mut Vio<f32>, t_ns: i64| {
+        let mut keyframe_poses = BTreeMap::new();
+        keyframe_poses.insert(t_ns, Se3::identity());
+        vio.submit_map_stamp(MapStamp::Keyframe(Box::new(KeyframeStamp {
+            t_ns,
+            keyframe_poses,
+            landmarks: Vec::new(),
+            keypoints: vec![Vec::new(), Vec::new()],
+            images: None,
+        })));
+    };
+    submit_unimaged(&mut vio, 1_000_000_000);
+    submit_unimaged(&mut vio, 2_000_000_000);
+    vio.flush_backend();
+    assert_eq!(vio.offline_unexpected_without_images(), 0);
+
+    // A post-bootstrap keyframe without images is unexpected.
+    submit_unimaged(&mut vio, commit_t_ns);
+    vio.flush_backend();
+    assert_eq!(vio.offline_unexpected_without_images(), 1);
+}
+
+#[test]
+fn camera_offset_only_fills_a_missing_mono_translation() {
+    let config = config::VioConfig::from_json_str(r#"{"value0":{"config.vio_mono_camera_offset_m":[0.07,0.05,0.005],"config.vio_bootstrap":"inertial"}}"#).unwrap();
+    let mut calib = calib::Calibration::<f64>::from_json_str(MSDMI_CALIB).unwrap();
+    let build = |calib| {
+        let vio: Vio<f32> = Vio::new(
+            config.clone(),
+            calib,
+            frontend::flow::FrontendOptions {
+                threads: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        vio.inputs.calibration.t_i_c[0].translation
+    };
+    calib.t_i_c[0].translation.fill(0.);
+    assert_eq!(build(calib.clone()), nalgebra::Vector3::zeros());
+    calib.t_i_c.truncate(1);
+    calib.resolution.truncate(1);
+    calib.intrinsics.truncate(1);
+    calib.readout_s.truncate(1);
+    assert_eq!(
+        build(calib.clone()),
+        nalgebra::Vector3::new(0.07, 0.05, 0.005)
+    );
+    calib.t_i_c[0].translation.x = -0.02;
+    assert_eq!(build(calib), nalgebra::Vector3::new(-0.02, 0., 0.));
 }

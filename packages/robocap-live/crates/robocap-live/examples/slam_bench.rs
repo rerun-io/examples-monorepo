@@ -14,7 +14,8 @@
 //! runtime's `--slam-set` keys, `--cpus` its CPU lists. `--profile` picks the VIO profile the `--set` keys apply on top of
 //! (default `live`, the runtime's).
 
-use slam_rs::replay::{feed_imu_through, percentile};
+use slam_rs::live::Quantiles;
+use slam_rs::replay::feed_imu_through;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -187,28 +188,25 @@ fn ate(est: &[Vec3F64], reference: &[Vec3F64]) -> Option<(f64, f64)> {
     if est.len() < 3 {
         return None;
     }
-    let (rotation, translation, _) = umeyama_f64(est, reference, false).ok()?;
+    let fit = umeyama_f64(est, reference, None, false).ok()?;
     let errors: Vec<f64> = est
         .iter()
         .zip(reference)
-        .map(|(e, r)| (rotation * *e + translation - *r).length())
+        .map(|(e, r)| (fit.r * *e + fit.t - *r).length())
         .collect();
     let rmse = (errors.iter().map(|e| e * e).sum::<f64>() / est.len() as f64).sqrt();
     Some((rmse, errors.iter().cloned().fold(0.0, f64::max)))
 }
 
 fn quantiles(values: &[f64]) -> serde_json::Value {
-    if values.is_empty() {
-        return serde_json::json!({"count": 0});
+    match Quantiles::of(values) {
+        None => serde_json::json!({"count": 0}),
+        Some(q) => serde_json::json!({
+            "count": values.len(),
+            "mean": q.mean,
+            "p50": q.p50, "p95": q.p95, "p99": q.p99, "max": q.max,
+        }),
     }
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let q = |p: f64| percentile(&sorted, p);
-    serde_json::json!({
-        "count": sorted.len(),
-        "mean": sorted.iter().sum::<f64>() / sorted.len() as f64,
-        "p50": q(0.5), "p95": q(0.95), "p99": q(0.99), "max": q(1.0),
-    })
 }
 
 fn run(
@@ -257,9 +255,11 @@ fn main() -> Result<(), Error> {
     }
     let imu = read_imu(&args.dump.join("imu.bin"))?;
     let device = Rig::load(&args.dump.join("rig.json"))?.device;
-    let cap = Cap::from_device(&device).ok_or_else(|| {
-        format!("no factory SLAM calibration for device {device:?} (the dump's rig.json)")
-    })?;
+    let calibration = Cap::from_device(&device)
+        .and_then(Cap::slam_calibration)
+        .ok_or_else(|| {
+            format!("no factory SLAM calibration for device {device:?} (the dump's rig.json)")
+        })?;
     let reference = read_reference_poses(&args.dump)
         .ok()
         .map(|poses| ReferencePoses::new(poses, 0, None));
@@ -273,7 +273,7 @@ fn main() -> Result<(), Error> {
     let mut walls = Vec::new();
     let mut poses = Vec::new();
     for _ in 0..args.repeat.max(1) {
-        let (run_poses, wall) = run(&args, cap.slam_calibration(), &frames, &imu)?;
+        let (run_poses, wall) = run(&args, calibration, &frames, &imu)?;
         walls.push(wall);
         poses = run_poses;
     }

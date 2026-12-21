@@ -198,12 +198,12 @@ STAGE_CARDS: Final[dict[StageName, StageCard]] = {
     "matching": StageCard(
         title="4 · Matching",
         computes=(
-            "Runs the selected matcher (FlexGlue by default; LightGlue+ on `--matching-backend raco`) over every selected pair, verifies each match set with COLMAP's two-view geometry "
+            "Runs the selected matcher (hybrid by default; FlexGlue on `--matching-backend flexglue`) over every selected pair, verifies each match set with COLMAP's two-view geometry "
             "estimator, subsamples the inliers over an image-space grid, and writes both into the database."
         ),
         replaces="`feature_matcher_main`",
         module="`colsfm.matching`",
-        figure="Feature Matching, second row (§3.1) — LightGlue in the paper; FlexGlue here by default.",
+        figure="Feature Matching, second row (§3.1) — LightGlue in the paper; hybrid here by default.",
     ),
     "loop_closure": StageCard(
         title="5 · Loop closure",
@@ -247,6 +247,16 @@ STAGE_CARDS: Final[dict[StageName, StageCard]] = {
         replaces="`keypoints_mapper_main --optimize_extrinsics=True`",
         module="`colsfm.extrinsic_refinement`, `colsfm.mapping`",
         figure="Extrinsic Refinement (§4.4), third row.",
+    ),
+    "vi_ba": StageCard(
+        title="7c · Visual-inertial BA",
+        computes=(
+            "Jointly refines rig poses, landmarks, world gravity direction, per-frame velocities, and IMU biases by "
+            "coupling COLMAP reprojection factors with RK4-preintegrated IMU factors over covered rig intervals."
+        ),
+        replaces="Joint visual-inertial bundle adjustment (`--options.imu auto|on`)",
+        module="`colsfm.imu`, `colsfm.vi_ba`",
+        figure="Joint visual-inertial refinement after visual mapping.",
     ),
     "export": StageCard(
         title="8 · Export",

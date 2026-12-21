@@ -62,6 +62,76 @@ def packet_views(column: pa.ChunkedArray) -> list[UInt8[ndarray, " n_bytes"]]:
     return views
 
 
+def component_bytes_views(column: pa.ChunkedArray, column_name: str) -> list[UInt8[ndarray, " n_bytes"]]:
+    """Return zero-copy byte views into each Arrow chunk for one blob component instance per row.
+
+    Supports both Rerun ``list<list<uint8>>`` (or large-list variants) and ``list<binary>``
+    (or large-binary) component columns. Every outer row must contain exactly one non-null
+    instance, with zero chunk/inner offsets.
+
+    Args:
+        column: Rerun single-instance blob component column.
+        column_name: Fully-qualified column name used in validation errors.
+
+    Returns:
+        One zero-copy uint8 view into its source chunk's values buffer per row.
+    """
+    views: list[UInt8[ndarray, " n_bytes"]] = []
+    chunk: pa.Array
+    for chunk in column.chunks:
+        if not isinstance(chunk, (pa.ListArray, pa.LargeListArray)):
+            raise ValueError(f"{column_name}: expected list rows, got {chunk.type}")
+        if chunk.offset != 0:
+            raise ValueError(f"{column_name}: outer chunk offset must be zero, got {chunk.offset}")
+        if chunk.null_count != 0:
+            raise ValueError(f"{column_name}: outer rows must not be null")
+        outer_offsets: Shaped[ndarray, " n_rows_plus_one"] = chunk.offsets.to_numpy(zero_copy_only=False)
+        if not bool(np.all(np.diff(outer_offsets) == 1)):
+            raise ValueError(f"{column_name}: each row must contain exactly one component instance")
+
+        inner: pa.Array = chunk.values
+        if inner.offset != 0:
+            raise ValueError(f"{column_name}: inner array offset must be zero, got {inner.offset}")
+        if inner.null_count != 0:
+            raise ValueError(f"{column_name}: component instances must not be null")
+
+        if isinstance(inner, (pa.ListArray, pa.LargeListArray)):
+            data: pa.Array = inner.values
+            if not pa.types.is_uint8(data.type):
+                raise ValueError(f"{column_name}: expected uint8 component values, got {data.type}")
+            if data.null_count != 0:
+                raise ValueError(f"{column_name}: component values must not be null")
+            data_buffer: pa.Buffer | None = data.buffers()[1]
+            if data_buffer is None:
+                raise ValueError(f"{column_name}: component values have no Arrow data buffer")
+            all_bytes_n: UInt8[ndarray, " all_bytes"] = np.frombuffer(data_buffer, dtype=np.uint8, offset=data.offset, count=len(data))
+            inner_offsets: Shaped[ndarray, " n_instances_plus_one"] = inner.offsets.to_numpy(zero_copy_only=False)
+            for row in range(len(chunk)):
+                instance: int = int(outer_offsets[row])
+                start: int = int(inner_offsets[instance]) - data.offset
+                end: int = int(inner_offsets[instance + 1]) - data.offset
+                views.append(all_bytes_n[start:end])
+            continue
+
+        if isinstance(inner, (pa.BinaryArray, pa.LargeBinaryArray)):
+            offsets_buffer: pa.Buffer | None = inner.buffers()[1]
+            bin_data_buffer: pa.Buffer | None = inner.buffers()[2]
+            if offsets_buffer is None or bin_data_buffer is None:
+                raise ValueError(f"{column_name}: binary component values have no Arrow data buffer")
+            offset_dtype: np.dtype[np.int32] | np.dtype[np.int64] = (
+                np.dtype(np.int64) if isinstance(inner, pa.LargeBinaryArray) else np.dtype(np.int32)
+            )
+            bin_offsets: Shaped[ndarray, " n_instances_plus_one"] = np.frombuffer(offsets_buffer, dtype=offset_dtype, count=len(inner) + 1)
+            bin_bytes_n: UInt8[ndarray, " all_bytes"] = np.frombuffer(bin_data_buffer, dtype=np.uint8)
+            for row in range(len(chunk)):
+                instance = int(outer_offsets[row])
+                views.append(bin_bytes_n[int(bin_offsets[instance]) : int(bin_offsets[instance + 1])])
+            continue
+
+        raise ValueError(f"{column_name}: expected list or binary component instances, got {inner.type}")
+    return views
+
+
 def catalog_codec(column: pa.ChunkedArray, where: str) -> CatalogCodecName:
     """The codec of a ``VideoStream:codec`` column: logged once as a static, so row zero of the non-null values.
 

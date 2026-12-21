@@ -89,7 +89,7 @@ frame = vio.flow_frame()        # the keypoints of the last accepted frameset, o
 
 - Tiers: `smoke` (MIO10, MGO09), `release` (MIO07, MGO07, MIO14),
   and `listed` (the other five); the two hold-outs stay excluded from tuning.
-  `euroc` holds EuRoC's eleven sequences (catalog dataset `vslam-lab-euroc`),
+  `euroc` holds EuRoC's eleven sequences (catalog dataset `dataforge-euroc`),
   apart so the MSD tiers run on a catalog without it.
 - Inputs and ground truth come from the catalog; an unavailable catalog fails
   integration tests. RoboCap has no ground truth and receives no ATE verdict.
@@ -111,7 +111,7 @@ RoboCap `video_time` is already an absolute boot-relative camera clock.
 DataForge subtracts the camera-to-IMU offset when logging IMU samples.
 The feed adds the offset to **all three streams: cameras, IMU and ground truth**,
 subtracting it from query bounds first; shifting cameras alone misaligns them.
-The common shift is the negative of static IMU `applied_time_shift_ns`.
+The common shift is the negative of the static IMU `simplecv.ImuTimeShift:applied_ns`; a layer that still states the untyped `applied_time_shift_ns` is refused until its `sensor_metadata` is rewritten.
 Do not apply factory per-camera offsets again. A catalog pose layer subtracts
 both the export epoch and camera offset to return to base `video_time`.
 
@@ -241,7 +241,7 @@ pixi run -e slam-rs-dev --frozen slam-rs-wgpu-doc
 - **D22** — Evict keyframes by tracked-feature ratio, then the DSO-derived distance score whose self-distance favors removing a candidate near the newest keyframe.
 - **D24** — Feed the same IMU samples to separate frontend and estimator preintegrators; frontend prediction seeds KLT.
 - **D28** — Freeze MSD decoding to single-threaded dav1d `gray8` and honor padded image row strides.
-- **D29** — Apply the camera-to-IMU clock correction once to all streams; read the common shift from catalog `applied_time_shift_ns`.
+- **D29** — Apply the camera-to-IMU clock correction once to all streams; read the common shift from catalog `simplecv.ImuTimeShift:applied_ns`.
 - **D30** — Keep each camera’s own resolution, including rigs with different stored orientations.
 - **D31** — Deterministic reductions and the thread budget have an explicit Rust mapping
 - **D32** — Panic policy: the core never panics on data; non-finite handling follows each numerical contract
@@ -275,5 +275,6 @@ pixi run -e slam-rs-dev --frozen slam-rs-wgpu-doc
 - **D83** — Require at least 1.2x GPU/CPU speedup on the same machine with accuracy in band; 1.5x is a research goal, separate from the 1.10x regression limits (2026-09-11)
 - **D84** — `port.keyframe_solve_deferred`: a keyframe frameset with visual support returns the frame-update pose; its triangulation, joint solve and marginalization run on a second thread beside the next frameset's frontend and finish before the estimator touches the window again (deterministic; gated on ATE, 2026-10-01)
 - **D85** — The GPU frontend is the default everywhere: one `slam_rs::select_backend` resolves `auto` (GPU when a probed adapter passes the storage and subgroup checks, else CPU with one warning) for the CLI, the Python bindings and every tool; one `slam-rs-build` carries `gpu-wgpu`; decoding uses NVDEC when CUDA is available, except the gate, which stays on its dav1d baselines (2026-11-16)
+- **D86** — `Vio::reset` rebuilds the pipeline from its construction inputs (the shared CubeCL client keeps the compiled kernels) and `Vio::warm_up` uses it; divergence is a caller-side check (`VioPose::divergence`), never an automatic reset (2026-12-10)
 - **S34** — Remove external comparison fixtures and fallbacks; use catalog ground truth, lane/profile baselines, and library numerics.
 - **S36** — Remove Metal wait and worker sleeps through the wgpu upgrade and local CubeCL park/unpark patch; use matched host baselines.

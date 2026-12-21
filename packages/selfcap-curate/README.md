@@ -60,7 +60,7 @@ detector, SOMA-X) download on first use at pinned revisions. The hard set is
 | publish | `dataforge-publish-blueprints` (dataforge) | one | device assets and blueprints, for viewing while SOMA runs |
 | SOMA | `soma-batch` (selfcap-soma) | `--soma-jobs` | soma |
 | soma_xlo | `soma-xlo` (selfcap-soma) | one process, every segment | soma_xlo |
-| preview | `selfcap-preview` (selfcap-curate) | one process, `--preview-workers` segments | preview |
+| preview | `dataforge-preview` (dataforge) | one process, `--preview-workers` segments | preview |
 | blueprints | `dataforge-publish-blueprints` (dataforge) | one | |
 
 A step receives only the segments that passed the step before it. A segment passes when its output file exists; in a one-process step a segment with no file fails even if the others passed. A failed segment is logged with the last meaningful line of its log, and skipped. These stop the run with a nonzero exit: a step that leaves no segment, and a failed register, publish, swap or blueprints step, because the later steps read what these write. The run also exits nonzero at the end if a segment failed. A segment that fails stays in the dataset with the layers it had, and the default blueprints always include the SOMA mesh, and show the preview card table when any segment has a preview layer.

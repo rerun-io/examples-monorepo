@@ -2,7 +2,7 @@
 
 VSLAM-LAB fetches each benchmark and rewrites it into one per-sequence layout (``vslam_lab_source``), so this
 module reads that layout and nothing benchmark-specific: ``--benchmark`` picks the VSLAM-LAB directory and the
-catalog dataset (``vslam-lab-<benchmark>``), and ``BENCHMARKS`` declares each one's sensor layout (every
+catalog dataset (``dataforge-vslam-lab-<benchmark>``), and ``BENCHMARKS`` declares each one's sensor layout (every
 calibration.yaml is checked against it), its ground truth, and the two claims the files do not make, the world's up
 axis and where the rig looks. VSLAM-LAB's own ``download-sequence`` task fetches the tree (``set-benchmark-path
 <dir>`` puts it at ``<dir>/VSLAM-LAB-Benchmark``, this config's default ``--root`` under ``DATAFORGE_RAW_ROOT=<dir>``);
@@ -11,7 +11,7 @@ axis and where the rig looks. VSLAM-LAB's own ``download-sequence`` task fetches
 Each sequence becomes, under one recording id (README#the-layer-rule):
 
 * **base**: one AV1 video per ``rgb_<i>`` at its pinhole (rig_T_cam = calibration.yaml's ``T_BS``), the
-  registered depth stream as ``rr.EncodedDepthImage`` on the same pinhole, the IMU, the capture properties.
+  registered depth stream as a 10-bit AV1 ``DepthVideoStream`` on the same pinhole, the IMU, the capture properties.
 * **gt**: the benchmark's ground truth as world_T_body on the rig node, its path and trail, the root ``ViewCoordinates``.
 * **sensor_metadata**: the IMU noise model as simplecv's ``ImuCalibration``, where calibration.yaml has one.
 
@@ -24,23 +24,25 @@ compares 1:1 with the upstream file.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar, Literal, TypeAlias
 
+import depth_png
 import numpy as np
 import rerun as rr
 import rerun.blueprint as rrb
-from jaxtyping import Float64, Int64
+from jaxtyping import Float64, Int64, UInt16
 from numpy import ndarray
 from rerun.catalog import DatasetEntry
 from simplecv.camera_parameters import BrownConradyDistortion, Extrinsics, Intrinsics, PinholeParameters
-from simplecv.imu_calibration import ImuCalibration
+from simplecv.depth_video import DEPTH_ENCODE_FRAMES, codes_from_units, log_depth_batches
+from simplecv.imu_calibration import ImuCalibration, ImuTimeShift
 
 from dataforge import blueprints, paths, schema, transports, writing
 from dataforge.archives import ZipMemberReader
-from dataforge.basalt import FollowFrame
-from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig
+from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, RemoteSequence
 from dataforge.datasets.vslam_lab_source import (
     EUROC_GT_FILE,
     EUROC_GT_MEMBER,
@@ -56,17 +58,16 @@ from dataforge.datasets.vslam_lab_source import (
     read_poses,
 )
 from dataforge.euroc import nominal_fps
+from dataforge.euroc_archives import EUROC_FINAL_PER_RAW, EUROC_SEQUENCES, EUROC_SMOKE_SEGMENTS, ROOMS, room_url
 from dataforge.identity import SequenceIdentity
 from dataforge.logging_toolkit import (
     GtTrajectory,
     fastest_frame_times,
-    frame_index_column,
     log_camera_node,
     log_gt_path,
     log_imu,
     log_rig_node,
     log_video_stream,
-    time_column,
 )
 from dataforge.video_encoding import FrameSource, encode_frames_to_mp4, require_av1_nvenc, resolve_ffmpeg, work_dir
 from dataforge.world_up import WORLD_UP_VIEW_COORDINATES, WorldUpAxis
@@ -80,10 +81,15 @@ REQUIRED_FILES: tuple[str, ...] = ("calibration.yaml", "rgb.csv")
 base is pending."""
 IMAGE_PLANE_DISTANCE: float = 0.1
 """Frustum length in metres."""
-DEPTH_FRAMES_PER_CHUNK: int = 4
-"""Depth frames per sent chunk: about 1 MB of PNG, the chunk size Rerun's own batcher chose for these frames."""
-PNG_SIGNATURE: bytes = b"\x89PNG\r\n\x1a\n"
-"""First eight bytes of every PNG file."""
+DEPTH_MM_PER_CODE: float = 6.0
+"""Millimetres per depth-video code: codes reach 6.138 m, ARKitScenes' step for the same room-scale range."""
+DEPTH_RANGE_CODES: tuple[float, float] = (0.0, 4000.0 / DEPTH_MM_PER_CODE)
+"""Colormap range in codes: 0-4 m, the indoor scale ARKitScenes uses (TUM's desk reaches p99 3.4 m); without it the view
+spans all 1,023 codes (6.1 m)."""
+INVALID_DEPTH: int = 65535
+"""A sensor's "no depth" besides 0: 7-Scenes ships its Kinect holes as 65535 and VSLAM-LAB copies the PNGs unchanged."""
+DEPTH_DECODE_THREADS: int = 8
+"""Depth-PNG decoding threads."""
 GT_PATH_COLOR: tuple[int, int, int] = (61, 220, 151)
 """Ground truth's trajectory and trail colour in both layouts: green, the reference every prediction reads against."""
 PREDICTION_PALETTE: tuple[tuple[int, int, int], ...] = (
@@ -161,6 +167,62 @@ class GroundTruth:
     when VSLAM-LAB writes ``file`` itself."""
 
 
+RGBDTUM_URL: str = "https://cvg.cit.tum.de/rgbd/dataset"
+"""TUM's server: one ``<camera>/rgbd_dataset_<sequence>.tgz`` per sequence (VSLAM-LAB's ``url_download_root``)."""
+RGBDTUM_SEQUENCES: tuple[str, ...] = (
+    "freiburg1_xyz", "freiburg1_rpy", "freiburg2_xyz", "freiburg2_rpy",
+    "freiburg1_360", "freiburg1_floor", "freiburg1_desk", "freiburg1_desk2",
+    "freiburg1_room", "freiburg2_360_hemisphere", "freiburg2_360_kidnap", "freiburg2_desk",
+    "freiburg2_large_no_loop", "freiburg2_large_with_loop", "freiburg3_long_office_household", "freiburg2_pioneer_360",
+    "freiburg2_pioneer_slam", "freiburg2_pioneer_slam2", "freiburg2_pioneer_slam3", "freiburg3_nostructure_notexture_far",
+    "freiburg3_nostructure_notexture_near_withloop", "freiburg3_nostructure_texture_far", "freiburg3_nostructure_texture_near_withloop", "freiburg3_structure_notexture_far",
+    "freiburg3_structure_notexture_near", "freiburg3_structure_texture_far", "freiburg3_structure_texture_near", "freiburg2_desk_with_person",
+    "freiburg3_sitting_static", "freiburg3_sitting_xyz", "freiburg3_sitting_halfsphere", "freiburg3_sitting_rpy",
+    "freiburg3_walking_static", "freiburg3_walking_xyz", "freiburg3_walking_halfsphere", "freiburg3_walking_rpy",
+    "freiburg1_plant", "freiburg1_teddy", "freiburg2_coke", "freiburg2_dishes",
+    "freiburg2_flowerbouquet", "freiburg2_flowerbouquet_brownbackground", "freiburg2_metallic_sphere", "freiburg2_metallic_sphere2",
+    "freiburg3_cabinet", "freiburg3_large_cabinet", "freiburg3_teddy",
+)
+"""The 47 RGB-D TUM sequences VSLAM-LAB's ``dataset_rgbdtum.yaml`` lists without ``_validation`` (those ship no ground
+truth), after the ``rgbd_dataset_`` prefix."""
+SEVEN_SCENES_URL: str = "https://download.microsoft.com/download/2/8/5/28564B23-0828-408F-8631-23B1EFF1DAC8"
+"""Microsoft's server: one ``<scene>.zip`` per scene, holding a zip per sequence (VSLAM-LAB's ``url_download_root``)."""
+SEVEN_SCENES_SEQUENCES: dict[str, tuple[int, ...]] = {
+    "chess": (1, 2, 3, 4, 5, 6),
+    "fire": (1, 2, 3, 4),
+    "heads": (1, 2),
+    "office": (1, 2, 3, 4, 5, 6, 7, 8, 9, 10),
+    "pumpkin": (1, 2, 3, 6, 7, 8),
+    "redkitchen": (1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14),
+    "stairs": (1, 2, 3, 4, 5, 6),
+}
+"""The sequences VSLAM-LAB's ``dataset_7scenes.yaml`` lists, per scene."""
+KITTI_URL: str = "https://s3.eu-central-1.amazonaws.com/avg-kitti/data_odometry_gray.zip"
+"""KITTI odometry's one grayscale archive, holding all 22 sequences."""
+KITTI_SEQUENCES: tuple[str, ...] = tuple(f"{index:02d}" for index in range(11))
+"""The sequences with published poses, 00..10; 11..21 ship none, so they make no gt layer."""
+
+
+def benchmark_archives(benchmark: BenchmarkChoice) -> dict[str, list[tuple[str, str]]]:
+    """Each archive URL VSLAM-LAB fetches for ``benchmark`` → the ``(sequence directory, group)`` pairs it holds.
+
+    The group is the scene, the one thing a 3-segment sample should vary: the camera (freiburg1/2/3) on RGB-D TUM, the room on
+    EuRoC, the scene on 7-Scenes; KITTI's drives are each their own.
+    """
+    match benchmark:
+        case "rgbdtum":
+            return {f"{RGBDTUM_URL}/{name.split('_')[0]}/rgbd_dataset_{name}.tgz": [(f"rgbd_dataset_{name}", name.split("_")[0])] for name in RGBDTUM_SEQUENCES}
+        case "euroc":
+            rooms: dict[str, list[tuple[str, str]]] = {}
+            for name, room in EUROC_SEQUENCES.items():
+                rooms.setdefault(room_url(room), []).append((name, room))
+            return rooms
+        case "7scenes":
+            return {f"{SEVEN_SCENES_URL}/{scene}.zip": [(f"{scene}_seq-{index:02d}", scene) for index in indexes] for scene, indexes in SEVEN_SCENES_SEQUENCES.items()}
+        case "kitti":
+            return {KITTI_URL: [(name, name) for name in KITTI_SEQUENCES]}
+
+
 @dataclass(frozen=True, slots=True)
 class Benchmark:
     """What one VSLAM-LAB benchmark looks like, and the two claims its files do not make."""
@@ -177,10 +239,10 @@ class Benchmark:
     """Whether sequences ship ``imu_0.csv``."""
     world_up: WorldUpAxis
     """The gt world's up axis; the root ``ViewCoordinates`` of every gt layer."""
-    follow: FollowFrame
-    """Where the rig looks and which way is up, in the body frame; aims the Follow view."""
     gt: GroundTruth
     """The ground truth the gt layer reads."""
+    final_per_raw: float
+    """Final layer bytes per raw archive byte, measured; ``VslamLabDataset.final_per_raw`` for this benchmark."""
 
 
 BENCHMARKS: dict[BenchmarkChoice, Benchmark] = {
@@ -194,8 +256,9 @@ BENCHMARKS: dict[BenchmarkChoice, Benchmark] = {
         # (0.65..0.93 of unit length) while it looks down at the desk or floor (forward z -0.26..-0.68).
         world_up="+z",
         # The body is the RGB camera itself (T_BS identity): it looks along +z, image-up is -y.
-        follow=FollowFrame(forward=(0.0, 0.0, 1.0), up=(0.0, -1.0, 0.0)),
         gt=GroundTruth(file="groundtruth.csv", read=read_poses, source="motion capture (camera optical centre)"),
+        # 2026-12-07: 1.07 GB of layers from the 5.06 GB of tgz of the nine freiburg1 sequences (~/exoego-data/slam-bench, 2026-10-14).
+        final_per_raw=0.212,
     ),
     "euroc": Benchmark(
         directory="EUROC",
@@ -206,7 +269,6 @@ BENCHMARKS: dict[BenchmarkChoice, Benchmark] = {
         # Measured on MH_01_easy: gravity read through the gt rotation points +z at 0.99 of |g|.
         world_up="+z",
         # The body is imu0: cam0 looks along body +z (0.004, 0.026, 1.0) with image-up along body +x.
-        follow=FollowFrame(forward=(0.004, 0.026, 1.0), up=(1.0, -0.015, -0.004)),
         # VSLAM-LAB's groundtruth.csv is cam0 positions from TUM's supp_v2 with a placeholder rotation, not world_T_body.
         gt=GroundTruth(
             file=EUROC_GT_FILE,
@@ -214,6 +276,7 @@ BENCHMARKS: dict[BenchmarkChoice, Benchmark] = {
             source="state_groundtruth_estimate0 (Vicon / Leica MS50, world_T_imu0)",
             zip_member=EUROC_GT_MEMBER,
         ),
+        final_per_raw=EUROC_FINAL_PER_RAW,
     ),
     "7scenes": Benchmark(
         directory="7SCENES",
@@ -225,8 +288,9 @@ BENCHMARKS: dict[BenchmarkChoice, Benchmark] = {
         # KinectFusion world (0.81..0.99 along -y per sequence, mean (-0.007, -0.914, 0.042)).
         world_up="-y",
         # The body is the RGB camera itself (T_BS identity): it looks along +z, image-up is -y.
-        follow=FollowFrame(forward=(0.0, 0.0, 1.0), up=(0.0, -1.0, 0.0)),
         gt=GroundTruth(file="groundtruth.csv", read=read_poses, source="KinectFusion camera poses (7-Scenes pose.txt)"),
+        # 2026-12-07: 1.58 GB of layers from 8.56 GB, the 18 sequences' shares of their scene zips (~/exoego-data/slam-bench-metrictrail, 2026-11-06).
+        final_per_raw=0.185,
     ),
     "kitti": Benchmark(
         directory="KITTI",
@@ -237,8 +301,9 @@ BENCHMARKS: dict[BenchmarkChoice, Benchmark] = {
         # Measured over sequences 00..10: image-up of cam0 averages -y (0.996..1.0 of unit length).
         world_up="-y",
         # The body is cam0 (T_BS identity): it looks along +z, image-up is -y.
-        follow=FollowFrame(forward=(0.0, 0.0, 1.0), up=(0.0, -1.0, 0.0)),
         gt=GroundTruth(file="groundtruth.csv", read=read_poses, source="KITTI odometry poses/NN.txt (cam0)"),
+        # 2026-12-07: 0.63 GB of layers from the 23.2 GB zip, sequences 00..10 (~/exoego-data/slam-bench-metrictrail, 2026-11-06).
+        final_per_raw=0.0272,
     ),
 }
 """Every benchmark this converter knows; a new one is one entry once its world up is measured."""
@@ -254,14 +319,36 @@ class VslamLabConfig(DataforgeDatasetConfig):
     _target: type = field(default_factory=lambda: VslamLabDataset)
     """Dataset class instantiated by ``setup()``."""
     benchmark: BenchmarkChoice = "rgbdtum"
-    """VSLAM-LAB benchmark to convert; also the catalog dataset (``vslam-lab-<benchmark>``)."""
+    """VSLAM-LAB benchmark to convert; also the catalog dataset (``dataforge-vslam-lab-<benchmark>``)."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "VSLAM-LAB-Benchmark")
     """The VSLAM-LAB benchmark tree, ``<root>/<BENCHMARK>/<sequence>/``."""
 
     @property
     def name(self) -> str:
-        """Catalog dataset and identity ``dataset`` part: one per benchmark."""
+        """Identity ``dataset`` part, and the catalog dataset after the ``dataforge-`` prefix: one per benchmark."""
         return f"{self.command}-{self.benchmark}"
+
+    @property
+    def smoke_segments(self) -> tuple[str, ...]:
+        """Two sequences per benchmark, from two archives where the benchmark ships multiple (archive sizes, 2026-12-07)."""
+        match self.benchmark:
+            case "rgbdtum":
+                return (
+                    "rgbd_dataset_freiburg3_nostructure_notexture_far",  # the smallest (0.19 GB), freiburg3: a textureless scene
+                    "rgbd_dataset_freiburg1_desk",  # freiburg1's smallest (0.34 GB): fast hand-held motion
+                )
+            case "euroc":
+                return EUROC_SMOKE_SEGMENTS
+            case "7scenes":
+                return (
+                    "stairs_seq-01",  # stairs: a small scene zip (1.49 GB) and repetitive texture
+                    "heads_seq-01",  # heads: the smallest scene zip (0.96 GB), a second archive
+                )
+            case "kitti":
+                return (
+                    "04",  # the shortest drive; KITTI ships every sequence in one 23 GB zip, so the picks cost the same
+                    "00",  # urban, with loop closures
+                )
 
 
 def camera_parameters(camera: CameraEntry) -> PinholeParameters:
@@ -294,29 +381,34 @@ def rig_reference(calibration: Calibration) -> str | None:
 
 
 def log_depth(recording: rr.RecordingStream, directory: Path, frames: FrameIndex, camera: int, *, meter: float) -> None:
-    """Send one depth stream as ``rr.EncodedDepthImage`` on its camera's pinhole: the sensor's own 16-bit PNGs.
+    """Send one depth stream as a 10-bit AV1 ``DepthVideoStream`` on its camera's pinhole, coloured by its video.
 
-    The PNG bytes go in as they are, with ``meter`` set to the benchmark's ``depth_factor`` (native units per metre,
-    5000 on TUM): the pixels stay exactly what the sensor wrote, nothing is decoded here, and the viewer and every
-    reader still get metres from ``meter``. The pinhole is the RGB camera's because VSLAM-LAB depth is registered to
-    it (``cam_type: rgb+depth``), so a pixel of one is the same ray as the pixel of the other. Sent as columns on the
-    two capture clocks, ``DEPTH_FRAMES_PER_CHUNK`` frames at a time, so no wall clock enters the recording.
+    The sensor's 16-bit PNGs hold ``meter`` native units per metre (the benchmark's ``depth_factor``, 5000 on TUM);
+    they become codes of ``DEPTH_MM_PER_CODE`` mm, 0 and ``INVALID_DEPTH`` becoming "no depth" and depth past the last
+    code saturating. The pinhole is the RGB camera's because VSLAM-LAB depth is registered to it (``cam_type:
+    rgb+depth``), so a pixel of one is the same ray as the pixel of the other. Encoded ``DEPTH_ENCODE_FRAMES`` at a time
+    (the next batch decodes while the last encodes) and sent on the two capture clocks, so no wall clock enters the recording.
 
     Raises:
         ValueError: A frame is not a 16-bit grayscale PNG, the one encoding ``meter`` describes.
     """
-    for start in range(0, frames.times_ns.size, DEPTH_FRAMES_PER_CHUNK):
-        batch: slice = slice(start, start + DEPTH_FRAMES_PER_CHUNK)
-        blobs: list[bytes] = [(directory / path).read_bytes() for path in frames.paths[batch]]
-        for path, blob in zip(frames.paths[batch], blobs, strict=True):
-            if blob[:8] != PNG_SIGNATURE or blob[24:26] != b"\x10\x00":  # IHDR bit depth 16, colour type 0 (gray)
-                raise ValueError(f"{directory / path} is not a 16-bit grayscale PNG")
-        rr.send_columns(
-            schema.depth_path(RIG, camera),
-            indexes=[time_column(frames.times_ns[batch]), frame_index_column(np.arange(start, start + len(blobs), dtype=np.int64))],
-            columns=rr.EncodedDepthImage.columns(blob=blobs, media_type=["image/png"] * len(blobs), meter=[meter] * len(blobs)),
-            recording=recording,
-        )
+
+    def codes(path: str) -> UInt16[ndarray, "h w"]:
+        try:
+            native: ndarray = depth_png.decode((directory / path).read_bytes())
+        except ValueError as error:
+            raise ValueError(f"{directory / path} is not a 16-bit grayscale PNG") from error
+        if native.dtype != np.uint16 or native.ndim != 2:
+            raise ValueError(f"{directory / path} is not a 16-bit grayscale PNG")
+        codes: UInt16[ndarray, "h w"] = codes_from_units(native, units_per_meter=meter, meter=1000.0 / DEPTH_MM_PER_CODE)
+        codes[native == INVALID_DEPTH] = 0
+        return codes
+
+    frame_indices: Int64[ndarray, "n"] = np.arange(frames.times_ns.size, dtype=np.int64)
+
+    with ThreadPoolExecutor(max_workers=DEPTH_DECODE_THREADS) as pool:
+        batches = (list(pool.map(codes, frames.paths[s : s + DEPTH_ENCODE_FRAMES])) for s in range(0, frames.times_ns.size, DEPTH_ENCODE_FRAMES))
+        log_depth_batches(recording, schema.depth_path(RIG, camera), batches, times_ns=frames.times_ns, frame_indices=frame_indices, meter=1000.0 / DEPTH_MM_PER_CODE, color_reference=schema.video_path(RIG, camera), depth_range=DEPTH_RANGE_CODES, scratch=paths.work_root())
 
 
 class VslamLabDataset(DataforgeDataset[VslamLabConfig, Path]):
@@ -328,6 +420,33 @@ class VslamLabDataset(DataforgeDataset[VslamLabConfig, Path]):
         self.layers: tuple[str, ...] = (
             (paths.BASE_LAYER, paths.GT_LAYER, paths.SENSOR_METADATA_LAYER) if self.benchmark.has_imu else (paths.BASE_LAYER, paths.GT_LAYER)
         )
+
+    @property
+    def final_per_raw(self) -> float:  # pyrefly: ignore[bad-override]  # the base ClassVar, measured per benchmark
+        """The benchmark's ``Benchmark.final_per_raw``."""
+        return self.benchmark.final_per_raw
+
+    def remote_sequences(self) -> list[RemoteSequence]:
+        """Every sequence of the benchmark with the archive VSLAM-LAB fetches it from, sized by ``HEAD``.
+
+        An archive that holds several sequences (EuRoC's rooms, 7-Scenes' scenes, KITTI's one zip) counts an equal share for
+        each and lists no files of its own; RGB-D TUM's per-sequence ``.tgz`` lists the tgz and the directory it unpacks to.
+        Keys are the sequence directory names, which convert selects; VSLAM-LAB's ``download-sequence`` fetches them.
+        """
+        archives: dict[str, list[tuple[str, str]]] = benchmark_archives(self.config.benchmark)
+        listed: dict[str, int] = {room_url(room): integrity.size_bytes for room, (_, integrity) in ROOMS.items()}  # ETH's HEAD has no size
+        unlisted: list[str] = [url for url in archives if url not in listed]
+        heads: dict[str, int | None] = {url: meta.size_bytes for url, meta in zip(unlisted, transports.http_head_many(unlisted, workers=8), strict=True)}
+        sizes: list[int | None] = [listed[url] if url in listed else heads[url] for url in archives]
+        rows: list[RemoteSequence] = []
+        for (url, members), size in zip(archives.items(), sizes, strict=True):
+            if size is None:
+                raise ValueError(f"{url} announces no Content-Length")
+            single: bool = len(members) == 1
+            for key, group in members:
+                files: tuple[str, ...] = (f"{self.benchmark.directory}/{key}.tgz", f"{self.benchmark.directory}/{key}") if single else ()
+                rows.append(RemoteSequence(key=key, size_bytes=size // len(members), files=files, group=group))
+        return rows
 
     @property
     def benchmark_dir(self) -> Path:
@@ -399,6 +518,7 @@ class VslamLabDataset(DataforgeDataset[VslamLabConfig, Path]):
         """The sensor layer: every camera's video, its depth where registered, the IMU, the capture properties."""
         require_av1_nvenc(resolve_ffmpeg())
         streams: dict[StreamName, FrameIndex] = read_frame_index(source / "rgb.csv")
+        rr.log("/", WORLD_UP_VIEW_COORDINATES[self.benchmark.world_up], static=True, recording=recording)
         log_rig_node(recording, RIG, reference=rig_reference(calibration), num_cameras=len(calibration.cameras), name=self.benchmark.label, kind="ego")
         with work_dir(f"{identity.recording_id}-") as work:
             for index, camera in enumerate(calibration.cameras):
@@ -486,8 +606,7 @@ class VslamLabDataset(DataforgeDataset[VslamLabConfig, Path]):
 
     def write_gt(self, recording: rr.RecordingStream, poses: GtTrajectory, frame_times_ns: Int64[ndarray, "n_frames"]) -> None:
         """The ground-truth layer: world_T_rig on the rig node, the whole path and its trail (a row per frame of the fastest
-        camera), the world axes."""
-        rr.log("/", WORLD_UP_VIEW_COORDINATES[self.benchmark.world_up], static=True, recording=recording)
+        camera)."""
         log_gt_path(recording, RIG, poses, frame_times_ns=frame_times_ns)
         recording.send_property(
             "gt",
@@ -513,7 +632,7 @@ class VslamLabDataset(DataforgeDataset[VslamLabConfig, Path]):
         """Both layouts with every prediction layer the catalog holds (``find_predictions`` over its schema).
 
         The hook for a consumer that owns its layout: subclass and override this (``segment_blueprint`` and
-        ``card_blueprint`` take a legend of its own), then publish with ``apis.register.republish_blueprints``.
+        ``card_blueprint`` take a legend of its own), then publish with ``registration.republish_blueprints``.
         ``dataforge-register`` and ``dataforge-publish-blueprints`` publish this generic one.
         """
         found: tuple[Prediction, ...] = find_predictions((column.entity_path, column.archetype) for column in entry.schema().component_columns())
@@ -539,18 +658,20 @@ class VslamLabDataset(DataforgeDataset[VslamLabConfig, Path]):
                 parent, name = entity.rsplit("/", 1)
                 panes.append(rrb.Spatial2DView(name=f"{prediction.source}: {name}", origin=parent, contents=[entity]))
         plots: list[rrb.TimeSeriesView] = blueprints.imu_plots(RIG, 0) if self.benchmark.has_imu else []
-        follow: FollowFrame = self.benchmark.follow
+        # A 3D view back-projects every depth image into a point cloud: both 3D views drop them.
+        depth_entities: list[str] = [
+            *(schema.depth_path(RIG, index) for index in self.benchmark.depth_cameras),
+            *(entity for prediction in predictions for entity in prediction.depth),
+        ]
         return blueprints.rig_blueprint(
             panes,
             rig=RIG,
             run_source=schema.GT_RUN_SOURCE,
-            eye_controls=blueprints.follow_eye_controls(follow.forward, follow.up),
+            chase=blueprints.ChaseEye(self.benchmark.world_up, 3.0),
             plots=plots,
             extra_run_sources=tuple(prediction.source for prediction in predictions),
-            overview_exclude=[
-                *(schema.depth_path(RIG, index) for index in self.benchmark.depth_cameras),
-                *(entity for prediction in predictions for entity in prediction.depth),
-            ],
+            overview_exclude=depth_entities,
+            now_exclude=depth_entities,
             path_colors=prediction_colors(predictions) if path_colors is None else path_colors,
         )
 
@@ -564,12 +685,11 @@ class VslamLabDataset(DataforgeDataset[VslamLabConfig, Path]):
         Returns:
             The segment-table layout.
         """
-        follow: FollowFrame = self.benchmark.follow
         return blueprints.table_blueprint(
             self.benchmark.num_cameras,
             rig=RIG,
             run_source=schema.GT_RUN_SOURCE,
-            eye_controls=blueprints.follow_eye_controls(follow.forward, follow.up),
+            chase=blueprints.ChaseEye(self.benchmark.world_up, 3.0),
             front_pane=blueprints.camera_view("rgb_0", RIG, 0, contents=[schema.video_path(RIG, 0)]),
             depth_cameras=self.benchmark.depth_cameras,
             exclude=[entity for prediction in predictions for entity in (*prediction.depth, *prediction.images)],
@@ -588,7 +708,7 @@ class VslamLabDataset(DataforgeDataset[VslamLabConfig, Path]):
 
 
 def write_sensor_metadata(recording: rr.RecordingStream, calibration: Calibration) -> None:
-    """The IMU noise model calibration.yaml hands VIO baselines, as ``ImuCalibration`` on each IMU node.
+    """The IMU noise model calibration.yaml hands VIO baselines, as ``ImuCalibration`` on each IMU node, and its zero time shift.
 
     VSLAM-LAB writes OKVIS-style values, deliberately looser than a datasheet (EuRoC's sigma_g_c is 2e-3 where
     the sensor sheet says 1.7e-4); ``source`` says so, so a consumer does not mistake them for measured densities.
@@ -604,5 +724,6 @@ def write_sensor_metadata(recording: rr.RecordingStream, calibration: Calibratio
                 rate_hz=imu.fps,
                 source=f"VSLAM-LAB calibration.yaml imus[{index}] (OKVIS-style sigma_*_c, not datasheet densities)",
             ),
+            ImuTimeShift(applied_ns=0, source="none applied: the benchmark's camera and IMU stamps are kept as written"),
             static=True,
         )

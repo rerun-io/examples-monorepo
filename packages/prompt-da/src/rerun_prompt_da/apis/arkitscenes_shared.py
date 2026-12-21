@@ -1,12 +1,11 @@
-"""Helpers shared by the catalog-dataloader and raw-disk ARKitScenes PromptDA tools."""
+"""Helpers shared by the ARKitScenes PromptDA catalog tools (grid, chosen frames, streaming)."""
 
 import sys
-from collections.abc import Callable
 from typing import Any
 
 import cv2
 import numpy as np
-from arkitscenes_download.ingest.depth import ArkitDepthConfidence
+from arkitscenes_download.paths import CATALOG_NAME, ArkitDepthConfidence
 from einops import rearrange
 from jaxtyping import Float, Float32, UInt8, UInt16
 from monopriors.models.depth_completion.base_completion_depth import upsample_depth_to_image
@@ -21,7 +20,7 @@ from rerun_prompt_da.trt_predictor import PromptDATrtPredictor, preprocess_batch
 # Beartype runs only under pytest (pytest-beartype imports it); its violations must escape broad handlers then.
 BeartypeException: tuple[type[Exception], ...] = (sys.modules["beartype.roar"].BeartypeException,) if "beartype.roar" in sys.modules else ()
 
-ARKITSCENES_DATASET = "arkitscenes"
+ARKITSCENES_DATASET: str = CATALOG_NAME
 NATIVE_FPS = 60.0
 
 
@@ -80,9 +79,9 @@ def connect_catalog(catalog_url: str, dataset_name: str) -> CatalogClient:
     except BeartypeException:
         raise
     except Exception as error:
-        raise SystemExit(f"catalog not reachable at {catalog_url} — start it with `pixi run arkitscenes-download-serve`") from error
+        raise SystemExit(f"catalog not reachable at {catalog_url} — start it with `pixi run -e dataforge dataforge-serve`") from error
     if dataset_name not in dataset_names:
-        raise SystemExit(f"dataset {dataset_name!r} is absent — create it with `pixi run arkitscenes-download-register`")
+        raise SystemExit(f"dataset {dataset_name!r} is absent — create it with `pixi run -e dataforge dataforge-register arkitscenes`")
     return client
 
 
@@ -91,13 +90,11 @@ def segments_to_process(
     video_id: str | None,
     process_all: bool,
     layer_name: str,
-    is_processable: Callable[[str], bool] | None = None,
 ) -> list[str]:
     """Select catalog segment ids according to the requested execution mode.
 
     An explicit ``video_id`` is always processed (replacing any existing layer);
-    ``process_all`` selects segments still missing ``layer_name``, additionally
-    filtered by ``is_processable`` when the tool needs local data to exist.
+    ``process_all`` selects segments still missing ``layer_name``.
     """
     if (video_id is None) == (not process_all):
         raise SystemExit("give exactly one of --video-id or --process-all")
@@ -110,8 +107,6 @@ def segments_to_process(
     for row in rows:
         segment_id: str = str(row["rerun_segment_id"])
         if layer_name in (row.get("rerun_layer_names") or []):
-            continue
-        if is_processable is not None and not is_processable(segment_id):
             continue
         selected.append(segment_id)
     return selected

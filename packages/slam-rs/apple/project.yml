@@ -1,0 +1,177 @@
+name: SlamNative
+# App Transport Security for every iOS app (plain HTTP to LAN hosts and Tailscale *.ts.net): scripts/ios/ats.json.
+include:
+  - ../../../scripts/ios/ats.json
+options:
+  bundleIdPrefix: com.emve
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: minimal
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  SlamNative:
+    type: application
+    platform: iOS
+    configFiles:
+      Debug: Signing.xcconfig
+      Release: Signing.xcconfig
+    sources:
+      - path: Shared
+      - path: SlamNative
+      - path: Resources
+        optional: true
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_NAME: SlamNative
+        PRODUCT_BUNDLE_IDENTIFIER: com.emve.SlamNative
+        SWIFT_OBJC_BRIDGING_HEADER: ../crates/slam-rs-ios/include/slam_rs_ios.h
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIFileSharingEnabled: YES
+        INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace: YES
+        INFOPLIST_KEY_UIRequiresFullScreen: YES
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Reads exoego:v2 segments directly from a Rerun catalog over rerun+http."
+        LIBRARY_SEARCH_PATHS:
+          - "$(inherited)"
+          - "\"$(SLAM_LIB_DIR)\""
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lslam_rs_ios"
+          - "-liconv"
+          - "-lz"
+          - "-lresolv"
+          - "-lc++"
+          - "-framework"
+          - "Metal"
+          - "-framework"
+          - "QuartzCore"
+          - "-framework"
+          - "CoreGraphics"
+          - "-framework"
+          - "Foundation"
+          - "-framework"
+          - "CoreFoundation"
+          - "-framework"
+          - "CoreMedia"
+          - "-framework"
+          - "CoreVideo"
+          - "-framework"
+          - "VideoToolbox"
+          - "-framework"
+          - "Security"
+          - "-framework"
+          - "SystemConfiguration"
+  SlamViewer:
+    type: application
+    platform: iOS
+    templates: [AppTransportSecurity]
+    configFiles:
+      Debug: Signing.xcconfig
+      Release: Signing.xcconfig
+    sources:
+      - path: Shared
+      - path: SlamViewer
+      - path: Resources
+        optional: true
+        buildPhase: resources
+    info:
+      path: build/SlamViewer-Info.plist
+      properties:
+        CFBundleDisplayName: SLAM Viewer
+        NSCameraUsageDescription: Live mode runs slam-rs on the camera (and ARKit for the side-by-side comparison).
+        NSMotionUsageDescription: Live mode runs slam-rs on the gyroscope and accelerometer.
+        NSLocalNetworkUsageDescription: Reads exoego:v2 segments over rerun+http and streams to an optional external Rerun viewer.
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        CADisableMinimumFrameDurationOnPhone: true
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+          UISceneConfigurations:
+            UIWindowSceneSessionRoleApplication:
+              - UISceneConfigurationName: Default Configuration
+                UISceneDelegateClassName: RerunSceneDelegate
+        UILaunchScreen: {}
+        UIStatusBarHidden: true
+        UIRequiresFullScreen: true
+        UIViewControllerBasedStatusBarAppearance: false
+        UIRequiredDeviceCapabilities: [arm64, metal]
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+    settings:
+      base:
+        PRODUCT_NAME: SlamViewer
+        PRODUCT_BUNDLE_IDENTIFIER: com.emve.SlamViewer
+        SWIFT_OBJC_BRIDGING_HEADER: SlamViewer/SlamViewerBridge.h
+        TARGETED_DEVICE_FAMILY: "1,2"
+        LIBRARY_SEARCH_PATHS:
+          - "$(inherited)"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-ObjC"
+          # Two Rust std copies (each with rust_eh_personality), C++ and ObjC exceed compact unwind's three
+          # personality slots; DWARF unwind tables (__eh_frame) still unwind panics.
+          - "-Wl,-no_compact_unwind"
+          - "\"$(SLAM_VIEWER_OBJ)\""
+          - "\"$(RERUN_IOS_LIB)\""
+          - "-liconv"
+          - "-lz"
+          - "-lresolv"
+          - "-lc++"
+          - "-framework"
+          - "UIKit"
+          - "-framework"
+          - "Foundation"
+          - "-framework"
+          - "AVFoundation"
+          - "-framework"
+          - "CoreAudio"
+          - "-framework"
+          - "Metal"
+          - "-framework"
+          - "MetalKit"
+          - "-framework"
+          - "QuartzCore"
+          - "-framework"
+          - "CoreGraphics"
+          - "-framework"
+          - "CoreFoundation"
+          - "-framework"
+          - "CoreText"
+          - "-framework"
+          - "Security"
+          - "-framework"
+          - "SystemConfiguration"
+          - "-framework"
+          - "IOSurface"
+          - "-framework"
+          - "AudioToolbox"
+          - "-framework"
+          - "CoreVideo"
+          - "-framework"
+          - "CoreMedia"
+          - "-framework"
+          - "VideoToolbox"
+          - "-framework"
+          - "ImageIO"
+          - "-framework"
+          - "UniformTypeIdentifiers"
+          - "-framework"
+          - "GameController"
+          - "-framework"
+          - "CoreHaptics"
+          - "-framework"
+          - "Network"
+          - "-framework"
+          - "ARKit"
+          - "-framework"
+          - "CoreMotion"

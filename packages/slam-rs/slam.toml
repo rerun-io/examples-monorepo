@@ -5,37 +5,48 @@ schema_version = 2
 catalog_url = "rerun+http://127.0.0.1:51235"
 
 [[dataset]]
-name = "msd-index"
+name = "dataforge-msd-index"
 vio_config = "configs/msdmi_config.json"
 
 [[dataset]]
-name = "msd-g2"
+name = "dataforge-msd-g2"
 vio_config = "configs/msdmg_config.json"
 
 [[dataset]]
-name = "msd-odyssey"
+name = "dataforge-msd-odyssey"
 vio_config = "configs/msdmo_config.json"
 
-# EuRoC MAV (RootSLAM's EMH/EV1/EV2) as VSLAM-LAB's dataforge conversion; its video_time is the benchmark clock.
-# The conversion keeps cam1 by frame count, not by stamp, so framesets are matched (1 ms; the cameras run at 20 Hz).
-# Known data issue: MH_04 loses one stereo pair and V2_03 its last 295 (1626 of 1921 fed, completion 0.83).
+# EuRoC MAV (RootSLAM's EMH/EV1/EV2) as dataforge's euroc conversion of the raw ASL tree: radtan stereo, Basalt's
+# EuRoC IMU model (docs/reproduce.md has the A/B). Clock and frameset matching come from the segment itself.
 [[dataset]]
-name = "vslam-lab-euroc"
+name = "dataforge-euroc"
 vio_config = "configs/euroc_config.json"
-video_time_is_absolute = true
-frameset_tolerance_ns = 1_000_000
 
 # TUM-VI 512x512 16-bit (RootSLAM's TC/TM/TR/TS) as dataforge's tum-vi conversion: KB4 stereo, imu_config.yaml's noise
-# model, the dataset's own clock on video_time. The conversion keeps only frames both cameras share, so framesets match exactly.
+# model. Clock and frameset matching come from the segment itself.
 [[dataset]]
-name = "tum-vi"
+name = "dataforge-tum-vi"
 vio_config = "configs/tumvi_config.json"
-video_time_is_absolute = true
+
+# ARKitScenes (dataforge arkitscenes, catalog dataset dataforge-arkitscenes): the iPad's wide camera and IMU, run
+# mono-inertial. Its own section, not a [[dataset]]: the mono phone config is not a gate config. It also holds what the
+# segments leave open, so replay and catalog-layer need no flags (a segment's own values win): the
+# iPad replay's wide camera at 1/3, and mono-init-r2's phone IMU noise x0.5 (gyro and accel noise densities, gyro and
+# accel bias random walks; the multiplier chosen on slam-arkitscenes' held-out captures) with no applied time shift.
+# The segments state no capture start: video_time 0 is the capture epoch (dataforge's CLOCK_SOURCE), as on TartanAir.
+[arkitscenes]
+vio_config = "configs/mono_phone_config.json"
+cameras = ["cam_00"]
+downscale = 3
+imu_noise = [0.0036, 0.0072, 2.55e-06, 1.05e-05]
+imu_time_shift_ns = 0
+capture_start_time_ns = 0
 
 [robocap]
 device_id = "f408193e6447b3b0"
 vio_config = "configs/msdmo_config.json"
-calibration = "configs/robocap_calib_downscale3.json"
+cameras = ["left_front", "right_front", "left", "right"]
+downscale = 3
 
 
 # TartanAir V2 (dataforge `tartanair`): one trajectory, three camera sets.
@@ -43,15 +54,16 @@ calibration = "configs/robocap_calib_downscale3.json"
 # differences: `optical_flow_matching_default_depth` is 10.0 for pinhole and 2.0 for fisheye (the
 # pinhole value was raised because the 2 m default lost the stereo matches on the OldTown street scene).
 [[dataset]]
-name = "tartanair-pinhole"
+name = "dataforge-tartanair-pinhole"
 vio_config = "configs/tartanair_pinhole_config.json"
 
 [[dataset]]
-name = "tartanair-fisheye"
+name = "dataforge-tartanair-fisheye"
 vio_config = "configs/tartanair_fisheye_config.json"
 
-# Insta360 X4 Air (dataforge insta360, mei_v6 cameras) as a plain two-lens rig. The name is the segment-id prefix
-# (`insta360__<clip>`), which is how replay and catalog_layer find a segment's dataset.
+# Insta360 X4 Air (dataforge insta360, mei_v6 cameras) as a plain two-lens rig. A [[dataset]] name is the catalog dataset
+# dataforge-register makes: `dataforge-` and the segment-id prefix (`insta360__<clip>`), which is how replay and
+# catalog_layer find a segment's dataset.
 [[dataset]]
-name = "insta360"
+name = "dataforge-insta360"
 vio_config = "configs/insta360_native_config.json"

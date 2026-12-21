@@ -4,7 +4,7 @@
 # `pixi install` — the `slam-rs-build` pixi task compiles it explicitly.
 [workspace]
 resolver = "3"
-members = ["crates/slam-rs", "crates/slam-rs-py", "crates/slam-rs-cli", "crates/robocap-recorder"]
+members = ["crates/slam-rs", "crates/slam-rs-py", "crates/slam-rs-cli", "crates/robocap-recorder", "crates/slam-rs-ios"]
 
 [workspace.package]
 version = "0.1.0"
@@ -24,8 +24,9 @@ kornia-staging-algebra = { path = "../kornia-staging/crates/kornia-staging-algeb
 kornia-staging-imgproc = { path = "../kornia-staging/crates/kornia-staging-imgproc" }
 kornia-staging-bow = { path = "../kornia-staging/crates/kornia-staging-bow" }
 # The bag-of-words type of kornia-staging-bow's HashBoW (loop closing).
-kornia-bow = "0.2"
+kornia-bow = { git = "https://github.com/kornia/kornia-rs", rev = "4414701b88d37b5b86cf2a37b94ae87e75225579" }
 anyhow = "1"
+exoego-reader = { path = "../exoego-reader" }
 libc = "0.2"
 cc = "1"
 slam-rs = { path = "crates/slam-rs" }
@@ -48,26 +49,27 @@ proptest = "1"
 # FAST detection runs inside the frontend's grid. The pyramid tests also
 # compare with the independent `pyrdown_u8` kernel. Disable
 # upstream GPU features: this crate supplies its own CubeCL GPU implementation.
-kornia-image = { version = "0.2", default-features = false }
-kornia-imgproc = { version = "0.2", default-features = false }
+kornia-image = { git = "https://github.com/kornia/kornia-rs", rev = "4414701b88d37b5b86cf2a37b94ae87e75225579", default-features = false }
+kornia-imgproc = { git = "https://github.com/kornia/kornia-rs", rev = "4414701b88d37b5b86cf2a37b94ae87e75225579", default-features = false }
 
-# SO(3)'s exp, log, matrix, inverse and action, at the same crates.io release. Already
-# in the lockfile as a dependency of `kornia-imgproc`; naming it here makes the
-# edge direct. `crate::lie` routes `So3` through `SO3F32`/`SO3F64` and keeps the
+# SO(3)'s exp, log, matrix, inverse and action, pinned to kornia-rs@4414701b88d3.
+# `crate::lie` routes `So3` through `SO3F32`/`SO3F64` and keeps the
 # rest — SE(3), the decoupled pair, `apply_inc`, the four pose Jacobians —
 # because upstream's are `f32`-only or coupled (S33 audit A, row 5).
-kornia-algebra = { version = "0.2", default-features = false }
+kornia-algebra = { git = "https://github.com/kornia/kornia-rs", rev = "4414701b88d37b5b86cf2a37b94ae87e75225579", default-features = false }
 
 # The GPU phase (decision D21, D70). CubeCL 0.11 prerelease with the optional
 # wgpu runtime; the default CPU build has no GPU dependency.
 cubecl = "=0.11.0-pre.3"
-# Rerun 0.44.0 is not on crates.io: its release tag.
-rerun = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0", default-features = false }
-re_build_info = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0" }
-re_chunk = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0" }
-re_log_encoding = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0" }
-re_log_types = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0" }
-re_protos = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0" }
+rerun = { version = "0.46", default-features = false }
+re_async = "0.46"
+re_build_info = "0.46"
+re_chunk = "0.46"
+re_log_channel = "0.46"
+re_log_encoding = "0.46"
+re_log_types = "0.46"
+re_protos = "0.46"
+tokio = { version = "1", features = ["rt-multi-thread"] }
 # The estimator must never panic on data: errors are typed and returned.
 [workspace.lints.clippy]
 unwrap_used = "deny"
@@ -101,6 +103,10 @@ codegen-units = 1
 cubecl-wgpu = { path = "../kornia-staging/target/patch/cubecl-wgpu-0.11.0-pre.3" }
 cubecl-common = { path = "../kornia-staging/target/patch/cubecl-common-0.11.0-pre.3" }
 cubecl-spirv = { path = "../kornia-staging/target/patch/cubecl-spirv-0.11.0-pre.3" }
-# The egui crates in the Rerun SDK graph, at the revision in Rerun's 0.44.0 Cargo.lock (Rerun patches them to egui main).
-ecolor = { git = "https://github.com/emilk/egui.git", rev = "90431d979ab1faae2de6d9f736e9d33ca0d31956" }
-emath = { git = "https://github.com/emilk/egui.git", rev = "90431d979ab1faae2de6d9f736e9d33ca0d31956" }
+
+[patch."https://github.com/kornia/kornia-rs"]
+kornia-algebra = { path = "../kornia-staging/target/patch/kornia-rs-4414701/crates/kornia-algebra" }
+kornia-bow = { path = "../kornia-staging/target/patch/kornia-rs-4414701/crates/kornia-bow" }
+kornia-image = { path = "../kornia-staging/target/patch/kornia-rs-4414701/crates/kornia-image" }
+kornia-imgproc = { path = "../kornia-staging/target/patch/kornia-rs-4414701/crates/kornia-imgproc" }
+kornia-tensor = { path = "../kornia-staging/target/patch/kornia-rs-4414701/crates/kornia-tensor" }

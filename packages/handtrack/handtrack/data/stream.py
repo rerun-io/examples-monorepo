@@ -47,7 +47,6 @@ from handtrack.data.batches import CropKind, DetNetBatch, KeyNetBatch
 from handtrack.data.catalog import (
     CATALOG_URL,
     TIMELINE,
-    UPRIGHT_TURNS,
     CatalogDataError,
     DatasetLayout,
     DatasetName,
@@ -64,7 +63,7 @@ from handtrack.data.catalog import (
 )
 from handtrack.data.segment_labels import HandProjection, KeypointPriors, SegmentLabels, keypoint_priors, segment_labels
 from handtrack.geometry.camera import CameraRig, project
-from handtrack.geometry.letterbox import NET_HEIGHT, NET_WIDTH, Letterbox
+from handtrack.geometry.letterbox import NET_HEIGHT, NET_WIDTH, Letterbox, detnet_letterbox, detnet_pooled, map_circles
 from handtrack.labels.crops import (
     BOX_ENLARGE,
     CROP_SIZE,
@@ -187,9 +186,6 @@ class StreamConfig:
     seed: int = 0
     device: str = "cuda"
     catalog_url: str = CATALOG_URL
-    upright: bool = False
-    """Turn each camera upright before the letterbox (``catalog.UPRIGHT_TURNS``), frames and labels alike; DetNet only (KeyNet's
-    perspective crops undo the camera roll themselves). False keeps the legacy letterbox repro-1 and the deployed DetNet-F used."""
     queue_chunks: int = 64
     """Bound on chunks waiting between producers and the main thread."""
     validation: bool = False
@@ -201,25 +197,9 @@ class StreamConfig:
     max_skipped_fraction: float = 0.02
     """A segment that fails twice (fetch, label or decode) is skipped for the rest of the run; more than this fraction of
     the segments (at least 3) failing means something other than bad data, and the stream stops with the failures listed."""
-    row_phase: float = 0.0
-    """Where in each segment's stride the kept timeline rows start, as a fraction of the stride: cache passes with phases
-    0, 1/3 and 2/3 read different frames (UmeTrack stride 6: rows 0, 2 and 4 mod 6; SHOW3D stride 12: 0, 4 and 8)."""
-
     keynet_crop: Literal["affine", "perspective"] = "affine"
     """KeyNet crops: 'affine' cuts the letterboxed net frame; 'perspective' samples the native frame through a crop camera
     aimed at the hand (``labels.perspective``, UmeTrack's crops), which works at any camera's resolution and lens."""
-    row_density: int = 1
-    """Keep this many times more timeline rows per segment (``pool_stride`` divided by it, at least every row). A cache pass
-    decodes every frame anyway (AV1 with a 60-frame GOP), so a denser pass costs no more decode: density 3 turns UmeTrack's
-    5 fps into 15 fps and SHOW3D's 2.5 fps into 7.5 fps."""
-
-    def __post_init__(self) -> None:
-        if self.upright and self.nets != "detnet":
-            raise ValueError("upright frames are for DetNet only (nets='detnet')")
-        if not 0.0 <= self.row_phase < 1.0:
-            raise ValueError("row_phase must lie in [0, 1)")
-        if self.row_density < 1:
-            raise ValueError("row_density must be positive")
 
 
 # --- samples and pools -----------------------------------------------------------------------------------------
@@ -230,7 +210,8 @@ class DetNetSamples:
     """Stored DetNet samples: pooled net frames and per-hand targets (slot 0 = left)."""
 
     pooled: UInt8[Tensor, "n 120 160"]
-    """The rounded 4x4 mean of the net frame (0-255), not yet augmented; uint8 halves fp16's memory for an error of at most 0.5/255."""
+    """DetNet's input (``detnet_pooled``: the rounded 4x4 mean of the net frame, 0-255), not yet augmented; uint8 halves fp16's memory
+    for an error of at most 0.5/255."""
     circle: Float32[Tensor, "n 2 3"]
     """(cx / 640, cy / 480, r / 640); zero where the hand is not present."""
     presence: Float32[Tensor, "n 2"]
@@ -261,9 +242,6 @@ class KeyNetSamples:
     dataset: Int64[Tensor, "n"]
     crop_from_net: Float32[Tensor, "n 3 3"]
     """The affine the crop was cut with, mirror included (validation metadata)."""
-    other_inside: Bool[Tensor, "n"]
-    """A negative that shows the OTHER hand: OTHER_HAND crops, and any negative with one of the other hand's keypoints within
-    the negative margin of the crop. Presence is then decided by left/right alone; an ablation can drop these rows."""
     visible: Bool[Tensor, "n 21"]
     """Per keypoint of a positive: inside the crop and not behind a hand surface (``labels.visibility``); False for negatives."""
     pinch_contact_mm: Float32[Tensor, "n"]
@@ -296,7 +274,6 @@ def empty_keynet_samples(capacity: int, device: torch.device) -> KeyNetSamples:
         kind=torch.zeros(capacity, dtype=torch.int64, device=device),
         dataset=torch.zeros(capacity, dtype=torch.int64, device=device),
         crop_from_net=torch.zeros((capacity, 3, 3), device=device),
-        other_inside=torch.zeros(capacity, dtype=torch.bool, device=device),
         visible=torch.zeros((capacity, 21), dtype=torch.bool, device=device),
         pinch_contact_mm=torch.full((capacity,), torch.nan, device=device),
     )
@@ -376,17 +353,16 @@ class SamplePool[SampleT: (DetNetSamples, KeyNetSamples)]:
 
 
 def detnet_samples(
-    net: UInt8[Tensor, "m 480 640"],
+    pooled: UInt8[Tensor, "m 120 160"],
     hand_label: Int64[Tensor, "m 2"],
     circles: Float32[Tensor, "m 2 3"],
     truth: "ImageHands",
     dataset: int,
     camera: int,
 ) -> DetNetSamples:
-    """Pool 4x4 and attach DetNet's targets: circle and presence for present hands, no loss at all for partial ones."""
-    pooled: UInt8[Tensor, "m 120 160"] = F.avg_pool2d(net[:, None].float(), 4)[:, 0].round().to(torch.uint8)
+    """DetNet's pooled inputs (``detnet_pooled``) with their targets: circle and presence for present hands, no loss at all for partial ones."""
     present: Bool[Tensor, "m 2"] = hand_label == int(HandLabel.PRESENT)
-    scale: Float32[Tensor, "3"] = torch.tensor([NET_WIDTH, NET_HEIGHT, NET_WIDTH], dtype=torch.float32, device=net.device)
+    scale: Float32[Tensor, "3"] = torch.tensor([NET_WIDTH, NET_HEIGHT, NET_WIDTH], dtype=torch.float32, device=pooled.device)
     circle: Float32[Tensor, "m 2 3"] = torch.where(present[..., None], circles / scale, torch.zeros_like(circles))
     return DetNetSamples(
         pooled=pooled,
@@ -394,10 +370,10 @@ def detnet_samples(
         presence=present.float(),
         circle_mask=present,
         presence_mask=hand_label != int(HandLabel.PARTIAL),
-        dataset=torch.full((net.shape[0],), dataset, dtype=torch.int64, device=net.device),
+        dataset=torch.full((pooled.shape[0],), dataset, dtype=torch.int64, device=pooled.device),
         points=torch.nan_to_num(truth.net_xy, nan=0.0),
         in_front=truth.in_front & (hand_label != int(HandLabel.ABSENT))[..., None],
-        camera=torch.full((net.shape[0],), camera, dtype=torch.int64, device=net.device),
+        camera=torch.full((pooled.shape[0],), camera, dtype=torch.int64, device=pooled.device),
     )
 
 
@@ -542,10 +518,6 @@ def keynet_samples(
     margin: float = augment.negative_margin * CROP_SIZE
     clear: Bool[Tensor, "n"] = count_inside_crop(truth_xy, truth_front, margin) == 0
     keep: Bool[Tensor, "n"] = torch.where(positive, crop_label == int(HandLabel.PRESENT), clear)
-    other_slot: Int64[Tensor, "n"] = slot + 1 - 2 * (slot % 2)
-    other_xy: Float32[Tensor, "n 21 2"] = apply_affine(affine, truth.net_xy.reshape(-1, 21, 2)[other_slot])
-    other_front: Bool[Tensor, "n 21"] = truth.in_front.reshape(-1, 21)[other_slot] & truth.valid.reshape(-1, 1)[other_slot]
-    other_inside: Bool[Tensor, "n"] = ~positive & (is_kind[CropKind.OTHER_HAND] | (count_inside_crop(torch.nan_to_num(other_xy, nan=-1e6), other_front, margin) > 0))
     # Choose history first. Its own projection defines a negative's reference box.
     source_draw: Float32[Tensor, "n"] = torch.rand(n, generator=generator, device=device)
     zero: Bool[Tensor, "n"] = source_draw < augment.zero_input_probability
@@ -595,7 +567,6 @@ def keynet_samples(
         kind=kind[kept],
         dataset=torch.full_like(kept, dataset),
         crop_from_net=affine[kept],
-        other_inside=other_inside[kept],
         visible=visible_in_crop(kept_xy, (truth.in_front.reshape(-1, 21) & truth.valid.reshape(-1, 1))[slot][kept],
                                 None if truth.hidden is None else truth.hidden.reshape(-1, 21)[slot][kept], kept_positive),
         pinch_contact_mm=_slot_contact(truth, slot[kept], kept_positive),
@@ -733,9 +704,6 @@ def perspective_keynet_samples(
     margin: float = augment.negative_margin * CROP_SIZE
     clear: Bool[Tensor, "n"] = count_inside_crop(truth_uv, own_front, margin) == 0
     keep: Bool[Tensor, "n"] = torch.where(positive, crop_label == int(HandLabel.PRESENT), clear) & torch.isfinite(cut.focal)
-    other_uv, other_depth = to_crop(cut, torch.nan_to_num(truth_cam[other_slot]))
-    other_front: Bool[Tensor, "n 21"] = truth_front[other_slot] & (other_depth > 0)
-    other_inside: Bool[Tensor, "n"] = ~positive & (other_hand | (count_inside_crop(other_uv, other_front, margin) > 0))
     # Keypoint input: as keynet_samples, with crop cameras in place of boxes.
     source_draw: Float32[Tensor, "n"] = torch.rand(n, generator=generator, device=device)
     zero: Bool[Tensor, "n"] = source_draw < augment.zero_input_probability
@@ -783,7 +751,6 @@ def perspective_keynet_samples(
         kind=kind[kept],
         dataset=torch.full_like(kept, dataset),
         crop_from_net=local_crop_from_net(kept_cameras, camera, letterbox),
-        other_inside=other_inside[kept],
         visible=visible_in_crop(kept_uv, own_front[kept], None if truth.hidden is None else truth.hidden.reshape(-1, 21)[slot][kept], kept_positive),
         pinch_contact_mm=_slot_contact(truth, slot[kept], kept_positive),
     )
@@ -1077,22 +1044,6 @@ class CatalogStream:
         slots: list[int] = [entry[2] for entry in sorted(self._evaluation_heaps[slot], reverse=True)]
         return select_samples(samples, torch.tensor(slots[start : start + batch], dtype=torch.int64, device=self.device))
 
-    def next_detnet_samples(self, n: int) -> DetNetSamples | None:
-        """Up to n unaugmented training samples from the pool (what a cache stores); None once the epoch is drained."""
-        self._raise_if_failed()
-        if self._stop.is_set():
-            return None
-        self._check("DetNet", self._detnet_on)
-        return self._next_samples(self._require(self._detnet_pool), n)
-
-    def next_keynet_samples(self, n: int) -> KeyNetSamples | None:
-        """Up to n training crops from the pool before draw-time augmentation (what a cache stores); None once the epoch is drained."""
-        self._raise_if_failed()
-        if self._stop.is_set():
-            return None
-        self._check("KeyNet", self._keynet_on)
-        return self._next_samples(self._require(self._keynet_pool), n)
-
     def next_detnet_batch(self) -> DetNetBatch | None:
         self._raise_if_failed()
         if self._stop.is_set():
@@ -1378,7 +1329,7 @@ class CatalogStream:
         entry: DatasetEntry = entries[info.dataset]
         layout: DatasetLayout = layout_for(info.dataset)
         statics: pa.Table = read_statics(entry, info)
-        rig_letterboxes: tuple[CameraRig, tuple[Letterbox, ...]] = read_rig(statics, info, UPRIGHT_TURNS[info.dataset] if self.config.upright else None)
+        rig_letterboxes: tuple[CameraRig, tuple[Letterbox, ...]] = read_rig(statics, info, 0 if self.config.nets == "detnet" else None)  # DetNet: cameras as stored; KeyNet: legacy letterbox
         timeline: HandTimeline = read_hand_timeline(entry, info, statics)
         videos: tuple[ChunkedVideoDecoder, ...] = open_decoders(entry, info.segment_id, [f"{camera}/pinhole/video" for camera in layout.cameras], TIMELINE, self.device)
         angles: tuple[float, ...] = camera_angles(statics, info)
@@ -1452,9 +1403,7 @@ class CatalogStream:
         start: float = time.perf_counter()
         data: SegmentData = self._read_segment(info)
         queried: float = time.perf_counter()
-        stride: int = max(1, layout.pool_stride // self.config.row_density)
-        first: int = int(self.config.row_phase * stride)
-        rows: Int64[ndarray, "k"] = np.arange(first, len(data.timeline.video_time_ns), stride, dtype=np.int64)
+        rows: Int64[ndarray, "k"] = np.arange(0, len(data.timeline.video_time_ns), layout.pool_stride, dtype=np.int64)
         labels: SegmentLabels = segment_labels(data.timeline, data.rig, data.letterboxes, rows, layout.pose_gated)
         priors: KeypointPriors | None = keypoint_priors(data.timeline, data.rig, data.letterboxes, rows, layout.tracker_step) if self._keynet_on else None
         with self._cond:
@@ -1575,7 +1524,10 @@ class CatalogStream:
         has_pose: Bool[Tensor, "k 2"],
         generator: torch.Generator,
     ) -> None:
-        """Decode one camera's kept images in chunks and queue their DetNet and KeyNet samples."""
+        """Decode one camera's kept images in chunks and queue their DetNet and KeyNet samples. DetNet sees the camera as stored: where
+        the segment's (KeyNet's) legacy letterbox turns it (Quest 3 portrait), DetNet letterboxes the same frame as stored and its
+        labels are mapped into that net frame."""
+        detnet_box: Letterbox = detnet_letterbox(work.letterboxes[camera].source_width, work.letterboxes[camera].source_height)
         layout: DatasetLayout = layout_for(work.info.dataset)
         letterbox: Letterbox = work.letterboxes[camera]
         chunk: int = max(1, DECODE_CHUNK_PIXELS // (letterbox.source_width * letterbox.source_height))
@@ -1599,8 +1551,12 @@ class CatalogStream:
             if labels.contact_mm is not None:
                 truth = dataclasses.replace(truth, contact_mm=labels.contact_mm[index])
             detnet: DetNetSamples | None = None
-            if self._detnet_on:
-                detnet = detnet_samples(net, hand_label, circles, truth, dataset=work.dataset_index, camera=layout.camera_offset + camera)
+            if self._detnet_on and detnet_box == letterbox:
+                detnet = detnet_samples(detnet_pooled(frames), hand_label, circles, truth, dataset=work.dataset_index, camera=layout.camera_offset + camera)
+            elif self._detnet_on:  # visibility and hand labels come from camera pixels; only the net-frame geometry moves
+                stored: ImageHands = dataclasses.replace(truth, net_xy=detnet_box.to_net(letterbox.from_net(truth.net_xy)))
+                detnet = detnet_samples(detnet_pooled(frames), hand_label, map_circles(circles, letterbox, detnet_box), stored,
+                                        dataset=work.dataset_index, camera=layout.camera_offset + camera)
             keynet: KeyNetSamples | None = None
             if priors is not None and self.config.keynet_crop == "perspective":
                 keynet = perspective_keynet_samples(

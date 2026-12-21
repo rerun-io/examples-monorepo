@@ -1,0 +1,22 @@
+# Raw file types of hocap, read from the 13 release zips (tools/dev/doc_inventory.py pin).
+*/color_*.jpg
+*/depth_*.png
+*/label_*.npz
+*_*/meta.yaml
+*_*/poses_m.npy
+*_*/poses_o.npy
+*_*/poses_pv.npy
+G*_*/cleaned_mesh_*.obj
+G*_*/textured_mesh.mtl
+G*_*/textured_mesh.obj
+G*_*/textured_mesh_*.png
+calibration.zip
+extrinsics/extrinsics_*.yaml
+hololens_kv*h*/color_*.jpg
+intrinsics/*.yaml
+intrinsics/hololens_kv*h*.yaml
+labels.zip
+mano/subject_*.yaml
+models.zip
+poses.zip
+subject_*.zip

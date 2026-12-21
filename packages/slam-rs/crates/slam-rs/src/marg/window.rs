@@ -19,7 +19,24 @@ use crate::marg::{MargError, ScheduleSet};
 use crate::types::{
     AbsOrderMap, FrameId, LandmarkId, MargLinData, POSE_SIZE, POSE_VEL_BIAS_SIZE, PoseStateWithLin,
 };
-use kornia_staging_algebra::optim::solvers::{ReducedSystem, marginalize as marginalize_system};
+use kornia_staging_algebra::optim::solvers::ReducedSystem;
+
+#[derive(Debug, Clone)]
+pub(crate) struct MargScratch<S: Scalar> {
+    linearizer: Option<LinearizationAbsQR<S>>,
+    matrix: Vec<S>,
+    residual: Vec<S>,
+}
+
+impl<S: Scalar> Default for MargScratch<S> {
+    fn default() -> Self {
+        Self {
+            linearizer: None,
+            matrix: Vec::new(),
+            residual: Vec::new(),
+        }
+    }
+}
 
 /// Scheduled removals: poses, their hosted keyframes, full states, and state
 /// velocity/bias blocks. Pose removals and the two state sets are disjoint;
@@ -38,6 +55,15 @@ pub struct MarginalizeSchedule {
     pub states_to_marg_all: BTreeSet<FrameId>,
     /// `states_to_marg_vel_bias`.
     pub states_to_marg_vel_bias: BTreeSet<FrameId>,
+}
+
+impl MarginalizeSchedule {
+    /// True if `fid` is dropped as an observation target frame by this schedule.
+    pub(crate) fn removes_frame(&self, fid: FrameId) -> bool {
+        self.poses_to_marg.contains(&fid)
+            || self.states_to_marg_all.contains(&fid)
+            || self.kfs_to_marg.contains(&fid)
+    }
 }
 
 /// The configuration bits `marginalize()` reads.
@@ -192,7 +218,7 @@ fn new_prior_ordering<S: Scalar>(
     estimator: &BundleAdjustmentBase<S>,
     schedule: &MarginalizeSchedule,
 ) -> Result<AbsOrderMap, MargError> {
-    let surviving: BTreeSet<FrameId> = estimator
+    let mut surviving: Vec<FrameId> = estimator
         .frame_poses
         .keys()
         .copied()
@@ -200,8 +226,10 @@ fn new_prior_ordering<S: Scalar>(
         .filter(|id| !schedule.poses_to_marg.contains(id))
         .collect();
     let mut order: AbsOrderMap = AbsOrderMap::new();
-    for frame_id in &surviving {
-        order.push(*frame_id, POSE_SIZE)?;
+    surviving.sort_unstable();
+    surviving.dedup();
+    for frame_id in surviving {
+        order.push(frame_id, POSE_SIZE)?;
     }
     order.push(schedule.last_state_to_marg, POSE_VEL_BIAS_SIZE)?;
     Ok(order)
@@ -232,30 +260,31 @@ fn check_prior_blocks_linearized<S: Scalar>(
 fn split_indices(
     aom: &AbsOrderMap,
     schedule: &MarginalizeSchedule,
-) -> Result<(BTreeSet<usize>, BTreeSet<usize>), MargError> {
-    let mut idx_to_keep: BTreeSet<usize> = BTreeSet::new();
-    let mut idx_to_marg: BTreeSet<usize> = BTreeSet::new();
+) -> Result<(Vec<usize>, Vec<usize>), MargError> {
+    let mut idx_to_keep = Vec::new();
+    let mut idx_to_marg = Vec::new();
     for (frame_id, start_idx, size) in aom.iter() {
+        let end = start_idx + size;
         match size {
             POSE_SIZE => {
-                let target: &mut BTreeSet<usize> = if schedule.poses_to_marg.contains(&frame_id) {
+                let target: &mut Vec<usize> = if schedule.poses_to_marg.contains(&frame_id) {
                     &mut idx_to_marg
                 } else {
                     &mut idx_to_keep
                 };
-                target.extend(start_idx..start_idx + POSE_SIZE);
+                target.extend(start_idx..end);
             }
             POSE_VEL_BIAS_SIZE => {
                 if schedule.states_to_marg_all.contains(&frame_id) {
-                    idx_to_marg.extend(start_idx..start_idx + POSE_VEL_BIAS_SIZE);
+                    idx_to_marg.extend(start_idx..end);
                 } else if schedule.states_to_marg_vel_bias.contains(&frame_id) {
                     idx_to_keep.extend(start_idx..start_idx + POSE_SIZE);
-                    idx_to_marg.extend(start_idx + POSE_SIZE..start_idx + POSE_VEL_BIAS_SIZE);
+                    idx_to_marg.extend(start_idx + POSE_SIZE..end);
                 } else {
                     if frame_id != schedule.last_state_to_marg {
                         return Err(MargError::UnscheduledState { frame_id });
                     }
-                    idx_to_keep.extend(start_idx..start_idx + POSE_VEL_BIAS_SIZE);
+                    idx_to_keep.extend(start_idx..end);
                 }
             }
             // Only pose and full-state block sizes are valid.
@@ -270,11 +299,13 @@ fn split_indices(
 ///
 /// Only square-root priors exist, so this always exports `Q2Jp` and `Q2r` (D68).
 fn linearize_for_marginalization<S: Scalar>(
+    scratch: &mut MargScratch<S>,
     estimator: &BundleAdjustmentBase<S>,
     aom: &AbsOrderMap,
     prior: &MargLinData<S>,
     imu_input: Option<&ImuInput<'_, S>>,
     inputs: &MarginalizeInputs<'_, S>,
+    pool: Option<&crate::frontend::parallel::WorkPool>,
 ) -> Result<LinearizedWindow<S>, MargError> {
     let lin_inputs: LinearizationInputs<'_, S> = LinearizationInputs {
         marg: Some(prior),
@@ -285,12 +316,22 @@ fn linearize_for_marginalization<S: Scalar>(
         fixed_frames: inputs.fixed_frames,
     };
     // The linearizer copies Huber threshold and observation deviation from the estimator.
-    // These filtered blocks are too small to repay worker handoff on the RK3588.
-    let mut lqr: LinearizationAbsQR<S> =
-        LinearizationAbsQR::new(estimator, aom, LinearizationOptions::default(), &lin_inputs)?;
-    let (error, numerically_valid) = lqr.linearize_problem(estimator, &lin_inputs, None)?;
-    lqr.perform_qr(None)?;
-    let (h, b) = lqr.get_dense_q2jp_q2r(estimator, &lin_inputs)?;
+    // Parallelize only when a keyframe eviction leaves enough landmark blocks to repay handoff.
+    let lqr = LinearizationAbsQR::new_or_reuse(
+        &mut scratch.linearizer,
+        estimator,
+        aom,
+        LinearizationOptions::default(),
+        &lin_inputs,
+    )?;
+    let lin_pool = pool.filter(|_| lqr.landmark_blocks().len() >= 32);
+    let (error, numerically_valid) = lqr.linearize_and_qr(estimator, &lin_inputs, lin_pool)?;
+    let (h, b) = lqr.stack_into(
+        estimator,
+        &lin_inputs,
+        std::mem::take(&mut scratch.matrix),
+        std::mem::take(&mut scratch.residual),
+    )?;
     Ok(LinearizedWindow {
         h,
         b,
@@ -321,6 +362,24 @@ pub fn marginalize<S: Scalar>(
     marg_data: &mut MargLinData<S>,
     imu_meas: &mut BTreeMap<i64, IntegratedImuMeasurement<S>>,
     inputs: &MarginalizeInputs<'_, S>,
+) -> Result<MarginalizeOutput<S>, MargError> {
+    marginalize_with_scratch(
+        &mut MargScratch::default(),
+        estimator,
+        marg_data,
+        imu_meas,
+        inputs,
+        None,
+    )
+}
+
+pub(crate) fn marginalize_with_scratch<S: Scalar>(
+    scratch: &mut MargScratch<S>,
+    estimator: &mut BundleAdjustmentBase<S>,
+    marg_data: &mut MargLinData<S>,
+    imu_meas: &mut BTreeMap<i64, IntegratedImuMeasurement<S>>,
+    inputs: &MarginalizeInputs<'_, S>,
+    pool: Option<&crate::frontend::parallel::WorkPool>,
 ) -> Result<MarginalizeOutput<S>, MargError> {
     let schedule: &MarginalizeSchedule = inputs.schedule;
     let last_state_to_marg: FrameId = schedule.last_state_to_marg;
@@ -364,8 +423,15 @@ pub fn marginalize<S: Scalar>(
             .collect(),
     });
 
-    let live: LinearizedWindow<S> =
-        linearize_for_marginalization(estimator, &aom, marg_data, imu_input.as_ref(), inputs)?;
+    let mut live: LinearizedWindow<S> = linearize_for_marginalization(
+        scratch,
+        estimator,
+        &aom,
+        marg_data,
+        imu_input.as_ref(),
+        inputs,
+        pool,
+    )?;
 
     let (idx_to_keep, idx_to_marg) = split_indices(&aom, schedule)?;
 
@@ -376,7 +442,11 @@ pub fn marginalize<S: Scalar>(
         });
     }
 
-    let reduced: ReducedSystem<S> = marginalize_system(live.h, live.b, &idx_to_keep, &idx_to_marg)?;
+    let tp = pool.and_then(crate::frontend::parallel::WorkPool::thread_pool);
+    let reduced: ReducedSystem<S> =
+        ReducedSystem::from_stacked(&mut live.h, &mut live.b, &idx_to_keep, &idx_to_marg, tp)?;
+    scratch.matrix = live.h.data.into();
+    scratch.residual = live.b.data.into();
 
     // The linearization is done with the window; everything from here mutates.
     drop(imu_input);
@@ -415,20 +485,28 @@ pub fn marginalize<S: Scalar>(
     for id in &schedule.poses_to_marg {
         estimator.frame_poses.remove(id);
     }
-
-    estimator.lmdb.remove_keyframes(
-        &schedule.kfs_to_marg,
-        &schedule.poses_to_marg,
-        &schedule.states_to_marg_all,
-    );
-
-    if inputs.options.marg_lost_landmarks
-        && let Some(lost) = inputs.lost_landmarks
-    {
-        for lm_id in lost {
-            estimator.lmdb.remove_landmark(*lm_id);
-        }
+    let through_t_ns = estimator
+        .frame_states
+        .keys()
+        .next_back()
+        .copied()
+        .into_iter()
+        .chain(estimator.frame_poses.keys().next_back().copied())
+        .chain(schedule.states_to_marg_all.iter().copied())
+        .chain(schedule.poses_to_marg.iter().copied())
+        .max();
+    if let Some(through_t_ns) = through_t_ns {
+        estimator.prune_frame_extrinsics(through_t_ns);
     }
+
+    let lost = if inputs.options.marg_lost_landmarks {
+        inputs.lost_landmarks
+    } else {
+        None
+    };
+    estimator
+        .lmdb
+        .remove_keyframes_and_landmarks(schedule, lost);
 
     // The helper output width equals the kept-index count, already checked against ordering.
     marg_data.h = reduced.h;
@@ -441,12 +519,19 @@ pub fn marginalize<S: Scalar>(
     // This ordering's blocks were proven frozen before the first mutation
     // (`check_prior_blocks_linearized`, and above for the last state).
     let delta: DVector<S> = estimator.compute_delta(&marg_data.order)?;
-    subtract_h_delta(&mut marg_data.b, &marg_data.h, &delta);
+    // The stacked residual is dead after reduction.
+    scratch.residual.resize(marg_data.b.len(), S::zero());
+    subtract_h_delta(
+        &mut marg_data.b,
+        &marg_data.h,
+        &delta,
+        &mut scratch.residual,
+    );
 
     Ok(MarginalizeOutput {
         aom,
-        idx_to_keep,
-        idx_to_marg,
+        idx_to_keep: idx_to_keep.into_iter().collect(),
+        idx_to_marg: idx_to_marg.into_iter().collect(),
         error: live.error,
         numerically_valid: live.numerically_valid,
     })
@@ -461,14 +546,29 @@ pub fn marginalize<S: Scalar>(
 /// width check above matched `h` against. Clamping the extents instead would
 /// turn a shape that does not close into a *partial* re-anchoring, which is a
 /// prior that is quietly wrong rather than one that is refused.
-fn subtract_h_delta<S: Scalar>(b: &mut DVector<S>, h: &DMatrix<S>, delta: &DVector<S>) {
+fn subtract_h_delta<S: Scalar>(
+    b: &mut DVector<S>,
+    h: &DMatrix<S>,
+    delta: &DVector<S>,
+    acc: &mut [S],
+) {
     debug_assert_eq!(b.nrows(), h.nrows());
     debug_assert_eq!(delta.nrows(), h.ncols());
-    for i in 0..h.nrows() {
-        let mut acc: S = S::zero();
-        for j in 0..h.ncols() {
-            acc += h[(i, j)] * delta[j];
+    let rows = h.nrows();
+    let cols = h.ncols();
+    // Traverse `h` in contiguous column-major order while preserving the exact left-to-right
+    // `j = 0..cols` summation order per row.
+    let h_slice = h.as_slice();
+    let d_slice = delta.as_slice();
+    acc.fill(S::zero());
+    for j in 0..cols {
+        let dj = d_slice[j];
+        let col = &h_slice[j * rows..(j + 1) * rows];
+        for (a, &hij) in acc.iter_mut().zip(col) {
+            *a += hij * dj;
         }
-        b[i] -= acc;
+    }
+    for (bi, ai) in b.as_mut_slice().iter_mut().zip(acc.iter()) {
+        *bi -= *ai;
     }
 }

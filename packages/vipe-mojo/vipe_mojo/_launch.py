@@ -13,11 +13,12 @@ import torch
 from lietorch_mojo.backends import _current_raw_stream, _runtime
 from torch import Tensor
 
-from vipe_mojo import _vipe_mojo as _ext
-
 
 def launch(op: str, scalars: tuple[int | float, ...], tensors: Sequence[Tensor]) -> object:
     """Run Mojo op `op` on `tensors` (contiguous, on one device) with the op's `scalars` (see mojo/_vipe_mojo.mojo); returns the op's result."""
+    # Imported here, so importing the package (and collecting tests) needs no built kernel.
+    from vipe_mojo import _vipe_mojo as _ext
+
     device: torch.device = tensors[0].device
     for t in tensors:
         if t.device != device:

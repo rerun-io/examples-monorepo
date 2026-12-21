@@ -101,12 +101,12 @@ EVAL_MODELS: dict[ModelName, EvalModel] = {
     "egohand-fast-bf16": EvalModel(6, True, banded=True), "detnet": EvalModel(8, False), "detnet-legacy": EvalModel(10, False),
 }
 DETNET_TURNS: dict[str, dict[GtDataset, int]] = {
-    "detnet": {"dataforge-hot3d-quest3": 0, "dataforge-umetrack": 3},
+    "detnet": {},
     "detnet-legacy": {"dataforge-hot3d-quest3": 1, "dataforge-umetrack": 0},
 }
 """Detector-only DetNet-F entries (no pose stage, detector protocol only): clockwise quarter turns of each subset camera before the
-net; a dataset not listed gets none. ``detnet`` = trained upright (handtrack ``stream.upright``: UmeTrack's front camera is mounted a
-quarter turn); ``detnet-legacy`` = the deployed DetNet-F's input (cameras as stored, Quest 3 portrait frames turned once)."""
+net; a dataset not listed gets none. ``detnet`` = trained on every camera as stored (handtrack since 2026-12-03), so no turns;
+``detnet-legacy`` = a DetNet-F trained on the legacy input (Quest 3 portrait frames turned once, every other camera as stored)."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -134,9 +134,11 @@ class HandsEvalConfig:
     match_iou: float = 0.3
     """Detector protocol: minimum IoU between a same-side detection and the ground-truth joint box."""
     detnet_onnx: Path | None = None
-    """``detnet``: handtrack's exported ``detnet_full.onnx`` of a model trained upright."""
+    """``detnet``: handtrack's exported ``detnet_pooled.onnx`` of a model trained on every camera as stored."""
+    detnet_int8_calibration: Path | None = None
+    """``detnet``: its ``detnet_calibration.rrd``; every convolution then runs in INT8 (trtkit)."""
     detnet_legacy_onnx: Path | None = None
-    """``detnet-legacy``: ``detnet_full.onnx`` of a model trained on the legacy input (the deployed DetNet-F)."""
+    """``detnet-legacy``: ``detnet_pooled.onnx`` of a model trained on the legacy input (the deployed DetNet-F)."""
     log_rrd: bool = True
     """Write hands_eval.rrd beside results.json."""
     timing: bool = False
@@ -330,7 +332,9 @@ def detnet_detector(name: ModelName, dataset: GtDataset, config: HandsEvalConfig
     weights: Path | None = config.detnet_onnx if name == "detnet" else config.detnet_legacy_onnx
     if weights is None:
         raise ValueError(f"{name} needs --{name}-onnx")
-    return DetNetHandDetectorConfig(weights=weights, quarter_turns=DETNET_TURNS[name].get(dataset, 0), backend=TensorRtBackendConfig()).setup()
+    calibration: Path | None = config.detnet_int8_calibration if name == "detnet" else None
+    return DetNetHandDetectorConfig(weights=weights, quarter_turns=DETNET_TURNS[name].get(dataset, 0), backend=TensorRtBackendConfig(use_cuda_graph=True),
+                                    int8_calibration=calibration).setup()
 
 
 def decode_samples(segment: HandGtSegment) -> UInt8[Tensor, "f h w 3"]:
@@ -442,7 +446,8 @@ def evaluate_segment(
 def log_segment_frames(
     model: ModelName, protocol: Protocol, dataset: GtDataset, segment: HandGtSegment, scored: list[ScoredHand], boxes: HandDetections, frame_offset: int
 ) -> None:
-    """Predictions next to ground truth on the ``eval_frame`` timeline, and per-frame mean errors as scalars."""
+    """Predictions next to ground truth on the ``eval_frame`` timeline, and per-frame mean errors as scalars; cleared
+    once the segment ends, as :func:`log_segment_ground_truth` clears its ground truth."""
     root: str = f"{dataset}/{segment.segment_id}"
     for frame in range(len(segment.sample_indices)):
         rr.set_time("eval_frame", sequence=frame_offset + frame)
@@ -470,6 +475,11 @@ def log_segment_frames(
             values: list[float] = [getattr(hand.errors, metric) for hand in rows if np.isfinite(getattr(hand.errors, metric))]
             if values:
                 rr.log(f"metrics/{model}/{protocol}/{dataset}/{metric}", rr.Scalars(float(np.mean(values))))
+    rr.set_time("eval_frame", sequence=frame_offset + len(segment.sample_indices))
+    rr.log(f"{root}/camera/image/{model}/{protocol}/boxes", rr.Clear(recursive=False))
+    for side in SIDES:
+        rr.log(f"{root}/camera/image/{model}/{protocol}/{side}", rr.Clear(recursive=False))
+        rr.log(f"{root}/camera/{model}/{protocol}/{side}", rr.Clear(recursive=False))
 
 
 def log_segment_ground_truth(dataset: GtDataset, segment: HandGtSegment, frames: UInt8[Tensor, "f h w 3"], frame_offset: int) -> None:
@@ -488,8 +498,12 @@ def log_segment_ground_truth(dataset: GtDataset, segment: HandGtSegment, frames:
             xyz: Float32[ndarray, "21 3"] = np.where(valid[:, None], segment.xyz_camera[frame, side_index], np.nan).astype(np.float32)
             rr.log(f"{root}/camera/image/gt/{side}", rr.Points2D(uv, keypoint_ids=np.arange(21, dtype=np.uint16), class_ids=0, radii=-2.0, show_labels=False))
             rr.log(f"{root}/camera/gt/{side}", rr.Points3D(xyz, keypoint_ids=np.arange(21, dtype=np.uint16), class_ids=0, radii=0.003, show_labels=False))
+    # The next segment follows on eval_frame: clear this one's entities, flat (recursive clears are deprecated since Rerun 0.45).
     rr.set_time("eval_frame", sequence=frame_offset + len(segment.sample_indices))
-    rr.log(root, rr.Clear(recursive=True))
+    rr.log(f"{root}/camera/image", rr.Clear(recursive=False))
+    for side in SIDES:
+        rr.log(f"{root}/camera/image/gt/{side}", rr.Clear(recursive=False))
+        rr.log(f"{root}/camera/gt/{side}", rr.Clear(recursive=False))
 
 
 def log_context() -> None:

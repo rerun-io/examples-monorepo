@@ -24,31 +24,56 @@ class UmetrackConfig(FrameLimitedConfig):
     """Read stacked source MP4s and their label files."""
 
     command: ClassVar[str] = "umetrack"
-    """CLI and catalog dataset name."""
+    """CLI name."""
     _target: type = field(default_factory=lambda: UmetrackDataset)
     """Dataset constructor."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "umetrack/raw_data")
     """Raw recording root, the source repository's ``raw_data/`` inside the dataset directory; ``download()`` fills it and conversion only reads it."""
-    sequences: tuple[str, ...] | None = None
-    """Domain/interaction/split/user/recording keys; None selects all."""
     only_layers: tuple[str, ...] | None = None
     """Convert only these layers, e.g. ``base projections`` to apply the upright turn: hand_pose and hand_mesh are world-space and
     do not change with it. None converts every layer."""
+
+    @property
+    def smoke_segments(self) -> tuple[str, ...]:
+        """Two of the smallest recordings, synthetic and real twins."""
+        return (
+            "synthetic/hand_hand/training/user_08/recording_01",  # the smallest recording (7 MB), synthetic, converted by the 2026-12-01 smoke
+            "real/hand_hand/training/user_08/recording_01",  # its real twin (8 MB): same user and take, real capture
+        )
 
 
 class UmetrackDataset(DataforgeDataset[UmetrackConfig, Path]):
     """One catalog dataset for real and synthetic captures."""
 
+    trail_rigs: ClassVar[tuple[int, ...]] = (0,)
+    """The headset: the moving rig(s) whose head trail ``dataforge-trail`` derives."""
+
+    selects_in_discover = True
+    """``discover()`` takes exact sequence keys and fails on one it cannot find."""
+    download_selects = True
+    """``download()`` fetches only the selected sequences."""
+
     layers: tuple[str, ...] = (paths.BASE_LAYER, paths.HAND_POSE_LAYER, paths.HAND_MESH_LAYER, paths.PROJECTIONS_LAYER)
 
-    def targets(self, identity: SequenceIdentity) -> dict[str, Path]:
-        targets: dict[str, Path] = super().targets(identity)
+    final_per_raw = 0.35
+    """The full run of 2026-09-26 (all 2,410 recordings, 168.7 GB -> 58.7 GB, ``dataforge-umetrack-rrd/timing``); the 2026-12-01
+    smoke run's two recordings wrote 0.19 (real) and 0.62 (synthetic, 7 MB)."""
+
+    def targets(self, identity: SequenceIdentity, *, force: bool = False) -> dict[str, Path]:
+        targets: dict[str, Path] = super().targets(identity, force=force)
         if self.config.only_layers is None:
             return targets
         unknown: set[str] = set(self.config.only_layers) - set(targets)
         if unknown:
             raise ValueError(f"umetrack has no layers {sorted(unknown)}; it writes {sorted(targets)}")
         return {layer: path for layer, path in targets.items() if layer in self.config.only_layers}
+
+    def raw_files(self, identity: SequenceIdentity, source: Path) -> tuple[Path, ...]:
+        """The recording's label JSON and video, and the shared index ``download`` wrote; none when ``only_layers`` leaves
+        other layers to write from them."""
+        if self.config.only_layers is not None:
+            return ()
+        return (source, source.with_suffix(".mp4"), *self.config.root.glob("umetrack_index_*.json"))
 
     def discover(self) -> list[tuple[SequenceIdentity, Path]]:
         """Pair every recording whose label and video are both present; a selected key must be."""
@@ -76,7 +101,8 @@ class UmetrackDataset(DataforgeDataset[UmetrackConfig, Path]):
     def remote_sequences(self) -> list[RemoteSequence]:
         """One entry per recording: its label JSON and stacked MP4, sized from the index."""
         return [
-            RemoteSequence(key, sum(remote.size_bytes for remote in files), tuple(remote.path for remote in files))
+            # Grouped by ``<real|synthetic>/<interaction>`` (``real/separate_hand``): capture kind and what the hands do.
+            RemoteSequence(key, sum(remote.size_bytes for remote in files), tuple(remote.path for remote in files), group="/".join(key.split("/")[:2]))
             for key, files in load_index(self.config.root).recordings().items()
         ]
 

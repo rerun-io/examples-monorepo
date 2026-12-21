@@ -18,7 +18,7 @@ BENCHMARKS_PATH: Path = Path(__file__).resolve().parents[1] / "benchmarks.toml"
 """Checked-in regression cases and measured baselines."""
 
 Tier: TypeAlias = Literal["smoke", "release", "listed", "euroc", "tumvi"]
-"""Smoke checks, release checks, additional listed MSD segments, EuRoC or TUM-VI (only on a catalog that holds ``vslam-lab-euroc`` / ``tum-vi``)."""
+"""Smoke checks, release checks, additional listed MSD segments, EuRoC or TUM-VI (only on a catalog that holds ``euroc`` / ``tum-vi``)."""
 DecodePath: TypeAlias = Literal["cpu_gray8_dav1d_1thread", "cpu_gray8_swscale_area_downscale3"]
 """Frozen pixel provenance.
 

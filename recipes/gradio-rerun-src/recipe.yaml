@@ -1,23 +1,22 @@
-# gradio-rerun (rerun-io/gradio-rerun-viewer at its 0.44.0 tag, edaf177, the source of the PyPI 0.44.0 wheel; main's
-# squashed "Release 0.44.0 (#79)", 6f162a7, differs only in its 0.45.0a1 version strings) with its embedded viewer
-# swapped for the canonical web viewer: packages/canonical-viewer's rust/crates/web (the stock re_viewer WebHandle plus
-# every viewer extension: gsplat, depth video), built for wasm32 from this repository at the same commit by
-# canonical_viewer.apis.build_web. The one patch swaps the frontend dependency @rerun-io/web-viewer 0.44.0 for the
+# gradio-rerun (rerun-io/gradio-rerun-viewer at its 0.46.1 tag, c879ad2, the source of the PyPI 0.46.1 wheel) with its
+# embedded viewer swapped for the canonical web viewer: packages/canonical-viewer's rust/crates/web (the stock
+# re_viewer WebHandle plus every viewer extension: gsplat, depth video), built for wasm32 from this repository at the
+# same commit by canonical_viewer.apis.build_web. The one patch swaps the frontend dependency @rerun-io/web-viewer 0.46.1 for the
 # directory build.sh fills with that build (package.json + pnpm-lock.yaml); the package shell (index.js, typings) is
 # the stock npm tarball's. Nothing is vendored.
 #
 # Consumed by the fdanyone-rerun envs only (the PyPI wheel in [feature.common] stays for the other apps; the fdanyone
 # envs do not compose it). pixi rebuilds it whenever one of the viewer source files listed below changes.
 context:
-  commit: edaf177d8e223ace1ee7b686acc5e3011b61b326
+  commit: c879ad2f1c8b3e8f5ebf8da4c4b7f1af9395f86f
 
 package:
   name: gradio-rerun-src
-  version: "0.44.0.edaf177"
+  version: "0.46.1.c879ad2"
 
 source:
   - url: https://github.com/rerun-io/gradio-rerun-viewer/archive/${{ commit }}.tar.gz
-    sha256: 38836b24a97c6008618735e6ac5c0ac1fd3526a2d67e82fa9946a9519434fc66
+    sha256: 0e5a1db9b7369709448df5558aa7cbeda4163368acb430fe4057eefa6c9040dc
     target_directory: gradio-rerun-viewer
     patches:
       - patches/0001-web-viewer-canonical-build.patch
@@ -60,27 +59,20 @@ source:
   - path: ../../packages/depth-video-viewer/Cargo.toml
     target_directory: depth-video-viewer
     use_gitignore: false
-  # The library files only: src/testdata (tests) stays out.
-  - path: ../../packages/depth-video-viewer/src/lib.rs
+  - path: ../../packages/depth-video-viewer/src
     target_directory: depth-video-viewer/src
     use_gitignore: false
-  - path: ../../packages/depth-video-viewer/src/archetype.rs
-    target_directory: depth-video-viewer/src
+  - path: ../../packages/depth-video-viewer/shader
+    target_directory: depth-video-viewer/shader
     use_gitignore: false
-  - path: ../../packages/depth-video-viewer/src/decoder.rs
-    target_directory: depth-video-viewer/src
-    use_gitignore: false
-  - path: ../../packages/depth-video-viewer/src/visualizer.rs
-    target_directory: depth-video-viewer/src
-    use_gitignore: false
-  # The stock @rerun-io/web-viewer 0.44.0 package: the shell around the canonical re_viewer.js / re_viewer_bg.wasm.
-  - url: https://registry.npmjs.org/@rerun-io/web-viewer/-/web-viewer-0.44.0.tgz
-    sha256: 2a4802e337c3c1eb7b6d7df5687723b927f52cfeb996a3b3fde0e0355c1ea558
+  # The stock @rerun-io/web-viewer 0.46.1 package: the shell around the canonical re_viewer.js / re_viewer_bg.wasm.
+  - url: https://registry.npmjs.org/@rerun-io/web-viewer/-/web-viewer-0.46.1.tgz
+    sha256: e269b2f4d4f9cabcea8a9a9590db978cf1aea96aa596f598c65509915574213a
     target_directory: web-viewer-npm
 
 build:
   # Bump with every patch or build script change (the build string hash does not follow the recipe content).
-  number: 2
+  number: 0
   noarch: python
   script:
     file: build.sh
@@ -90,7 +82,7 @@ requirements:
     # The canonical web toolchain ([feature.canonical-viewer] + [feature.rust-wasm32]).
     - rust 1.98.*
     - rust-std-wasm32-unknown-unknown 1.98.1.*
-    - wasm-bindgen-cli ==0.2.129
+    - wasm-bindgen-cli ==0.2.130
     - binaryen
     - clang
     - git
@@ -107,13 +99,13 @@ requirements:
     - python-build
     # gradio cc build imports gradio_rerun (which imports gradio and rerun).
     - gradio ==6.32.0
-    - rerun-sdk ==0.44.0
+    - rerun-sdk 0.46.*
   run:
     # The Python of the fdanyone envs and the import check; newer ones fail to import gradio itself today (3.13:
     # pydantic and typing-inspection mismatch; 3.15: pydub finds no audioop).
     - python 3.12.*
     - gradio >=6.0.0
-    - rerun-sdk ==0.44.0
+    - rerun-sdk 0.46.*
 
 tests:
   - python:
@@ -123,4 +115,4 @@ tests:
 
 about:
   homepage: https://github.com/rerun-io/gradio-rerun-viewer
-  summary: gradio-rerun 0.44.0 (edaf177) with the canonical web viewer (packages/canonical-viewer) as its embedded viewer
+  summary: gradio-rerun 0.46.1 (c879ad2) with the canonical web viewer (packages/canonical-viewer) as its embedded viewer

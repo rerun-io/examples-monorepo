@@ -913,3 +913,31 @@ def test_register_attaches_the_device_meshes_at_each_segments_own_rigs(tmp_path:
         assert sorted(entry.assets_for_segment(four)) == sorted([*phones, "devices__oak_d_pro_w__rig_04", "devices__quest3s__rig_05"])
         assert sorted(entry.assets_for_segment(three)) == sorted([*phones[:3], "devices__oak_d_pro_w__rig_03", "devices__quest3s__rig_04"])
         assert len(entry.assets()) == 8
+
+
+def test_an_empty_root_lists_the_pinned_hub_mirror_so_a_bench_tier_starts_from_scratch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Before the first download the root holds no episode; the listing is then the Hub mirror ``download`` fetches."""
+    from dataforge import tiers, transports
+    from dataforge.datasets import selfcap
+    from dataforge.datasets.selfcap import SelfcapConfig
+
+    def info(path: str, size: int) -> transports.HfFileInfo:
+        return transports.HfFileInfo(path, size, "0" * 64, "0" * 40)
+
+    listing: list[transports.HfFileInfo] = [
+        info("cut/2025-11-25/ca1c402b-0000/episodes/episode-001/ego/video.mp4", 300_000_000),
+        info("cut/2025-11-25/ca1c402b-0000/episodes/episode-001/quest/pose.csv", 1_000),
+        info("cut/2025-11-25/ca1c402b-0000/episodes/episode-002/ego/video.mp4", 200_000_000),
+        info("cut/2025-11-26/77aa11bb-0000/episodes/episode-009/ego/video.mp4", 100_000_000),
+        info("cut/2025-11-26/77aa11bb-0000/manifest.json", 10),
+    ]  # fmt: skip
+    monkeypatch.setattr(selfcap.transports, "hf_list_files", lambda repo, revision, path_in_repo=None: listing)
+    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "dataforge-bench" / "selfcap"))
+    rows = SelfcapConfig(root=tmp_path / "raw").setup().remote_sequences()
+    assert [(row.key, row.size_bytes, row.group) for row in rows] == [
+        ("2025-11-25/ca1c402b/ep001", 300_001_000, "2025-11-25"),
+        ("2025-11-25/ca1c402b/ep002", 200_000_000, "2025-11-25"),
+        ("2025-11-26/77aa11bb/ep009", 100_000_000, "2025-11-26"),
+    ]
+    narrowed, picked = tiers.pick(SelfcapConfig(root=tmp_path / "raw"), "bench")
+    assert picked and narrowed.sequences

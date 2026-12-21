@@ -1,4 +1,5 @@
 """Single-process training over shared DetNet/KeyNet producer pools."""
+import json
 import math
 import os
 import signal
@@ -122,7 +123,8 @@ class LoopSettings:
     """Epochs that use 'mean' before heatmap_reduction applies: 'pixel_sum' from initialisation drives the output ReLU dead."""
     heatmap_warmup_steps: int = 0
     """Global steps that use 'mean' (also while ``heatmap_warmup_epochs`` lasts). The warm-up that worked (probe A5) was one
-    2-segment epoch, about 120 steps; one epoch of a KeyNet cache is ~17 k steps, so cache runs count the warm-up in steps."""
+    2-segment epoch, about 120 steps; a Rerun-stream epoch is a step budget of thousands of steps, so long runs count the warm-up in
+    steps."""
     heatmap_ramp_steps: int = 0
     """Steps after ``heatmap_warmup_steps`` over which the pixel-sum heatmap terms grow geometrically from the 'mean' scale
     (1/324 of the pixel sum) to full weight, instead of jumping 324x in one step at an unchanged learning rate; the jump is
@@ -176,6 +178,30 @@ class ValidationTotals:
     """KeyNet error sums and presence counts."""
 
 
+RETIRED_STREAM_SETTINGS: dict[str, object] = {"detnet_cache": None, "keynet_cache": [], "keynet_other_hand_negatives": True}
+"""``StreamSettings`` fields of the on-disk caches #931 deleted, with the defaults every checkpoint before it saved."""
+
+
+def checkpoint_config(config_json: str) -> str:
+    """A checkpoint's saved training config, ready for the strict decoder: the retired cache settings dropped where they hold their
+    defaults (a pre-#931 run that trained from the catalog stream). Every other key stays, so an unknown one still fails the decode;
+    anything that is not a config object is returned as it is, for the decoder to report.
+
+    Raises:
+        ValueError: If the checkpoint trained from a retired on-disk cache: resuming it would change the data source.
+    """
+    saved: object = json.loads(config_json)
+    stream: object = saved.get("stream") if isinstance(saved, dict) else None
+    if not isinstance(stream, dict) or not RETIRED_STREAM_SETTINGS.keys() & stream.keys():
+        return config_json
+    for name, default in RETIRED_STREAM_SETTINGS.items():
+        if name in stream and stream[name] != default:
+            raise ValueError(f"the checkpoint trained with stream.{name}={stream[name]!r}, a retired on-disk cache setting (removed in #931); "
+                             "resuming it would change the data source, so start a new run from its weights instead")
+        stream.pop(name, None)
+    return json.dumps(saved)
+
+
 class Trainer:
     """Own models, SGD, validation, and resumable progress.
 
@@ -186,7 +212,8 @@ class Trainer:
     """
     def __init__(self, nets: Nets, detnet: OptimiserSettings, keynet: OptimiserSettings,
                  cadence: LoopSettings, run_dir: Path, device: str, *, resume: bool = False,
-                 max_val_batches: int = 20, config_json: str = '{}', keynet_init: Path | None = None) -> None:
+                 max_val_batches: int = 20, config_json: str = '{}', keynet_init: Path | None = None,
+                 detnet_init: Path | None = None) -> None:
         if max_val_batches < 1:
             raise ValueError('max_val_batches must be positive')
         self.cadence: LoopSettings = cadence
@@ -197,6 +224,10 @@ class Trainer:
         self.models: dict[str, nn.Module] = {}
         if nets in ('detnet', 'both'):
             self.models['detnet'] = DetNetF().to(self.device)
+            if detnet_init is not None:  # warm start (a fine-tune); resume still restores a checkpoint over it
+                from handtrack.pipeline import load_weights
+
+                load_weights(self.models['detnet'], detnet_init)
         if nets in ('keynet', 'both') and keynet_init is not None:
             # Warm start: the weights' own heads (pinch, visibility) and BatchNorm epsilon; a pinch head rides along untrained.
             from handtrack.pipeline import read_state
@@ -226,7 +257,7 @@ class Trainer:
                 # Import at the CLI boundary to avoid a module initialization cycle.
                 from handtrack.apis.train import Config, StreamSettings
 
-                old: Config = from_json(Config, self.state.config_json)
+                old: Config = from_json(Config, checkpoint_config(self.state.config_json))
                 new: Config = from_json(Config, config_json)
                 changes: dict[str, tuple[str, str]] = {}
                 for section in ('detnet', 'keynet', 'loop', 'stream'):

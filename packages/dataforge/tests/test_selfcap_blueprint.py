@@ -190,5 +190,4 @@ def test_table_fields_show_only_the_session_phones_and_soma_quality_sorted_by_se
     ]
     assert [(field.column, field.name) for field in fields.cards] == expected
     assert [(field.column, field.name) for field in fields.table] == expected
-    assert fields.hidden == ("property:capture:collector",)
     assert fields.sort_by == "property:calib:session"

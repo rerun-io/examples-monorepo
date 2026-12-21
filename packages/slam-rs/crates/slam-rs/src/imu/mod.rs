@@ -11,6 +11,21 @@ use kornia_staging_sensors::imu::ImuNoise;
 use kornia_staging_sensors::imu::IntegratedImuMeasurement;
 use nalgebra::Vector3;
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum NoiseModel<S: Scalar> {
+    Fixed(ImuNoise<S>),
+    PerStep { accel: Vector3<S>, gyro: Vector3<S> },
+}
+
+impl<S: Scalar> NoiseModel<S> {
+    pub(crate) fn per_step(calib: &Calibration<S>) -> Self {
+        Self::PerStep {
+            accel: calib.accel_noise_std.map(|x| x * x),
+            gyro: calib.gyro_noise_std.map(|x| x * x),
+        }
+    }
+}
+
 pub(crate) fn noise_from_calibration<S: Scalar>(
     calib: &Calibration<S>,
 ) -> Result<ImuNoise<S>, SensorError> {
@@ -76,58 +91,99 @@ pub enum AccumulateError {
 pub fn accumulate_to<S: Scalar>(
     measurement: &mut IntegratedImuMeasurement<S>,
     pending: Option<Popped<S>>,
-    mut pop: impl FnMut() -> Option<Popped<S>>,
+    pop: impl FnMut() -> Option<Popped<S>>,
     skip_past_ns: i64,
     until_ns: i64,
     noise: &ImuNoise<S>,
 ) -> Result<Option<Popped<S>>, AccumulateError> {
-    // the frame gap is what the measurement integrates over, so
-    // an empty or reversed one has no measurement.
+    accumulate(
+        measurement,
+        pending,
+        pop,
+        skip_past_ns,
+        until_ns,
+        Some(NoiseModel::Fixed(*noise)),
+    )
+}
+
+/// Kinematic-only counterpart to [`accumulate_to`] for frontend pose prediction,
+/// skipping 9x9 covariance and bias-Jacobian updates.
+pub fn accumulate_state_to<S: Scalar>(
+    measurement: &mut IntegratedImuMeasurement<S>,
+    pending: Option<Popped<S>>,
+    pop: impl FnMut() -> Option<Popped<S>>,
+    skip_past_ns: i64,
+    until_ns: i64,
+) -> Result<Option<Popped<S>>, AccumulateError> {
+    accumulate(measurement, pending, pop, skip_past_ns, until_ns, None)
+}
+
+pub(crate) fn accumulate<S: Scalar>(
+    measurement: &mut IntegratedImuMeasurement<S>,
+    pending: Option<Popped<S>>,
+    mut pop: impl FnMut() -> Option<Popped<S>>,
+    skip_past_ns: i64,
+    until_ns: i64,
+    noise: Option<NoiseModel<S>>,
+) -> Result<Option<Popped<S>>, AccumulateError> {
     if until_ns <= skip_past_ns {
         return Err(AccumulateError::NonMonotonicFrames {
             t0_ns: skip_past_ns,
             t1_ns: until_ns,
         });
     }
-    //  builds the measurement with `prev_frame->t_ns` and
-    // skips past that same variable. Any other origin times every sample
-    // against a start the measurement does not have.
     if skip_past_ns != measurement.start_timestamp_ns() {
         return Err(AccumulateError::StartTimeMismatch {
             start_timestamp_ns: measurement.start_timestamp_ns(),
             t0_ns: skip_past_ns,
         });
     }
-
+    let step = |m: &mut IntegratedImuMeasurement<S>, t: i64, a: &Vector3<S>, g: &Vector3<S>| {
+        match noise {
+            None => m.integrate_calibrated_state_only(t, a, g),
+            Some(NoiseModel::Fixed(n)) => m.integrate_calibrated(t, a, g, &n),
+            Some(NoiseModel::PerStep { accel, gyro }) => {
+                // The Jacobian contributes dt², so density²/dt yields variance proportional to dt.
+                // As in visloc-rs (MIT OR Apache-2.0), use the actual interval at frame splits.
+                let dt_ns = t
+                    .saturating_sub(m.start_timestamp_ns())
+                    .saturating_sub(m.dt_ns());
+                // Let the integrator report non-increasing timestamps before dividing by zero.
+                let inv_dt = S::from_literal(1e9 / dt_ns.max(1) as f64);
+                let n = ImuNoise::new(accel * inv_dt, gyro * inv_dt)?;
+                m.integrate_calibrated(t, a, g, &n)
+            }
+        }
+    };
     let mut pending: Option<Popped<S>> = pending.or_else(&mut pop);
-
-    // discard everything at or before the previous frameset.
     while let Some((t_ns, _, _)) = pending {
         if t_ns > skip_past_ns {
             break;
         }
         pending = pop();
     }
-    // integrate everything up to and including the frameset.
     while let Some((t_ns, gyro, accel)) = pending {
         if t_ns > until_ns {
             break;
         }
-        measurement.integrate_calibrated(t_ns, &accel, &gyro, noise)?;
+        step(measurement, t_ns, &accel, &gyro)?;
         pending = pop();
     }
-    // A measurement stopping before the frame is invalid; require a closing sample.
     if measurement.start_timestamp_ns() + measurement.dt_ns() < until_ns {
         let Some((_, gyro, accel)) = pending else {
             return Err(AccumulateError::MissingSampleAfterFrame { t1_ns: until_ns });
         };
-        measurement.integrate_calibrated(until_ns, &accel, &gyro, noise)?;
+        step(measurement, until_ns, &accel, &gyro)?;
     }
     Ok(pending)
 }
 
 fn eigen_dummy_precision<S: Scalar>() -> S {
-    S::from_literal(if std::mem::size_of::<S>() == 4 { 1e-5 } else { 1e-12 })
+    S::from_literal(if std::mem::size_of::<S>() == 4 {
+        1e-5
+    } else {
+        1e-12
+    })
 }
 
 /// Fires the near-antiparallel warning in [`gravity_from_first_accel`] once per

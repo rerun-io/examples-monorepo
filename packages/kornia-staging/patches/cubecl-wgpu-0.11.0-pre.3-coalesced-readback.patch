@@ -1,0 +1,295 @@
+diff --git a/src/compute/controller.rs b/src/compute/controller.rs
+index f49bbde..f21e536 100644
+--- a/src/compute/controller.rs
++++ b/src/compute/controller.rs
+@@ -1,9 +1,96 @@
++use alloc::sync::Arc;
+ use core::mem::MaybeUninit;
+ use cubecl_common::bytes::{AccessError, AccessPolicy, AllocationController, AllocationProperty};
+ use cubecl_runtime::memory_management::ManagedMemoryBinding;
+ use wgpu::BufferView;
+ 
++/// Shared backing for one coalesced staging readback; unmaps and releases its pooled page
++/// once every [`SharedStagingSlice`] referencing it has been dropped.
++pub(crate) struct SharedMappedStaging {
++    view: Option<BufferView>,
++    buffer: wgpu::Buffer,
++    _binding: ManagedMemoryBinding,
++}
++
++impl SharedMappedStaging {
++    pub(crate) fn init(binding: ManagedMemoryBinding, buffer: wgpu::Buffer) -> Arc<Self> {
++        let view = buffer.get_mapped_range(..).unwrap();
++        Arc::new(Self {
++            view: Some(view),
++            buffer,
++            _binding: binding,
++        })
++    }
++}
++
++impl Drop for SharedMappedStaging {
++    fn drop(&mut self) {
++        // Drop the mapped view before unmapping the underlying wgpu buffer.
++        drop(self.view.take());
++        self.buffer.unmap();
++    }
++}
++
++/// One slice inside a [`SharedMappedStaging`] readback with copy-on-write mutation support.
++pub(crate) struct SharedStagingSliceController {
++    shared: Arc<SharedMappedStaging>,
++    offset: usize,
++    len: usize,
++    owned: Option<Vec<u8>>,
++}
++
++impl SharedStagingSliceController {
++    pub(crate) fn new(shared: Arc<SharedMappedStaging>, offset: usize, len: usize) -> Self {
++        Self {
++            shared,
++            offset,
++            len,
++            owned: None,
++        }
++    }
++}
++
++impl AllocationController for SharedStagingSliceController {
++    fn alloc_align(&self) -> usize {
++        32
++    }
++
++    fn property(&self) -> AllocationProperty {
++        AllocationProperty::Pinned
++    }
++
++    unsafe fn memory_mut(
++        &mut self,
++        policy: AccessPolicy,
++    ) -> Result<&mut [MaybeUninit<u8>], AccessError> {
++        if self.owned.is_none() {
++            if !policy.copy_allowed() {
++                return Err(AccessError::WouldCopy);
++            }
++            let src: &[u8] = &self.shared.view.as_ref().unwrap()[self.offset..self.offset + self.len];
++            self.owned = Some(src.to_vec());
++        }
++        let buf = self.owned.as_mut().unwrap();
++        // SAFETY: MaybeUninit<u8> has the same layout as u8; caller writes initialized bytes.
++        Ok(unsafe {
++            std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<MaybeUninit<u8>>(), buf.len())
++        })
++    }
++
++    fn memory(&self, _policy: AccessPolicy) -> Result<&[MaybeUninit<u8>], AccessError> {
++        let bytes: &[u8] = match &self.owned {
++            Some(buf) => buf.as_slice(),
++            None => &self.shared.view.as_ref().unwrap()[self.offset..self.offset + self.len],
++        };
++        // SAFETY: MaybeUninit<u8> has the same layout as u8.
++        Ok(unsafe {
++            std::slice::from_raw_parts(bytes.as_ptr().cast::<MaybeUninit<u8>>(), bytes.len())
++        })
++    }
++}
++
+ /// Controller for managing wgpu staging buffers managed by a memory pool.
++#[allow(dead_code)]
+ pub struct WgpuAllocController {
+     view: Option<BufferView>,
+     buffer: wgpu::Buffer,
+@@ -53,6 +140,7 @@ impl AllocationController for WgpuAllocController {
+     }
+ }
+ 
++#[allow(dead_code)]
+ impl WgpuAllocController {
+     /// Creates a new allocation controller for a managed wgpu staging buffer.
+     ///
+diff --git a/src/compute/stream.rs b/src/compute/stream.rs
+index 8a775fc..b9570a8 100644
+--- a/src/compute/stream.rs
++++ b/src/compute/stream.rs
+@@ -6,7 +6,7 @@ use super::{
+ };
+ use crate::{
+     WgpuResource,
+-    controller::WgpuAllocController,
++    controller::{SharedMappedStaging, SharedStagingSliceController},
+     schedule::{Addresses, ScheduleTask},
+ };
+ use core::iter;
+@@ -51,6 +51,9 @@ enum Timings {
+     System(TimestampProfiler),
+ }
+ 
++/// Align every slice inside a coalesced readback buffer so typed casts (`f32`, `u64`, etc.) stay aligned.
++const READ_SLICE_ALIGN: u64 = 32;
++
+ #[derive(Debug)]
+ pub struct WgpuStream {
+     pub mem_manage: WgpuMemManager,
+@@ -268,40 +271,41 @@ impl WgpuStream {
+         descriptors: Vec<(WgpuResource, Shape, usize)>,
+     ) -> DynFut<Result<Vec<Bytes>, ServerError>> {
+         self.compute_pass = None;
+-        let mut staging_info = Vec::with_capacity(descriptors.len());
+-        let mut callbacks = Vec::with_capacity(descriptors.len());
++        let mut plan = Vec::with_capacity(descriptors.len());
++        let mut total_aligned: u64 = 0;
+ 
+         for (resource, shape, elem_size) in descriptors {
+             let size = shape.iter().product::<usize>() * elem_size;
+-
+-            // Zero-sized resources don't need a GPU copy.
+             if resource.size == 0 {
+-                staging_info.push(None);
++                plan.push(None);
+                 continue;
+             }
+-
+-            // Copying into a buffer has to be 4 byte aligned. We can safely do so, as
+-            // memory is 32 bytes aligned (see WgpuStorage).
+-            let align = wgpu::COPY_BUFFER_ALIGNMENT;
+-            let aligned_len = resource.size.div_ceil(align) * align;
+-            let (staging, binding) = self.mem_manage.reserve_staging(aligned_len).unwrap();
+-
+-            self.tasks_count += 1;
+-            self.encoder.copy_buffer_to_buffer(
+-                &resource.buffer,
+-                resource.offset,
+-                &staging.buffer,
+-                0,
+-                aligned_len,
+-            );
+-            staging_info.push(Some((staging, binding, size)));
++            let copy_len = resource.size.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
++            let dst_offset = total_aligned.next_multiple_of(READ_SLICE_ALIGN);
++            total_aligned = dst_offset + copy_len;
++            plan.push(Some((resource, dst_offset, copy_len, size)));
+         }
+ 
++        let staging_entry = if total_aligned > 0 {
++            let (staging, binding) = self.mem_manage.reserve_staging(total_aligned).unwrap();
++            for entry in plan.iter().flatten() {
++                let (resource, dst_offset, copy_len, _size) = entry;
++                self.tasks_count += 1;
++                self.encoder.copy_buffer_to_buffer(
++                    &resource.buffer,
++                    resource.offset,
++                    &staging.buffer,
++                    *dst_offset,
++                    *copy_len,
++                );
++            }
++            Some((staging, binding))
++        } else {
++            None
++        };
++
+         // Flush all commands to the queue, so GPU gets started on copying to the
+-        // staging buffer. This is also where accumulated stream errors resurface:
+-        // a kernel that failed at launch (e.g. a compilation error) never wrote
+-        // the buffers this read is about to return, so returning bytes instead of
+-        // the error would silently hand back stale memory.
++        // staging buffer. This is also where accumulated stream errors resurface.
+         let submitted = match self.flush_inner(StreamErrorMode {
+             ignore: false,
+             flush: true,
+@@ -310,54 +314,51 @@ impl WgpuStream {
+             Err(err) => return Box::pin(async move { Err(err) }),
+         };
+ 
+-        let mut pending = Vec::with_capacity(staging_info.len());
+-        for entry in staging_info {
+-            if let Some((staging, binding, size)) = entry {
+-                let (sender, receiver) = cubecl_environment::future::channel::bounded(1);
+-                staging
+-                    .buffer
+-                    .slice(..)
+-                    .map_async(wgpu::MapMode::Read, move |v| {
+-                        let _ = sender.try_send(v);
+-                    });
++        let slices: Vec<Option<(usize, usize)>> = plan
++            .into_iter()
++            .map(|entry| entry.map(|(_, dst_offset, _, size)| (dst_offset as usize, size)))
++            .collect();
+ 
+-                callbacks.push(Some(receiver));
+-                pending.push(Some((PendingMapGuard(Some((staging.buffer, binding))), size)));
+-            } else {
+-                callbacks.push(None);
+-                pending.push(None);
+-            }
+-        }
++        let Some((staging, binding)) = staging_entry else {
++            return Box::pin(async move {
++                Ok(vec![Bytes::from_bytes_vec(vec![]); slices.len()])
++            });
++        };
+ 
+-        if callbacks.iter().any(Option::is_some) {
+-            self.poll.start_polling_for(submitted);
+-        }
++        let (sender, receiver) = cubecl_environment::future::channel::bounded(1);
++        staging
++            .buffer
++            .slice(..)
++            .map_async(wgpu::MapMode::Read, move |v| {
++                let _ = sender.try_send(v);
++            });
++        let mut guard = PendingMapGuard(Some((staging.buffer, binding)));
++        self.poll.start_polling_for(submitted);
+ 
+         Box::pin(async move {
+-            for receiver in callbacks.iter().flatten() {
+-                receiver
+-                    .recv()
+-                    .await
+-                    .expect("Unable to receive buffer slice result.")
+-                    .expect("Failed to map buffer");
+-            }
+-
+-            let result = {
+-                pending
+-                    .into_iter()
+-                    .map(|entry| {
+-                        if let Some((mut guard, size)) = entry {
+-                            let (buffer, binding) = guard.0.take().unwrap();
+-                            let controller =
+-                                Box::new(WgpuAllocController::init(binding, buffer));
+-                            // SAFETY: The binding has initialized memory for at least `size` bytes.
+-                            unsafe { Bytes::from_controller(controller, size) }
+-                        } else {
+-                            Bytes::from_bytes_vec(vec![])
+-                        }
+-                    })
+-                    .collect()
+-            };
++            receiver
++                .recv()
++                .await
++                .expect("Unable to receive buffer slice result.")
++                .expect("Failed to map buffer");
++
++            let (buffer, binding) = guard.0.take().unwrap();
++            let shared = SharedMappedStaging::init(binding, buffer);
++            let result = slices
++                .into_iter()
++                .map(|entry| match entry {
++                    Some((offset, size)) => {
++                        let controller = Box::new(SharedStagingSliceController::new(
++                            Arc::clone(&shared),
++                            offset,
++                            size,
++                        ));
++                        // SAFETY: The coalesced staging buffer has initialized bytes for `offset..offset+size`.
++                        unsafe { Bytes::from_controller(controller, size) }
++                    }
++                    None => Bytes::from_bytes_vec(vec![]),
++                })
++                .collect();
+ 
+             Ok(result)
+         })

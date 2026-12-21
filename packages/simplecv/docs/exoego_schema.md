@@ -74,7 +74,7 @@ and is not part of `world_T_cam`.
   /rig_00                       static exo rig: AnyValues{schema_version, reference?, num_cameras};
                                 NO transform (implicit identity)
     /cam_00                     Transform3D = rig_T_cam = world_T_cam (static) + AnyValues{name, kind}
-      /pinhole                  Pinhole / PinholeWithDistortion (static)
+      /pinhole                  Pinhole / PinholeWithDistortion (static; per-frame intrinsics: §6.2)
         /video                  VideoStream (encoded samples, video_time timeline)
         /coco133_uv             Points2DWithConfidence (projected 2D keypoints)
         /depth                  DepthImage (optional)
@@ -85,9 +85,12 @@ and is not part of `world_T_cam`.
       /pinhole/video, /pinhole/coco133_uv
     /cam_01                     fixed rig_T_cam offset (multi-camera ego devices)
       /pinhole/video, /pinhole/coco133_uv
+    /cam_02                     kind "depth": a depth stream on its own pixel grid (§4), e.g. /pinhole/depth only
     /imu_00                     peer sensor (IMU — see §8; emitted by dataforge)
     /mag_00                     peer sensor (magnetometer — see §9; emitted by dataforge)
   /gt                           ground-truth annotations (v1 paths retained, see §5; additions §10–11)
+    /env_mesh                   static environment mesh (§5)
+    /boxes                      static 3D boxes (§17)
     /people/person_NN           a person's body model and contact (§15)
 ```
 
@@ -117,13 +120,18 @@ layers answer different questions and never borrow from each other.
   estimated after ingest. Everything else about provenance (source file, model,
   version, parameters) goes in the layer's property group and in static
   `AnyValues` on the entity.
-- Each entity is written by exactly one layer. Root statics that other layers
-  depend on (`ViewCoordinates`, the `AnnotationContext` of §6) are written by the
-  base layer.
+- Each component of an entity is written by exactly one layer. Two layers may
+  write one entity: base writes a rig node's static `AnyValues` and the gt layer its
+  temporal `world_T_rig`; a `sensor_metadata` layer adds calibration components to
+  an `imu_NN` node base declares. Root statics that other layers depend on
+  (`ViewCoordinates`, the `AnnotationContext` of §6) are written by the base layer.
 - The base layer carries the source's metadata as property groups named for what
-  they describe (`capture`, `episode`). Every other layer carries exactly one
-  property group named after the layer, so `property:<layer>:*` always says which
-  file produced it. A layer that carries only properties is not a layer.
+  they describe (`capture`, `episode`). Every other layer carries at most two: one
+  named after the layer (what it holds; optional when there is nothing to state) and
+  `run_<layer>`, the run record the shared writer adds to every layer (command,
+  commit, host, wall time). So `property:<layer>:*` and `property:run_<layer>:*`
+  always say which file produced a value. A layer that carries only properties is
+  not a layer. `dataforge-check-paths` checks these rules on a segment's files.
 - A layer that re-renders shipped numbers without changing them stays under `gt`
   (a mesh skinned from shipped joint angles, an asset placed by a shipped pose).
   A layer that changes numbers or adds model output writes under
@@ -133,6 +141,21 @@ layers answer different questions and never borrow from each other.
   Shipped label streams are never edited in place: a smoothing pass over the
   hands is a new layer `hand_pose_smoothed` writing `/world/pred/smoothed/...`,
   not a change to the layer that copies the source.
+
+### Motion paths *(optional, derived)*
+
+```
+/world/runs/<source>/trajectory   LineStrips3D, static: the whole path, one point per camera frame, a ui-point radius
+/world/runs/<source>/trail        LineStrips3D, one row per camera frame on video_time: the poses since the previous row
+```
+
+- `<source>` is `gt`, `slam`, `slam_rs`, `slam_rs_vio`, `colsfm`, or `rig_NN` for a trail derived from that rig's own
+  pose by the optional `trail` layer (dataforge: `dataforge-trail`, written for the worn datasets).
+- A pause over 1 s in a pose track starts a new strip of the trajectory, and no trail row spans it. The rig keeps its
+  last pose through a gap: a NaN pose row hides it (§2) but empties a 0.44 viewer's 3D views, so the path writers do
+  not emit one.
+- Viewers show a trail through a cursor-relative visible time range (cards 4 s, a chase view 5 s, an overview 10 s);
+  nothing else reads these entities.
 
 ## 4. Per-rig metadata
 
@@ -163,7 +186,12 @@ source; absence means unknown. They describe the rig pose on the same timelines
 as that pose and do not replace its `Transform3D` or the dropout rule in §2.
 
 Per camera, on `/world/rig_NN/cam_MM`: `name` (human stream label) and `kind`
-(`"rgb"` / `"grayscale"`, a best-effort content hint). Readers must also treat as
+(`"rgb"` / `"grayscale"` / `"depth"`, a best-effort content hint).
+**Depth cameras.** A depth image on the same pixel grid as a camera's image sits on that camera's `pinhole/depth`. A
+depth stream on another grid (another size or lens, such as a low-res ARKit depth map beside the wide camera) gets its
+own `cam_MM` with `kind = "depth"`, at that physical camera's `rig_T_cam`, with its own `Pinhole` and
+`pinhole/depth` (first writer: dataforge / Gen-HumanEgo `cam_06`). It has no video, so readers that look for video
+cameras skip it; `num_cameras` counts the video cameras only. Readers must also treat as
 optional the three further per-camera keys `camera_model`,
 `distortion_valid_radius` and `image_rotation_cw_deg`, which dataforge writes for
 the Monado SLAM Datasets.
@@ -207,6 +235,7 @@ GT lives under `/world/gt/...`, independent of the rig layout:
 /world/gt/mano/{left,right}/mesh       Mesh3D (verts metres, shared faces)
 /world/gt/mano/{left,right}/...        global_orient / hand_pose / betas / mp_21
 /world/gt/env_mesh                     Mesh3D (static environment)
+/world/gt/boxes                        Boxes3D (static 3D boxes, §17)
 ```
 
 Skeleton class IDs share the root `AnnotationContext` (§6):
@@ -271,7 +300,20 @@ When ingesting a recording:
 1. Read `schema_version` (`"exoego:v2"`) on any `/world/rig_*` node; refuse older
    revisions (the v1 flat layout has no reader).
 2. Walk `/world/rig_*/cam_*`. Each calibrated camera has a static `Pinhole`/
-   `PinholeWithDistortion` and a static `rig_T_cam` `Transform3D`.
+   `PinholeWithDistortion` and a static `rig_T_cam` `Transform3D`. A camera whose
+   intrinsics change per frame (autofocus breathing: ARKit ships a K per frame)
+   logs, on the same entity, only `Pinhole:image_plane_distance` static (its
+   static Pinhole) and one row per frame holding `Pinhole:image_from_camera` and
+   `Pinhole:resolution` (the 0.44 viewer resolves a pinhole from its temporal
+   rows and draws nothing from rows without a resolution). The resolution is
+   never static: a static resolution makes the entity a pinhole on every
+   timeline, also those without K rows, and the viewer warns "missing transform"
+   there.
+   The rows sit on `video_time` and, in a frame-indexed recording, on
+   `frame_index` (the nearest frame, as for the videos), so K resolves on either
+   timeline; per-frame distortion rows do the same. Readers take the intrinsics
+   latest-at the frame time. A static component shadows a temporal one of the
+   same name, so the per-frame `image_from_camera` is never also logged static.
 3. A **moving** rig has a temporal `world_T_rig` on its rig node; a **static** rig
    has none (implicit identity). Treat a temporal transform on an exo rig as an
    error.
@@ -370,6 +412,10 @@ fields rather than substitute another device's calibration.
 | `rate_hz` | Nominal sensor sample rate; not measured stream cadence |
 | `source` | Calibration source and any assumption or placeholder status |
 
+Values are scalars: one value per quantity for all three axes. A source that
+states them per axis (basalt) is accepted only when the three are equal; unequal
+values are an error, never averaged.
+
 The catalog column is, for example,
 `/world/rig_00/imu_00:simplecv.ImuCalibration:gyro_noise_density`.
 `ImuCalibration.from_catalog(table, imu_entity)` reads a static query into the
@@ -379,22 +425,67 @@ those remain the existing `Transform3D`.
 
 ### Calibration timing versus applied correction
 
-These are separate static `AnyValues` fields:
+The calibrated offset is a property of the source; the applied correction is a
+property of the conversion. They are logged apart, both `static=True`.
 
-| Entity | Fields | Meaning |
+**Applied correction**: `simplecv.imu_calibration.ImuTimeShift` on the IMU entity.
+
+| Field | Catalog column | Meaning / units |
 |---|---|---|
-| Camera | `camera_imu_time_offset_ns`, `time_offset_reference`, `time_offset_source` | Factory estimate: `t_imu = t_camera + offset`; reference is the full IMU entity path, source identifies the calibration entry. |
-| IMU | `applied_time_shift_ns`, `time_shift_source` | Signed relative alignment shift already added to the source IMU timestamps during ingestion, in ns; applies to gyro/accel children. |
+| `applied_ns` | `/world/rig_00/imu_00:simplecv.ImuTimeShift:applied_ns` (int64) | Signed relative alignment shift already added to the source IMU stamps during ingestion, in ns: `t_logged = t_raw + applied_ns`; applies to the gyro/accel children. |
+| `source` | `...:simplecv.ImuTimeShift:source` | Where the shift comes from, or "none applied". |
+| `spread_ns` | `...:simplecv.ImuTimeShift:spread_ns` (int64) | Spread of the per-camera offsets the shift was averaged from, in ns (RoboCap); absent when not averaged. |
+
+`ImuTimeShift.from_catalog(table, imu_entity)` reads it. Readers accept only the
+typed records in this section. Layers written before these archetypes state the
+same values as untyped `AnyValues` columns (`applied_time_shift_ns`,
+`time_shift_source`, `time_shift_spread_ns`, `camera_imu_time_offset_ns`,
+`time_offset_reference`, `time_offset_source`, and `gravity_ms2` on the IMU). A
+segment that carries such a column and not the typed record's key field
+(`applied_ns`, `offset_ns`, `magnitude_ms2`) is refused with an error that names
+the column: rewrite its `sensor_metadata` layer, or reconvert it. Where a
+rewritten layer sits over a base that keeps the old columns, the typed record is
+read and the old columns are ignored. Readers also refuse a malformed typed
+column: one valid value of the field's Arrow type (float64, int64 nanoseconds
+with component type `simplecv.components.Nanoseconds`, or text), never coerced.
+
+**Calibrated offset**: `simplecv.imu_calibration.CameraImuTimeOffset` on each camera entity.
+
+| Field | Catalog column | Meaning / units |
+|---|---|---|
+| `offset_ns` | `/world/rig_00/cam_02:simplecv.CameraImuTimeOffset:offset_ns` (int64) | Factory estimate: `t_imu = t_camera + offset_ns`, in ns. |
+| `reference` | `...:simplecv.CameraImuTimeOffset:reference` | Full path of the IMU entity the offset is to. |
+| `source` | `...:simplecv.CameraImuTimeOffset:source` | The calibration entry it comes from. |
+
 
 The applied correction describes a relative sensor alignment adjustment, not a
 shared timeline-origin change such as subtracting capture start from all sensors.
 For legacy RoboCap it is **-14,902,432 ns**. Log an explicit `0` where ingestion
-applied no relative correction; absence means unknown. These fields describe
-existing timestamps and must not trigger a second relative correction. Kalibr's
-floating-point seconds are rounded to integer nanoseconds at ingestion.
+applied no relative correction; absence means unknown, and a VIO consumer that
+needs the shift refuses the recording. These fields describe existing timestamps
+and must not trigger a second relative correction. Kalibr's floating-point
+seconds are rounded to integer nanoseconds at ingestion.
 
-Calibration and timing provenance belong to the recording. A static-only
-`sensor_metadata` layer can add them to an existing catalog segment without
+### Gravity
+
+`simplecv.imu_calibration.Gravity`, logged once on `/world` with `static=True`:
+gravity belongs to the world the recording was made in, not to one sensor, and a
+rig with two IMUs must not state it twice.
+
+| Field | Catalog column | Meaning / units |
+|---|---|---|
+| `magnitude_ms2` | `/world:simplecv.Gravity:magnitude_ms2` | Gravity magnitude, m/s². |
+| `source` | `/world:simplecv.Gravity:source` | Where the value comes from. |
+
+Absent means unknown; slam-rs then uses 9.81 m/s². A synthetic dataset states the
+value its IMU was generated with (TartanAir: 9.8). `Gravity.from_catalog(table, "/world")`
+refuses a table that holds an untyped `gravity_ms2` on any entity (an unmigrated
+layer) and no typed magnitude, instead of reading it as unknown; query the IMU
+entity together with `/world`.
+
+Calibration and timing provenance belong to the recording. dataforge writes each
+record a source states in the segment's static-only `sensor_metadata` layer, never in the
+base, so they can be rewritten, or added to an existing catalog segment, without
 rewriting its videos, samples, or poses. No existing entity paths change, so this
 optional extension remains `exoego:v2`.
 
@@ -571,6 +662,7 @@ on nothing else.
   Meta blurred, and logging them applies no blur to video pixels. Boxes we
   detect ourselves go under `pred/boxes/<label>` (§3, Layers versus paths).
 - Blueprints hide box entities by default.
+- 3D boxes in the world frame: §17.
 
 ## 14. Per-frame source provenance
 
@@ -661,6 +753,86 @@ so a per-camera label lands on that image and on nothing else (§13).
   `/world/pred/<name>/people/person_NN/contact/...` (§3, Layers versus paths).
 - Contact and visibility do not change the body: a reader that ignores them
   reads the same person.
+
+## 16. Preview layer *(optional — first writer: dataforge / `dataforge-preview`)*
+
+A segment may carry a **preview** layer: a short, small copy of what its segment-table card shows, so a table of many
+cards loads fast. A reader that ignores it reads the same segment. The layer holds nothing new: every entity in it is a
+copy of an entity the other layers write.
+
+**Layout:**
+
+```
+/__properties/preview                    property group: window_start_ns, window_end_ns, source_camera, width, height, encoder
+/preview/<path>                          a copy of <path> (e.g. /preview/world/gt/hands/left/...), window rows only
+/preview/camera                          static Transform3D, identity, parent_frame = tf#/preview/<source camera entity>
+/preview/camera/pinhole                  the source camera's Pinhole, intrinsics and resolution scaled to the preview video
+  /video                                 VideoStream: the source camera's video, re-encoded (AV1, fitted inside 480x270, keyframe every 30 frames, no B-frames)
+  /<child>                               the source pinhole's other children the card draws, 2D positions scaled the same way
+```
+
+- **Layer** `preview`; **timeline** `preview_time` (duration). Its values are the `video_time` values of the copied
+  rows; only rows inside the window exist, and the layer has no other timeline. A card set to `preview_time` loops over
+  the window.
+- **Window**: the whole segment if it lasts 15 s or less, else its middle 15 s, on `video_time` of the source camera's
+  video. Video samples are decoded from the keyframe before the window. The latest row before the window of each copied component is kept at the
+  window start, so state set before the window holds in it. `window_start_ns` (inclusive) and
+  `window_end_ns` (exclusive) record it.
+- **Source camera**: the reference camera (§4) of the ego rig (`kind = "ego"`) if there is one, else of `rig_00`; if
+  that reference is a grayscale camera and the rig has an RGB one, the RGB one. A reference that is not a camera falls
+  back to the rig's first camera with a video. A dataset may name another camera. `source_camera` records the video's
+  entity path.
+- **Video size**: the source scaled to fit inside 480x270, keeping its aspect, each side rounded to even; no padding
+  (padding would widen the frustum). `width` and `height` record the size. The scaled pinhole's intrinsics and the 2D
+  children's positions take the same scale.
+- **Copies** are exactly what the dataset's table card shows, at full rate inside the window, each at its own path below
+  `/preview`, so the card's view origins, content rules and overrides move by one prefix. Transform frames move with
+  them: `tf#/<path>` becomes `tf#/preview/<path>`. Only the source camera's video is re-encoded, and a static mesh over
+  `MESH_TRIANGLES` (an environment mesh) is copied decimated. A preview that comes out large (a few MB) from per-frame
+  content is fixed in the dataset's card (a skeleton instead of a per-frame mesh), not in this layer.
+- The layer writes no `RecordingInfo` and no segment property other than its own `preview` group: a second
+  `RecordingInfo` would collide with the base's when layers are stacked.
+
+## 17. 3D boxes *(first writer: dataforge / ARKitScenes)*
+
+Oriented boxes in the world frame: the furniture and objects a source annotated in a scene.
+
+**Layout:**
+
+```
+/world/gt/boxes                 Boxes3D (static) + AnyValues{instance_id}: every shipped box of the scene
+/world/pred/<name>/boxes        Boxes3D: a method's boxes (static or temporal), same layout
+```
+
+- One entity holds every box of the segment: `centers` and `half_sizes` in metres, `quaternions` (xyzw, a proper
+  rotation; each box turns about its own centre), and `labels`, the source's category string per box. `class_ids`
+  are optional; when present they come from the root `AnnotationContext` (§6.8). Boxes are static and share one
+  cadence, so §13's one-entity-per-label reason does not apply, and one entity keeps the catalog schema narrow (an
+  entity per box widens it and slows registration).
+- Identity: a static `AnyValues` `instance_id` (a list of strings, one per box, in box order) on the same entity holds
+  the source's own id verbatim. A reader matches boxes across layers by `instance_id`, never by index.
+- A scene the source annotated with no boxes gets an empty static batch.
+- Provenance (source file, annotation version) goes in static `AnyValues` on the entity. Boxes we estimate go under
+  `/world/pred/<name>/boxes` (§3, Layers versus paths).
+
+## 18. Video pointer *(first writer: dataforge / GSI RoboCap-10k in place)*
+
+A segment whose videos stay in a source rrd we never modify (registered as its own layer) points at them instead of
+copying them.
+
+```
+/world/rig_NN/cam_MM/pinhole/video   VideoFrameReference (no VideoStream): video_reference = the source's stream entity
+                                     (static), a timestamp per frame (offset from the stream's first sample)
+                                     + AnyValues{video_time_clock, frame_index_clock} (static): the source's names
+                                       for our clocks
+```
+
+- The target stream has only the source's clocks, so every layer of the segment also carries them, and readers index
+  video and labels on them together: `simplecv.catalog_video_reader.dataset_clock` gives the timeline, `video_source`
+  the stream entity. Every pointer of a dataset names the same clocks.
+- A camera with a pointer is a video camera (`simplecv.catalog_rig_layout`, `VIDEO_POINTER`).
+- 2D labels under the pinhole may carry a `CoordinateFrame` into the source image's frame (`tf#<source entity>`), so a
+  view of the source video draws them; both pinholes must be the same lens.
 
 These additive sections retain `exoego:v2`. An incompatible change to existing
 paths or meanings must increment the schema version and update this document.

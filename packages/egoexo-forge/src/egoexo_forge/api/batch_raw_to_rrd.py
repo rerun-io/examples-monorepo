@@ -268,7 +268,7 @@ def log_exoego_batch(
             # camera extrinsics, there's no from_parent=True so need to send as world_x_cam
             rr.send_columns(
                 f"{cam_log_path}",
-                indexes=[rr.TimeNanosColumn(timeline, shortest_timestamp[0:total_send_ego_cams])],
+                indexes=[rr.TimeColumn(timeline, duration=shortest_timestamp[0:total_send_ego_cams].astype("timedelta64[ns]"))],
                 columns=[
                     *rr.Transform3D.columns(
                         translation=rearrange(batch_world_t_cam[:total_send_ego_cams], "f d -> (f) d"),
@@ -305,7 +305,7 @@ def log_exoego_batch(
     )
     rr.send_columns(
         f"{parent_log_path}/keypoints",
-        indexes=[rr.TimeNanosColumn(timeline, shortest_timestamp[0:total_send])],
+        indexes=[rr.TimeColumn(timeline, duration=shortest_timestamp[0:total_send].astype("timedelta64[ns]"))],
         columns=[
             *rr.Points3D.columns(
                 positions=rearrange(
@@ -349,7 +349,7 @@ def log_exoego_batch(
             )
             rr.send_columns(
                 f"{exo_pinhole_path}/keypoints",
-                indexes=[rr.TimeNanosColumn(timeline, shortest_timestamp[0:total_send_exo])],
+                indexes=[rr.TimeColumn(timeline, duration=shortest_timestamp[0:total_send_exo].astype("timedelta64[ns]"))],
                 columns=[
                     *rr.Points2D.columns(
                         positions=rearrange(
@@ -412,7 +412,7 @@ def log_exoego_batch(
             )
             rr.send_columns(
                 f"{pinhole_log_path}/keypoints",
-                indexes=[rr.TimeNanosColumn(timeline, shortest_timestamp[0:total_send_ego])],
+                indexes=[rr.TimeColumn(timeline, duration=shortest_timestamp[0:total_send_ego].astype("timedelta64[ns]"))],
                 columns=[
                     *rr.Points2D.columns(
                         positions=rearrange(

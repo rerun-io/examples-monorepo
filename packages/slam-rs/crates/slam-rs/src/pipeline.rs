@@ -5,22 +5,25 @@ pub mod bootstrap;
 mod boundary;
 mod lag;
 mod lane;
+mod lookahead;
+mod recovery;
 mod rolling_shutter;
+mod scale;
 mod select;
 #[cfg(test)]
 mod tests;
 
 pub use boundary::{
-    Backend, FrontendTimings, ImageView, VioError, VioPose, VioResult, VioStatus, pose_from_xyzw,
-    pose_to_xyzw,
+    Backend, Divergence, DivergenceLimits, FrontendTimings, ImageView, VioError, VioPose,
+    VioResult, VioStatus, pose_from_xyzw, pose_to_xyzw,
 };
 pub use lane::FrontendLane;
 use lane::build_frontend;
+pub use recovery::Recovery;
+#[cfg(feature = "backend")]
+pub(crate) use recovery::align_gravity_up;
 pub use rolling_shutter::RollingShutter;
-pub use select::{
-    BackendRequest, Backends, GbaRequest, device_probes_run, follow_frontend, gba_probes_run,
-    gpu_probe, probe_back_end, select_backend,
-};
+pub use select::{BackendRequest, device_probes_run, gpu_adapter_name, gpu_probe, select_backend};
 
 use crate::{calib, config, duration_ns, estimator, frontend, imu, types};
 use nalgebra::{Isometry3, UnitQuaternion, Vector3};
@@ -31,6 +34,9 @@ use nalgebra::{Isometry3, UnitQuaternion, Vector3};
 /// the estimator and every pose see a 1920 px rig, and the tracker's cost stays that of the 1920 px mode.
 /// Keypoints and `Vio::calibration` are in the reduced pixels.
 pub const MAX_FULL_RESOLUTION_WIDTH: u32 = 2048;
+
+/// Name of the dedicated worker thread used for pipeline lookahead/lag overlap.
+pub(crate) const OVERLAP_THREAD_NAME: &str = "slam-rs-overlap";
 
 /// Frameset pipeline with optional one-frame estimator lag (D17, D24, M7).
 /// First preintegrate for the frontend prediction, run optical flow, then run
@@ -51,8 +57,6 @@ pub struct Vio<S: Scalar = f32> {
     frontend_pending: Option<imu::Popped<f64>>,
     /// Most recent estimated state; absent until the estimator publishes one.
     latest_state: Option<types::PoseVelBiasState<f64>>,
-    /// The frontend's own accelerometer and gyroscope preintegration noise.
-    frontend_noise: kornia_staging_sensors::imu::ImuNoise<f64>,
     /// The static bias calibration, applied to the frontend's samples in `f32`
     /// and cast back to `f64`.
     calib_f32: calib::Calibration<f32>,
@@ -97,15 +101,46 @@ pub struct Vio<S: Scalar = f32> {
     /// frontend of the next. Swapped with `frames`, never copied.
     #[cfg(feature = "backend")]
     lagged_frames: Option<(i64, frontend::input::FrameStorage)>,
-    /// The image slots of the keyframe stamps sent to the back end, bounded
-    /// by the Realtime query cap.
+    /// Eviction ring for Realtime keyframe image slots (`Some` in Realtime, bounded by
+    /// `backend_realtime_max_queued_queries`). `None` in Offline: Offline stamps own their
+    /// `ImageSlot` directly and backpressure on `sync_channel(OFFLINE_QUEUE_BOUND)` blocks
+    /// the producer instead of ever evicting keyframe images.
     #[cfg(feature = "backend")]
-    image_slots: crate::estimator::ImageSlots,
-    /// Where the global BA's PCG runs.
-    gba_lane: Backend,
+    image_slots: Option<crate::estimator::ImageSlots>,
+    /// Timestamp threshold set when an inertial bootstrap commits: keyframes strictly before
+    /// this timestamp were replayed without historical images and are expected to lack images.
+    #[cfg(feature = "backend")]
+    bootstrap_unimaged_before_t_ns: Option<i64>,
+    /// Number of replayed inertial-bootstrap keyframes submitted intentionally without images.
+    #[cfg(feature = "backend")]
+    bootstrap_unimaged_keyframes: u64,
+    /// One-time warning latch when per-frame extrinsics are used alongside the persistent map backend.
+    #[cfg(feature = "backend")]
+    warned_backend_extrinsics: bool,
+    /// Shared CPU pool for estimator linearization and QR (multi-threaded even on the GPU lane).
+    estimator_pool: Option<frontend::parallel::WorkPool>,
+    /// Runs lagged estimation or synchronous GPU image preparation beside measurement.
+    lag_worker: Option<rayon::ThreadPool>,
+    /// What [`Self::with_backend`] was given, for [`Self::reset`].
+    inputs: Box<VioInputs>,
+    imu_hold_shift_ns: i64,
+    scale: scale::Window,
+    /// Per-camera inverse-depth scratch reused across frames for cameras `>= 1`.
+    depth_scratch: Vec<Vec<f64>>,
+}
+
+/// The construction inputs of a [`Vio`], kept so [`Vio::reset`] can build it again.
+#[derive(Debug, Clone)]
+struct VioInputs {
+    config: config::VioConfig,
+    calibration: calib::Calibration<f64>,
+    options: frontend::flow::FrontendOptions,
+    backend: Backend,
 }
 
 pub use lag::OverlapTimings;
+pub use lookahead::Frameset;
+use lookahead::Overlap;
 
 /// A validated frameset whose pixels are owned by the pipeline.
 ///
@@ -124,8 +159,12 @@ impl<S: Scalar> PreparedTrack<'_, S> {
     ///
     /// The frontend or estimator errors returned by [`Vio::track`].
     pub fn finish(self) -> Result<VioResult, VioError> {
+        self.finish_with(Overlap::None)
+    }
+
+    fn finish_with(self, overlap: Overlap<'_, '_>) -> Result<VioResult, VioError> {
         match self.prediction {
-            Some(prediction) => self.vio.finish_track(self.t_ns, &prediction),
+            Some(prediction) => self.vio.finish_track(self.t_ns, &prediction, overlap),
             None => Ok(self.vio.result(VioStatus::NeedMoreImu, self.t_ns)),
         }
     }
@@ -145,50 +184,36 @@ impl<S: Scalar> Vio<S> {
         Self::with_backend(config, calibration, options, Backend::Cpu)
     }
 
-    /// The same pipeline on a named frontend backend (decision D21). With
-    /// `backend.enabled`, the global BA's PCG follows the frontend
-    /// ([`follow_frontend`], DESIGN Q2/Q7).
+    /// The same pipeline on a named frontend backend (decision D21).
     ///
     /// # Errors
     ///
     /// As [`Vio::new`], plus [`VioError::GpuUnavailable`] when `Gpu` is asked
-    /// for and this build has no `gpu` feature, and [`VioError::Frontend`] when
-    /// the device cannot size the frontend's buffers.
+    /// for and this build has no `gpu` feature, [`VioError::BackendUnavailable`]
+    /// when the config turns the back end on and this build has no `backend`
+    /// feature, and [`VioError::Frontend`] when the device cannot size the
+    /// frontend's buffers.
     pub fn with_backend(
         config: config::VioConfig,
-        calibration: calib::Calibration<f64>,
+        mut calibration: calib::Calibration<f64>,
         options: frontend::flow::FrontendOptions,
         backend: Backend,
     ) -> Result<Self, VioError> {
-        let gba: Backend = if config.backend_enabled {
-            follow_frontend(backend)
-        } else {
-            Backend::Cpu
-        };
-        Self::with_backends(
-            config,
-            calibration,
+        if config.backend_enabled && !cfg!(feature = "backend") {
+            return Err(VioError::BackendUnavailable);
+        }
+        if let [camera] = calibration.t_i_c.as_mut_slice()
+            && camera.translation == nalgebra::Vector3::zeros()
+            && let Some(offset) = config.vio_mono_camera_offset_m
+        {
+            camera.translation = offset.into();
+        }
+        let inputs = Box::new(VioInputs {
+            config: config.clone(),
+            calibration: calibration.clone(),
             options,
-            Backends {
-                frontend: backend,
-                gba,
-            },
-        )
-    }
-
-    /// [`Self::with_backend`] with the global BA's PCG lane named as well
-    /// ([`select_backend`] resolves both).
-    ///
-    /// # Errors
-    /// As [`Self::with_backend`].
-    #[cfg_attr(not(feature = "backend"), allow(unused_variables))]
-    pub fn with_backends(
-        config: config::VioConfig,
-        calibration: calib::Calibration<f64>,
-        options: frontend::flow::FrontendOptions,
-        backends: Backends,
-    ) -> Result<Self, VioError> {
-        let backend: Backend = backends.frontend;
+            backend,
+        });
         let camera_count: usize = calibration.t_i_c.len();
         let half: bool = !calibration.resolution.is_empty()
             && calibration
@@ -201,14 +226,47 @@ impl<S: Scalar> Vio<S> {
             calibration
         };
         let bootstrap = bootstrap::BootstrapPhase::for_config(&config, &calibration)?;
+        crate::sched::tune_worker_thread();
         let frontend: FrontendLane = build_frontend(&config, &calibration, options, backend)?;
+        let estimator_pool: Option<frontend::parallel::WorkPool> = match backend {
+            Backend::Cpu => frontend.cpu_pool(),
+            Backend::Gpu => {
+                let threads = options.threads.max(crate::sched::default_estimator_threads());
+                Some(
+                    frontend::parallel::WorkPool::new(threads)
+                        .map_err(|_| frontend::flow::FrontendError::ThreadPool { threads })?,
+                )
+            }
+        };
+        let lag_worker: Option<rayon::ThreadPool> = if config.port_frontend_lag
+            || config.port_keyframe_solve_deferred
+            || (backend == Backend::Gpu
+                && camera_count > 1
+                && estimator_pool
+                    .as_ref()
+                    .and_then(|p| p.thread_pool())
+                    .is_some())
+        {
+            Some(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .thread_name(|_| OVERLAP_THREAD_NAME.to_owned())
+                    .start_handler(|_| crate::sched::tune_worker_thread())
+                    .build()
+                    .map_err(|error| VioError::EstimatorThread(error.to_string()))?,
+            )
+        } else {
+            None
+        };
         let rolling_shutter: Option<RollingShutter> = RollingShutter::for_calibration(&calibration)
             .map_err(frontend::flow::FrontendError::from)?;
         let calib_f32: calib::Calibration<f32> = calibration.cast();
-        let frontend_noise: kornia_staging_sensors::imu::ImuNoise<f64> =
-            crate::imu::noise_from_calibration(&calibration)?;
+        // Validate IMU noise parameters upfront so invalid calibrations fail in `with_backend`.
+        let _validated_noise = crate::imu::noise_from_calibration(&calibration)?;
         #[cfg(feature = "backend")]
         let query_cap: usize = config.backend_realtime_max_queued_queries.get();
+        #[cfg(feature = "backend")]
+        let backend_mode: config::BackendMode = config.backend_mode;
         #[cfg(feature = "backend")]
         let map_runner = config
             .backend_enabled
@@ -216,8 +274,8 @@ impl<S: Scalar> Vio<S> {
                 let rig = crate::backend::BackendRig::new(&calibration)
                     .map_err(|error| VioError::BackendRig(error.to_string()))?;
                 crate::backend::BackendRunner::new(
-                    crate::backend::MapBackend::new(&config, rig, backends.gba),
-                    config.backend_mode,
+                    crate::backend::MapBackend::new(&config, rig),
+                    backend_mode,
                     query_cap,
                 )
                 .map_err(|error| VioError::BackendThread(error.to_string()))
@@ -228,13 +286,19 @@ impl<S: Scalar> Vio<S> {
             estimator::SqrtKeypointVio::new(calibration.cast(), config)?;
         #[cfg(feature = "backend")]
         estimator.emit_map_stamps(map_runner.is_some());
+        let imu_hold_shift_ns: i64 = if inputs.config.port_imu_centered_hold {
+            (0.5e9 / inputs.calibration.imu_update_rate).round() as i64
+        } else {
+            0
+        };
         Ok(Self {
+            imu_hold_shift_ns,
+            scale: Default::default(),
             frontend,
             estimator,
             frontend_imu: std::collections::VecDeque::new(),
             frontend_pending: None,
             latest_state: None,
-            frontend_noise,
             calib_f32,
             frames: frontend::input::FrameStorage::new(backend == Backend::Gpu),
             next_frames: frontend::input::PackedImages::default(),
@@ -256,9 +320,92 @@ impl<S: Scalar> Vio<S> {
             #[cfg(feature = "backend")]
             lagged_frames: None,
             #[cfg(feature = "backend")]
-            image_slots: crate::estimator::ImageSlots::new(query_cap),
-            gba_lane: backends.gba,
+            image_slots: (backend_mode == config::BackendMode::Realtime)
+                .then(|| crate::estimator::ImageSlots::new(query_cap)),
+            #[cfg(feature = "backend")]
+            bootstrap_unimaged_before_t_ns: None,
+            #[cfg(feature = "backend")]
+            bootstrap_unimaged_keyframes: 0,
+            #[cfg(feature = "backend")]
+            warned_backend_extrinsics: false,
+            estimator_pool,
+            lag_worker,
+            inputs,
+            depth_scratch: Vec::new(),
         })
+    }
+
+    /// Start over as if just built: an empty window, no IMU, no tracks, new keypoint IDs and a new world frame.
+    ///
+    /// For callers that detect a diverged estimate (see [`VioPose::divergence`]). The GPU lane keeps its compiled
+    /// kernels: CubeCL caches them on the shared device client, so only the buffers are allocated again.
+    ///
+    /// # Errors
+    /// As [`Self::with_backend`] with the same inputs.
+    pub fn reset(&mut self) -> Result<(), VioError> {
+        let VioInputs {
+            config,
+            calibration,
+            options,
+            backend,
+        } = (*self.inputs).clone();
+        *self = Self::with_backend(config, calibration, options, backend)?;
+        Ok(())
+    }
+
+    /// Track a few synthetic framesets, then [`Self::reset`], so the first real frameset does not wait for the GPU
+    /// lane's kernels to compile (a few hundred ms on a mobile GPU, enough to drop live frames).
+    ///
+    /// # Errors
+    /// As [`Self::reset`]; the synthetic framesets' own tracking results are ignored.
+    pub fn warm_up(&mut self) -> Result<(), VioError> {
+        const FRAME_NS: i64 = 16_666_667;
+        let rasters: Vec<(usize, usize, Vec<u8>)> = self
+            .inputs
+            .calibration
+            .resolution
+            .iter()
+            .map(|&[width, height]| {
+                let (width, height) = (width as usize, height as usize);
+                // High-contrast 8x8 checkerboard triggers FAST corners across every cell so
+                // pyramid, detector, temporal KLT, one-wait selection, and stereo KLT all compile.
+                let texture = (0..width * height)
+                    .map(|i| {
+                        let x = i % width;
+                        let y = i / width;
+                        if (((x / 8) ^ (y / 8)) & 1) != 0 {
+                            220u8
+                        } else {
+                            30u8
+                        }
+                    })
+                    .collect();
+                (width, height, texture)
+            })
+            .collect();
+        let views: Vec<ImageView<'_>> = rasters
+            .iter()
+            .map(|(width, height, data)| ImageView {
+                width: *width,
+                height: *height,
+                stride: *width,
+                data,
+            })
+            .collect();
+        let gravity: [f64; 3] = [0.0, 0.0, self.inputs.calibration.gravity_ms2];
+        for frame in 1..=3 {
+            // Push past `frame * FRAME_NS` so the closing IMU sample exists and tracking executes;
+            // sample 11 repeats the next frame's sample 1 and `push_imu` intentionally rejects it.
+            for sample in 1..=11 {
+                let _ = self.push_imu(
+                    (frame - 1) * FRAME_NS + sample * FRAME_NS / 10,
+                    [0.0; 3],
+                    gravity,
+                );
+            }
+            let _ = self.track(frame * FRAME_NS, &views);
+        }
+        self.reset()
     }
 
     /// The rig's calibration, as the frontend and the estimator read it.
@@ -351,8 +498,27 @@ impl<S: Scalar> Vio<S> {
         self.map_runner.as_ref().map(|runner| runner.mode())
     }
 
+    /// Keyframes whose Offline loop-closing query unexpectedly lacked images
+    /// (excluding keyframes replayed from an inertial bootstrap window, which
+    /// intentionally carry no images). Always `0` in a healthy Offline run.
+    #[cfg(feature = "backend")]
+    pub fn offline_unexpected_without_images(&self) -> u64 {
+        if self.backend_mode() != Some(config::BackendMode::Offline) {
+            return 0;
+        }
+        self.read_map(|map| map.loop_closing().map(|loops| loops.counts()))
+            .flatten()
+            .map_or(0, |counts| {
+                counts
+                    .without_images
+                    .saturating_sub(self.bootstrap_unimaged_keyframes)
+                    .max(counts.images_stripped)
+            })
+    }
+
     /// Wait until the back end has taken every stamp the window has handed it.
-    /// Immediate in Offline or with the back end off. [`Self::flush`] calls it.
+    /// [`Self::flush`] calls it. In Offline mode, warns if any non-bootstrap
+    /// keyframe lost its images.
     ///
     /// # Panics
     ///
@@ -362,6 +528,20 @@ impl<S: Scalar> Vio<S> {
         #[cfg(feature = "backend")]
         if let Some(runner) = self.map_runner.as_mut() {
             runner.flush();
+            if runner.mode() == config::BackendMode::Offline {
+                let unexpected = self.offline_unexpected_without_images();
+                if unexpected > 0 {
+                    let counts = self
+                        .read_map(|map| map.loop_closing().map(|loops| loops.counts()))
+                        .flatten()
+                        .unwrap_or_default();
+                    log::warn!(
+                        "loop closing (Offline): {unexpected} non-bootstrap keyframe(s) lacked images (without_images={}, images_stripped={}); this is a bug",
+                        counts.without_images,
+                        counts.images_stripped,
+                    );
+                }
+            }
         }
     }
 
@@ -370,17 +550,31 @@ impl<S: Scalar> Vio<S> {
     /// sends them: tracking never waits for the back end.
     fn step_map(&mut self) {
         #[cfg(feature = "backend")]
+        for stamp in self.estimator.take_map_stamps() {
+            self.submit_map_stamp(stamp);
+        }
+    }
+
+    /// Attach any retained keyframe images and hand one stamp to the back end.
+    #[cfg(feature = "backend")]
+    fn submit_map_stamp(&mut self, mut stamp: crate::estimator::MapStamp) {
         if let Some(runner) = self.map_runner.as_mut() {
-            for mut stamp in self.estimator.take_map_stamps() {
-                if let crate::estimator::MapStamp::Keyframe(keyframe) = &mut stamp {
-                    keyframe.images = self
-                        .keyframe_images
-                        .remove(&keyframe.t_ns)
-                        .map(|images| self.image_slots.hold(images));
-                    self.keyframe_images.retain(|&t_ns, _| t_ns > keyframe.t_ns);
+            if let crate::estimator::MapStamp::Keyframe(keyframe) = &mut stamp {
+                let images = self.keyframe_images.remove(&keyframe.t_ns);
+                if images.is_none()
+                    && self
+                        .bootstrap_unimaged_before_t_ns
+                        .is_some_and(|limit| keyframe.t_ns < limit)
+                {
+                    self.bootstrap_unimaged_keyframes += 1;
                 }
-                runner.submit(stamp);
+                keyframe.images = images.map(|images| match self.image_slots.as_mut() {
+                    Some(slots) => slots.hold(images),
+                    None => crate::estimator::ImageSlot::new(images),
+                });
+                self.keyframe_images.retain(|&t_ns, _| t_ns > keyframe.t_ns);
             }
+            runner.submit(stamp);
         }
     }
 
@@ -410,6 +604,20 @@ impl<S: Scalar> Vio<S> {
                 _ => return,
             }
         };
+        if let Some((bytes, frame_layout)) = frames.packed_u8_frames() {
+            self.keyframe_images.insert(
+                t_ns,
+                crate::estimator::KeyframeImages::packed(bytes, frame_layout),
+            );
+            return;
+        }
+        if let frontend::input::FrameStorage::Dense(dense) = frames {
+            self.keyframe_images.insert(
+                t_ns,
+                crate::estimator::KeyframeImages::from_u16_images(&dense.images),
+            );
+            return;
+        }
         let Ok(images) = frames
             .view()
             .iter()
@@ -422,7 +630,7 @@ impl<S: Scalar> Vio<S> {
         };
         self.keyframe_images.insert(
             t_ns,
-            crate::estimator::KeyframeImages(std::sync::Arc::new(images)),
+            crate::estimator::KeyframeImages::from_u16_images(&images),
         );
     }
 
@@ -439,11 +647,6 @@ impl<S: Scalar> Vio<S> {
     /// Which frontend backend this pipeline runs.
     pub fn backend(&self) -> Backend {
         self.frontend.backend()
-    }
-
-    /// Where the global BA's PCG runs.
-    pub fn gba_lane(&self) -> Backend {
-        self.gba_lane
     }
 
     /// What the frontend lane cost on the last frameset that ran it.
@@ -492,7 +695,7 @@ impl<S: Scalar> Vio<S> {
     pub fn finish_deferred_keyframe(&mut self) -> Result<(), VioError> {
         if let Some(stats) = self
             .estimator
-            .finish_deferred_keyframe(self.frontend.cpu_pool().as_ref())?
+            .finish_deferred_keyframe(self.estimator_pool.as_ref())?
         {
             self.last_deferred = Some(Box::new(stats));
         }
@@ -511,6 +714,14 @@ impl<S: Scalar> Vio<S> {
         self.bootstrap.newest_imu_t_ns(&self.estimator)
     }
 
+    /// Whether the IMU reaches strictly past `t_ns`, so the frame at `t_ns` can be tracked.
+    ///
+    /// It asks whichever part owns the IMU now: the inertial bootstrap while it runs (a one-camera inertial start
+    /// gives the estimator no IMU until the bootstrap commits), else the estimator.
+    pub fn imu_covers_frame(&self, t_ns: i64) -> bool {
+        self.bootstrap.imu_covers_frame(&self.estimator, t_ns)
+    }
+
     /// Add one IMU sample: `gyro` in rad/s, `accel` in m/s², both in the rig
     /// frame, uncalibrated (the static bias calibration is applied inside).
     ///
@@ -521,6 +732,7 @@ impl<S: Scalar> Vio<S> {
     /// Whatever [`check_imu_sample`] refuses: a duplicate or out-of-order
     /// timestamp, never a silent reorder, and a non-finite component.
     pub fn push_imu(&mut self, t_ns: i64, gyro: [f64; 3], accel: [f64; 3]) -> Result<(), VioError> {
+        let t_ns: i64 = t_ns + self.imu_hold_shift_ns;
         check_imu_sample(t_ns, &gyro, &accel, self.last_imu_t_ns())?;
         let sample: kornia_staging_sensors::imu::CombinedImuSample =
             kornia_staging_sensors::imu::CombinedImuSample {
@@ -528,6 +740,9 @@ impl<S: Scalar> Vio<S> {
                 gyro: gyro.into(),
                 accel: accel.into(),
             };
+        if self.camera_count == 1 && self.scale.active(&self.inputs.config.vio_scale_refine_s) {
+            self.scale.push_imu(calibrated(&self.calib_f32, &sample));
+        }
         self.frontend_imu.push_back(sample);
         self.bootstrap
             .push_imu(&mut self.estimator, sample, &self.calib_f32);
@@ -614,14 +829,37 @@ impl<S: Scalar> Vio<S> {
         self.prepare_track(t_ns, images)?.finish()
     }
 
-    /// Track this frame and prepare the next frame's image-only GPU work while
-    /// waiting for this one's result. CPU tracking ignores the valid hint.
+    /// Track a frameset with per-frame camera-to-IMU extrinsics (`T_i_c`, one per camera).
+    ///
+    /// Intended for articulated rigs (such as a stereo head on pan/tilt joints above a
+    /// body-mounted IMU). Each frame's extrinsics stay attached to its window pose/state until
+    /// marginalized, and drive temporal KLT warp prediction across head motion.
+    ///
+    /// When the persistent map backend (`backend.enabled`) is active, the map, GBA, and loop
+    /// closure currently continue to use the static `calib.t_i_c` (a one-time warning is logged
+    /// on the first articulated frame). Lookahead overlap is disabled on frames carrying
+    /// per-frame extrinsics.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::track`], plus [`VioError::Extrinsic`] if `t_i_c` does not match the rig or
+    /// contains non-finite values.
+    pub fn track_with_extrinsics(
+        &mut self,
+        t_ns: i64,
+        images: &[ImageView<'_>],
+        t_i_c: &[crate::lie::Se3<f64>],
+    ) -> Result<VioResult, VioError> {
+        self.track_frameset(Frameset::new(t_ns, images).with_extrinsics(t_i_c), None)
+    }
+
+    /// Track this frame and prepare the next frame's pixels. With IMU coverage
+    /// through the hint, GPU KLT also uses the updated state and scene depth.
     ///
     /// The next call still supplies its images normally. A skipped timestamp or
-    /// changed image discards cached work, as do plain `track` and `prepare_track`.
-    /// No IMU coverage is required for
-    /// the lookahead, and the returned result has the same timestamp and values
-    /// as [`Self::track`]. Callers without future images keep using `track`.
+    /// changed image discards cached work.
+    /// A hint without IMU coverage only prepares images. The synchronous result
+    /// still belongs to this frame.
     ///
     /// # Errors
     ///
@@ -633,32 +871,46 @@ impl<S: Scalar> Vio<S> {
         images: &[ImageView<'_>],
         lookahead: Option<(i64, &[ImageView<'_>])>,
     ) -> Result<VioResult, VioError> {
-        if let Some((next_t_ns, next_images)) = lookahead {
-            check_frameset(next_images, self.camera_count)?;
-            let shift = usize::from(self.half);
-            self.frontend.check_frameset(
-                next_t_ns,
-                next_images.iter().map(|image| (image.width >> shift, image.height >> shift)),
-            )?;
-            if next_t_ns <= t_ns {
+        self.track_frameset(
+            Frameset::new(t_ns, images),
+            lookahead.map(|(next_t, next_views)| Frameset::new(next_t, next_views)),
+        )
+    }
+
+    fn validate_frameset(&self, frameset: Frameset<'_, '_>) -> Result<(), VioError> {
+        if let Some(ext) = frameset.t_i_c {
+            crate::ba_base::check_frame_extrinsics(self.camera_count, ext)?;
+        }
+        check_frameset(frameset.views, self.camera_count)?;
+        // A half-resolution rig takes full-size frames and tracks them reduced by two.
+        let shift = usize::from(self.half);
+        self.frontend.check_frameset(
+            frameset.t_ns,
+            frameset
+                .views
+                .iter()
+                .map(|image| (image.width >> shift, image.height >> shift)),
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn track_frameset(
+        &mut self,
+        current: Frameset<'_, '_>,
+        lookahead: Option<Frameset<'_, '_>>,
+    ) -> Result<VioResult, VioError> {
+        if let Some(next) = lookahead {
+            self.validate_frameset(next)?;
+            if next.t_ns <= current.t_ns {
                 return Err(frontend::flow::FrontendError::NonMonotonicFrameset {
-                    previous_t_ns: t_ns,
-                    t_ns: next_t_ns,
+                    previous_t_ns: current.t_ns,
+                    t_ns: next.t_ns,
                 }
                 .into());
             }
         }
-        let prepared = self.prepare_track_hinted(t_ns, images)?;
-        if prepared.prediction.is_some()
-            && prepared.vio.frontend.backend() == Backend::Gpu
-            && let Some((next_t_ns, next_images)) = lookahead
-        {
-            let vio = &mut *prepared.vio;
-            vio.next_frames.fill(next_images, vio.half);
-            vio.frontend
-                .queue_lookahead(next_t_ns, &mut vio.next_frames)?;
-        }
-        prepared.finish()
+        let (prepared, overlap) = self.prepare_track_for(current, lookahead)?;
+        prepared.finish_with(overlap)
     }
 
     /// Validate and widen borrowed pixels before releasing their owner.
@@ -674,18 +926,18 @@ impl<S: Scalar> Vio<S> {
         t_ns: i64,
         images: &[ImageView<'_>],
     ) -> Result<PreparedTrack<'_, S>, VioError> {
-        let prepared = self.prepare_track_hinted(t_ns, images)?;
+        let (prepared, _) = self.prepare_track_for(Frameset::new(t_ns, images), None)?;
         if prepared.prediction.is_some() {
             prepared.vio.frontend.discard_lookahead();
         }
         Ok(prepared)
     }
 
-    fn prepare_track_hinted(
+    fn prepare_track_for<'a, 'b>(
         &mut self,
-        t_ns: i64,
-        images: &[ImageView<'_>],
-    ) -> Result<PreparedTrack<'_, S>, VioError> {
+        current: Frameset<'_, '_>,
+        lookahead: Option<Frameset<'a, 'b>>,
+    ) -> Result<(PreparedTrack<'_, S>, Overlap<'a, 'b>), VioError> {
         // Every refusal is decided here, before **any** mutation, and the
         // coverage test is one of them. Everything below moves the pipeline
         // forward irreversibly — the frontend's own preintegrator eats its
@@ -699,30 +951,45 @@ impl<S: Scalar> Vio<S> {
         // `process_frame` still re-runs for callers that hold it directly; the
         // coverage predicate is the estimator's, and `process_frame` still runs
         // it as its second line.
-        check_frameset(images, self.camera_count)?;
-        // A half-resolution rig takes full-size frames and tracks them reduced by two.
-        let shift = usize::from(self.half);
-        self.frontend.check_frameset(
-            t_ns,
-            images.iter().map(|image| (image.width >> shift, image.height >> shift)),
-        )?;
-        if !self.bootstrap.imu_covers_frame(&self.estimator, t_ns) {
-            return Ok(PreparedTrack {
-                vio: self,
-                t_ns,
-                prediction: None,
-            });
+        self.validate_frameset(current)?;
+        if !self.imu_covers_frame(current.t_ns) {
+            return Ok((
+                PreparedTrack {
+                    vio: self,
+                    t_ns: current.t_ns,
+                    prediction: None,
+                },
+                Overlap::None,
+            ));
+        }
+
+        if let Some(ext) = current.t_i_c {
+            #[cfg(feature = "backend")]
+            if self.map_runner.is_some() && !self.warned_backend_extrinsics {
+                self.warned_backend_extrinsics = true;
+                log::warn!(
+                    "slam-rs: per-frame extrinsics active with backend enabled; \
+                     the persistent map, GBA, and loop closure currently use static calib.t_i_c"
+                );
+            }
+            self.frontend.set_frame_extrinsics(Some(ext));
+            let ext_s: Vec<crate::lie::Se3<S>> = ext.iter().map(crate::lie::Se3::cast).collect();
+            self.estimator
+                .set_frame_extrinsics_owned(current.t_ns, ext_s)?;
+        } else {
+            self.frontend.set_frame_extrinsics(None);
         }
 
         // Before the first estimated state, both prediction poses are identity.
         let mark: std::time::Instant = std::time::Instant::now();
+        let overlap = self.classify_overlap(current.t_i_c.is_some(), lookahead);
         let prediction: frontend::flow::PosePrediction = match self.latest_state {
             Some(latest) if self.frontend.config().port_frontend_lag => {
-                self.lagged_prediction(t_ns, &latest)?
+                self.lagged_prediction(current.t_ns, &latest)?
             }
             Some(latest) => {
                 let pim: kornia_staging_sensors::imu::IntegratedImuMeasurement<f64> =
-                    self.frontend_preintegrate(t_ns, &latest)?;
+                    self.frontend_preintegrate(current.t_ns, &latest)?;
                 let predicted: kornia_staging_sensors::imu::NavState<f64> =
                     pim.predict_state(&latest.pose_vel_state(), &self.gravity());
                 frontend::flow::PosePrediction {
@@ -732,12 +999,12 @@ impl<S: Scalar> Vio<S> {
             }
             None => match self.last_frame_t_ns {
                 Some(previous_t_ns) if self.bootstrap.predicts_rotation() => {
-                    self.gyro_prediction(previous_t_ns, t_ns)?
+                    self.gyro_prediction(previous_t_ns, current.t_ns)?
                 }
                 _ => {
                     // Waiting for stereo can take arbitrarily many frames. Keep
                     // only the interval a lagged first state could still need.
-                    let keep_after = self.last_frame_t_ns.unwrap_or(t_ns);
+                    let keep_after = self.last_frame_t_ns.unwrap_or(current.t_ns);
                     self.drop_frontend_imu_through(keep_after);
                     frontend::flow::PosePrediction::default()
                 }
@@ -761,42 +1028,78 @@ impl<S: Scalar> Vio<S> {
             std::mem::swap(&mut self.frames, &mut spare);
             self.lagged_frames = Some((previous_t_ns, spare));
         }
-        self.frames.fill(images, self.half)?;
-        Ok(PreparedTrack {
-            vio: self,
-            t_ns,
-            prediction: Some(prediction),
-        })
+        let cpu_ready = self
+            .frontend
+            .take_cpu_lookahead(current, self.half, &mut self.frames);
+        if let (Some(bytes), frontend::input::FrameStorage::Packed(packed)) =
+            (current.owner, &mut self.frames)
+        {
+            // The GPU still verifies timestamp, geometry and pixel identity in prepare.
+            packed.fill_shared(current.views, self.half, Some(bytes));
+        } else if let Some(packed) =
+            self.frontend
+                .ready_lookahead_if_matches(current.t_ns, current.views, self.half)
+        {
+            self.frames = frontend::input::FrameStorage::Packed(packed);
+        } else if !cpu_ready {
+            self.frames.fill_with_pool(
+                current.views,
+                self.half,
+                self.estimator_pool.as_ref(),
+                current.owner,
+            )?;
+        }
+        if let Some(next) = lookahead
+            && self.frontend.backend() == Backend::Gpu
+        {
+            self.next_frames
+                .fill_shared(next.views, self.half, next.owner);
+            if matches!(overlap, Overlap::GpuPixels) {
+                self.frontend
+                    .queue_lookahead(next.t_ns, &mut self.next_frames)?;
+            }
+        }
+        Ok((
+            PreparedTrack {
+                vio: self,
+                t_ns: current.t_ns,
+                prediction: Some(prediction),
+            },
+            overlap,
+        ))
     }
 
     fn finish_track(
         &mut self,
         t_ns: i64,
         prediction: &frontend::flow::PosePrediction,
+        overlap: Overlap<'_, '_>,
     ) -> Result<VioResult, VioError> {
         self.last_deferred = None;
+        self.frontend_timings.imu_ns += self.frontend.validate_gpu_prediction(prediction);
         let lagged_outcome = self.process_frame_beside_estimator(t_ns, prediction)?;
         self.frontend_timings.flow = self.frontend.timings();
         self.last_frame_t_ns = Some(t_ns);
 
-        // The estimator reads only the ids and the observed pixels
-        let mut observations: estimator::FlowObservations =
-            estimator::FlowObservations::new(t_ns, self.camera_count);
-        debug_assert_eq!(
-            observations.cameras.len(),
-            self.frontend.frame().cameras.len()
-        );
-        for (slot, keypoints) in observations
-            .cameras
-            .iter_mut()
-            .zip(self.frontend.frame().cameras.iter())
-        {
-            for (index, id) in keypoints.ids.iter().enumerate() {
-                let warp: kornia_staging_imgproc::optical_flow::patch_se2::AffineCompact2f =
-                    keypoints.transform(index);
-                slot.insert(*id, warp.translation.into());
-            }
-        }
+        // The estimator reads only the ids and the observed pixels.
+        // Frontend ids are sorted. Bulk-load each tree and read just the two
+        // translation arrays, leaving the affine coefficients untouched.
+        let cameras = &self.frontend.frame().cameras;
+        debug_assert_eq!(self.camera_count, cameras.len());
+        let mut observations = estimator::FlowObservations {
+            t_ns,
+            cameras: cameras
+                .iter()
+                .map(|keypoints| {
+                    keypoints
+                        .ids
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &id)| (id, keypoints.transforms.translation(i).into()))
+                        .collect()
+                })
+                .collect(),
+        };
         if let Some(rolling_shutter) = &mut self.rolling_shutter {
             rolling_shutter.correct(
                 &mut observations,
@@ -804,20 +1107,50 @@ impl<S: Scalar> Vio<S> {
             );
         }
         let observations = std::sync::Arc::new(observations);
-        let (result_t_ns, outcome) = if self.frontend.config().port_frontend_lag {
-            self.pending_observations = Some(observations);
-            let Some(completed) = lagged_outcome else {
-                return Ok(self.result(VioStatus::Buffered, t_ns));
-            };
-            completed
-        } else if self.bootstrap.is_running() {
-            return self.bootstrap_track(observations);
-        } else {
-            (
-                t_ns,
-                self.estimator
-                    .process_frame(observations, self.frontend.cpu_pool().as_ref())?,
-            )
+        let (result_t_ns, outcome) = match overlap {
+            #[cfg(feature = "gpu-wgpu")]
+            Overlap::GpuKltHint(next) => {
+                return self.finish_track_gpu_overlap(t_ns, next, observations);
+            }
+            Overlap::CpuPrebuild(next) => {
+                let outcome = if let Some(pool) = self.estimator_pool.as_ref()
+                    && let Some(tp) = pool.thread_pool()
+                {
+                    let frontend = &mut self.frontend;
+                    let estimator = &mut self.estimator;
+                    let half = self.half;
+                    tp.in_place_scope(|scope| {
+                        scope.spawn(|_| {
+                            // A speculative failure leaves the next frame on its normal path.
+                            if let Err(error) = frontend.prebuild_cpu_lookahead(next, half) {
+                                log::warn!("discarding CPU lookahead prebuild: {error}");
+                            }
+                        });
+                        estimator.process_frame(observations, Some(pool))
+                    })?
+                } else {
+                    self.estimator
+                        .process_frame(observations, self.estimator_pool.as_ref())?
+                };
+                (t_ns, outcome)
+            }
+            Overlap::None | Overlap::GpuPixels => {
+                if self.frontend.config().port_frontend_lag {
+                    self.pending_observations = Some(observations);
+                    let Some(completed) = lagged_outcome else {
+                        return Ok(self.result(VioStatus::Buffered, t_ns));
+                    };
+                    completed
+                } else if self.bootstrap.is_running() {
+                    return self.bootstrap_track(observations);
+                } else {
+                    (
+                        t_ns,
+                        self.estimator
+                            .process_frame(observations, self.estimator_pool.as_ref())?,
+                    )
+                }
+            }
         };
 
         self.accept_outcome(result_t_ns, outcome)
@@ -844,6 +1177,18 @@ impl<S: Scalar> Vio<S> {
                 self.last_stats = Some(stats);
                 // Return the newest state, then the depth feedback.
                 self.publish_state();
+                if self.camera_count == 1
+                    && let Some(state) = self.latest_state
+                    && let Some(scale) = self.scale.observe(
+                        state,
+                        self.last_stats.as_ref().is_some_and(|s| s.took_keyframe),
+                        &self.inputs.config.vio_scale_refine_s,
+                        &self.inputs.calibration,
+                    )
+                {
+                    self.estimator.rescale(S::from_literal(scale));
+                    self.publish_state();
+                }
                 self.publish_depth_guess()?;
                 VioStatus::Tracking
             }
@@ -907,17 +1252,14 @@ impl<S: Scalar> Vio<S> {
                 &latest.bias_gyro,
                 &latest.bias_accel,
             );
-        // the same three-part loop the estimator's own
-        // preintegration runs, through `IntegratedImuMeasurement::accumulate_to`.
-        let noise: kornia_staging_sensors::imu::ImuNoise<f64> = self.frontend_noise;
+        // Kinematic-only preintegration: frontend prediction only reads `predict_state`.
         let pending: Option<imu::Popped<f64>> = self.frontend_pending.take();
-        self.frontend_pending = crate::imu::accumulate_to(
+        self.frontend_pending = crate::imu::accumulate_state_to(
             &mut pim,
             pending,
             || self.frontend_pop(),
             prev_t_ns,
             curr_t_ns,
-            &noise,
         )?;
         Ok(pim)
     }
@@ -969,13 +1311,7 @@ impl<S: Scalar> Vio<S> {
     /// `opt_flow_state_queue->push(data)`.
     fn publish_state(&mut self) {
         if let Some(state) = self.estimator.state() {
-            self.latest_state = Some(types::PoseVelBiasState {
-                t_ns: state.t_ns,
-                t_w_i: state.t_w_i.cast(),
-                vel_w_i: state.vel_w_i.map(kornia_staging_algebra::Scalar::to_f64),
-                bias_gyro: state.bias_gyro.map(kornia_staging_algebra::Scalar::to_f64),
-                bias_accel: state.bias_accel.map(kornia_staging_algebra::Scalar::to_f64),
-            });
+            self.latest_state = Some(state.to_f64());
         }
     }
 
@@ -992,27 +1328,18 @@ impl<S: Scalar> Vio<S> {
         {
             return Ok(());
         }
-        let projections: Vec<Vec<nalgebra::Vector4<S>>> = self
+        let default_depth: f32 = self.frontend.config().optical_flow_matching_default_depth;
+        let avg_depth: f32 = self
             .estimator
             .ba
-            .compute_projections(self.estimator.last_state_t_ns())
+            .avg_depth_guess(
+                self.estimator.last_state_t_ns(),
+                None,
+                default_depth,
+                &mut self.depth_scratch,
+            )
             .map_err(estimator::EstimatorError::from)?;
-        let mut avg_invdepth: f64 = 0.0;
-        let mut num_features: f64 = 0.0;
-        for cam in &projections {
-            for entry in cam {
-                avg_invdepth += entry[2].to_f64();
-            }
-            num_features += cam.len() as f64;
-        }
-        let valid: bool = avg_invdepth > 0.0 && num_features > 0.0;
-        let default_depth: f32 = self.frontend.config().optical_flow_matching_default_depth;
-        let avg_depth: f64 = if valid {
-            num_features / avg_invdepth
-        } else {
-            f64::from(default_depth)
-        };
-        self.frontend.set_depth_guess(avg_depth as f32);
+        self.frontend.set_depth_guess(avg_depth);
         Ok(())
     }
 }

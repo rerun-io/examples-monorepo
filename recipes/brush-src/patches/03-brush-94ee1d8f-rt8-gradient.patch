@@ -1,0 +1,131 @@
+Subject: [PATCH] Differentiate the RT8 mean and covariance separately
+
+What: Use the raw projection Jacobian for the mean and contract the covariance
+adjoint with the clamped surrogate Jacobian once. Fixes a 29.28% finite-difference
+gradient error on clamped Booster X5 corner rays at (1271.2, 9.7).
+Validated: k1-splat fisheye_tests::brush_projection_and_backward on RTX 5090 Vulkan.
+
+diff --git a/crates/brush-render/src/kernels/camera_model/radial_tangential_8.rs b/crates/brush-render/src/kernels/camera_model/radial_tangential_8.rs
+index 920c7d2..c169680 100644
+--- a/crates/brush-render/src/kernels/camera_model/radial_tangential_8.rs
++++ b/crates/brush-render/src/kernels/camera_model/radial_tangential_8.rs
+@@ -186,9 +186,7 @@ pub fn calculate_projection_vjp_rt8(
+     let mx_rz_box = clamp(mx_rz_raw, lim_neg_x, lim_pos_x);
+     let my_rz_box = clamp(my_rz_raw, lim_neg_y, lim_pos_y);
+ 
+-    // Mirror the forward radial cap. A capped splat is treated like a clamped
+-    // one: the surrogate coordinate is a constant, with no gradient flowing
+-    // through the raw coordinate.
++    // Match the forward radial cap.
+     let r_box = f32::sqrt(mx_rz_box * mx_rz_box + my_rz_box * my_rz_box);
+     let capped = r_box > lim_r;
+     let r_scale = select(capped, lim_r / r_box, 1.0f32);
+@@ -258,40 +256,39 @@ pub fn calculate_projection_vjp_rt8(
+     let js11 = fy * d11 * inv_z;
+     let js12 = -fy * (d10 * xc + d11 * yc) * inv_z2;
+ 
+-    // --- J_eff = J_surr * S  (route through clamp) ---
+-    // Same idea as in the KB4 branch.
+-    let je00 = select(in_x, js00, 0.0f32);
+-    let je10 = select(in_x, js10, 0.0f32);
+-    let je01 = select(in_y, js01, 0.0f32);
+-    let je11 = select(in_y, js11, 0.0f32);
+-    let je02 = (select(in_x, 0.0f32, mx_rz * js00)) + (select(in_y, 0.0f32, my_rz * js01)) + js02;
+-    let je12 = (select(in_x, 0.0f32, mx_rz * js10)) + (select(in_y, 0.0f32, my_rz * js11)) + js12;
+-
+-    // Path 1: v_mean_c += J_eff^T v_mean2d
+-    let mut v_mx = je00 * v_mean2d.x() + je10 * v_mean2d.y();
+-    let mut v_my = je01 * v_mean2d.x() + je11 * v_mean2d.y();
+-    let mut v_mz = je02 * v_mean2d.x() + je12 * v_mean2d.y();
+-
+-    // v_J_eff = 2 sym(v_cov2d) J_eff cov_c (2x3)
+-    let tmp = v_cov2d.mul_mat2x3(Mat2x3 {
+-        c0: Vec2::new(je00, je10),
+-        c1: Vec2::new(je01, je11),
+-        c2: Vec2::new(je02, je12),
+-    });
+-    let ve_u0 = 2.0f32 * tmp.row0().dot(cov_c.row0());
+-    let ve_u1 = 2.0f32 * tmp.row0().dot(cov_c.row1());
+-    let ve_u2 = 2.0f32 * tmp.row0().dot(cov_c.row2());
+-    let ve_v0 = 2.0f32 * tmp.row1().dot(cov_c.row0());
+-    let ve_v1 = 2.0f32 * tmp.row1().dot(cov_c.row1());
+-    let ve_v2 = 2.0f32 * tmp.row1().dot(cov_c.row2());
+-
+-    // v_J_surr = v_J_eff * S^T
+-    let vs_u0 = select(in_x, ve_u0, mx_rz * ve_u2);
+-    let vs_v0 = select(in_x, ve_v0, mx_rz * ve_v2);
+-    let vs_u1 = select(in_y, ve_u1, my_rz * ve_u2);
+-    let vs_v1 = select(in_y, ve_v1, my_rz * ve_v2);
+-    let vs_u2 = ve_u2;
+-    let vs_v2 = ve_v2;
++    // The mean is projected without any clamp. Only the covariance uses
++    // the surrogate point. Reuse its Jacobian when both coordinates agree.
++    let surrogate = Mat2x3 {
++        c0: Vec2::new(js00, js10),
++        c1: Vec2::new(js01, js11),
++        c2: Vec2::new(js02, js12),
++    };
++    let mut v_mx = surrogate.c0.dot(v_mean2d);
++    let mut v_my = surrogate.c1.dot(v_mean2d);
++    let mut v_mz = surrogate.c2.dot(v_mean2d);
++    if !in_x || !in_y {
++        let unbounded = JacobianClampLimits {
++            lim_neg_x: mx_rz_raw,
++            lim_pos_x: mx_rz_raw,
++            lim_neg_y: my_rz_raw,
++            lim_pos_y: my_rz_raw,
++            lim_r: 1.0e30f32,
++        };
++        let raw = calculate_project_jacobian_rt8(mean_c, unbounded, u.pinhole_params, params);
++        v_mx = raw.c0.dot(v_mean2d);
++        v_my = raw.c1.dot(v_mean2d);
++        v_mz = raw.c2.dot(v_mean2d);
++    }
++
++    // Forward covariance uses J_surr directly. Differentiate its inputs
++    // through the box and radial cap after contracting with dJ below.
++    let tmp = v_cov2d.mul_mat2x3(surrogate);
++    let vs_u0 = 2.0f32 * tmp.row0().dot(cov_c.row0());
++    let vs_u1 = 2.0f32 * tmp.row0().dot(cov_c.row1());
++    let vs_u2 = 2.0f32 * tmp.row0().dot(cov_c.row2());
++    let vs_v0 = 2.0f32 * tmp.row1().dot(cov_c.row0());
++    let vs_v1 = 2.0f32 * tmp.row1().dot(cov_c.row1());
++    let vs_v2 = 2.0f32 * tmp.row1().dot(cov_c.row2());
+ 
+     // --- Second derivatives of D entries in normalized coords (x, y) ---
+     // dD00/dx = 2 x R' + 4 x R' + 2 x² R'_x + 6 p2 = Rx + 4 x R' + 2 x² R'_x + 6 p2
+@@ -374,19 +371,23 @@ pub fn calculate_projection_vjp_rt8(
+         + vs_v1 * djs11_dz
+         + vs_v2 * djs12_dz;
+ 
+-    // Pull contraction back: v_mean_c += S^T (c_xc, c_yc, c_z)
+-    if in_x {
+-        v_mx += c_xc;
+-    }
+-    if in_y {
+-        v_my += c_yc;
++    // (xc,yc) = Z * cap(box(X/Z,Y/Z)). Outside the cap only the
++    // tangential component survives the derivative of normalization.
++    let mut gx = c_xc;
++    let mut gy = c_yc;
++    if capped {
++        let radial = (mx_rz_box * c_xc + my_rz_box * c_yc) / (r_box * r_box);
++        gx = r_scale * (c_xc - mx_rz_box * radial);
++        gy = r_scale * (c_yc - my_rz_box * radial);
+     }
+-    v_mz += c_z;
+-    if !in_x {
+-        v_mz += mx_rz * c_xc;
++    v_mz += c_z + mx_rz * c_xc + my_rz * c_yc;
++    if mx_rz_raw == mx_rz_box {
++        v_mx += gx;
++        v_mz -= mx_rz_raw * gx;
+     }
+-    if !in_y {
+-        v_mz += my_rz * c_yc;
++    if my_rz_raw == my_rz_box {
++        v_my += gy;
++        v_mz -= my_rz_raw * gy;
+     }
+ 
+     Vec3A::new(v_mx, v_my, v_mz)

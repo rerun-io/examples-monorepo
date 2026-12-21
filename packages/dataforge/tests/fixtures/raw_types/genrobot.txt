@@ -1,0 +1,9 @@
+# Raw file types of genrobot, read from the Hub file listing of genrobot2025/Gen-HumanWholeBody at the pinned revision: README, assets and one MCAP of each of the 23 top-level domains; .gitattributes left out (tools/dev/doc_inventory.py pin).
+*/*.mcap
+*a/*.mcap
+*d/*.mcap
+*e/*.mcap
+README.md
+assets/overview.jpg
+c*/*.mcap
+eb/*.mcap

@@ -56,8 +56,7 @@ smallest of those is `1/2048 = 0.00049`, which is *below* the blob's
 `detector_threshold` of 0.005, so applying that gate here would throw away ten
 points per image for no reason and for no meaning. `min_score` is therefore read
 but compared against a rank, and `DEFAULT_MIN_SCORE` is 0: the honest reading is
-that this graph has no score gate, and the matcher's SSC (which runs on
-*LightGlue* scores, `colsfm.matching_trt`) is where selection actually happens.
+that this graph has no score gate.
 """
 
 from __future__ import annotations
@@ -71,7 +70,7 @@ from typing import Final, Literal, TypeAlias
 from trtkit import OnnxDynamicRuntime
 
 from colsfm.database import keypoint_counts
-from colsfm.features import RacoEngineChoice, TensorRTExtraction
+from colsfm.features import RacoEngineChoice, ResidentFeatureCache, TensorRTExtraction
 from colsfm.features_native import (
     ALIKED_IMAGE_BINDING,
     DESCRIPTOR_TYPE,
@@ -85,7 +84,7 @@ from colsfm.frames import FrameSource, ImageFolderFrames
 from colsfm.inference import InferenceRuntime, frames_device
 from colsfm.keypoint_masks import MaskSource
 from colsfm.model_assets import RACO_DYNAMIC_ONNX_PATH, RACO_ONNX_PATH
-from colsfm.tensorrt_runtime import ShapeProfile, resolve_engine
+from colsfm.tensorrt_runtime import FP16_GRAPH_DIR, ShapeProfile, resolve_engine
 
 NETWORK_HEIGHT: Final[int] = 1200
 """The fixed-shape graph's input height (the cuSFM blob's own ALIKED input, which the export keeps)."""
@@ -108,6 +107,9 @@ failed on a 32 GB 5090 (NOTES.md "RaCo backend"), and with the spatial axes
 dynamic the builder has to size its tactic workspace for the *maximum* shape as
 well, which pushes the build itself over. 8 is `DEFAULT_BATCH_SIZE`, so nothing
 in the extraction path wants more."""
+
+PINHOLE_MAX_SIDE: Final[int] = 512
+"""Longest side for non-fisheye RaCo inputs; keypoints still decode into original image pixels."""
 
 BATCH_PIXEL_BUDGET: Final[int] = 2 * 1216 * 1920
 """Pixels one execution may hold at its engine's profile maximum (batch x height x width), on either graph.
@@ -336,7 +338,55 @@ def dynamic_batch_ceiling(network_size: tuple[int, int], batch_pixels: int | Non
     return max(MINIMUM_BATCH_SIZE, min(DYNAMIC_MAXIMUM_BATCH_SIZE, fits))
 
 
-def engine_file(engine: RacoEngine) -> Path:
+def fp16_raco_graph(source: Path, cache_dir: Path = FP16_GRAPH_DIR, *, fp32_heads: bool = False) -> Path:
+    """Cache a strongly typed graph with FP16 convolutions and FP32 coordinate arithmetic."""
+    import onnx
+    from onnx import TensorProto, helper
+    from simplecv.catalog_layers import atomic_write
+    from trtkit.artifacts import build_once
+    from trtkit.trt_builder import onnx_content_hash
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    digest: str = onnx_content_hash(source, cache_dir=cache_dir)[:16]
+    dest: Path = cache_dir / f"{source.stem}_{digest}_half_conv_{'v4' if fp32_heads else 'v2'}.onnx"
+
+    def rewrite() -> None:
+        model: onnx.ModelProto = onnx.load(source)
+        nodes: list[onnx.NodeProto] = []
+        # RaCo feeds sampled descriptors back into convolutions. Treating every ancestor as half
+        # would mix FP32 pixel grids with FP16 offsets and lose subpixel precision.
+        half: dict[str, str] = {}
+        for node in model.graph.node:
+            # Quantizing scores or ranks changed enough fisheye matches to raise trajectory error on OldTownFall.
+            convolution: bool = node.op_type == "Conv" and not (fp32_heads and (".ranker_head." in node.input[1] or ".score_head." in node.input[1]))
+            activation: bool = node.op_type in ("Selu", "AveragePool", "Resize", "Slice") and node.input[0] in half
+            residual: bool = node.op_type in ("Add", "Concat") and all(name in half for name in node.input)
+            if not (convolution or activation or residual):
+                nodes.append(node)
+                continue
+            output: str = node.output[0]
+            for index, name in enumerate(node.input):
+                if not name or (activation and index != 0):
+                    continue
+                if name not in half:
+                    half[name] = f"{name}_fp16"
+                    nodes.append(helper.make_node("Cast", [name], [half[name]], to=TensorProto.FLOAT16))
+                node.input[index] = half[name]
+            half[output] = f"{output}_fp16"
+            node.output[0] = half[output]
+            nodes.append(node)
+            # Keep the original name for FP32 readers. TensorRT drops unused casts.
+            nodes.append(helper.make_node("Cast", [half[output]], [output], to=TensorProto.FLOAT))
+        del model.graph.node[:]
+        model.graph.node.extend(nodes)
+        onnx.checker.check_model(model)
+        with atomic_write(dest) as staged:
+            onnx.save(model, staged)
+
+    return build_once(dest, rewrite)
+
+
+def engine_file(engine: RacoEngine, *, fp32_heads: bool = False) -> Path:
     """Build or find the cached engine file for one selection.
 
     Args:
@@ -345,9 +395,10 @@ def engine_file(engine: RacoEngine) -> Path:
     Returns:
         The serialised engine, built on first use.
     """
+    graph: Path = fp16_raco_graph(engine.onnx_path, fp32_heads=fp32_heads)
     if engine.kind == "fixed":
-        return resolve_engine(engine.onnx_path, raco_profile())
-    return resolve_engine(engine.onnx_path, raco_dynamic_profile((engine.network_height, engine.network_width), engine.maximum_batch_size))
+        return resolve_engine(graph, raco_profile())
+    return resolve_engine(graph, raco_dynamic_profile((engine.network_height, engine.network_width), engine.maximum_batch_size))
 
 
 def _size_groups(tasks: Sequence[ImageTask]) -> dict[tuple[int, int], list[ImageTask]]:
@@ -365,7 +416,12 @@ def _size_groups(tasks: Sequence[ImageTask]) -> dict[tuple[int, int], list[Image
     """
     groups: dict[tuple[int, int], list[ImageTask]] = {}
     for task in tasks:
-        groups.setdefault(network_size_for(task.image_height, task.image_width), []).append(task)
+        height: int = task.image_height
+        width: int = task.image_width
+        if not task.is_fisheye and max(height, width) > PINHOLE_MAX_SIDE:
+            scale: float = PINHOLE_MAX_SIDE / max(height, width)
+            height, width = round(height * scale), round(width * scale)
+        groups.setdefault(network_size_for(height, width), []).append(task)
     return groups
 
 
@@ -410,7 +466,7 @@ def extraction_groups(
         on_onnxruntime: bool = inference_runtime == "onnxruntime"
         groups.append(
             ExtractionGroup(
-                engine_path=engine.onnx_path if on_onnxruntime else engine_file(engine),
+                engine_path=engine.onnx_path if on_onnxruntime else engine_file(engine, fp32_heads=any(task.is_fisheye for task in group)),
                 tasks=group,
                 network_height=engine.network_height,
                 network_width=engine.network_width,
@@ -428,6 +484,7 @@ def extract_raco(
     min_score: float,
     max_num_features: int,
     batch_size: int = DEFAULT_BATCH_SIZE,
+    feature_cache: ResidentFeatureCache | None = None,
     native_resolution: bool = True,
     raco_engine: RacoEngineChoice = "auto",
     frames: FrameSource | None = None,
@@ -490,6 +547,7 @@ def extract_raco(
         max_num_features=max_num_features,
         batch_size=batch_size,
         masks=masks,
+        feature_cache=feature_cache,
         open_runtime=OnnxDynamicRuntime if inference_runtime == "onnxruntime" else None,
     )
     elapsed_seconds: float = time.perf_counter() - started

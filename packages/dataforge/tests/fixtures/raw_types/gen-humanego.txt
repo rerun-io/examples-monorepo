@@ -1,0 +1,17 @@
+# Raw file types of gen-humanego, read from the Hub file listing of genrobot2025/Gen-HumanEgo at the pinned revision: README, assets, the egov4_urdf.zip member list and one MCAP of each of the 4 top-level domains; .gitattributes left out (tools/dev/doc_inventory.py pin).
+*/*.mcap
+*c/*.mcap
+README.md
+assets/banner.jpg
+config/joint_names_egov*_urdf.yaml
+egov*_urdf.zip
+egov*_urdf/CMakeLists.txt
+egov*_urdf/export.log
+egov*_urdf/package.xml
+launch/display.launch
+launch/gazebo.launch
+meshes/base_link.STL
+meshes/camera*_Link.STL
+meshes/imu_link.STL
+urdf/egov*_urdf.csv
+urdf/egov*_urdf.urdf

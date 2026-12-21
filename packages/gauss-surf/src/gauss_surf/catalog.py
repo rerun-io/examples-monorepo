@@ -2,6 +2,7 @@
 
 import sys
 from collections.abc import Iterator
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -9,14 +10,16 @@ from typing import Any
 import numpy as np
 import pyarrow as pa
 import torch
-from arkitscenes_download.ingest.cells import component_instance as _single_instance  # noqa: F401  # re-exported
-from arkitscenes_download.ingest.paths import TIMELINE
-from arkitscenes_download.ingest.timestamps import TimedeltaNs, match_exact_timestamps, table_timestamps  # noqa: F401  # re-exported
-from datafusion import col
+from arkitscenes_download.cells import component_instance as _single_instance  # noqa: F401  # re-exported
+from arkitscenes_download.paths import CATALOG_NAME, TIMELINE
+from arkitscenes_download.timestamps import TimedeltaNs, match_exact_timestamps, table_timestamps  # noqa: F401  # re-exported
+from datafusion import DataFrame, col
+from einops import rearrange
 from jaxtyping import Float32, Int64, UInt8
 from numpy import ndarray
 from rerun.catalog import CatalogClient, DatasetEntry, DatasetSelection, OnDuplicateSegmentLayer, RegistrationOperation
-from simplecv.catalog_video_reader import ChunkedVideoDecoder, open_decoders
+from simplecv.catalog_video_decode import PrefetchedChunks
+from simplecv.catalog_video_reader import CatalogVideoReader, ChunkedVideoDecoder, StreamIndex, open_decoders, read_video_index
 from torch import Tensor
 
 # Beartype runs only under pytest (pytest-beartype imports it); its violations must escape broad handlers then.
@@ -24,8 +27,8 @@ BeartypeException: tuple[type[Exception], ...] = (sys.modules["beartype.roar"].B
 
 DEFAULT_CATALOG_URL: str = "rerun+http://127.0.0.1:51236"
 """Development catalog server URL for gauss-surf."""
-DEFAULT_DATASET_NAME: str = "arkitscenes-v2"
-"""Development ARKitScenes dataset used by the staged gauss-surf pipeline."""
+DEFAULT_DATASET_NAME: str = CATALOG_NAME
+"""The dataforge ARKitScenes dataset name, used for the development catalog of the staged gauss-surf pipeline."""
 
 def _matrix_from_cell(value: Any, component_name: str) -> Float32[ndarray, "3 3"]:
     """Decode one column-major Rerun 3x3 matrix cell."""
@@ -78,6 +81,10 @@ class SegmentReader:
     """Exact catalog segment identifier."""
     _cached_row: dict[str, Any] | None = field(default=None, init=False, repr=False)
     """Lazily cached segment-table row."""
+    _videos: dict[str, CatalogVideoReader] = field(default_factory=dict, init=False, repr=False)
+    """Bounded compressed packet caches shared by scoring and sparse inference."""
+    _frames: dict[str, list[UInt8[Tensor, "h w 3"]]] = field(default_factory=dict, init=False, repr=False)
+    """Complete short streams retained on device between selection and inference."""
 
     @classmethod
     def open(
@@ -123,11 +130,12 @@ class SegmentReader:
         """Return the unique segment-table row, loading and caching it on first use."""
         if self._cached_row is not None:
             return self._cached_row
-        segment_table: pa.Table = pa.Table.from_batches(self.dataset.segment_table().collect())
-        rows: list[dict[str, Any]] = segment_table.to_pylist()
-        matching_rows: list[dict[str, Any]] = [row for row in rows if str(row["rerun_segment_id"]) == self.video_id]
+        segment_table: DataFrame = self.dataset.segment_table()
+        batches: list[pa.RecordBatch] = segment_table.filter(col("rerun_segment_id") == self.video_id).collect()
+        matching_rows: list[dict[str, Any]] = [row for batch in batches for row in batch.to_pylist()]
         if not matching_rows:
-            available_ids: list[str] = [str(row["rerun_segment_id"]) for row in rows]
+            ids: pa.Table = segment_table.select("rerun_segment_id").to_arrow_table()
+            available_ids: list[str] = [str(value) for value in ids.column("rerun_segment_id").to_pylist()]
             raise SystemExit(f"video id {self.video_id!r} is absent; available ids: {', '.join(available_ids)}")
         if len(matching_rows) != 1:
             raise SystemExit(f"catalog dataset has {len(matching_rows)} rows for segment {self.video_id!r}")
@@ -170,28 +178,35 @@ class SegmentReader:
         self.row()
         return self.dataset.filter_segments(self.video_id)
 
-    def chosen_table(self, chosen_column: str, columns: tuple[str, ...]) -> pa.Table:
+    def chosen_table(self, chosen_column: str, columns: tuple[str, ...], *, timestamps: TimedeltaNs | None = None) -> pa.Table:
         """Read chosen timestamps and requested latest-at columns in time order.
 
         Args:
             chosen_column: Sparse component whose non-null rows define selection.
             columns: Components to join at each chosen timestamp.
+            timestamps: Fresh selection from this process, before catalog registration.
 
         Returns:
             Non-empty Arrow table containing ``time`` and ``columns``.
         """
         segment_view: DatasetSelection = self.segment_view()
         available_columns: set[str] = set(segment_view.arrow_schema().names)
-        missing_columns: list[str] = [name for name in (chosen_column, *columns) if name not in available_columns]
+        required: tuple[str, ...] = (chosen_column, *columns) if timestamps is None else columns
+        missing_columns: list[str] = [name for name in required if name not in available_columns]
         if missing_columns:
             raise SystemExit(f"segment {self.video_id} is missing required chosen-frame columns: {missing_columns}")
-        table: pa.Table = (
-            segment_view.reader(index=TIMELINE, fill_latest_at=True)
-            .filter(col(f'"{chosen_column}"').is_not_null())
-            .select(TIMELINE, *columns)
-            .sort(TIMELINE)
-            .to_arrow_table()
-        )
+        entities: list[str] = sorted({name.partition(":")[0] for name in required})
+        selection: DatasetSelection = segment_view.filter_contents(entities)
+        query: DataFrame
+        if timestamps is None:
+            query = selection.reader(index=TIMELINE, fill_latest_at=True).filter(col(f'"{chosen_column}"').is_not_null())
+        else:
+            query = selection.reader(
+                index=TIMELINE, fill_latest_at=True, using_index_values={self.video_id: pa.array(timestamps.view(np.int64))}
+            )
+        table: pa.Table = query.select(TIMELINE, *columns).sort(TIMELINE).to_arrow_table()
+        if timestamps is not None and not np.array_equal(table_timestamps(table), timestamps):
+            raise RuntimeError(f"segment {self.video_id} calibration rows do not match the chosen packet timestamps")
         if table.num_rows == 0:
             raise SystemExit(f"segment {self.video_id} selection {chosen_column!r} contains no rows")
         return table
@@ -221,6 +236,53 @@ class SegmentReader:
         if table.num_rows == 0:
             raise SystemExit(f"segment {self.video_id} has no pose track")
         return table
+
+    def video(self, entity_path: str) -> CatalogVideoReader:
+        """Index a camera once and reuse its packet cache across passes."""
+        if entity_path not in self._videos:
+            streams: tuple[StreamIndex, ...] = read_video_index(self.dataset, self.video_id, [entity_path], TIMELINE)
+            self._videos[entity_path] = CatalogVideoReader(
+                self.dataset, self.video_id, streams, TIMELINE, timeline_type=pa.from_numpy_dtype(streams[0].times.dtype)
+            )
+        return self._videos[entity_path]
+
+    def dense_batches(
+        self, entity_path: str, *, device: torch.device, batch_size: int, cache_dense: bool
+    ) -> Iterator[UInt8[Tensor, "b h w 3"]]:
+        """Yield every packet in decoder layout and optionally retain short streams on device."""
+        dense: list[UInt8[Tensor, "h w 3"]] = []
+        with closing(ChunkedVideoDecoder(self.video(entity_path), 0, device)) as decoder:
+            for start in range(0, len(decoder), batch_size):
+                batch: UInt8[Tensor, "b 3 h w"] = decoder.get_frames_at(range(start, min(start + batch_size, len(decoder))))
+                # Making this view contiguous changes the reduction order for grayscale and variance.
+                frames: UInt8[Tensor, "b h w 3"] = rearrange(batch, "b c h w -> b h w c")
+                if cache_dense and frames[0].nbytes * len(decoder) <= 1 << 30:
+                    dense.extend(frames.unbind())
+                yield frames
+            if len(dense) == len(decoder):
+                self._frames[entity_path] = dense
+
+    def decode_batches(
+        self, entity_path: str, timestamps: TimedeltaNs, *, device: torch.device, batch_size: int
+    ) -> Iterator[UInt8[Tensor, "b h w 3"]]:
+        """Prefetch exact uint8 RGB batches while the consumer processes the preceding batch."""
+        if batch_size < 1:
+            raise ValueError("batch_size must be positive")
+        if len(timestamps) == 0:
+            return
+        video: CatalogVideoReader = self.video(entity_path)
+        indices: Int64[ndarray, "n"] = match_exact_timestamps(video.streams[0].times, timestamps)
+        if len(np.unique(indices)) != len(indices):
+            raise RuntimeError(f"requested {entity_path} timestamps do not map one-to-one onto video packets")
+        chunks: list[list[int]] = [indices[start : start + batch_size].tolist() for start in range(0, len(indices), batch_size)]
+        cached: list[UInt8[Tensor, "h w 3"]] | None = self._frames.get(entity_path)
+        if cached is not None:
+            for chunk in chunks:
+                yield torch.stack([cached[index] for index in chunk]).to(device=device)
+            return
+
+        for (frames,) in PrefetchedChunks(video, chunks, str(device)):
+            yield frames
 
     def decode_frames(
         self,

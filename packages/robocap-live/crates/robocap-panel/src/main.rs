@@ -39,7 +39,7 @@ mod viewer;
 mod wifi;
 
 use handoff::{LAUNCHER, MAX_START_TEMP_C, RECORDER, RUN_ENDED, STOP_TEMP_C, WARN_TEMP_C};
-use run::{Checks, Owner, Phase, Run, StartRequest, alive, live_processes, phase, run_pid};
+use run::{Checks, Owner, Phase, Run, RunConfig, StartRequest, alive, live_processes, phase, run_pid};
 
 const PAGE: &str = include_str!("panel.html");
 /// The Home Screen icon (180x180, what iOS asks for).
@@ -60,6 +60,8 @@ struct Panel {
     root: PathBuf,
     /// This binary and `handoff`: how start runs the supervisor.
     supervisor: Vec<String>,
+    /// Panel-level run configuration from CLI flags (save dir, cap-local gRPC port, thermal caps).
+    run_config: RunConfig,
     /// The run this panel starts and stops.
     run: Arc<Run>,
     /// `df -k /` for the page, re-read every 30 s (start's own check reads it fresh).
@@ -95,6 +97,96 @@ impl<T: Clone> Cached<T> {
     }
 }
 
+struct CliArgs {
+    port: u16,
+    bind: String,
+    root: PathBuf,
+    run_config: RunConfig,
+}
+
+fn parse_cli_args(raw: &[String]) -> Result<CliArgs, String> {
+    let mut port = 8090u16;
+    let mut bind = "0.0.0.0".to_string();
+    let mut root = PathBuf::from("/root/robocap-live");
+    let mut run_config = RunConfig::default();
+    let mut i = 0;
+    while i < raw.len() {
+        let flag = raw[i].as_str();
+        let value = raw
+            .get(i + 1)
+            .ok_or_else(|| format!("{flag}: missing value"))?
+            .as_str();
+        i += 2;
+        let require_nonempty = || {
+            if value.is_empty() {
+                Err(format!("{flag}: value must not be empty"))
+            } else {
+                Ok(value)
+            }
+        };
+        match flag {
+            "--port" => {
+                port = value
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&p| p > 0)
+                    .ok_or_else(|| format!("--port {value:?}: expected 1..=65535"))?;
+            }
+            "--bind" => bind = require_nonempty()?.to_string(),
+            "--root" => root = PathBuf::from(require_nonempty()?),
+            "--live-bin" => run_config.live_bin = Some(PathBuf::from(require_nonempty()?)),
+            "--display" => run_config.display = Some(PathBuf::from(require_nonempty()?)),
+            "--save-dir" => run_config.save_dir = Some(PathBuf::from(require_nonempty()?)),
+            "--save-min-free-gib" => {
+                run_config.save_min_free_gib = value
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .ok_or_else(|| format!("--save-min-free-gib {value:?}: expected positive finite GiB"))?;
+            }
+            "--grpc-server-port" => {
+                run_config.grpc_server_port = Some(
+                    value
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|&p| p > 0)
+                        .ok_or_else(|| format!("--grpc-server-port {value:?}: expected 1..=65535"))?,
+                );
+            }
+            "--max-a76-khz" => {
+                run_config.max_a76_khz = Some(
+                    value
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|&v| v > 0)
+                        .ok_or_else(|| format!("--max-a76-khz {value:?}: expected positive integer kHz"))?,
+                );
+            }
+            "--max-a55-khz" => {
+                run_config.max_a55_khz = Some(
+                    value
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|&v| v > 0)
+                        .ok_or_else(|| format!("--max-a55-khz {value:?}: expected positive integer kHz"))?,
+                );
+            }
+            "--max-npu-hz" => {
+                run_config.max_npu_hz = Some(
+                    value
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&v| v > 0)
+                        .ok_or_else(|| format!("--max-npu-hz {value:?}: expected positive integer Hz"))?,
+                );
+            }
+            "--threads-a55" => run_config.threads_a55 = Some(require_nonempty()?.to_string()),
+            _ => return Err(format!("unknown argument {flag:?}")),
+        }
+    }
+    Ok(CliArgs { port, bind, root, run_config })
+}
+
 fn main() {
     let all: Vec<String> = std::env::args().skip(1).collect();
     if all.first().is_some_and(|a| a == "handoff") {
@@ -103,20 +195,18 @@ fn main() {
     if let Some(code) = service::main(&all) {
         std::process::exit(code);
     }
-    let mut args = all.into_iter();
-    let (mut port, mut bind, mut root) = (8090u16, "0.0.0.0".to_string(), PathBuf::from("/root/robocap-live"));
-    while let Some(arg) = args.next() {
-        let value = args.next().unwrap_or_default();
-        match arg.as_str() {
-            "--port" => port = value.parse().unwrap_or(port),
-            "--bind" => bind = value,
-            "--root" => root = PathBuf::from(value),
-            _ => {
-                eprintln!("usage: robocap-panel [--port 8090] [--bind 0.0.0.0] [--root /root/robocap-live]");
-                std::process::exit(2);
-            }
+    let CliArgs { port, bind, root, run_config } = match parse_cli_args(&all) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("robocap-panel: {error}");
+            eprintln!(
+                "usage: robocap-panel [--port 8090] [--bind 0.0.0.0] [--root /root/robocap-live] \
+                 [--live-bin PATH] [--display PATH] [--save-dir DIR] [--save-min-free-gib 4.0] \
+                 [--grpc-server-port PORT] [--max-a76-khz KHZ] [--max-a55-khz KHZ] [--max-npu-hz HZ] [--threads-a55 MASK]"
+            );
+            std::process::exit(2);
         }
-    }
+    };
     let listener = match TcpListener::bind((bind.as_str(), port)) {
         Ok(listener) => listener,
         Err(error) => {
@@ -135,11 +225,14 @@ fn main() {
     let panel = Arc::new(Panel {
         root,
         supervisor: vec![exe, "handoff".to_string()],
+        run_config,
         run: Arc::default(),
         disk: Cached::new(Duration::from_secs(30)),
         wifi_link: Cached::new(Duration::from_secs(5)),
         wpa: wifi::Wpa::new(WPA_CTRL),
     });
+    let state_root = panel.root.clone();
+    std::thread::spawn(move || handoff::cache_vendor_state(&state_root));
     for stream in listener.incoming().flatten() {
         let panel = panel.clone();
         std::thread::spawn(move || {
@@ -219,7 +312,8 @@ fn handle(mut stream: TcpStream, panel: &Arc<Panel>) -> std::io::Result<()> {
         ("GET", "/api/log") => respond(&mut stream, 200, "text/plain; charset=utf-8", log_tail(panel, 60)),
         ("POST", "/api/start") => {
             let preflight = || checks(&DeviceState::read(run_pid(&panel.root), &processes(), disk_bytes("/").1, hottest_c()));
-            let result = StartRequest::parse(&body).and_then(|request| run::start(&panel.run, &panel.root, &panel.supervisor, &request, preflight));
+            let result = StartRequest::parse(&body)
+                .and_then(|request| run::start(&panel.run, &panel.root, &panel.supervisor, &panel.run_config, &request, preflight));
             respond_result(&mut stream, result)
         }
         ("POST", "/api/stop") => respond_result(&mut stream, run::stop(&panel.run, &panel.root)),
@@ -468,7 +562,8 @@ fn status(panel: &Panel) -> Value {
     let hottest = zones.iter().map(|(_, c)| *c).reduce(f64::max);
     let state = DeviceState::read(pid.filter(|_| running), &procs, disk_free, hottest);
     let log = log_text(panel, 32 * 1024);
-    let live_running = running && pid.is_some_and(|session| !live_processes(&procs, &panel.root, session).is_empty());
+    let live_bin = panel.run_config.live_bin(&panel.root);
+    let live_running = running && pid.is_some_and(|session| !live_processes(&procs, &live_bin, session).is_empty());
     let ended = log.contains(log_markers::STOPPING) || log.contains(log_markers::CAPTURE_STOPPED) || log.contains(RUN_ENDED);
     let run_phase =
         if matches!(record.owner, Owner::Starting { .. }) { Phase::Starting } else { phase(running, live_running, record.stopping() || ended) };
@@ -529,6 +624,7 @@ fn status(panel: &Panel) -> Value {
             "handoff": last_line(&log, "[handoff"),
             "error": last_line(&log, "Error:"),
             "last_exit": record.last_exit,
+            "save_rrd": record.last_save_rrd,
             "request": record.last_request,
         },
     })
@@ -755,5 +851,20 @@ mod tests {
         // A 30-minute run: from 1000 s on the bracket has no space, and the supervisor's lines come after the last status line.
         let long = "[ 999.5 s] src 30/s a\n[1800.5 s] src 29/s b\n[handoff 23:38:33] run: exit status: 0\n";
         assert_eq!(status_line(long).map(|l| l.starts_with("[1800.5 s]")), Some(true));
+    }
+
+    #[test]
+    fn cli_rejects_bad_thermal_cap_and_numeric_flag_values() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        assert!(parse_cli_args(&s(&["--max-npu-hz", "5e8"])).is_err());
+        assert!(parse_cli_args(&s(&["--max-npu-hz", "0"])).is_err());
+        assert!(parse_cli_args(&s(&["--max-a76-khz", "fast"])).is_err());
+        assert!(parse_cli_args(&s(&["--save-min-free-gib", "NaN"])).is_err());
+        assert!(parse_cli_args(&s(&["--grpc-server-port", "0"])).is_err());
+        assert!(parse_cli_args(&s(&["--port"])).is_err());
+        let ok = parse_cli_args(&s(&["--max-npu-hz", "500000000", "--grpc-server-port", "9877"])).unwrap();
+        assert_eq!(ok.run_config.max_npu_hz, Some(500_000_000));
+        assert_eq!(ok.run_config.grpc_server_port, Some(9877));
+        assert_eq!(ok.run_config.save_min_free_gib, 4.0);
     }
 }

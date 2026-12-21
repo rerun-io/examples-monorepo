@@ -24,14 +24,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Literal, TypeAlias
 
+from rerun.catalog import CatalogClient, DatasetEntry
 from serde import serde
 
 from colsfm import RESOURCES_DIR
 from colsfm.ba_backend import BaBackend, BaExecutionPlan, resolve_ba_plan
 from colsfm.config import CusfmConfig
 from colsfm.features import DeviceChoice, FeatureBackend, FeatureOptions
-from colsfm.frame_manifest import is_catalog_input
+from colsfm.frame_manifest import FRAME_SOURCE_FILE, FrameSourceManifest, is_catalog_input, read_manifest
 from colsfm.frames_meta import FRAMES_META_NAME
+from colsfm.imu import ImuTrack, read_catalog_imu
 from colsfm.inference import InferenceRuntime
 from colsfm.mapping import MappingOptions
 from colsfm.matching import (
@@ -50,6 +52,7 @@ from colsfm.verification import VerifyChunking
 DEFAULT_CONFIG_DIR: Final[Path] = RESOURCES_DIR / "configs" / "loop-closure-fixed"
 """`isaac` with loop closure repaired; what the blob reference runs used."""
 
+ImuMode: TypeAlias = Literal["auto", "on", "off"]
 LoopPairsInMapper: TypeAlias = Literal["pose-checked", "shortlisted"]
 """`PipelineOptions.loop_pairs_in_mapper`."""
 
@@ -107,7 +110,7 @@ class PipelineOptions:
     """Everything one run needs, mirroring `CusfmRunner`'s constructor arguments.
 
     The defaults are the **fast full pipeline** (NOTES.md decision 17, 2026-09-06):
-    `--features-backend raco --matching-backend raco --ba-backend caspar
+    `--features-backend raco --matching-backend hybrid --ba-backend caspar
     --optimize-extrinsics --loop-closure`, CASPAR alone (no closing Ceres solve) and the
     regularised refinement. Every field below says what its own ablation costs, and
     this class is also the CLI's help text, so the two cannot drift.
@@ -246,14 +249,11 @@ class PipelineOptions:
     is told to export them or to ask for `--features-backend pycolmap`
     (`colsfm.model_assets`), never quietly given another extractor.
     See `colsfm.features.FeatureBackend`."""
-    matching_backend: MatchingBackend = "flexglue"
-    """Which matcher runs: COLMAP's FlexGlue, LightGlue+ on TensorRT (`colsfm.matching_trt`), or COLMAP's own ONNX
-    LightGlue. See `colsfm.matching.MatchingBackend`.
-
-    `flexglue` by default since 2026-11-15: on RaCo-ALIKED keypoints it beat LightGlue+ on both datasets measured
-    (MSD MGO07 SE(3) ATE 1.33 vs 2.08 cm with twice the points; Galileo 4.48 vs 5.17 mm, 226 vs 224 registered) at
-    about 1.4x LightGlue+'s per-pair time (20.9 vs 14.6 ms on the 5090). `raco` (LightGlue+) remains the matcher
-    trained on these descriptors and the one with per-match scores for SSC."""
+    matching_backend: MatchingBackend = "hybrid"
+    """The default hybrid matcher uses pose-guided mutual nearest neighbors for low roll,
+    FlexGlue on high-roll revisit anchors, and batched LightGlue+ on remaining high-roll pairs."""
+    imu: ImuMode = "auto"
+    """auto runs VI-BA with a usable catalog IMU, on forces VI-BA, and off disables it."""
     inference_runtime: InferenceRuntime = "tensorrt"
     """What runs the `raco` and `flexglue` graphs: TensorRT engines on the GPU, or the same graphs on ONNX Runtime's CPU
     provider, with the frames decoded on the CPU: a run (or a test lane) with no GPU and no engine."""
@@ -344,6 +344,8 @@ class ResolvedRun:
     """Threads for extraction and matching; -1 lets COLMAP use every core."""
     verify: VerifyChunking
     """Stages 4 and 5: how two-view verification is chunked and overlapped."""
+    imu: ImuTrack | None = None
+    """Probed catalog IMU track when VI-BA will run, or None for visual-only runs."""
 
     def matching_options(self, config: CusfmConfig) -> MatchingOptions:
         """The matcher's settings, once the config profile's verification block is known.
@@ -380,6 +382,25 @@ def plan_runs_extrinsic_stage(options: PipelineOptions) -> bool:
     return options.optimize_extrinsics and not options.refine_camera_model
 
 
+def resolve_imu(options: PipelineOptions) -> ImuTrack | None:
+    """Resolve and validate the IMU track up front so `--options.imu on` fails before any visual stage runs."""
+    if options.imu == "off":
+        print("[colsfm] IMU off: disabled (--options.imu off)")
+        return None
+    outcome: ImuTrack | str = "not a catalog input"
+    if is_catalog_input(options.input_dir):
+        source: FrameSourceManifest = read_manifest(options.input_dir / FRAME_SOURCE_FILE)
+        dataset: DatasetEntry = CatalogClient(source.catalog_url).get_dataset(name=source.dataset)
+        outcome = read_catalog_imu(dataset, source.segment, source.timeline, require_full_metadata=options.imu == "auto")
+    if isinstance(outcome, str):
+        if options.imu == "on":
+            raise ValueError(f"IMU requested (--options.imu on) but unavailable: {outcome}")
+        print(f"[colsfm] IMU off (auto): {outcome}")
+        return None
+    print(f"[colsfm] IMU on ({options.imu}): {outcome.description}")
+    return outcome
+
+
 def resolve_run(options: PipelineOptions) -> ResolvedRun:
     """Turn one command line into the per-stage settings the run will execute.
 
@@ -399,22 +420,18 @@ def resolve_run(options: PipelineOptions) -> ResolvedRun:
             that is not a settable numeric CASPAR knob, or gives an integer knob a
             fractional value; or when a catalog input asks for a backend that reads image files.
     """
+    if options.matching_backend == "hybrid" and (options.inference_runtime != "tensorrt" or options.features_backend != "raco"):
+        raise ValueError(
+            "The default hybrid matcher requires --features-backend raco and --inference-runtime tensorrt; "
+            "pass --matching-backend flexglue to run on --inference-runtime onnxruntime, or switch to --inference-runtime tensorrt"
+        )
     check_raco_graphs(options.features_backend, options.matching_backend, options.inference_runtime)
-    if is_catalog_input(options.input_dir):
-        # COLMAP's own extractor and its ONNX Runtime FlexGlue read image files; a catalog input has none.
-        file_readers: list[str] = [
-            flag
-            for flag, chosen in (
-                ("--features-backend pycolmap", options.features_backend == "pycolmap"),
-                ("--matching-backend flexglue_ort", options.matching_backend == "flexglue_ort"),
-            )
-            if chosen
-        ]
-        if file_readers:
-            raise ValueError(
-                f"{options.input_dir} is a catalog input (its keyframes live in the segment's video streams, not in files), and "
-                f"{' and '.join(file_readers)} read image files; use --features-backend raco and --matching-backend flexglue"
-            )
+    # COLMAP's own extractor reads image files; a catalog input has none.
+    if options.features_backend == "pycolmap" and is_catalog_input(options.input_dir):
+        raise ValueError(
+            f"{options.input_dir} is a catalog input (its keyframes live in the segment's video streams, not in files), and "
+            "--features-backend pycolmap reads image files; use --features-backend raco and --matching-backend hybrid (or flexglue)"
+        )
     ba_plan: BaExecutionPlan = resolve_ba_plan(
         options.ba_backend,
         options.caspar_option,
@@ -430,6 +447,7 @@ def resolve_run(options: PipelineOptions) -> ResolvedRun:
     # Said once, here, where the decision was made. The only thing left to decide is
     # the camera-model check, which needs the reconstruction stage 7 builds.
     ba_plan.announce()
+    imu_track: ImuTrack | None = resolve_imu(options)
     return ResolvedRun(
         selection=options.selection,
         features=FeatureOptions(
@@ -454,4 +472,5 @@ def resolve_run(options: PipelineOptions) -> ResolvedRun:
         device=options.device,
         num_threads=options.num_threads,
         verify=options.verify,
+        imu=imu_track,
     )

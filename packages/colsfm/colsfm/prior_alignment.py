@@ -24,9 +24,9 @@ from jaxtyping import Float64
 from numpy import ndarray
 from serde.json import from_json, to_json
 
-from colsfm.export import EVERY_FRAME_METADATA_SUBPATH, KEYFRAME_METADATA_SUBPATH, SPARSE_DIR_NAME, write_tum_file
+from colsfm.export import EVERY_FRAME_METADATA_SUBPATH, KEYFRAME_METADATA_SUBPATH, SPARSE_DIR_NAME, write_colmap_model, write_tum_file
 from colsfm.frames_meta import FRAMES_META_NAME, FramesMeta, read_frames_meta, write_frames_meta
-from colsfm.geometry import TumPose, parse_tum_line, rigid3d_from_matrix
+from colsfm.geometry import TumPose, parse_tum_line, rigid3d_from_matrix, transform_pose
 from colsfm.rigid_fit import RigidAlignment, align_rigid
 from colsfm.run_lifecycle import SUMMARY_NAME
 from colsfm.run_report import PipelineSummary, PriorAlignment
@@ -66,25 +66,30 @@ def fit_prior_alignment(estimate_xyz: Float64[ndarray, "n 3"], prior_xyz: Float6
     )
 
 
-def _transform_pose(alignment: pycolmap.Sim3d, world_T_body: pycolmap.Rigid3d) -> pycolmap.Rigid3d:
-    rotation: Float64[ndarray, "3 3"] = alignment.rotation.matrix()
-    position: Float64[ndarray, " 3"] = alignment.scale * rotation @ np.asarray(world_T_body.translation) + np.asarray(alignment.translation)
-    return rigid3d_from_matrix(rotation @ world_T_body.rotation.matrix(), position)
-
-
 def _transform_tum(path: Path, alignment: pycolmap.Sim3d) -> None:
     lines: list[str] = [line for line in path.read_text().splitlines() if line.strip() and not line.startswith("#")]
-    write_tum_file(path, [TumPose(p.timestamp_microseconds, _transform_pose(alignment, p.world_T_body)) for p in map(parse_tum_line, lines)])
+    write_tum_file(path, [TumPose(p.timestamp_microseconds, transform_pose(alignment, p.world_T_body)) for p in map(parse_tum_line, lines)])
 
 
-def _transform_frames_meta(path: Path, alignment: pycolmap.Sim3d) -> None:
-    frames_meta: FramesMeta = read_frames_meta(path)
-    write_frames_meta(
-        path,
-        frames_meta.with_camera_to_world(
-            {keyframe.keyframe_id: _transform_pose(alignment, keyframe.world_T_cam) for keyframe in frames_meta.keyframes}
-        ),
+def transform_frames_meta(frames_meta: FramesMeta, alignment: pycolmap.Sim3d) -> FramesMeta:
+    """Move each camera into the prior frame without changing calibration."""
+    return frames_meta.with_camera_to_world(
+        {keyframe.keyframe_id: transform_pose(alignment, keyframe.world_T_cam) for keyframe in frames_meta.keyframes}
     )
+
+
+def align_reconstruction(reconstruction: pycolmap.Reconstruction, prior_meta: FramesMeta) -> PriorAlignment:
+    """Fit the prior similarity on registered centres and apply it in place."""
+    prior: dict[str, pycolmap.Rigid3d] = {keyframe.image_name: keyframe.world_T_cam for keyframe in prior_meta.keyframes}
+    names: list[str] = [image.name for image in reconstruction.images.values() if image.has_pose and image.name in prior]
+    if len(names) < 3:
+        raise ValueError(f"{len(names)} registered images have a prior pose")
+    by_name: dict[str, pycolmap.Image] = {image.name: image for image in reconstruction.images.values()}
+    estimate_xyz: Float64[ndarray, "n 3"] = np.asarray([by_name[name].projection_center() for name in names], dtype=np.float64)
+    prior_xyz: Float64[ndarray, "n 3"] = np.asarray([prior[name].translation for name in names], dtype=np.float64)
+    alignment: PriorAlignment = fit_prior_alignment(estimate_xyz, prior_xyz)
+    reconstruction.transform(alignment.sim3d())
+    return alignment
 
 
 def align_run_directory(run_dir: Path, output_dir: Path, prior_frames_meta: Path | None = None) -> PriorAlignment:
@@ -104,15 +109,8 @@ def align_run_directory(run_dir: Path, output_dir: Path, prior_frames_meta: Path
     summary: PipelineSummary = from_json(PipelineSummary, (run_dir / SUMMARY_NAME).read_text())
     if prior_frames_meta is None:
         prior_frames_meta = summary.options.input_dir / FRAMES_META_NAME
-    prior: dict[str, pycolmap.Rigid3d] = {keyframe.image_name: keyframe.world_T_cam for keyframe in read_frames_meta(prior_frames_meta).keyframes}
     reconstruction = pycolmap.Reconstruction(run_dir / SPARSE_DIR_NAME)
-    names: list[str] = [image.name for image in reconstruction.images.values() if image.has_pose and image.name in prior]
-    if len(names) < 3:
-        raise ValueError(f"{run_dir}: {len(names)} registered images have a prior pose in {prior_frames_meta}")
-    by_name = {image.name: image for image in reconstruction.images.values()}
-    estimate_xyz = np.asarray([by_name[name].projection_center() for name in names], dtype=np.float64)
-    prior_xyz = np.asarray([prior[name].translation for name in names], dtype=np.float64)
-    alignment: PriorAlignment = fit_prior_alignment(estimate_xyz, prior_xyz)
+    alignment: PriorAlignment = align_reconstruction(reconstruction, read_frames_meta(prior_frames_meta))
     sim3d: pycolmap.Sim3d = alignment.sim3d()
 
     if output_dir.resolve() != run_dir.resolve():
@@ -123,11 +121,10 @@ def align_run_directory(run_dir: Path, output_dir: Path, prior_frames_meta: Path
             (shutil.copytree if entry.is_dir() else shutil.copy2)(entry, output_dir / entry.name)
         if (run_dir / "database.db").exists():
             os.symlink((run_dir / "database.db").resolve(), output_dir / "database.db")
-    reconstruction.transform(sim3d)
-    reconstruction.write_text(output_dir / SPARSE_DIR_NAME)
+    write_colmap_model(output_dir, reconstruction)
     for subpath in (KEYFRAME_METADATA_SUBPATH, EVERY_FRAME_METADATA_SUBPATH):
         if (output_dir / subpath).is_file():
-            _transform_frames_meta(output_dir / subpath, sim3d)
+            write_frames_meta(output_dir / subpath, transform_frames_meta(read_frames_meta(output_dir / subpath), sim3d))
     for tum in sorted((output_dir / "output_poses").rglob("*.tum")):
         _transform_tum(tum, sim3d)
     (output_dir / SUMMARY_NAME).write_text(to_json(replace(summary, prior_alignment=alignment)) + "\n")

@@ -2,7 +2,7 @@
 import numpy as np
 import pyarrow as pa
 
-from handtrack.data.rerun_source import dense_rows
+from handtrack.data.label_fields import dense_rows
 
 POINT = pa.list_(pa.list_(pa.float32(), 2))
 

@@ -117,14 +117,8 @@ WALK_PAD_M: float = 2.0
 OVERVIEW_ASPECTS: tuple[float, float, float] = (2.7, 2.0, 1.4)
 """Width over height of the overview pane in the SLAM, colsfm and Comparison tabs, on a 16:10 window."""
 
-FOLLOW_EYE: rrb.EyeControls3D = rrb.EyeControls3D(
-    kind=rrb.Eye3DKind.Orbital,
-    position=(-2.5, -1.1, 1.1),
-    look_target=(1.0, 0.0, -0.4),
-    eye_up=(0.0, 0.0, 1.0),
-    spin_speed=0.0,
-)
-"""Chase eye in the follow frame (x along the walk, z up): behind and above the rig, a little to one side."""
+FOLLOW: blueprints.FollowChase = blueprints.FollowChase("+z", back_m=2.5, up_m=1.1, ahead_m=1.0, aim_down_m=0.4, side_m=1.1)
+"""Chase in the follow frame (x along the walk, z up): behind and above the rig, a little to its left, aimed below it."""
 
 
 def walk_eye(walk: Float64[ndarray, "n 3"], *, aspect: float) -> rrb.EyeControls3D:
@@ -378,14 +372,15 @@ def overview(
 
 def follow(name: str, contents: list[str], overrides: Overrides, source: str, defaults: list[rr.Points3D] | None = None) -> rrb.Spatial3DView:
     """A tab's chase view, rooted at the level follow frame of ``source``; ``defaults`` as in ``overview``."""
+    fields: blueprints.ChaseFields = blueprints.chase_fields(FOLLOW, source)
     return rrb.Spatial3DView(
         name=name,
-        origin=schema.follow_path(source),
+        origin=fields.origin,
         contents=contents,
         overrides=overrides,
         defaults=defaults,
-        eye_controls=FOLLOW_EYE,
-        line_grid=False,
+        eye_controls=fields.eye,
+        line_grid=fields.line_grid,
     )
 
 
@@ -552,7 +547,6 @@ def segment_layout(
             *([rrb.Spatial2DView(name="Panorama", origin=PANO_ENTITY)] if panorama else []),
             active_tab=0,
         ),
-        # An explicit TimePanel is not collapsed by collapse_panels, so it states its own state.
-        rrb.TimePanel(timeline=schema.TIMELINE, state="collapsed"),
+        blueprints.time_panel(),
         collapse_panels=True,
     )

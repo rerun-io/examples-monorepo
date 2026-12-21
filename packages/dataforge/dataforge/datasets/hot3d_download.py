@@ -64,12 +64,14 @@ def manifest_of(urls: UrlFile, device: Device) -> Manifest:
 
 
 def remote_sequences(manifest: Manifest, device: Device) -> list[RemoteSequence]:
-    """One listing row per sequence: what ``download`` fetches and what it leaves on disk."""
+    """One listing row per sequence: what ``download`` fetches and what it leaves on disk, grouped by participant (``P0003``):
+    HOT3D's test split is whole participants, so the groups also spread a tier over both splits."""
     return [
         RemoteSequence(
             key=name,
             size_bytes=sum(entry.file_size_bytes for entry in files.values()),
             files=tuple(sequence_files(manifest, device, name)),
+            group=name.split("_")[0],
         )
         for name, files in manifest.sequences.items()
     ]

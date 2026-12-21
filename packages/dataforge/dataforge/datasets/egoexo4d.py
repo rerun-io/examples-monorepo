@@ -3,7 +3,7 @@
 ``base`` is the raw take (localized GoPros at 1080p, the Aria's RGB, SLAM and eye cameras, the Aria
 trajectory); ``body_pose``, ``body_mesh`` and ``projections`` come from the take's HM fit. Only takes the HM
 release covers (2,649) are converted. Take files are fetched on demand from the Ego-Exo4D release (licence keys
-as an AWS profile) and deleted once base is written, unless ``keep_raw``; the fits, the body models, the
+as an AWS profile) and deleted once the take converted (``raw_files``), unless ``--keep-raw``; the fits, the body models, the
 release metadata and base's small sidecars stay. See ``docs/egoexo4d.md``.
 """
 
@@ -70,21 +70,25 @@ class Egoexo4dConfig(FrameLimitedConfig):
     """Raw root as `dataforge-download egoexo4d` lays it out: the egoexo CLI tree plus ``hm/`` and ``body_models/``."""
 
     command: ClassVar[str] = "egoexo4d"
-    """CLI and catalog dataset name."""
+    """CLI name."""
     _target: type = field(default_factory=lambda: Egoexo4dDataset)
     """Dataset constructor."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "egoexo4d")
     """Raw root: takes.json, takes/, captures/, hm/, body_models/."""
-    sequences: tuple[str, ...] | None = None
-    """Take names; None selects every take with an HM fit."""
     aws_profile: str = "egoexo4d"
     """AWS profile holding the Ego-Exo4D licence keys (they expire 14 days after issue)."""
-    keep_raw: bool = False
-    """Keep a take's videos, VRS and trajectory files after base; the fit, models, metadata and sidecars always stay."""
     prefetch_budget_gb: float = 32.0
     """Maximum raw GB to prefetch for the next take; larger takes fetch in the foreground."""
     model_root: Path | None = None
     """Directory holding body_models/smplh/SMPLH_MALE.npz and body_models/smplx/SMPLX_NEUTRAL.npz; defaults to root."""
+
+    @property
+    def smoke_segments(self) -> tuple[str, ...]:
+        """Two short takes from two labs and activities, by the full run's capture length (2026-10-08/09)."""
+        return (
+            "cmu_bike02_4",  # 3.7 s of Bike Repair, the docs' figure take
+            "sfu_basketball_01_32",  # 3.0 s of Basketball, another lab
+        )
 
     @property
     def models(self) -> Path:
@@ -94,6 +98,14 @@ class Egoexo4dConfig(FrameLimitedConfig):
 
 class Egoexo4dDataset(DataforgeDataset[Egoexo4dConfig, Take]):
     """Fetch, convert and prune one take at a time."""
+
+    trail_rigs: ClassVar[tuple[int, ...]] = (EGO_RIG,)
+    """The wearer's Aria: the moving rig(s) whose head trail ``dataforge-trail`` derives."""
+
+    selects_in_discover = True
+    """``discover()`` takes exact sequence keys and fails on one it cannot find."""
+    download_selects = True
+    """``download()`` fetches only the selected sequences."""
 
     layers = (paths.BASE_LAYER, paths.BODY_POSE_LAYER, paths.BODY_MESH_LAYER, paths.PROJECTIONS_LAYER)
 
@@ -117,15 +129,33 @@ class Egoexo4dDataset(DataforgeDataset[Egoexo4dConfig, Take]):
         videos: list[ManifestPath] = [path for path in self.release.manifest("takes")[take.take_uid].paths if path.relative_path in wanted]
         return [*videos, *self.trajectory_files(take), self.vrs_file(take)]
 
+    def raw_files(self, identity: SequenceIdentity, source: Take) -> tuple[Path, ...]:
+        """The take's videos (every exo camera's: the ones base did not localize were never fetched), VRS and trajectory files;
+        the fit, the models, the metadata and the sidecars stay."""
+        return tuple(self.config.root / path.relative_path for path in self.take_files(source, source.exo_cameras))
+
+    final_per_raw: ClassVar[float] = 0.26
+    """Measured on the full run (2026-10-08/09, docs/egoexo4d.md "Timing"): 1,286 GB of layers for all 2,649 fitted takes
+    (``~/exoego-data/egoexo4d-full-out/timing/convert.jsonl``) from 4.97 TB of raw take files."""
+
     def remote_sequences(self) -> list[RemoteSequence]:
-        """Every take with an HM fit, sized by its fit and its take files; needs the metadata and the keys."""
+        """Every take with an HM fit, sized by its fit and its take files; needs the metadata and the keys.
+
+        Grouped by activity (``parent_task_name``: cooking, bike repair, basketball, ...), the axis that changes the scene and the
+        motion most; every one of the 2,649 fitted takes names one of 8 (2026-12-07); an empty one would be its own group.
+        """
         fits: dict[str, HfFileInfo] = hm_fits()
         takes: dict[str, Take] = read_takes(self.config.root / "takes.json")
         result: list[RemoteSequence] = []
         for name in sorted(set(fits) & set(takes)):  # every exo camera's video: the localized ones are known only after a fetch
             files: list[ManifestPath] = self.take_files(takes[name], takes[name].exo_cameras)
             result.append(
-                RemoteSequence(name, fits[name].size_bytes + sum(path.size or 0 for path in files), tuple(path.relative_path for path in files))
+                RemoteSequence(
+                    name,
+                    fits[name].size_bytes + sum(path.size or 0 for path in files),
+                    tuple(path.relative_path for path in files),
+                    group=takes[name].parent_task_name or "",
+                )
             )
         return result
 
@@ -191,7 +221,7 @@ class Egoexo4dDataset(DataforgeDataset[Egoexo4dConfig, Take]):
 
     def prefetch(self, identity: SequenceIdentity, source: Take, *, force: bool) -> None:
         """Fetch the next take's raw files while this one converts; only base reads them."""
-        if not writing.should_skip(self.targets(identity)[paths.BASE_LAYER], force=force):
+        if not writing.should_skip(self.targets(identity, force=force)[paths.BASE_LAYER], force=force):
             files: list[ManifestPath] = self.take_files(source, source.exo_cameras)
             files += self.capture_timesync_files(source)
             if any(path.size is None for path in files) or sum(path.size or 0 for path in files) > self.config.prefetch_budget_gb * 1e9:
@@ -235,9 +265,6 @@ class Egoexo4dDataset(DataforgeDataset[Egoexo4dConfig, Take]):
                 self.layer_recording(identity, paths.BASE_LAYER, base) as recording,
             ):
                 write_sidecar(staged, write_base(recording, identity, inputs, self.timer), inputs.frames)
-            if not self.config.keep_raw:
-                for path in self.take_files(source, [calib.cam_uid for calib in inputs.gopros]):
-                    (self.config.root / path.relative_path).unlink(missing_ok=True)
 
         frames, cameras = read_sidecar(sidecar)
         fit: HmFit = read_fit(fit_path(self.config.root, source.take_name))

@@ -11,8 +11,10 @@
 //! - slam-rs's world frame: z opposite gravity (the first accel sample at or after the first frameset is rotated onto +z by
 //!   the minimal rotation, so yaw is the IMU's heading then), origin at the rig position at initialisation, metres. After a
 //!   reset (backwards time, a gap longer than [`RESET_GAP_NS`], or an estimator error) a new world starts.
-//! - Times are integer nanoseconds on one clock for frames and IMU (CLOCK_MONOTONIC live; the dump's times in replay); the
-//!   calibration's `cam_time_offset_ns` is 0.
+//! - Times are integer nanoseconds on one clock for frames and IMU (CLOCK_MONOTONIC live; the dump's times in replay). The
+//!   calibration's `cam_time_offset_ns` is the cap's factory shift (Cap A 15,246,320 ns, Cap B 1,221,003 ns). It is applied
+//!   once: live, the source adds [`slam_rs::robocap::imu_time_offset_ns`] to the IIO stamps (`source/live.rs`); a dump's IMU
+//!   already carries DataForge's shift; the estimator never reads it.
 
 mod profile;
 mod reference;
@@ -21,25 +23,17 @@ use profile::profile_config;
 pub use profile::{SlamProfile, parse_override};
 pub use reference::ReferencePoses;
 
-use std::time::Instant;
-
 use kornia_image::Image;
-use nalgebra::Isometry3;
 use slam_rs::calib::Calibration;
 use slam_rs::config::VioConfig;
 use slam_rs::frontend::flow::FrontendOptions;
-use slam_rs::{Backend, ImageView, Vio, VioResult, VioStatus};
+use slam_rs::live::{GuardedVio, Step, Tracked};
+use slam_rs::{Backend, Frameset, ImageView, Vio, VioStatus};
 
 use crate::frame::{SLAM_CAMERAS, SMALL_SIZE, isometry_from_array};
 use kornia_staging_sensors::imu::CombinedImuSample;
 
-/// Cap A's 4-camera calibration at 640x360 (Basalt JSON, KB4, `T_imu_cam`), as PR #270 embeds it.
-pub const CAP_A_CALIBRATION: &str =
-    include_str!("../../../../slam-rs/configs/robocap_calib_downscale3.json");
-/// Cap B's, made the same way from its factory Kalibr set (`fe6fede545c972fa`): `T_imu_cam = inv(T_cam_imu)`, `f / 3`,
-/// `c' = (c + 0.5) / 3 - 0.5`, the `imu_mid_0` noise model. The same conversion rebuilds [`CAP_A_CALIBRATION`] exactly.
-pub const CAP_B_CALIBRATION: &str =
-    include_str!("../../../../slam-rs/configs/robocap_cap_b_calib_downscale3.json");
+pub use slam_rs::robocap::{CAP_A_CALIBRATION, CAP_B_CALIBRATION};
 /// The VIO configuration PR #270's live adapter starts from.
 pub const MSDMO_CONFIG: &str = include_str!("../../../../slam-rs/configs/msdmo_config.json");
 
@@ -89,12 +83,9 @@ impl Default for SlamLane {
 }
 
 impl SlamLane {
-    /// Default workers within the two SLAM cores. Two CPU workers on one cpufreq policy measured 1.8x faster than one.
+    /// Default workers for the estimator/frontend pool, derived from [`slam_rs::sched::default_estimator_threads`].
     pub fn threads(self) -> usize {
-        match self {
-            Self::Cpu => 2,
-            Self::Gpu => 1,
-        }
+        slam_rs::sched::default_estimator_threads()
     }
 }
 
@@ -174,9 +165,8 @@ impl RateSelector {
 
 /// slam-rs VIO with PR #270's live configuration and its visual-support rule.
 pub struct SlamEstimator {
-    vio: Vio<f32>,
-    calibration: Calibration<f64>,
-    config: VioConfig,
+    guarded: GuardedVio<f32>,
+    frontend_lag: bool,
     threads: usize,
     /// Source identity of the one accepted frame waiting in the core's lag slot.
     pending: Option<u64>,
@@ -186,8 +176,6 @@ pub struct SlamEstimator {
     pub imu_unordered: u64,
     /// Accepted frames buffered without returning a pose.
     pub buffered: u64,
-    /// Estimator restarts.
-    pub resets: u64,
 }
 
 impl SlamEstimator {
@@ -227,7 +215,7 @@ impl SlamEstimator {
 
     /// The lane actually in use (after fallback).
     pub fn lane(&self) -> SlamLane {
-        match self.vio.backend() {
+        match self.guarded.vio().backend() {
             Backend::Cpu => SlamLane::Cpu,
             Backend::Gpu => SlamLane::Gpu,
         }
@@ -235,7 +223,7 @@ impl SlamEstimator {
 
     /// Whether this estimator delays publication by one accepted frameset.
     pub fn frontend_lag(&self) -> bool {
-        self.config.port_frontend_lag
+        self.frontend_lag
     }
 
     /// Frontend workers actually configured, including after fallback.
@@ -303,37 +291,26 @@ impl SlamEstimator {
                 calibration.resolution
             )));
         }
-        let vio = Self::build(&calibration, &config, threads, backend)?;
-        Ok(Self {
-            vio,
-            calibration,
+        let frontend_lag = config.port_frontend_lag;
+        let vio = Vio::with_backend(
             config,
+            calibration,
+            FrontendOptions {
+                threads,
+                ..Default::default()
+            },
+            backend,
+        )?;
+        Ok(Self {
+            guarded: GuardedVio::for_rig(vio),
+            frontend_lag,
             threads,
             pending: None,
             last_compute_ms: 0.0,
             last_stages: SlamStages::default(),
             imu_unordered: 0,
             buffered: 0,
-            resets: 0,
         })
-    }
-
-    fn build(
-        calibration: &Calibration<f64>,
-        config: &VioConfig,
-        threads: usize,
-        backend: Backend,
-    ) -> Result<Vio<f32>, SlamError> {
-        let options = FrontendOptions {
-            threads,
-            ..Default::default()
-        };
-        Ok(Vio::with_backend(
-            config.clone(),
-            calibration.clone(),
-            options,
-            backend,
-        )?)
     }
 
     /// Restart the estimator (a new world from the next frameset).
@@ -343,16 +320,15 @@ impl SlamEstimator {
     /// [`SlamError`] if slam-rs refuses the (unchanged) configuration.
     pub fn reset(&mut self) -> Result<(), SlamError> {
         self.pending = None;
-        self.vio = Self::build(
-            &self.calibration,
-            &self.config,
-            self.threads,
-            self.vio.backend(),
-        )?;
+        self.guarded.reset()?;
         self.last_compute_ms = 0.0;
         self.last_stages = SlamStages::default();
-        self.resets += 1;
         Ok(())
+    }
+
+    /// Estimator restarts (explicit and divergence-guard resets).
+    pub fn resets(&self) -> u64 {
+        self.guarded.stats.resets
     }
 
     /// Add an IMU0 sample (rig frame, SI). Samples that do not strictly follow the previous one (slam-rs's
@@ -363,21 +339,22 @@ impl SlamEstimator {
     /// [`SlamError::Vio`] on a non-finite sample.
     pub fn push_imu(&mut self, sample: &CombinedImuSample) -> Result<(), SlamError> {
         if self
-            .vio
+            .guarded
+            .vio()
             .last_imu_t_ns()
             .is_some_and(|last| sample.timestamp_ns <= last)
         {
             self.imu_unordered += 1;
             return Ok(());
         }
-        self.vio
+        self.guarded
             .push_imu(sample.timestamp_ns, sample.gyro.to_array(), sample.accel.to_array())?;
         Ok(())
     }
 
     /// Whether the IMU reaches past `t_ns` (slam-rs tracks a frameset only then).
     pub fn imu_covers(&self, t_ns: i64) -> bool {
-        self.vio.last_imu_t_ns().is_some_and(|last| last > t_ns)
+        self.guarded.vio().imu_covers_frame(t_ns)
     }
 
     /// Track one frameset: `images` are cameras `[0, 1, 4, 5]` at 640x360. Returns no pose on buffering or IMU refusal.
@@ -419,26 +396,14 @@ impl SlamEstimator {
         }
         let views = images.map(view);
         let next_views = lookahead.map(|(t, images)| (t, images.map(view)));
-        let started = Instant::now();
-        let result = self.vio.track_with_lookahead(
-            t_ns,
-            &views,
-            next_views.as_ref().map(|(t, next)| (*t, &next[..])),
-        )?;
-        self.last_compute_ms = started.elapsed().as_secs_f64() * 1e3;
-        if result.status == VioStatus::NeedMoreImu {
-            self.last_stages = SlamStages::default();
-            return Ok(None);
-        }
-        self.last_stages = self.call_stages(false, result.status == VioStatus::Tracking);
-        if result.status == VioStatus::Buffered {
-            self.buffered += 1;
-        }
-        let completed_index = self.pending.take().unwrap_or(index);
-        if self.vio.pending_t_ns().is_some() {
-            self.pending = Some(index);
-        }
-        Ok(self.pose(completed_index, result))
+        let frame = Frameset::new(t_ns, &views);
+        let next_frame = next_views
+            .as_ref()
+            .map(|(next_t, next)| Frameset::new(*next_t, &next[..]));
+        let step = self
+            .guarded
+            .track_frameset_with_lookahead(&frame, next_frame.as_ref())?;
+        self.finish_step(false, index, step)
     }
 
     /// Publish the last accepted pose exactly once, including on stream end or stop.
@@ -446,32 +411,70 @@ impl SlamEstimator {
     /// # Errors
     /// The estimator failed; reset before further input.
     pub fn flush(&mut self) -> Result<Option<SlamPose>, SlamError> {
-        let started = Instant::now();
-        let result = self.vio.flush()?;
-        self.last_compute_ms = started.elapsed().as_secs_f64() * 1e3;
-        self.last_stages = self.call_stages(true, result.is_some());
-        match result {
-            Some(result) => {
-                let index = self
-                    .pending
-                    .take()
-                    .ok_or_else(|| SlamError::Input("SLAM flush has no pending input".into()))?;
-                Ok(self.pose(index, result))
+        let Some(step) = self.guarded.flush()? else {
+            self.last_compute_ms = 0.0;
+            self.last_stages = self.call_stages(true, false);
+            return Ok(None);
+        };
+        let index = self
+            .pending
+            .take()
+            .ok_or_else(|| SlamError::Input("SLAM flush has no pending input".into()))?;
+        self.finish_step(true, index, step)
+    }
+
+    fn finish_step(
+        &mut self,
+        flushing: bool,
+        index: u64,
+        step: Step,
+    ) -> Result<Option<SlamPose>, SlamError> {
+        match step {
+            Step::Reset { t_ns, .. } => {
+                let completed_index = if flushing {
+                    index
+                } else {
+                    self.pending.take().unwrap_or(index)
+                };
+                self.last_compute_ms = 0.0;
+                self.last_stages = SlamStages::default();
+                Ok(Some(SlamPose {
+                    resets: self.resets(),
+                    ..SlamPose::untracked(completed_index, t_ns, SlamStatus::Failed)
+                }))
             }
-            None => Ok(None),
+            Step::Tracked(tracked) => {
+                self.last_compute_ms = tracked.track_ms;
+                if tracked.status == Some(VioStatus::NeedMoreImu) {
+                    self.last_stages = SlamStages::default();
+                    return Ok(None);
+                }
+                self.last_stages =
+                    self.call_stages(flushing, tracked.status == Some(VioStatus::Tracking));
+                if tracked.status == Some(VioStatus::Buffered) {
+                    self.buffered += 1;
+                }
+                let completed_index = if flushing {
+                    index
+                } else {
+                    let completed = self.pending.take().unwrap_or(index);
+                    if self.guarded.vio().pending_t_ns().is_some() {
+                        self.pending = Some(index);
+                    }
+                    completed
+                };
+                Ok(self.pose(completed_index, tracked))
+            }
         }
     }
 
     fn call_stages(&self, flushing: bool, estimated: bool) -> SlamStages {
-        let stats = if estimated {
-            self.vio.last_stats()
-        } else {
-            None
-        };
+        let vio = self.guarded.vio();
+        let stats = if estimated { vio.last_stats() } else { None };
         let frontend = if flushing {
             Default::default()
         } else {
-            self.vio.frontend_timings()
+            vio.frontend_timings()
         };
         let ms = |ns: u64| ns as f64 / 1e6;
         SlamStages {
@@ -488,55 +491,47 @@ impl SlamEstimator {
             detect_ms: ms(frontend.flow.detect_ns),
             track_ms: ms(frontend.flow.track_ns),
             stereo_ms: ms(frontend.flow.stereo_ns),
-            deferred_ms: self
-                .vio
+            deferred_ms: vio
                 .last_deferred_keyframe()
                 .map_or(0.0, |d| ms(d.timings.measure_ns)),
-            deferred_wait_ms: ms(self.vio.deferred_wait_ns()),
+            deferred_wait_ms: ms(vio.deferred_wait_ns()),
             keyframe_deferred: stats.is_some_and(|s| s.keyframe_deferred),
         }
     }
 
-    fn pose(&self, index: u64, result: VioResult) -> Option<SlamPose> {
-        if matches!(result.status, VioStatus::Buffered | VioStatus::NeedMoreImu) {
+    fn pose(&self, index: u64, tracked: Tracked) -> Option<SlamPose> {
+        if matches!(
+            tracked.status,
+            Some(VioStatus::Buffered | VioStatus::NeedMoreImu) | None
+        ) {
             return None;
         }
-        let t_ns = result.t_ns;
-        let Some(estimate) = result.pose else {
+        let t_ns = tracked.t_ns;
+        let Some(estimate) = tracked.pose else {
             return Some(SlamPose {
                 compute_ms: self.last_compute_ms,
                 stages: self.last_stages,
-                resets: self.resets,
+                resets: self.resets(),
                 ..SlamPose::untracked(index, t_ns, SlamStatus::NoVisualFeatures)
             });
         };
-        let stats = self.vio.last_stats();
-        let landmarks = stats.map_or(0, |s| s.num_landmarks);
-        let tracked: usize = stats.map_or(0, |s| s.connected.iter().sum());
-        let optimised = stats.is_some_and(|s| s.opt_started);
-        let finite = estimate.world_from_rig.iter().all(|v| v.is_finite());
-        let status = if stats.is_some_and(|s| s.visually_supported) {
+        let status = if tracked.visually_supported {
             SlamStatus::Tracking
         } else {
             SlamStatus::NoVisualFeatures
         };
-        let world_from_rig = if finite {
-            isometry_from_array(&estimate.world_from_rig)
-        } else {
-            Isometry3::identity()
-        };
         Some(SlamPose {
             index,
             t_ns,
-            world_from_rig,
+            world_from_rig: isometry_from_array(&estimate.world_from_rig),
             ok: status == SlamStatus::Tracking,
             status,
             compute_ms: self.last_compute_ms,
-            landmarks,
-            tracked,
-            optimised,
+            landmarks: tracked.num_landmarks,
+            tracked: tracked.connected_obs,
+            optimised: tracked.opt_started,
             stages: self.last_stages,
-            resets: self.resets,
+            resets: self.resets(),
         })
     }
 }
@@ -556,7 +551,10 @@ mod tests {
             CAP_A_CALIBRATION,
             1,
             SlamProfile::Live,
-            &[parse_override("port.frontend_lag=true")?],
+            &[
+                parse_override("port.frontend_lag=true")?,
+                parse_override("config.vio_init_min_calm_ms=0")?,
+            ],
         )?;
         let image = Image::<u8, 1>::from_size_val(SMALL_SIZE, 0)?;
         for tick in 0..50 {
@@ -567,7 +565,7 @@ mod tests {
             })?;
         }
         assert!(slam.track(7, 1_010_000_000, [&image; 4])?.is_none());
-        assert_eq!(slam.vio.pending_t_ns(), Some(1_010_000_000));
+        assert_eq!(slam.guarded.vio().pending_t_ns(), Some(1_010_000_000));
         assert_eq!(slam.buffered, 1);
         let previous = slam
             .track(19, 1_040_000_000, [&image; 4])?
@@ -576,17 +574,17 @@ mod tests {
         assert_eq!(previous.status, SlamStatus::NoVisualFeatures);
         assert!(!previous.ok && !previous.optimised);
         assert!(
-            slam.vio.estimator().state().is_none(),
+            slam.guarded.vio().estimator().state().is_none(),
             "blank input must not create a world"
         );
-        assert_eq!(slam.vio.pending_t_ns(), Some(1_040_000_000));
+        assert_eq!(slam.guarded.vio().pending_t_ns(), Some(1_040_000_000));
         let last = slam.flush()?.ok_or("no final pose")?;
         assert_eq!((last.index, last.t_ns), (19, 1_040_000_000));
         assert_eq!(last.status, SlamStatus::NoVisualFeatures);
-        assert!(slam.vio.estimator().state().is_none());
+        assert!(slam.guarded.vio().estimator().state().is_none());
         assert_eq!(last.stages.frontend_ms, 0.0, "flush does no frontend work");
         assert!(slam.flush()?.is_none());
-        assert!(slam.vio.pending_t_ns().is_none());
+        assert!(slam.guarded.vio().pending_t_ns().is_none());
         Ok(())
     }
 
@@ -597,7 +595,10 @@ mod tests {
             CAP_A_CALIBRATION,
             1,
             SlamProfile::Live,
-            &[parse_override("port.frontend_lag=true")?],
+            &[
+                parse_override("port.frontend_lag=true")?,
+                parse_override("config.vio_init_min_calm_ms=0")?,
+            ],
         )?;
         let image = Image::<u8, 1>::from_size_val(SMALL_SIZE, 0)?;
         for first in [1_000_000_000, 2_000_000_000] {
@@ -614,16 +615,16 @@ mod tests {
                 "duplicate timestamp is refused"
             );
             slam.reset()?;
-            assert!(slam.vio.pending_t_ns().is_none());
+            assert!(slam.guarded.vio().pending_t_ns().is_none());
             assert!(
                 slam.flush()?.is_none(),
                 "neither the old nor refused frame may be published after reset"
             );
         }
-        assert_eq!(slam.resets, 2);
+        assert_eq!(slam.resets(), 2);
         // IMU refusal must not reserve an index that could get attached to a later estimate.
         assert!(slam.track(500, 3_000_000_000, [&image; 4])?.is_none());
-        assert!(slam.vio.pending_t_ns().is_none());
+        assert!(slam.guarded.vio().pending_t_ns().is_none());
         Ok(())
     }
 
@@ -638,7 +639,10 @@ mod tests {
         let fallback = SlamEstimator::new(&settings)?;
         assert_eq!(fallback.lane(), SlamLane::Cpu);
         assert!(!fallback.frontend_lag());
-        assert_eq!(fallback.threads(), 2);
+        assert_eq!(
+            fallback.threads(),
+            slam_rs::sched::default_estimator_threads()
+        );
         settings
             .overrides
             .push(parse_override("port.frontend_lag=true")?);
@@ -787,15 +791,15 @@ mod tests {
     #[test]
     fn each_cap_gets_its_own_factory_calibration() -> Result<(), Box<dyn std::error::Error>> {
         let calibration = |device: &str| {
-            crate::capture::Cap::from_device(device).map(crate::capture::Cap::slam_calibration)
+            crate::capture::Cap::from_device(device).and_then(crate::capture::Cap::slam_calibration)
         };
         assert_eq!(calibration("cap_a"), Some(CAP_A_CALIBRATION));
         assert_eq!(calibration("cap_b"), Some(CAP_B_CALIBRATION));
         assert_eq!(calibration("cap_c"), None);
         // left_front (SLAM camera 0) at 640x360 = the factory Kalibr fx at 1920x1080 over 3: Cap A 636.4361 (its
         // camchain-imucam.yaml), Cap B 612.4247 (fe6fede545c972fa/imus_cam_lr_front_extrinsic).
-        let fx = |slam: &SlamEstimator| match &slam.calibration.intrinsics[0] {
-            BasaltCamera::Kb4(kb4) => kb4.fx,
+        let fx = |slam: &SlamEstimator| match &slam.guarded.vio().calibration().intrinsics[0] {
+            BasaltCamera::Kb4(kb4) => f64::from(kb4.fx),
             _ => f64::NAN,
         };
         let cap_a = SlamEstimator::with_profile(CAP_A_CALIBRATION, 1, SlamProfile::Live, &[])?;
@@ -806,7 +810,7 @@ mod tests {
             fx(&cap_a)
         );
         assert!(
-            (fx(&cap_b) - 612.4247264335909 / 3.0).abs() < 1e-9,
+            (fx(&cap_b) - 612.4247264335909 / 3.0).abs() < 1e-4,
             "Cap B fx {}",
             fx(&cap_b)
         );

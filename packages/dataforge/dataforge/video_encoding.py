@@ -6,24 +6,22 @@ a converter never materializes a decoded frame tree on disk. Two properties are
 load-bearing for the Rerun side and are enforced rather than documented — the ban
 on B-frames (``rr.VideoStream`` rejects reordered samples) and the sample-count
 check against the finished container.
-Datasets that ship JPEGs decoded on the CPU (HOT3D) feed planes from ``dataforge.jpeg``.
+JPEG frames (HOT3D, Harmony4D, HO-Cap) go in as bytes and decode, scale and turn on the GPU.
 
 This module knows nothing about Rerun: it turns frames into an mp4 and counts
 what landed. ``dataforge.logging_toolkit`` remuxes that mp4 into a recording, and
-re-exports every name here so a converter has one import to make.
+re-exports every name here so a converter has one import to make. The NVENC slot pool, ffmpeg lookup and IVF encode
+live in ``simplecv.nvenc`` (shared with packages that do not install dataforge) and are re-exported here.
 """
 
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import functools
 import os
-import shutil
 import subprocess
 import tempfile
 import threading
-import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -33,14 +31,21 @@ from time import perf_counter
 from typing import Literal, TypeAlias, TypeVar
 
 import av
+from simplecv.nvenc import FFMPEG_ENV as FFMPEG_ENV
+from simplecv.nvenc import NVENC_PRESET as NVENC_PRESET
+from simplecv.nvenc import NVENC_SLOTS_ENV as NVENC_SLOTS_ENV
+from simplecv.nvenc import encode_raw_to_ivf as encode_raw_to_ivf
+from simplecv.nvenc import nvenc_session_failure as nvenc_session_failure
+from simplecv.nvenc import nvenc_slot as nvenc_slot
+from simplecv.nvenc import nvenc_slot_count as nvenc_slot_count
+from simplecv.nvenc import require_av1_nvenc as require_av1_nvenc
+from simplecv.nvenc import resolve_ffmpeg as resolve_ffmpeg
+from simplecv.nvenc import run_nvenc as run_nvenc
+from simplecv.nvenc import split_ivf as split_ivf
 
 from dataforge import paths
 from dataforge.timing import SequenceTimer
 
-FFMPEG_ENV: str = "DATAFORGE_FFMPEG"
-"""Names the ffmpeg binary to encode with, before ``PATH``."""
-NVENC_SLOTS_ENV: str = "DATAFORGE_NVENC_SLOTS"
-"""Caps the encoder sessions open at once (the GPU driver's limit)."""
 ENVIRONMENT: tuple[str, ...] = (FFMPEG_ENV, NVENC_SLOTS_ENV)
 """The environment variables the encoder reads."""
 
@@ -109,17 +114,24 @@ def encode_concurrently(jobs: Sequence[Callable[[], T]], *, workers: int | None 
 
 
 @contextlib.contextmanager
-def parallel_clips(jobs: list[tuple[Path, Callable[[], None]]], timer: SequenceTimer, *, workers: int = 3) -> Iterator[Iterator[Path]]:
-    """Encode with the requested workers; yield clips in submission order while later jobs run.
+def parallel_clips(
+    jobs: Sequence[tuple[Path | Sequence[Path], Callable[[], object]]],
+    timer: SequenceTimer,
+    *,
+    workers: int = 3,
+) -> Iterator[Iterator[Path]]:
+    """Encode with ``workers`` threads; yield each job's clips in submission order as they finish.
 
+    Each job produces either one ``Path`` or a ``Sequence[Path]`` (for batched ``encode_clips_to_mp4s`` jobs).
     Each clip is deleted when the caller requests the next one, so at most one finished clip waits on disk
     for logging; a job may write no clip (nothing to encode). Cleanup waits for encoders and removes every
-    leftover, including on failure.
+    leftover, including on failure (cancelling unstarted jobs when exiting early).
     Transcode measures first submit to final encode completion, excluding logging.
     """
+    job_outputs: list[tuple[Path, ...]] = [(clips,) if isinstance(clips, Path) else tuple(clips) for clips, _ in jobs]
     finished: list[float] = []
 
-    def encode(job: Callable[[], None]) -> None:
+    def encode(job: Callable[[], object]) -> None:
         try:
             job()
         finally:
@@ -131,28 +143,39 @@ def parallel_clips(jobs: list[tuple[Path, Callable[[], None]]], timer: SequenceT
             futures: list[Future[None]] = [executor.submit(encode, job) for _, job in jobs]
 
             def ready() -> Iterator[Path]:
-                for (clip, _), future in zip(jobs, futures, strict=True):
-                    future.result()
-                    yield clip
-                    clip.unlink(missing_ok=True)
+                try:
+                    for outputs, future in zip(job_outputs, futures, strict=True):
+                        future.result()
+                        for clip in outputs:
+                            yield clip
+                            clip.unlink(missing_ok=True)
+                except BaseException:
+                    for pending in futures:
+                        pending.cancel()
+                    raise
 
             yield ready()
     finally:
         if finished:
             timer.add("transcode", max(finished) - started)
-        for clip, _ in jobs:
-            clip.unlink(missing_ok=True)
+        for outputs in job_outputs:
+            for clip in outputs:
+                clip.unlink(missing_ok=True)
 
 
-FrameKind: TypeAlias = Literal["hevc", "png", "jpeg", "gray8", "rgb24", "yuv420p", "yuv422p", "yuv444p"]
+FrameKind: TypeAlias = Literal["hevc", "png", "jpeg", "gray8", "rgb24"]
 """How one element of an encoder frame iterable is laid out."""
 
-RAW_PIXEL_FORMATS: dict[FrameKind, str] = {"gray8": "gray", "rgb24": "rgb24", "yuv420p": "yuv420p", "yuv422p": "yuv422p", "yuv444p": "yuv444p"}
+RAW_PIXEL_FORMATS: dict[FrameKind, str] = {"gray8": "gray", "rgb24": "rgb24"}
 """ffmpeg ``-pix_fmt`` name for each rawvideo frame kind."""
+
+CUDA_INPUT_ARGS: tuple[str, ...] = ("-hwaccel", "cuda", "-hwaccel_output_format", "cuda")
+"""ffmpeg input options that decode on NVDEC and keep the frames on the GPU."""
 
 ENCODED_INPUTS: dict[FrameKind, tuple[str, ...]] = {
     "png": ("-f", "image2pipe", "-framerate", "{fps}", "-c:v", "png"),
-    "jpeg": ("-f", "image2pipe", "-framerate", "{fps}", "-c:v", "mjpeg"),
+    # JPEGs decode on NVDEC; a layout NVDEC refuses (4:2:2) reaches scale_cuda as CPU frames and ffmpeg fails.
+    "jpeg": (*CUDA_INPUT_ARGS, "-f", "image2pipe", "-framerate", "{fps}", "-c:v", "mjpeg"),
     "hevc": ("-f", "hevc", "-r", "{fps}"),
 }
 """ffmpeg input options for each self-describing frame kind (encoded images, a raw Annex-B stream)."""
@@ -173,6 +196,13 @@ transpose, hence the pair. Which way "clockwise" turns is pinned to
 ``dataforge.basalt.rotate_camera_cw`` remaps a calibration against that same
 reference and the two must agree.
 """
+CUDA_TRANSPOSE_FILTERS: dict[int, tuple[str, ...]] = {
+    0: (),
+    1: ("transpose_cuda=dir=clock",),
+    2: ("transpose_cuda=dir=reversal",),
+    3: ("transpose_cuda=dir=cclock",),
+}
+"""``TRANSPOSE_FILTERS`` for CUDA frames (JPEGs decoded on NVDEC)."""
 EVEN_DIMENSION_AND_PIXEL_FORMAT: str = "pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p"
 """The ``-vf`` tail every encode ends with; a rotation stage goes *ahead* of it,
 so the pad rounds up the dimensions the file actually carries."""
@@ -188,9 +218,6 @@ class FrameSource:
     """Frame width in pixels; required for the raw kinds, which carry no header."""
     height: int | None = None
     """Frame height in pixels; required for the raw kinds, which carry no header."""
-
-    full_range: bool = False
-    """JPEG colour planes require explicit full-to-limited range conversion."""
 
     def __post_init__(self) -> None:
         if self.kind in ENCODED_INPUTS:
@@ -218,119 +245,14 @@ class FrameSource:
         ]
 
 
-def resolve_ffmpeg() -> Path:
-    """Locate the ffmpeg to encode with: ``DATAFORGE_FFMPEG`` first, then ``PATH``."""
-    override: str | None = os.environ.get(FFMPEG_ENV)
-    if override:
-        return Path(override)
-    found: str | None = shutil.which("ffmpeg")
-    if found is None:
-        raise FileNotFoundError("no ffmpeg on PATH; set DATAFORGE_FFMPEG to an NVENC-capable binary")
-    return Path(found)
-
-
-@functools.cache
-def require_av1_nvenc(ffmpeg: Path) -> None:
-    """Refuse an ffmpeg that cannot encode AV1 on the GPU, before any frame is read.
-
-    Checked up front because the alternative failure is a software AV1 encode
-    that takes hours on a full sequence and looks like a hang. Cached per binary
-    path: a batch run asks once per camera and the answer cannot change under it.
-    Only the *pass* is cached — ``cache`` stores no entry for a call that
-    raised, so a rejected binary is re-interrogated (and re-rejected) every time.
-
-    Args:
-        ffmpeg: Binary to interrogate with ``-encoders``.
-    """
-    listed: subprocess.CompletedProcess[str] = subprocess.run([str(ffmpeg), "-hide_banner", "-encoders"], capture_output=True, text=True, check=False)
-    if "av1_nvenc" in listed.stdout:
-        return
-    raise RuntimeError(f"{ffmpeg} lists no av1_nvenc encoder; point DATAFORGE_FFMPEG at an NVENC-capable ffmpeg")
-
-
-NVENC_SLOT_DIR: Path = Path("/tmp/dataforge-nvenc")
-"""Shared flock files; all dataforge processes on the machine use the same directory."""
-
-
-def nvenc_slot_count() -> int:
-    """Read the shared encoder capacity, rejecting invalid settings."""
-    value: str = os.environ.get(NVENC_SLOTS_ENV, "6")
-    try:
-        slots: int = int(value)
-    except ValueError:
-        raise ValueError(f"DATAFORGE_NVENC_SLOTS must be a positive int, got {value!r}") from None
-    if slots <= 0:
-        raise ValueError(f"DATAFORGE_NVENC_SLOTS must be a positive int, got {value!r}")
-    return slots
-
-
-@contextlib.contextmanager
-def _single_nvenc_slot(slots: int) -> Iterator[int]:
-    """Wait for one locked descriptor for the child to inherit."""
-    started: float = time.monotonic()
-    warned: bool = False
-    while True:
-        for index in range(slots):
-            with (NVENC_SLOT_DIR / f"slot-{index}.lock").open("a+b") as slot:
-                try:
-                    fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    continue
-                try:
-                    yield slot.fileno()
-                finally:
-                    fcntl.flock(slot, fcntl.LOCK_UN)
-                return
-        if not warned and time.monotonic() - started > 60.0:
-            print("NVENC: waiting more than 60 s for a dataforge encoder slot", flush=True)
-            warned = True
-        time.sleep(0.2)
-
-
-@contextlib.contextmanager
-def nvenc_slot(count: int = 1) -> Iterator[tuple[int, ...]]:
-    """Reserve all requested encoder slots before starting the child."""
-    slots: int = nvenc_slot_count()
-    if not 1 <= count <= slots:
-        raise ValueError(f"requested {count} NVENC slots, capacity is {slots}")
-    NVENC_SLOT_DIR.mkdir(parents=True, exist_ok=True)
-    with contextlib.ExitStack() as stack:
-        # Serialize acquisition so batches cannot each hold part of a reservation.
-        with (NVENC_SLOT_DIR / "reservation.lock").open("a+b") as reservation:
-            fcntl.flock(reservation, fcntl.LOCK_EX)
-            fds: tuple[int, ...] = tuple(stack.enter_context(_single_nvenc_slot(slots)) for _ in range(count))
-            fcntl.flock(reservation, fcntl.LOCK_UN)
-        yield fds
-
-
-def nvenc_session_failure(stderr: str) -> bool:
-    """Driver session-limit messages that need an encode retry, never a decode fallback."""
-    return any(message in stderr for message in ("OpenEncodeSessionEx failed", "incompatible client key"))
-
-
-def run_nvenc(run: Callable[[tuple[int, ...]], subprocess.CompletedProcess[str]], *, slots: int = 1) -> subprocess.CompletedProcess[str]:
-    """Run an encoder in a shared slot; on a session-limit failure release it, back off 2-32 s and retry."""
-    for delay in (2.0, 4.0, 8.0, 16.0, 32.0):
-        with nvenc_slot(slots) as fds:
-            result: subprocess.CompletedProcess[str] = run(fds)
-        if result.returncode == 0 or not nvenc_session_failure(result.stderr):
-            return result
-        time.sleep(delay)
-    with nvenc_slot(slots) as fds:
-        return run(fds)
-
-
-NVENC_PRESET: str = "p4"
-"""The AV1 NVENC preset of every dataforge encode."""
-
-
 def nvenc_av1_options(*, gop: int, cq: int) -> dict[str, int]:
-    """``_nvenc_args``'s rate control as torchcodec ``extra_options`` (its ``rc`` option is numeric: 1 = vbr); never B-frames."""
+    """``nvenc_codec_args``' rate control as torchcodec ``extra_options`` (its ``rc`` option is numeric: 1 = vbr); never B-frames."""
     return {"rc": 1, "cq": cq, "bf": 0, "g": gop}
 
 
-def _nvenc_args(*, gop: int, cq: int) -> list[str]:
-    """Shared output options for pipe and file inputs; never emit B-frames."""
+def nvenc_codec_args(*, gop: int, cq: int) -> list[str]:
+    """Shared AV1 NVENC codec and rate-control options; never emit B-frames. No ``+faststart``: every MP4 is read locally once
+    (logged into a recording) and unlinked, so moving its index to the front would only rewrite the file a second time."""
     return [
         "-c:v",
         "av1_nvenc",
@@ -344,18 +266,39 @@ def _nvenc_args(*, gop: int, cq: int) -> list[str]:
         "0",
         "-g",
         str(gop),
-        "-movflags",
-        "+faststart",
     ]
 
 
+def _encode_filters(source: FrameSource, *, rotate_cw_quarter_turns: int, size: tuple[int, int] | None) -> list[str]:
+    """Filter chain shared by single-clip and multi-clip pipe encoders."""
+    if source.kind == "jpeg":
+        return [
+            # A gray JPEG keeps its range: its samples go into Y as they are, as the 4:2:0 conversion of gray8 frames does.
+            f"scale_cuda={'' if size is None else f'{size[0]}:{size[1]}:'}format=nv12",
+            "colorspace_cuda=range=tv",
+            "setparams=range=tv",
+            *CUDA_TRANSPOSE_FILTERS[rotate_cw_quarter_turns],
+        ]
+    return [
+        *TRANSPOSE_FILTERS[rotate_cw_quarter_turns],
+        EVEN_DIMENSION_AND_PIXEL_FORMAT,
+    ]
+
+
+def parse_cuda_filters(hwaccels: str, filters: str) -> frozenset[str] | None:
+    """The ``*_cuda`` filter names from ``ffmpeg -filters``, or None when ``ffmpeg -hwaccels`` has no cuda."""
+    if "cuda" not in hwaccels.split():
+        return None
+    rows: list[list[str]] = [line.split() for line in filters.splitlines()]
+    return frozenset(row[1] for row in rows if len(row) >= 3 and row[1].endswith("_cuda"))
+
+
 @functools.cache
-def has_scale_cuda(binary: Path) -> bool:
-    """Whether this ffmpeg build can scale hardware frames; cached per binary."""
-    result: subprocess.CompletedProcess[str] = subprocess.run(
-        [str(binary), "-hide_banner", "-filters"], capture_output=True, text=True, check=False
-    )
-    return any("scale_cuda" in line.split() for line in result.stdout.splitlines())
+def ffmpeg_cuda_filters(ffmpeg_path: Path) -> frozenset[str] | None:
+    """Probe one ffmpeg build for NVDEC decode and its ``*_cuda`` filters (conda-forge linux-aarch64 has none); cached per binary."""
+    hwaccels: str = subprocess.run([str(ffmpeg_path), "-hide_banner", "-hwaccels"], check=True, capture_output=True, text=True).stdout
+    filters: str = subprocess.run([str(ffmpeg_path), "-hide_banner", "-filters"], check=True, capture_output=True, text=True).stdout
+    return parse_cuda_filters(hwaccels, filters)
 
 
 def transcode_mp4(
@@ -369,7 +312,7 @@ def transcode_mp4(
     gray: bool,
     size: tuple[int, int] | None = None,
     keep: list[range] | None = None,
-    decode: Literal["cpu", "cuda"] = "cpu",
+    decode: Literal["cpu", "cuda"],
 ) -> int:
     """Decode a file and encode AV1 directly in ffmpeg, checking sample count.
 
@@ -378,10 +321,11 @@ def transcode_mp4(
     filter, for a stream whose real samples are padded to a higher frame rate.
     The input -r assigns nominal timestamps without dropping or duplicating frames.
     gray drops chroma on the CPU path; the CUDA path encodes the decoded planes as they are,
-    which for a gray source carry neutral chroma, converted to 4:2:0. size (width, height) rescales on the GPU
-    when scale_cuda is available; builds without it use CPU decode directly.
-    Other NVDEC failures fall back to CPU; session failures retry the same
-    command and never trigger that fallback.
+    which for a gray source carry neutral chroma, converted to 4:2:0. size (width, height) rescales on the GPU.
+    decode picks the path explicitly: ``cuda`` never falls back to the CPU. NVENC session failures retry the same command.
+
+    Raises:
+        RuntimeError: If ``cuda`` is asked of an ffmpeg without ``scale_cuda``, if NVDEC fails, or if ffmpeg fails.
     """
     if frames <= 0:
         raise ValueError("frames must be positive")
@@ -402,46 +346,40 @@ def transcode_mp4(
         filters: list[str] = cuda_filters if cuda else cpu_filters
         command: list[str] = [
             str(binary), "-hide_banner", "-loglevel", "error", "-y",
-            *(["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"] if cuda else []),
+            *(CUDA_INPUT_ARGS if cuda else ()),
             "-r", str(fps), "-i", str(source), "-map", "0:v:0", "-an",
             *(["-vf", ",".join(filters)] if filters else []),
-            "-fps_mode", "passthrough", *_nvenc_args(gop=gop, cq=cq),
+            "-fps_mode", "passthrough", *nvenc_codec_args(gop=gop, cq=cq),
             "-frames:v", str(frames), str(output),
         ]
         return run_nvenc(lambda fds: subprocess.run(command, pass_fds=fds, capture_output=True, text=True, check=False))
 
-    cuda: bool = decode == "cuda" and has_scale_cuda(binary)
+    cuda: bool = decode == "cuda"
+    if cuda and "scale_cuda" not in (ffmpeg_cuda_filters(binary) or ()):
+        raise RuntimeError(f"cannot decode {source} on NVDEC: {binary} has no scale_cuda filter")
     result: subprocess.CompletedProcess[str] = run(cuda=cuda)
-    if cuda and result.returncode and not nvenc_session_failure(result.stderr):
-        tail: str = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "no stderr"
-        print(f"{source}: NVDEC path failed ({tail}); CPU decode")
-        result = run(cuda=False)
     if result.returncode:
-        raise RuntimeError(f"ffmpeg exited {result.returncode} while transcoding {source}:\n{result.stderr[-4000:]}")
+        stage: str = "NVDEC decode" if cuda else "CPU decode"
+        raise RuntimeError(f"{stage} of {source} failed: ffmpeg exited {result.returncode} while transcoding:\n{result.stderr[-4000:]}")
     written: int = mp4_frame_count(output)
     if written != frames:
         raise ValueError(f"{output} holds {written} samples, expected {frames}")
     return written
 
 
-TRANSPOSE_CUDA: tuple[str, ...] = ("", "clock", "reversal", "cclock")
-"""``transpose_cuda`` direction for 0-3 clockwise quarter turns (a half turn is ``reversal``)."""
-
-
 def gpu_tile_graph(crops: list[tuple[int, int, int, int]], turns: list[int]) -> str:
     """One filter graph from NVDEC frames to one CUDA frame per tile, each turned upright.
 
-    The decoded frame comes down once, is cropped on the CPU, and each tile goes back up for its turn and its encode. Cropping the
+    The decoded frame comes down once, each tile is cropped and turned on the CPU and goes back up for its encode. Cropping the
     CUDA frame in place does not work with this FFmpeg: ``scale_cuda`` ignores the crop that ``crop`` sets on a CUDA frame and
     passes the whole mosaic on (checked 2026-11-09 on UmeTrack; the CPU crop matches ``np.rot90`` of the decoded crop at 37-38 dB).
+    The turn uses the CPU ``transpose`` filters, not ``transpose_cuda``: the workspace's conda-forge ffmpeg (8.1.2 build 906) lacks it.
     """
     if len(crops) != len(turns) or any(turn not in (0, 1, 2, 3) for turn in turns):
         raise ValueError("one turn count in 0-3 per crop required")
     chains: list[str] = ["[0:v]hwdownload,format=nv12," + f"split={len(crops)}" + "".join(f"[tile{i}]" for i in range(len(crops)))]
     for index, (crop, turn) in enumerate(zip(crops, turns, strict=True)):
-        stages: list[str] = ["crop=" + ":".join(str(value) for value in crop), "hwupload_cuda"]
-        if turn:
-            stages.append(f"transpose_cuda=dir={TRANSPOSE_CUDA[turn]}")
+        stages: list[str] = ["crop=" + ":".join(str(value) for value in crop), *TRANSPOSE_FILTERS[turn], "hwupload_cuda"]
         chains.append(f"[tile{index}]" + ",".join(stages) + f"[cam{index}]")
     return ";".join(chains)
 
@@ -466,10 +404,10 @@ def transcode_tiles_on_gpu(
         raise ValueError("positive frame count and one crop per output required")
     binary: Path = resolve_ffmpeg()
     require_av1_nvenc(binary)
-    command: list[str] = [str(binary), "-hide_banner", "-loglevel", "error", "-y", "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
+    command: list[str] = [str(binary), "-hide_banner", "-loglevel", "error", "-y", *CUDA_INPUT_ARGS,
                           "-r", str(fps), "-i", str(source), "-filter_complex", gpu_tile_graph(crops, turns)]
     for index, output in enumerate(outputs):
-        command.extend(["-map", f"[cam{index}]", "-an", "-fps_mode", "passthrough", *_nvenc_args(gop=gop, cq=cq), "-frames:v", str(frames), str(output)])
+        command.extend(["-map", f"[cam{index}]", "-an", "-fps_mode", "passthrough", *nvenc_codec_args(gop=gop, cq=cq), "-frames:v", str(frames), str(output)])
     result: subprocess.CompletedProcess[str] = run_nvenc(
         lambda fds: subprocess.run(command, pass_fds=fds, capture_output=True, text=True, check=False), slots=len(outputs)
     )
@@ -512,7 +450,7 @@ def transcode_crops(
             filters.append(f"[tile{index}]crop=" + ":".join(str(value) for value in crop) + f",format=gray,{EVEN_DIMENSION_AND_PIXEL_FORMAT}[cam{index}]")
         command.extend(["-filter_complex", ";".join(filters)])
         for index, output in enumerate(batch):
-            command.extend(["-map", f"[cam{index}]", "-an", "-fps_mode", "passthrough", *_nvenc_args(gop=gop, cq=cq), "-frames:v", str(frames), str(output)])
+            command.extend(["-map", f"[cam{index}]", "-an", "-fps_mode", "passthrough", *nvenc_codec_args(gop=gop, cq=cq), "-frames:v", str(frames), str(output)])
         result: subprocess.CompletedProcess[str] = run_nvenc(
             lambda fds, command=command: subprocess.run(command, pass_fds=fds, capture_output=True, text=True, check=False), slots=len(batch)
         )
@@ -535,6 +473,7 @@ def encode_frames_to_mp4(
     rotate_cw_quarter_turns: int = 0,
     ffmpeg: Path | None = None,
     filter_threads: int | None = None,
+    size: tuple[int, int] | None = None,
 ) -> int:
     """Encode an iterable of frames into an AV1 mp4 by piping them through ffmpeg.
 
@@ -567,6 +506,8 @@ def encode_frames_to_mp4(
             pixels must roll it the same way (``basalt.rotate_camera_cw``).
         ffmpeg: Binary to use; ``None`` resolves via ``resolve_ffmpeg()``.
         filter_threads: CPU filter workers; cap when camera jobs also decode in parallel.
+        size: ``(width, height)`` to scale JPEG frames to on the GPU, before any rotation; ``None`` keeps their size.
+            JPEGs decode, scale, turn and convert to limited-range 4:2:0 on the GPU, so the CPU only pipes their bytes.
 
     Returns:
         Number of frames fed into the encoder.
@@ -574,13 +515,51 @@ def encode_frames_to_mp4(
     Raises:
         ValueError: ``rotate_cw_quarter_turns`` is not one of 0, 1, 2, 3.
     """
+    command: list[str] = [
+        *_pipe_encode_prefix(
+            source,
+            fps=fps,
+            gop=gop,
+            cq=cq,
+            rotate_cw_quarter_turns=rotate_cw_quarter_turns,
+            ffmpeg=ffmpeg,
+            filter_threads=filter_threads,
+            size=size,
+        ),
+        str(output),
+    ]
+    fed, returncode, stderr_text = _run_pipe_encode(command, frames)
+    if returncode != 0:
+        raise RuntimeError(f"ffmpeg exited {returncode} while encoding {output.name} after {fed} frames:\n{stderr_text}")
+
+    written: int = mp4_frame_count(output)
+    if written != fed:
+        raise ValueError(f"{output} holds {written} samples but {fed} frames were fed; the pipe lost data")
+    return fed
+
+
+def _pipe_encode_prefix(
+    source: FrameSource,
+    *,
+    fps: int,
+    gop: int,
+    cq: int,
+    rotate_cw_quarter_turns: int,
+    ffmpeg: Path | None,
+    filter_threads: int | None,
+    size: tuple[int, int] | None,
+) -> list[str]:
+    """Validate pipe-encode options and build the shared ffmpeg prefix through ``nvenc_codec_args``."""
     if rotate_cw_quarter_turns not in TRANSPOSE_FILTERS:
         raise ValueError(f"{rotate_cw_quarter_turns} is not a clockwise quarter turn count; it must be one of {sorted(TRANSPOSE_FILTERS)}")
     if filter_threads is not None and filter_threads < 1:
         raise ValueError("filter_threads must be positive")
+    if size is not None and source.kind != "jpeg":
+        raise ValueError(f"size scales JPEG frames on the GPU, not {source.kind} frames")
+    filters: list[str] = _encode_filters(source, rotate_cw_quarter_turns=rotate_cw_quarter_turns, size=size)
     binary: Path = resolve_ffmpeg() if ffmpeg is None else ffmpeg
     require_av1_nvenc(binary)
-    command: list[str] = [
+    return [
         str(binary),
         "-hide_banner",
         "-loglevel",
@@ -589,19 +568,18 @@ def encode_frames_to_mp4(
         *(["-filter_threads", str(filter_threads)] if filter_threads is not None else []),
         *source.input_args(fps=fps),
         "-vf",
-        ",".join(
-            [
-                *TRANSPOSE_FILTERS[rotate_cw_quarter_turns],
-                *(["scale=in_range=full:out_range=limited"] if source.full_range else []),
-                EVEN_DIMENSION_AND_PIXEL_FORMAT,
-            ]
-        ),
-        *_nvenc_args(gop=gop, cq=cq),
-        str(output),
+        ",".join(filters),
+        *nvenc_codec_args(gop=gop, cq=cq),
     ]
+
+
+def _run_pipe_encode(command: list[str], frames: Iterable[bytes | memoryview]) -> tuple[int, int, str]:
+    """Pipe ``frames`` into ``command`` inside one NVENC slot, draining stderr on a helper thread.
+
+    Returns ``(fed, returncode, stderr_text)``. One slot, no retry: a pipe consumes its frames once.
+    """
     complaints: list[bytes] = []
     fed: int = 0
-    # One slot, no retry: a pipe consumes its frames once, so a session refused by an outside process fails the sequence.
     with nvenc_slot() as fds:
         process: subprocess.Popen[bytes] = subprocess.Popen(command, pass_fds=fds, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         assert process.stdin is not None and process.stderr is not None
@@ -615,19 +593,148 @@ def encode_frames_to_mp4(
             pass  # ffmpeg already died; its stderr below says why
         finally:
             # Closing flushes, so an encoder that already died would raise here and
-            # mask the RuntimeError below that carries its stderr.
+            # mask the caller's error that carries its stderr.
             with contextlib.suppress(BrokenPipeError):
                 process.stdin.close()
             returncode: int = process.wait()
             drain.join()
-    if returncode != 0:
-        stderr_text: str = b"".join(complaints).decode(errors="replace").strip()
-        raise RuntimeError(f"ffmpeg exited {returncode} while encoding {output.name} after {fed} frames:\n{stderr_text}")
+    return fed, returncode, b"".join(complaints).decode(errors="replace").strip()
 
-    written: int = mp4_frame_count(output)
-    if written != fed:
-        raise ValueError(f"{output} holds {written} samples but {fed} frames were fed; the pipe lost data")
-    return fed
+
+@dataclass(frozen=True, slots=True)
+class ClipInput:
+    """One clip in a multi-clip batch encoded through a single shared ffmpeg + NVENC session."""
+
+    frames: Iterable[bytes | memoryview]
+    """Encoded image or raw-plane iterable yielding exactly ``count`` frames."""
+    output: Path
+    """Destination mp4 path; its parent directory must exist."""
+    count: int
+    """Exact number of frames in this clip (positive)."""
+
+    def __post_init__(self) -> None:
+        if self.count <= 0:
+            raise ValueError(f"{self.output.name}: clip count must be positive, got {self.count}")
+
+
+def _batch_keyframe_expr(counts: Sequence[int], gop: int) -> str:
+    """ffmpeg ``-force_key_frames`` expression placing a keyframe at offset 0, gop, 2*gop... of every clip."""
+    if len(set(counts)) == 1:
+        return f"expr:not(mod(mod(n,{counts[0]}),{gop}))"
+    terms: list[str] = []
+    offset: int = 0
+    for count in counts:
+        terms.append(f"between(n,{offset},{offset + count - 1})*not(mod(n-{offset},{gop}))")
+        offset += count
+    return "expr:" + "+".join(terms)
+
+
+def encode_clips_to_mp4s(
+    clips: Sequence[ClipInput],
+    *,
+    source: FrameSource,
+    fps: int,
+    gop: int = 30,
+    cq: int = 32,
+    rotate_cw_quarter_turns: int = 0,
+    ffmpeg: Path | None = None,
+    filter_threads: int | None = None,
+    size: tuple[int, int] | None = None,
+) -> None:
+    """Encode multiple same-geometry clips through one ffmpeg + NVENC session, splitting at forced IDR keyframes.
+
+    Amortizes CUDA context (~204 ms) and NVENC session (~261 ms) startup across every clip in ``clips``. Each clip
+    starts on a forced IDR keyframe (``-forced-idr 1``) and keeps its own ``gop`` cadence from frame 0, so every
+    output mp4 decodes standalone with zero cross-clip reference frames and exact sample count verified.
+
+    Args:
+        clips: Sequence of clips sharing ``source``, ``size``, ``rotate_cw_quarter_turns``, ``fps``, ``gop`` and ``cq``.
+        source: Layout of every clip's frames on ``pipe:0``.
+        fps: Nominal frame rate stamped into every container.
+        gop: Per-clip keyframe interval in frames.
+        cq: NVENC constant-quality target.
+        rotate_cw_quarter_turns: Clockwise quarter turns (0 to 3).
+        ffmpeg: Binary to use; ``None`` resolves via ``resolve_ffmpeg()``.
+        filter_threads: Optional CPU filter thread cap.
+        size: Optional ``(width, height)`` GPU rescale target for JPEG frames.
+    """
+    if not clips:
+        return
+    if len(clips) == 1:
+        clip: ClipInput = clips[0]
+        fed_single: int = encode_frames_to_mp4(
+            clip.frames,
+            clip.output,
+            source=source,
+            fps=fps,
+            gop=gop,
+            cq=cq,
+            rotate_cw_quarter_turns=rotate_cw_quarter_turns,
+            ffmpeg=ffmpeg,
+            filter_threads=filter_threads,
+            size=size,
+        )
+        if fed_single != clip.count:
+            raise ValueError(f"{clip.output.name}: yielded {fed_single} frames, expected {clip.count}")
+        return
+
+    prefix: list[str] = _pipe_encode_prefix(
+        source,
+        fps=fps,
+        gop=gop,
+        cq=cq,
+        rotate_cw_quarter_turns=rotate_cw_quarter_turns,
+        ffmpeg=ffmpeg,
+        filter_threads=filter_threads,
+        size=size,
+    )
+    counts: list[int] = [clip.count for clip in clips]
+    boundaries: list[int] = []
+    running: int = 0
+    for count in counts[:-1]:
+        running += count
+        boundaries.append(running)
+
+    with tempfile.TemporaryDirectory(prefix="seg-", dir=clips[0].output.parent) as seg_root:
+        seg_dir: Path = Path(seg_root)
+        command: list[str] = [
+            *prefix,
+            "-forced-idr",
+            "1",
+            "-force_key_frames",
+            _batch_keyframe_expr(counts, gop),
+            "-f",
+            "segment",
+            "-segment_frames",
+            ",".join(str(b) for b in boundaries),
+            "-segment_format",
+            "mp4",
+            "-reset_timestamps",
+            "1",
+            str(seg_dir / "clip_%06d.mp4"),
+        ]
+
+        def checked_frames() -> Iterator[bytes | memoryview]:
+            for clip in clips:
+                fed_clip: int = 0
+                for frame in clip.frames:
+                    yield frame
+                    fed_clip += 1
+                if fed_clip != clip.count:
+                    raise ValueError(f"{clip.output.name}: yielded {fed_clip} frames, expected {clip.count}")
+
+        fed_total, returncode, stderr_text = _run_pipe_encode(command, checked_frames())
+        if returncode != 0:
+            raise RuntimeError(f"ffmpeg exited {returncode} while encoding batch of {len(clips)} clips after {fed_total} frames:\n{stderr_text}")
+
+        produced: list[Path] = sorted(seg_dir.glob("clip_*.mp4"))
+        if len(produced) != len(clips):
+            raise ValueError(f"segment encoder produced {len(produced)} clips for {len(clips)} inputs")
+        for seg_path, clip in zip(produced, clips, strict=True):
+            os.replace(seg_path, clip.output)
+            written: int = mp4_frame_count(clip.output)
+            if written != clip.count:
+                raise ValueError(f"{clip.output} holds {written} samples, expected {clip.count}")
 
 
 def read_video_start_ns(video_path: Path) -> int:

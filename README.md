@@ -70,7 +70,7 @@ removes that worktree and its `.pixi` directory automatically.
 
 | Package | What it contains |
 | --- | --- |
-| [arkitscenes-download](packages/arkitscenes-download/) | ARKitScenes downloader and ingest pipeline that emits layered Rerun recordings. Try `pixi run -e arkitscenes-download arkitscenes-download-sample` for a 5-sequence demo. |
+| [arkitscenes-download](packages/arkitscenes-download/) | CA-1M laser ground truth layers for the dataforge `arkitscenes` dataset (whose ingest lives in dataforge), plus the layer contract prompt-da, gauss-surf and zipdepth share. |
 | [dpretrieval](packages/dpretrieval/) | Pixi-build recipe for a DBoW2/pybind11 image-retrieval extension used by DPVO. |
 | [dpvo](packages/dpvo/) | Deep Patch Visual Odometry with Rerun and Gradio integrations. |
 | [egoexo-forge](packages/egoexo-forge/) | Rerun and Gradio tools for egocentric and exocentric human datasets. |

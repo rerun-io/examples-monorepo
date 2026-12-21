@@ -1,150 +1,139 @@
-"""Depth -> 10-bit codes <-> AV1 Main 10-bit monochrome lossless, one temporal unit per frame.
-
-Code 0 means no depth. Codes 1-1023 are linear in depth with one unit per recording (`to_codes`) or logarithmic in
-depth (`LogCodes`, `to_log_codes`). Encoder settings: libaom `lossless=1`, so the codes the viewer decodes are the codes written here; a fast `realtime`
-preset (`cpu-used 8`), since a lossless stream decodes to the same codes at any preset, only its size changes;
-a fixed GOP (`-g` = `-keyint_min`), so a seek decodes at most `gop` samples; `gray10le` in full range, so no
-limited-range scaling touches the codes.
-"""
+"""Depth -> 10-bit codes <-> AV1 Main 10-bit monochrome lossless, plus LeRobot depth code tables and HEVC/IVF framing."""
 
 import math
 import struct
 import subprocess
 from dataclasses import dataclass
+from itertools import accumulate, pairwise
 
 import numpy as np
-from jaxtyping import Float64, UInt16
+from jaxtyping import Float32, Float64, UInt16
 from numpy import ndarray
 
-MAX_CODE = 1023
-"""Largest code a 10-bit stream holds."""
-MAX_GOP = 1000
-"""The viewer's limit on samples a seek decodes (`decoder.rs` `MAX_GOP`)."""
+MAX_CODE, MAX_GOP = 1023, 1000  # MAX_GOP must match decoder.rs
+_IVF_HEADER, _IVF_FRAME_HEADER = struct.Struct("<4sHH4sHHIII4x"), struct.Struct("<IQ")
 
-_IVF_HEADER = struct.Struct("<4sHH4sHHIII4x")
-"""DKIF, version, header size, fourcc, width, height, frame rate, time scale, frame count."""
-_IVF_FRAME_HEADER = struct.Struct("<IQ")
-"""Frame size, timestamp."""
+
+def require(condition: bool | np.bool_, message: str, error: type[Exception] = ValueError) -> None:
+    if not condition:
+        raise error(message)
 
 
 def to_codes(depth_mm: UInt16[ndarray, "n h w"]) -> tuple[UInt16[ndarray, "n h w"], float]:
-    """Linear 10-bit codes and their unit in mm: code = round(mm / unit), unit = max depth / 1023 (at least 1 mm).
-
-    The viewer's `meter` is then `1000 / unit`. Code 0 means no depth, so a positive depth below unit / 2 would
-    vanish: such inputs are rejected.
-    """
-    unit = max(1.0, int(depth_mm.max()) / MAX_CODE)
-    scaled = depth_mm / unit
-    np.rint(scaled, out=scaled)
-    np.clip(scaled, 0, MAX_CODE, out=scaled)
-    codes = scaled.astype(np.uint16)
-    lost = int(np.count_nonzero((depth_mm > 0) & (codes == 0)))
-    if lost:
-        raise ValueError(f"{lost} depths below {unit / 2:.3f} mm would quantise to code 0 (no depth)")
+    unit: float = max(1.0, int(depth_mm.max()) / MAX_CODE)
+    codes: UInt16[ndarray, "n h w"] = np.rint(depth_mm / unit).clip(0, MAX_CODE).astype(np.uint16)
+    require(not (lost := int(np.count_nonzero((depth_mm > 0) & (codes == 0)))), f"{lost} depths below {unit / 2:.3f} mm would quantise to code 0 (no depth)")
     return codes, unit
 
 
 @dataclass(frozen=True, slots=True)
 class LinearCodes:
-    """Codes linear in depth: depth in metres = code / `meter`."""
-
     meter: float
-    """Codes per metre; `1000 / unit` for codes in units of `unit` millimetres (`to_codes`)."""
+
+    def __post_init__(self) -> None:
+        require(0 < self.meter < math.inf, f"meter must be finite and positive, got {self.meter}")
+
+    def to_metres(self, codes: UInt16[ndarray, "..."]) -> Float64[ndarray, "..."]:
+        """Convert integer depth codes (0 = no depth) to metres by dividing by ``meter``."""
+        out: Float64[ndarray, "..."] = codes.astype(np.float64) / self.meter
+        return out
 
 
 @dataclass(frozen=True, slots=True)
 class LogCodes:
-    """Codes logarithmic in depth, LeRobot's depth quantizer (`lerobot.datasets.depth_utils`, shift 0) at 10 bits with
-    code 0 kept for no depth.
-
-    With `a = log(depth_min)` and `b = log(depth_max)`, a depth `d` gets code `1 + rint(1022 * (log(d) - a) / (b - a))`
-    and code `c > 0` decodes to `exp(a + (c - 1) * (b - a) / 1022)`. Depths outside [depth_min, depth_max] clamp to the
-    range ends, as in LeRobot. The step is a fixed fraction of depth: `d * (b - a) / 1022`.
-    """
-
     depth_min: float
-    """Depth in metres at code 1."""
     depth_max: float
-    """Depth in metres at code 1023."""
 
     def __post_init__(self) -> None:
-        if not (math.isfinite(self.depth_max) and 0 < self.depth_min < self.depth_max):
-            raise ValueError(f"log codes need finite 0 < depth_min < depth_max, got {self.depth_min}, {self.depth_max}")
+        require(0 < self.depth_min < self.depth_max < math.inf, f"log codes need finite 0 < min < max, got {self.depth_min}, {self.depth_max}")
 
     def metres_per_code(self) -> Float64[ndarray, "1024"]:
-        """Depth in metres of every code; code 0 (no depth) is 0. Uses libm `log`/`exp`, as the viewer's table does."""
-        a: float = math.log(self.depth_min)
-        step: float = (math.log(self.depth_max) - a) / (MAX_CODE - 1)
-        table: Float64[ndarray, "1024"] = np.array([0.0] + [math.exp(a + i * step) for i in range(MAX_CODE)])
+        a, step = math.log(self.depth_min), (math.log(self.depth_max) - math.log(self.depth_min)) / (MAX_CODE - 1)
+        table: Float64[ndarray, "1024"] = np.array([0.0, *(math.exp(a + i * step) for i in range(MAX_CODE))])
         table[[1, MAX_CODE]] = self.depth_min, self.depth_max
         return table
 
-    def to_metres(self, codes: UInt16[ndarray, "n h w"]) -> Float64[ndarray, "n h w"]:
-        """Reference decode: codes to depth in metres, 0 where there is no depth."""
-        return self.metres_per_code()[codes]
+    def to_metres(self, codes: UInt16[ndarray, "n h w"]) -> Float64[ndarray, "n h w"]: return self.metres_per_code()[codes]
 
 
-def to_log_codes(depth_m: Float64[ndarray, "n h w"], log: LogCodes) -> UInt16[ndarray, "n h w"]:
-    """Logarithmic 10-bit codes (`LogCodes`) of depth in metres; 0 and NaN (no depth) become code 0."""
-    a: float = math.log(log.depth_min)
-    b: float = math.log(log.depth_max)
-    valid = depth_m > 0  # False for NaN
-    clamped: Float64[ndarray, "n h w"] = np.clip(np.where(valid, depth_m, log.depth_min), log.depth_min, log.depth_max)
-    codes: UInt16[ndarray, "n h w"] = (1 + np.rint((MAX_CODE - 1) * (np.log(clamped) - a) / (b - a))).astype(np.uint16)
-    codes[~valid] = 0
+@dataclass(frozen=True, slots=True)
+class LeRobotCodes:
+    depth_min: float
+    depth_max: float
+    shift: float
+    use_log: bool
+
+    def __post_init__(self) -> None:
+        lo, hi = self.depth_min, self.depth_max
+        require(0 <= lo < hi < math.inf and math.isfinite(self.shift), "LeRobot needs finite 0 <= depth_min < depth_max and finite shift")
+        require(not self.use_log or 0 < lo + self.shift <= hi + self.shift < math.inf, "LeRobot logarithms need positive finite shifted depths")
+
+    def depth_tables(self) -> tuple[Float32[ndarray, "4096"], Float32[ndarray, "4096"]]:
+        lo, hi = (math.log(self.depth_min + self.shift), math.log(self.depth_max + self.shift)) if self.use_log else (self.depth_min, self.depth_max)
+        scaled: Float64[ndarray, "4096"] = np.arange(4096, dtype=np.float64) * ((hi - lo) / 4095)
+        ref, viewer = scaled.astype(np.float32) + lo, scaled + lo
+        if self.use_log:
+            ref, viewer = np.exp(ref) - self.shift, np.exp(viewer) - self.shift
+        viewer[[0, -1]] = self.depth_min, self.depth_max
+        return np.clip(ref, self.depth_min, self.depth_max), viewer.astype(np.float32)
+
+    def to_metres(self, codes: UInt16[ndarray, "..."]) -> Float32[ndarray, "..."]:
+        """Map 12-bit LeRobot codes (0..4095) to metres via the viewer lookup table."""
+        require(int(codes.max(initial=0)) < 4096, "LeRobot codes must fit 12 bits (max 4095)")
+        tables: tuple[Float32[ndarray, "4096"], Float32[ndarray, "4096"]] = self.depth_tables()
+        viewer: Float32[ndarray, "4096"] = tables[1]
+        out: Float32[ndarray, "..."] = viewer[codes]
+        return out
+
+
+def gray16le_to_codes(raw16: UInt16[ndarray, "..."], bits: int = 10) -> UInt16[ndarray, "..."]:
+    """Shift MSB-aligned ``gray16le`` luma planes (e.g. from FFmpeg/PyAV) down to ``bits``-bit depth codes."""
+    require(1 <= bits <= 16, f"bits must be in [1, 16], got {bits}")
+    codes: UInt16[ndarray, "..."] = np.right_shift(raw16, 16 - bits)
     return codes
 
 
-def encode_av1(codes: UInt16[ndarray, "n h w"], gop: int = 10) -> list[bytes]:
-    """Encode 10-bit codes as AV1 Main 10-bit monochrome lossless; returns one sample (temporal unit) per frame.
+def to_log_codes(depth_m: Float64[ndarray, "n h w"], log: LogCodes) -> UInt16[ndarray, "n h w"]:
+    lo, hi, valid = math.log(log.depth_min), math.log(log.depth_max), depth_m > 0
+    clamped: Float64[ndarray, "n h w"] = np.clip(np.where(valid, depth_m, log.depth_min), log.depth_min, log.depth_max)
+    return np.where(valid, 1 + np.rint((MAX_CODE - 1) * (np.log(clamped) - lo) / (hi - lo)), 0).astype(np.uint16)
 
-    Every `gop`-th frame is a keyframe, so a viewer decodes at most `gop` samples for a seek.
-    """
-    if int(codes.max(initial=0)) > MAX_CODE:
-        raise ValueError(f"codes must fit 10 bits (max {MAX_CODE}), got {int(codes.max())}")
-    if not 1 <= gop <= MAX_GOP:
-        raise ValueError(f"gop must be in [1, {MAX_GOP}], got {gop}")
+
+def encode_av1(codes: UInt16[ndarray, "n h w"], gop: int = 10, *, threads: int = 8, crf: int | None = None) -> list[bytes]:
+    require(int(codes.max(initial=0)) <= MAX_CODE, f"codes must fit 10 bits (max {MAX_CODE})")
+    require(1 <= gop <= MAX_GOP and threads >= 1 and (crf is None or 0 <= crf <= 63), f"gop must be in [1, {MAX_GOP}], threads>=1, crf in [0,63]")
     n, h, w = codes.shape
-    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "gray10le", "-color_range", "pc", "-s", f"{w}x{h}",
-           "-r", "30", "-i", "pipe:0", "-c:v", "libaom-av1", "-usage", "realtime", "-cpu-used", "8", "-row-mt", "1", "-threads", "8",
-           "-aom-params", "lossless=1", "-g", str(gop), "-keyint_min", str(gop), "-color_range", "pc", "-f", "ivf", "pipe:1"]  # fmt: skip
-    # stderr stays on the console: with `-loglevel error` it holds the only diagnostic of a failed encode.
-    ivf = subprocess.run(cmd, input=codes.astype("<u2").tobytes(), stdout=subprocess.PIPE, check=True).stdout
-    samples = split_ivf(ivf)
-    if len(samples) != n:
-        raise RuntimeError(f"libaom returned {len(samples)} temporal units for {n} frames")
+    qual = ["-aom-params", "lossless=1"] if crf is None else ["-crf", str(crf), "-b:v", "0"]
+    cmd = f"ffmpeg -hide_banner -loglevel error -f rawvideo -pix_fmt gray10le -color_range pc -s {w}x{h} -r 30 -i - -c:v libaom-av1 -usage realtime -cpu-used 8 -row-mt 1 -threads {threads}".split() + qual + f"-g {gop} -keyint_min {gop} -color_range pc -f ivf -".split()
+    samples: list[bytes] = split_ivf(subprocess.check_output(cmd, input=codes.astype("<u2", copy=False).tobytes()))
+    require(len(samples) == n, f"libaom returned {len(samples)} temporal units for {n} frames", RuntimeError)
     return samples
 
 
 def split_ivf(ivf: bytes) -> list[bytes]:
-    """The frames of an AV1 IVF container, in order."""
-    if len(ivf) < _IVF_HEADER.size:
-        raise ValueError("not an IVF stream: shorter than its header")
-    magic, _, header_size, fourcc, *_ = _IVF_HEADER.unpack_from(ivf)
-    if magic != b"DKIF" or fourcc != b"AV01":
-        raise ValueError(f"not an AV1 IVF stream: {magic!r} {fourcc!r}")
-    pos = header_size
-    samples = []
+    require(len(ivf) >= _IVF_HEADER.size, "not an IVF stream: shorter than its header")
+    magic, version, pos, fourcc, *_, count = _IVF_HEADER.unpack_from(ivf)
+    require(magic == b"DKIF" and fourcc == b"AV01" and version == 0 and _IVF_HEADER.size <= pos <= len(ivf), f"invalid AV1 IVF header: {magic!r} {fourcc!r} v{version}")
+    samples: list[bytes] = []
     while pos < len(ivf):
-        if pos + _IVF_FRAME_HEADER.size > len(ivf):
-            raise ValueError(f"truncated IVF frame header at byte {pos}")
+        require(pos + _IVF_FRAME_HEADER.size <= len(ivf), f"truncated IVF frame header at byte {pos}")
         size, _ = _IVF_FRAME_HEADER.unpack_from(ivf, pos)
         pos += _IVF_FRAME_HEADER.size
-        if pos + size > len(ivf):
-            raise ValueError(f"truncated IVF frame at byte {pos}: {size} bytes declared, {len(ivf) - pos} left")
+        require(pos + size <= len(ivf), f"truncated IVF frame at byte {pos}")
         samples.append(ivf[pos : pos + size])
         pos += size
+    require(count in (0, 0xFFFFFFFF, len(samples)), f"IVF declares {count} frames, found {len(samples)}")
     return samples
 
 
 def join_ivf(samples: list[bytes], height: int, width: int) -> bytes:
-    """Wrap AV1 temporal units in an IVF container (the inverse of `split_ivf`)."""
-    header = _IVF_HEADER.pack(b"DKIF", 0, _IVF_HEADER.size, b"AV01", width, height, 30, 1, len(samples))
-    return header + b"".join(_IVF_FRAME_HEADER.pack(len(s), i) + s for i, s in enumerate(samples))
+    return _IVF_HEADER.pack(b"DKIF", 0, _IVF_HEADER.size, b"AV01", width, height, 30, 1, len(samples)) + b"".join(_IVF_FRAME_HEADER.pack(len(s), i) + s for i, s in enumerate(samples))
 
 
 def decode_av1(samples: list[bytes], height: int, width: int) -> UInt16[ndarray, "n h w"]:
-    """Reference decode through ffmpeg (gray10le, no range conversion), for checking an encode offline."""
-    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "ivf", "-i", "pipe:0", "-f", "rawvideo", "-pix_fmt", "gray10le", "pipe:1"]
-    raw = subprocess.run(cmd, input=join_ivf(samples, height, width), stdout=subprocess.PIPE, check=True).stdout
-    return np.frombuffer(raw, "<u2").reshape(len(samples), height, width).astype(np.uint16)
+    return np.frombuffer(subprocess.check_output(["ffmpeg", "-hide_banner", "-v", "error", "-f", "ivf", "-i", "pipe:0", "-f", "rawvideo", "-pix_fmt", "gray10le", "pipe:1"], input=join_ivf(samples, height, width)), "<u2").reshape(len(samples), height, width).astype(np.uint16)
+
+
+def split_hevc(stream: bytes, sizes: list[int], frames: int, error: type[Exception] = ValueError) -> list[bytes]:
+    require(len(sizes) == frames and sum(sizes) == len(stream), f"expected {frames} HEVC access units covering {len(stream)} bytes", error)
+    return [stream[a:b] for a, b in pairwise(accumulate(sizes, initial=0))]

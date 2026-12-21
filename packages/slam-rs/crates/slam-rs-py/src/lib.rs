@@ -26,7 +26,7 @@ use slam_rs::frontend::flow::{
     FlowFrame as CoreFlowFrame, FrameToFrameOpticalFlow, FrontendError, FrontendOptions,
     PosePrediction,
 };
-use slam_rs::{Backend, BackendRequest, Backends, FrontendLane, GbaRequest, ImageView, VioError};
+use slam_rs::{Backend, BackendRequest, FrontendLane, ImageView, VioError};
 
 /// Map any core error onto `ValueError`, which is what every refusal here is.
 fn value_error<E: std::fmt::Display>(error: E) -> PyErr {
@@ -146,28 +146,24 @@ impl Vio {
     /// with one warning on stderr; `"gpu"` raises `ValueError` instead of falling
     /// back. Invalid input and runtime initialization panics also raise
     /// `ValueError` (D32). `threads` controls only the CPU pool and is accepted
-    /// but inert on the GPU lane. `ba_backend` is where `finish_map`'s global BA
-    /// runs its PCG: `"follow"` (the default, the frontend's lane), `"cpu"` or
-    /// `"gpu"`, for benches and tests.
+    /// but inert on the GPU lane.
     #[new]
-    #[pyo3(signature = (calibration, config, *, threads = 1, max_keypoints = None, backend = "auto", ba_backend = "follow"))]
+    #[pyo3(signature = (calibration, config, *, threads = 1, max_keypoints = None, backend = "auto"))]
     fn new(
         calibration: PyRef<'_, Calibration>,
         config: PyRef<'_, VioConfig>,
         threads: usize,
         max_keypoints: Option<usize>,
         backend: &str,
-        ba_backend: &str,
     ) -> PyResult<Self> {
         let request: BackendRequest = backend.parse().map_err(PyValueError::new_err)?;
-        let gba: GbaRequest = ba_backend.parse().map_err(PyValueError::new_err)?;
-        let backends: Backends = slam_rs::select_backend(request, gba).map_err(value_error)?;
+        let backend: Backend = slam_rs::select_backend(request).map_err(value_error)?;
         Ok(Self {
-            inner: slam_rs::Vio::with_backends(
+            inner: slam_rs::Vio::with_backend(
                 config.inner.clone(),
                 calibration.inner.clone(),
                 frontend_options(threads, max_keypoints),
-                backends,
+                backend,
             )
             .map_err(value_error)?,
         })
@@ -178,7 +174,9 @@ impl Vio {
     /// time; `None` when no camera states a readout.
     #[getter]
     fn rolling_shutter_frames(&self) -> Option<(usize, usize)> {
-        self.inner.rolling_shutter().map(slam_rs::RollingShutter::counts)
+        self.inner
+            .rolling_shutter()
+            .map(slam_rs::RollingShutter::counts)
     }
 
     /// `(width, height)` of the frames each camera is tracked on: the calibration's, or half of it when every
@@ -203,12 +201,6 @@ impl Vio {
     #[getter]
     fn backend(&self) -> &'static str {
         self.inner.backend().name()
-    }
-
-    /// Where the global BA's PCG runs: `"cpu"` or `"gpu"`.
-    #[getter]
-    fn gba_lane(&self) -> &'static str {
-        self.inner.gba_lane().name()
     }
 
     /// Cameras this estimator expects in every frameset.
@@ -470,7 +462,8 @@ impl Vio {
     /// (a superset of what changed since ``since``), and the call asks for a
     /// new one from ``since``; ``flush`` makes it current.
     fn map_delta(&self, py: Python<'_>, since: u64) -> Option<map::MapDelta> {
-        py.detach(|| self.inner.map_delta(since)).map(map::MapDelta::new)
+        py.detach(|| self.inner.map_delta(since))
+            .map(map::MapDelta::new)
     }
 
     /// A copy of the persistent keyframe map and the back end's counters at the
@@ -1610,22 +1603,19 @@ fn wrong_type(what: &str, name: &str, expected: &str) -> PyErr {
 #[pyfunction]
 fn select_backend(request: &str) -> PyResult<&'static str> {
     let request: BackendRequest = request.parse().map_err(PyValueError::new_err)?;
-    // The frontend's lane only: a CPU GBA request never runs the back-end probe.
-    Ok(slam_rs::select_backend(request, GbaRequest::Cpu)
+    Ok(slam_rs::select_backend(request)
         .map_err(value_error)?
-        .frontend
         .name())
 }
 
-/// How many device probes this process has run: capability validations plus
-/// GBA round trips.
+/// How many device capability probes this process has run.
 ///
 /// Each runs once per process, so this is 0 before the first `auto` or `gpu`
 /// request and stays at its first value after it. The unit test tier asserts
 /// it stays at 0.
 #[pyfunction]
 fn device_probes_run() -> usize {
-    slam_rs::device_probes_run() + slam_rs::gba_probes_run()
+    slam_rs::device_probes_run()
 }
 
 /// `(t_ns, [tx, ty, tz, qx, qy, qz, qw])` rows from parallel timestamp and pose arrays.

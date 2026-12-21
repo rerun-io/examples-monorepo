@@ -11,7 +11,7 @@ profile (robocap-live's default): the fast keys plus a deferred keyframe solve
 (port.keyframe_solve_deferred, D84) and 5 LM iterations. profiles/live30.json
 adds a 70 px detection grid (about 40 % less frontend work; outside the 10 s
 clip's ATE band, inside the full session's). Both live profiles set
-backend.mode to realtime: when backend.enabled turns the persistent map on, it
+backend.mode to realtime: the persistent map (backend.enabled, on by default)
 runs on its own thread and tracking never waits for it; reference and fast keep
 the offline default (inline, repeatable). profiles/rootslam-parity.json is the
 fast keys plus RootSLAM's values of the backend.loop_closing knobs (camera-0
@@ -44,8 +44,11 @@ tests/test_config_profiles.py checks overlays
 and rejects unknown keys. tests/test_reference.py checks that every named
 configuration parses.
 
-The RoboCap block selects msdmo_config.json and
-robocap_calib_downscale3.json. The latter describes the four selected cameras
-at one-third resolution. slam_rs.tracking.check_calibration_matches_recording
-compares its intrinsics, extrinsics, distortion, and IMU model with the catalog
-feed before tracking.
+The RoboCap block selects msdmo_config.json. Replay takes each session's
+calibration from its catalog statics (Calibration.from_catalog). The caps
+cannot reach a catalog, so robocap-live and the recorder embed
+robocap/<device serial>.json, the four selected cameras at one-third
+resolution, written from the catalog by tools/apps/robocap_calibration.py with
+that same converter; its --check (tests/test_robocap_calibration.py) keeps
+them equal. Each document's cam_time_offset_ns is the cap's own factory shift,
+which the live sources apply to the IMU.

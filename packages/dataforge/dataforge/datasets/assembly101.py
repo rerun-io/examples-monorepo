@@ -1,5 +1,6 @@
 """Assembly101 download, discovery and three-layer conversion from the extracted mirror."""
 
+import re
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -38,7 +39,7 @@ from dataforge.datasets.assembly101_source import (
 )
 from dataforge.datasets.base import DataforgeDataset, FrameLimitedConfig, RemoteSequence
 from dataforge.identity import SequenceIdentity
-from dataforge.transports import FetchReport
+from dataforge.transports import FetchReport, RemoteFiles, hf_job
 
 SCENE_EYE: rrb.EyeControls3D = blueprints.eye_controls_from_pose((1.17, 1.57, -0.62), (0.29, 0.6, 0.13), (0.0, 1.0, 0.0))
 """Tightest oblique eye with the exo cameras and the table in a 2:1 card (+Y up); default and table layouts.
@@ -51,15 +52,21 @@ class Assembly101Config(FrameLimitedConfig):
     """Raw inputs (written only by download); outputs use DATAFORGE_OUTPUT_ROOT."""
 
     command: ClassVar[str] = "assembly101"
-    """CLI and catalog name."""
+    """CLI name."""
     _target: type = field(default_factory=lambda: Assembly101Dataset)
     """Dataset implementation."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "assembly101")
     """Mirror layout containing videos, extracted pose members and nimble calibration."""
     annotations_root: Path | None = None
     """Official annotations directory (ends in ``annotations/``); defaults to root/official/annotations."""
-    sequences: tuple[str, ...] | None = None
-    """Sequence directories to download or convert, or all of them."""
+
+    @property
+    def smoke_segments(self) -> tuple[str, ...]:
+        """One small nimble calibration session, where all 12 cameras resolve a lens, and one session that is not."""
+        return (
+            "nusar-2021_action_both_9021-c10a_9021_user_id_2021-02-23_100458",  # a calibration session (0.59 GB, toy c10a)
+            "nusar-2021_action_both_9086-c10a_9086_user_id_2021-02-16_160311",  # not a calibration session: exo lenses only by matching extrinsics (0.12 GB)
+        )
 
     @property
     def annotations(self) -> Path:
@@ -80,9 +87,21 @@ class Assembly101Source:
 class Assembly101Dataset(DataforgeDataset[Assembly101Config, Assembly101Source]):
     """No meshes or object annotations are fabricated."""
 
+    trail_rigs: ClassVar[tuple[int, ...]] = (EGO_RIG,)
+    """The headset: the moving rig(s) whose head trail ``dataforge-trail`` derives."""
+
+    selects_in_discover = True
+    """``discover()`` takes exact sequence keys and fails on one it cannot find."""
+    download_selects = True
+    """``download()`` fetches only the selected sequences."""
+
     layers: tuple[str, ...] = (paths.BASE_LAYER, paths.HAND_POSE_LAYER, paths.ACTIONS_LAYER)
 
     optimized_layers = (paths.HAND_POSE_LAYER,)
+
+    final_per_raw = 0.74
+    """The full run of 2026-09-26 (all 354 sequences, 579.5 GB -> 426.0 GB, ``dataforge-assembly101-rrd/timing``); 0.74 again on
+    the 2026-12-01 smoke run (2 sequences)."""
 
     def __init__(self, config: Assembly101Config) -> None:
         super().__init__(config)
@@ -119,15 +138,32 @@ class Assembly101Dataset(DataforgeDataset[Assembly101Config, Assembly101Source])
         """Each sequence's 12 videos and 5 pose members (on-disk bytes); shared files are listed by download() only."""
         index: RemoteIndex = remote_index(HfApi(), HfFileSystem())
         return [
-            RemoteSequence(key, sum(remote.integrity.size_bytes for remote in files), tuple(remote.path for remote in files))
+            # Grouped by toy (``c10a`` in ``nusar-2021_action_both_9021-c10a_9021_user_id_...``): each toy is its own assembly task.
+            RemoteSequence(key, sum(remote.integrity.size_bytes for remote in files), tuple(remote.path for remote in files), group=toy[1] if (toy := re.search(r"\d-([a-z0-9]+)_", key)) else "")
             for key, files in index.sequences.items()
         ]
 
     def download(self) -> None:
         """Fetch the selected sequences and the shared files at the pinned revisions; resumable, never deletes."""
+        self.fetch(videos=True)
+
+    def remote_files(self) -> RemoteFiles:
+        """One row per sequence: its 12 mirror videos. The shared files, the annotations and the sequences' pose members (read
+        out of the remote zip over ranges, which a fetch job cannot express) are fetched first."""
+        videos: dict[str, list[RemoteFile]] = self.fetch(videos=False)
+        return RemoteFiles(
+            {
+                key: [hf_job(MIRROR_REPO, file.path, self.config.root / file.path, file.integrity, revision=MIRROR_REVISION) for file in files]
+                for key, files in videos.items()
+            }
+        )
+
+    def fetch(self, *, videos: bool) -> dict[str, list[RemoteFile]]:
+        """Fetch the shared files, the annotations and the selected sequences' pose members, and their videos when ``videos``;
+        return each selected sequence's mirror videos."""
         for root in (self.config.root, self.config.annotations):
-            if root.resolve().is_relative_to(paths.NAS_ROOT):
-                raise ValueError(f"Assembly101 downloads go to local disk, never the NAS: {root}")
+            if any(root.resolve().is_relative_to(share) for share in paths.NAS_RAW_ROOTS):
+                raise ValueError(f"Assembly101 downloads go to local disk or the NAS SSD tier, never an HDD share: {root}")
         if self.config.annotations.name != "annotations":
             raise ValueError(f"annotations_root must end in annotations/ (the official repo's layout): {self.config.annotations}")
         report: FetchReport = FetchReport()
@@ -147,7 +183,7 @@ class Assembly101Dataset(DataforgeDataset[Assembly101Config, Assembly101Source])
             annotations = []
         folders: dict[str, Path] = {"mirror": self.config.root, "zip": self.config.root, "official": self.config.annotations.parent}
         pending: dict[str, list[RemoteFile]] = {source: [] for source in folders}
-        for remote in [*index.shared, *annotations, *(remote for key in keys for remote in index.sequences[key])]:
+        for remote in [*index.shared, *annotations, *(remote for key in keys for remote in index.sequences[key] if videos or remote.source != "mirror")]:
             target: Path = folders[remote.source] / remote.path
             # Every write lands by rename, so a file of the listed size is complete.
             if target.is_file() and target.stat().st_size == remote.integrity.size_bytes:
@@ -164,6 +200,12 @@ class Assembly101Dataset(DataforgeDataset[Assembly101Config, Assembly101Source])
         report.fetched += zip_report.fetched
         report.fetched_bytes += zip_report.fetched_bytes
         print(f"assembly101: {len(keys)} sequence(s); {report.summary()}" + ("" if annotations else "; no annotations"))
+        return {key: [remote for remote in index.sequences[key] if remote.source == "mirror"] for key in keys}
+
+    def raw_files(self, identity: SequenceIdentity, source: Assembly101Source) -> tuple[Path, ...]:
+        """The sequence's 12 videos and pose members; the shared files stay (calibration matches every sequence against them)."""
+        videos: list[Path] = [camera.path for camera in camera_sources(self.config.root, source.sequence)]
+        return (*videos, *(pose_path(self.config.root, member, source.sequence) for member in POSE_MEMBERS if source.has_poses))
 
     def convert(self, identity: SequenceIdentity, source: Assembly101Source, *, force: bool) -> Path:
         """Publish only available layers, atomically, sharing the recording identity."""
@@ -196,10 +238,12 @@ class Assembly101Dataset(DataforgeDataset[Assembly101Config, Assembly101Source])
         }
         self.write_layers(identity, targets, pending, writers)
         if force:
-            # A forced rebuild drops what an earlier conversion published for a layer this sequence no longer has.
-            for optional in (paths.HAND_POSE_LAYER, paths.ACTIONS_LAYER):
+            # A forced rebuild drops what an earlier conversion published for a layer this sequence no longer has: a
+            # tombstone, never a deletion (a catalog may hold the file open).
+            plain: dict[str, Path] = paths.layer_targets(identity, (paths.HAND_POSE_LAYER, paths.ACTIONS_LAYER), frame_limit=self.config.frame_limit)
+            for optional, target in plain.items():
                 if optional not in available:
-                    targets[optional].unlink(missing_ok=True)
+                    paths.drop_layer(target)
         return targets[paths.BASE_LAYER]
 
     def default_blueprint(self) -> rrb.Blueprint:

@@ -74,6 +74,17 @@ impl TrackKillMask {
     }
 }
 
+#[derive(Debug)]
+struct OverlapCache {
+    rays: Vec<(
+        kornia_staging_imgproc::features::MaskRect,
+        nalgebra::Vector3<f32>,
+    )>,
+    t_c0_ci: Se3<f32>,
+    depth_bits: Option<u32>,
+    rects: Vec<kornia_staging_imgproc::features::MaskRect>,
+}
+
 /// Frame-to-frame optical flow in f32, generic over pyramid and tracker backends.
 /// [`FrameToFrameOpticalFlow::with_stages`] selects implementations without
 /// exposing a concrete pyramid in the driver's public signatures.
@@ -85,6 +96,9 @@ pub struct FrameToFrameOpticalFlow<
     config: VioConfig,
     options: FrontendOptions,
     calib: Calibration<f32>,
+    /// Previous and current per-frame `T_i_c` for temporal KLT prediction (equal to `calib.t_i_c` on rigid rigs).
+    prev_t_i_c: Vec<Se3<f32>>,
+    curr_t_i_c: Vec<Se3<f32>>,
     cameras: Vec<RigCamera<f32>>,
     /// `E`, one 4x4 essential matrix per camera.
     essential: Vec<Matrix4<f32>>,
@@ -123,6 +137,8 @@ pub struct FrameToFrameOpticalFlow<
     detection_masks: Vec<CellMasks>,
     /// `masks` plus `detection_masks`, rebuilt before each detection.
     detect_masks: Vec<CellMasks>,
+    /// Precomputed cam-0 overlap rays and depth-keyed mask cache per camera (empty for cam 0).
+    overlap_cache: Vec<OverlapCache>,
     /// Per camera, the pixels where a tracked keypoint is dropped; `None`
     /// keeps every track.
     track_kill_masks: Vec<Option<std::sync::Arc<TrackKillMask>>>,
@@ -134,6 +150,8 @@ pub struct FrameToFrameOpticalFlow<
     /// before any of them is read, and mapping a tracked slot back to its
     /// keypoint needs this after the download.
     passes: Vec<TrackInput>,
+    #[cfg(feature = "gpu-wgpu")]
+    hint_rays: Vec<Vec<Option<nalgebra::Vector4<f32>>>>,
     matching_guesses: Vec<FlowTransforms>,
     result_slots: Vec<usize>,
     /// The ids that survived, in ascending source order, with their warps.
@@ -190,6 +208,15 @@ impl<P: crate::frontend::patterns::ConfiguredPattern>
         self.stages.discard_lookahead();
     }
 
+    pub(crate) fn ready_lookahead_if_matches(
+        &self,
+        t_ns: i64,
+        views: &[crate::ImageView<'_>],
+        half: bool,
+    ) -> Option<PackedImages> {
+        self.stages.ready_lookahead_if_matches(t_ns, views, half)
+    }
+
     pub(crate) fn queue_lookahead(
         &mut self,
         t_ns: i64,
@@ -202,6 +229,10 @@ impl<P: crate::frontend::patterns::ConfiguredPattern>
 }
 
 impl<P: crate::frontend::patterns::ConfiguredPattern> FrameToFrameOpticalFlow<P> {
+    pub(crate) fn cpu_stages(&mut self) -> &mut CpuStages<CpuPatchTracker<P>> {
+        &mut self.stages
+    }
+
     /// Workers shared by the CPU stages and the synchronous estimator.
     pub(crate) fn pool(&self) -> &WorkPool {
         &self.host_pool
@@ -233,13 +264,14 @@ impl<P: crate::frontend::patterns::ConfiguredPattern> FrameToFrameOpticalFlow<P>
             WorkPool::new(options.threads).map_err(|_| FrontendError::ThreadPool {
                 threads: options.threads,
             })?;
-        let tracker: CpuPatchTracker<P> = CpuPatchTracker::new(
+        let mut tracker: CpuPatchTracker<P> = CpuPatchTracker::new(
             options.max_keypoints,
             num_levels,
             config.optical_flow_max_iterations as usize,
             config.optical_flow_max_recovered_dist2,
             pool.rayon_pool(),
         )?;
+        tracker.set_precise_warp(config.vio_handheld && calibration.t_i_c.len() == 1);
         Self::with_stages(
             config,
             calibration,
@@ -405,6 +437,51 @@ impl<
         }
         let occupancy_grid: CellGrid = detection_grids[0];
 
+        // Precompute side-camera cell-center rays once to skip iterative Brown8 unprojection per frame.
+        let half = cell / 2;
+        let overlap_cache: Vec<OverlapCache> = (0..num_cams)
+            .map(|camera| {
+                if camera == 0 {
+                    return OverlapCache {
+                        rays: Vec::new(),
+                        t_c0_ci: Se3::identity(),
+                        depth_bits: None,
+                        rects: Vec::new(),
+                    };
+                }
+                let mut rays = Vec::with_capacity(occupancy_grid.rows * occupancy_grid.columns);
+                for y in
+                    (occupancy_grid.y_start + half..=occupancy_grid.y_stop + half).step_by(cell)
+                {
+                    for x in
+                        (occupancy_grid.x_start + half..=occupancy_grid.x_stop + half).step_by(cell)
+                    {
+                        let mut xyzw = nalgebra::Vector4::zeros();
+                        if cameras[camera]
+                            .model
+                            .unproject(&nalgebra::Vector2::new(x as f32, y as f32), &mut xyzw)
+                        {
+                            rays.push((
+                                kornia_staging_imgproc::features::MaskRect {
+                                    x: (x - half) as f32,
+                                    y: (y - half) as f32,
+                                    w: cell as f32,
+                                    h: cell as f32,
+                                },
+                                xyzw.xyz(),
+                            ));
+                        }
+                    }
+                }
+                OverlapCache {
+                    rects: Vec::with_capacity(rays.len()),
+                    rays,
+                    t_c0_ci: (calib.t_i_c[camera].inverse() * calib.t_i_c[0]).inverse(),
+                    depth_bits: None,
+                }
+            })
+            .collect();
+
         let side_detectors = stages.side_detectors(num_cams);
         Ok(Self {
             depth_guess: config.optical_flow_matching_default_depth,
@@ -413,10 +490,13 @@ impl<
             masks: vec![CellMasks::default(); num_cams],
             detection_masks: vec![CellMasks::default(); num_cams],
             detect_masks: vec![CellMasks::default(); num_cams],
+            overlap_cache,
             track_kill_masks: vec![None; num_cams],
             snapshot: FrameState::default(),
             timings: FlowTimings::default(),
             passes: (0..num_cams).map(|_| TrackInput::default()).collect(),
+            #[cfg(feature = "gpu-wgpu")]
+            hint_rays: Vec::new(),
             matching_guesses: (1..num_cams).map(|_| FlowTransforms::default()).collect(),
             result_slots: vec![0; num_cams],
             tracked_ids: Vec::new(),
@@ -440,6 +520,8 @@ impl<
             frame_counter: 0,
             config,
             options,
+            prev_t_i_c: calib.t_i_c.clone(),
+            curr_t_i_c: calib.t_i_c.clone(),
             calib,
             cameras,
             essential,
@@ -624,6 +706,20 @@ impl<
     /// `depth_guess`: the estimator's average scene depth.
     pub fn set_depth_guess(&mut self, depth: f32) {
         self.depth_guess = depth;
+    }
+
+    /// Update per-frame camera-to-IMU extrinsics for temporal KLT prediction on articulated rigs.
+    pub(crate) fn set_frame_extrinsics(&mut self, t_i_c: Option<&[Se3<f64>]>) {
+        std::mem::swap(&mut self.prev_t_i_c, &mut self.curr_t_i_c);
+        match t_i_c {
+            Some(ext) => {
+                debug_assert_eq!(ext.len(), self.curr_t_i_c.len());
+                for (dst, src) in self.curr_t_i_c.iter_mut().zip(ext) {
+                    *dst = src.cast();
+                }
+            }
+            None => self.curr_t_i_c.copy_from_slice(&self.calib.t_i_c),
+        }
     }
 
     /// Everything a frameset must be before [`Self::process_frame`] touches
@@ -831,6 +927,7 @@ impl<
         // because it is the only camera the match needs before it launches; the
         // others go behind the matches, where another download is waiting.
         self.update_cell_selects(images);
+        let eligible = self.stereo_eligible();
         self.stages.prepare_detection(
             images,
             &self.cell_selects,
@@ -840,7 +937,7 @@ impl<
                 config: &self.config,
                 depth: self.depth_guess,
                 last_detect_count: self.last_detect_count,
-                eligible: self.stereo_eligible(),
+                eligible,
             },
             &mut self.timings,
         )?;
@@ -936,5 +1033,37 @@ mod tests {
             masks.masks.clear();
         }
         assert!(flow.stereo_eligible());
+    }
+
+    #[test]
+    fn set_frame_extrinsics_tracks_symmetric_transitions() {
+        let calibration =
+            Calibration::from_json_str(include_str!("../../tests/fixtures/msdmi_calib.json"))
+                .unwrap();
+        let mut flow = FrameToFrameOpticalFlow::<Pattern51>::new(
+            VioConfig::default(),
+            &calibration,
+            FrontendOptions::default(),
+        )
+        .unwrap();
+        let base = calibration.cast::<f32>().t_i_c;
+        let mut moved = calibration.t_i_c.clone();
+        moved[0].translation.x += 0.25;
+        let moved_f32: Vec<Se3<f32>> = moved.iter().map(Se3::cast).collect();
+
+        // First articulated frame after static frames keeps the static rig as `prev`.
+        flow.set_frame_extrinsics(Some(&moved));
+        assert_eq!(flow.prev_t_i_c, base);
+        assert_eq!(flow.curr_t_i_c, moved_f32);
+
+        // First static frame keeps the last articulated pose as `prev` for the transition step.
+        flow.set_frame_extrinsics(None);
+        assert_eq!(flow.prev_t_i_c, moved_f32);
+        assert_eq!(flow.curr_t_i_c, base);
+
+        // Second static frame restores both buffers to the static calibration.
+        flow.set_frame_extrinsics(None);
+        assert_eq!(flow.prev_t_i_c, base);
+        assert_eq!(flow.curr_t_i_c, base);
     }
 }

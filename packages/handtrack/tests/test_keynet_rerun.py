@@ -98,7 +98,7 @@ def _samples(n: int, dataset: int = 0) -> KeyNetSamples:
     points: Tensor = torch.rand((n, 21, 2)) * 80 + 8
     kind: Tensor = torch.where(torch.arange(n) % 4 == 0, int(CropKind.DRIFT), int(CropKind.POSITIVE))
     return KeyNetSamples(crops=crops, points_crop=points, d_rel_mm=torch.zeros((n, 21)), keypoints=torch.rand((n, 63)), presence=(kind == 0).float(),
-                         kind=kind, dataset=torch.full((n,), dataset), crop_from_net=torch.eye(3).expand(n, 3, 3).clone(), other_inside=samples.other_inside,
+                         kind=kind, dataset=torch.full((n,), dataset), crop_from_net=torch.eye(3).expand(n, 3, 3).clone(),
                          visible=samples.visible, pinch_contact_mm=samples.pinch_contact_mm)
 
 

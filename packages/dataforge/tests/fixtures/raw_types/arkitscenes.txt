@@ -1,0 +1,10 @@
+# Raw file types of arkitscenes, read from the 10 local captures under smoke10/raw and metadata.csv (tools/dev/doc_inventory.py pin).
+*/*.mov
+*/*_*dod_annotation.json
+*/*_*dod_mesh.ply
+*/lowres_wide.traj
+confidence/*_*.*.png
+lowres_depth/*_*.*.png
+lowres_wide_intrinsics/*_*.*.pincam
+metadata.csv
+ultrawide_intrinsics/*_*.*.pincam

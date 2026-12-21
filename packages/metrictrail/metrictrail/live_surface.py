@@ -49,7 +49,7 @@ class LiveSurface:
         """Start a new pass (call before the pass's first :meth:`integrate`): an empty volume logged under its own ``dpvo/mesh/pass_<n>``. The previous pass's
         subtree is cleared statically (hidden at every time point), since the new pass re-tracks from frame 0."""
         if self.passes > 0:
-            self.rec.log(self.mesh_log.root, rr.Clear(recursive=True), static=True)
+            self.mesh_log.hide()
         self.mesh_log = LiveMeshLog(f"{entities.DPVO_MESH}/pass_{self.passes}", self.rec)
         self.passes += 1
         self.volume = new_volume(self.settings)

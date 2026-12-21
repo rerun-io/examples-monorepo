@@ -1,0 +1,40 @@
+Headless viewer: draw every step.
+
+What: run_headless_app builds its egui_kittest Harness with `.with_render_every_step(true)`.
+
+Why: `Harness::step()` runs the UI but only draws when asked for a screenshot. A spatial view's GPU pick reserves
+its readback slot while the UI runs (PickingLayerProcessor::new -> GpuReadbackBelt::allocate), but the copy into
+that slot is only recorded when the frame is drawn (ViewBuilder::draw -> end_render_pass). On a frame that is not
+drawn, the slot stays unwritten, and a later pick reads the old bytes of the reused buffer. A click then selects
+the wrong thing: the image under the object (the bytes were the hover popup's image-pixel readback, e.g. grey 25 =
+id 0x1919191919191919) or a neighbouring instance (the bytes were an older pick).
+
+Evidence (RTX 5090): through the headless MCP viewer, hover then click on 12 one-point Points2D entities, 40 clicks
+per run. Stock 0.44.0 and 0.45.0: 40 of 40 wrong on a fresh viewer (nothing picked), 35 of 40 on one that had run a
+while (another point). With this patch: 0 of 40, both. A traced 2D click run: 3,929 readback slots reserved, 1,608
+copies recorded, 2,429 reads of slots with no copy.
+
+Repro: headless MCP viewer (`rerun-canonical mcp`): `ui_hover` on a point, wait a few steps, `ui_click` on it, then
+`viewer_get_selection`.
+
+Upstream: a fix is in review (the headless harness renders every step). GpuReadbackBelt also hands out a reserved
+range that nothing was copied into; a check for "mapped range with no copy recorded" would turn the wrong pick into
+no pick.
+
+Proof: the measured repro above (40 of 40 wrong without the patch, 0 of 40 with it); the upstream fix carries a
+regression test.
+
+diff --git a/crates/top/re_viewer/src/headless.rs b/crates/top/re_viewer/src/headless.rs
+index 991c08c..bd0f80b 100644
+--- a/crates/top/re_viewer/src/headless.rs
++++ b/crates/top/re_viewer/src/headless.rs
+@@ -58,6 +58,9 @@ pub fn run_headless_app(
+             // kittest panics on a missing glyph by default, and the harness has no system font
+             // fallback, so draw tofu instead of crashing on e.g. CJK or emoji text.
+             .allow_missing_glyphs()
++            // Draw every step, like a windowed viewer: a pick reserves its readback slot while the UI runs,
++            // but the GPU copy into it is only recorded when the frame is drawn.
++            .with_render_every_step(true)
+             .wgpu_setup(wgpu_setup)
+             .build_eframe(move |cc| {
+                 let repaint_signal = repaint_signal.clone();

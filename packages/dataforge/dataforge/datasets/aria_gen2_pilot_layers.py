@@ -9,7 +9,7 @@ import rerun as rr
 from jaxtyping import Bool, Float64, Int64
 from numpy import ndarray
 
-from dataforge import aria, hands, paths, schema, writing
+from dataforge import aria, hands, paths, projections, schema, writing
 from dataforge.clocks import nearest_framesets
 from dataforge.datasets.aria_gen2_pilot_source import IMUS, Camera, Scene
 from dataforge.identity import SequenceIdentity
@@ -192,13 +192,21 @@ def write_projections(recording: rr.RecordingStream, scene: Scene) -> None:
     Without hand samples only the property is written.
     """
     batch = scene.hands
-    hands.log_projections_property(recording, camera_model="FISHEYE624", calibration_source="VRS factory")
-    hands.log_projections(
-        recording,
+    targets: list[tuple[str, projections.ProjectionCamera]] = [
         (
-            (schema.coco133_uv_projected_path(0, index), aria.project_frames(camera.calibration, batch.device_poses, batch.positions))
-            for index, camera in enumerate(scene.cameras if len(batch.times_ns) else [])
-        ),
+            schema.coco133_uv_projected_path(0, index),
+            projections.ProjectionCamera(
+                pose=projections.MovingPose(world_T_cam=batch.device_poses @ camera.calibration.rig_T_cam.matrix()),
+                lens=projections.Fisheye624Lens(camera.calibration),
+            ),
+        )
+        for index, camera in enumerate(scene.cameras if len(batch.times_ns) else [])
+    ]
+    hands.log_projections_property(recording, camera_model="FISHEYE624", calibration_source="VRS factory")
+    projections.write_projections_layer(
+        recording,
+        targets,
+        batch.positions,
         times_ns=batch.times_ns,
         frame_indices=batch.frame_indices,
         confidence=batch.confidence,

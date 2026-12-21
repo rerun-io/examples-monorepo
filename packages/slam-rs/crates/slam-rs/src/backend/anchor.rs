@@ -86,8 +86,8 @@ pub fn reanchor(
     strictly_increasing("frame", frames)?;
     strictly_increasing("keyframe", keyframes)?;
     let first_frame_t_ns: Option<i64> = frames.first().map(|&(t_ns, _)| t_ns);
-    let keyframes: &[(i64, Se3<f64>)] = &keyframes
-        [keyframes.partition_point(|&(t_ns, _)| first_frame_t_ns.is_none_or(|first| t_ns < first))..];
+    let keyframes: &[(i64, Se3<f64>)] = &keyframes[keyframes
+        .partition_point(|&(t_ns, _)| first_frame_t_ns.is_none_or(|first| t_ns < first))..];
     // `T_opt · T_raw⁻¹` per keyframe, the left factor of both candidates.
     let corrections: Vec<(i64, Se3<f64>)> = keyframes
         .iter()

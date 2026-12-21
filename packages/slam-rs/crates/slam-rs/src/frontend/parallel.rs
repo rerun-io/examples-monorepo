@@ -43,7 +43,10 @@ impl WorkPool {
             None
         } else {
             Some(Arc::new(
-                ThreadPoolBuilder::new().num_threads(threads).build()?,
+                ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .start_handler(|_| crate::sched::tune_worker_thread())
+                    .build()?,
             ))
         };
         Ok(Self { threads, pool })
@@ -69,6 +72,22 @@ impl WorkPool {
     /// the sequential path, where the caller runs its own loop instead.
     pub fn install<R: Send>(&self, f: impl FnOnce() -> R + Send) -> Option<R> {
         self.pool.as_ref().map(|pool| pool.install(f))
+    }
+
+    /// Run `a` and `b` in parallel via `rayon::join` when `pool` is multi-threaded
+    /// (assuming the caller is already installed in `pool`), or sequentially in order otherwise.
+    pub(crate) fn join_opt<A, B, RA, RB>(pool: Option<&Self>, a: A, b: B) -> (RA, RB)
+    where
+        A: FnOnce() -> RA + Send,
+        B: FnOnce() -> RB + Send,
+        RA: Send,
+        RB: Send,
+    {
+        if pool.and_then(Self::thread_pool).is_some() {
+            rayon::join(a, b)
+        } else {
+            (a(), b())
+        }
     }
 }
 

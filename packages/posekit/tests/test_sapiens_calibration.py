@@ -3,8 +3,8 @@
 from pathlib import Path
 
 import pytest
+from trtkit.calibration_rrd import CalibrationRecording, write_calibration_rrd
 
-from posekit.models.calibration_rrd import CalibrationRecording, write_calibration_rrd
 from posekit.models.sapiens_net.calibration import (
     FAST_POSE_CALIBRATION_MODEL,
     FastPoseCalibration,

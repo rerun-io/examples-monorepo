@@ -307,7 +307,13 @@ def write_hands(recording: rr.RecordingStream, root: Path, sequence: str, scene:
     ):
         camera: CameraSource = cameras[key]
         hands.log_keypoints2d(
-            recording, schema.coco133_uv_path(camera.rig, camera.cam), times_ns=frame_times(frames, FRAME_RATE), frame_indices=frames, positions=pixels, confidence=scores, describe=key not in described
+            recording,
+            schema.coco133_uv_path(camera.rig, camera.cam),
+            times_ns=frame_times(frames, FRAME_RATE),
+            frame_indices=frames,
+            positions=pixels,
+            confidence=scores,
+            describe=key not in described,
         )
         described.add(key)
 

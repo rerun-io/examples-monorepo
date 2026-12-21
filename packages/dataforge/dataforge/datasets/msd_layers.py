@@ -27,8 +27,9 @@ import rerun.blueprint as rrb
 import rerun.chunk as rrc
 from jaxtyping import Float64, Int64
 from numpy import ndarray
+from simplecv.imu_calibration import ImuCalibration, ImuTimeShift
 
-from dataforge import schema, writing
+from dataforge import paths, schema, writing
 from dataforge.archives import MemberReader
 from dataforge.basalt import CalibratedCamera, FollowFrame, camera_parameters, rotate_camera_cw, upright_quarter_turns
 from dataforge.euroc import (
@@ -395,8 +396,8 @@ def write_base_layer(
         default_blueprint: Layout embedded in the file.
     """
     with writing.recording_to(staged_base, recording_id=identity.recording_id, default_blueprint=default_blueprint) as recording:
-        # Deliberately NO ViewCoordinates at "/": the gt layer owns the root
-        # ViewCoordinates, because it is what establishes a world frame at all.
+        # The device's declared axis, not one sequence's measurement (the gt layer warns on a disagreement); base owns root statics.
+        rr.log("/", WORLD_UP_VIEW_COORDINATES[profile.world_up], static=True, recording=recording)
         log_rig_node(recording, RIG, reference=RIG_REFERENCE, num_cameras=profile.num_cameras, name=profile.label, kind="ego")
         for camera in streams.cameras:
             index: int = camera.calibration.index
@@ -480,12 +481,6 @@ def write_gt_layer(
     gt: GtTrajectory = gt_trajectory(replace(raw, times_ns=raw.times_ns - published.start_time_ns))
     measured: MeasuredUp = measured_world_up(gt.times_ns, gt.quaternions_xyzw, published.accel)
     with writing.recording_to(staged_gt, recording_id=identity.recording_id, send_properties=False) as recording:
-        # The gt layer establishes a world frame at all, so it — not the base
-        # layer — owns the root ViewCoordinates. The axis is the device's
-        # declared one, not this sequence's measurement: every rrd of a device
-        # must agree, and a disagreement is a warning, not a silent
-        # per-sequence reorientation.
-        rr.log("/", WORLD_UP_VIEW_COORDINATES[profile.world_up], static=True, recording=recording)
         log_gt_path(recording, RIG, gt, frame_times_ns=read_frame_times(base_rrd, RIG, profile.num_cameras), radius_m=GT_TRAJECTORY_RADIUS_M)
         recording.send_property(
             "gt",
@@ -500,3 +495,25 @@ def write_gt_layer(
             ),
         )
     return GtSummary(num_poses=int(gt.times_ns.size), measured=measured)
+
+
+UNSHIFTED_IMU: ImuTimeShift = ImuTimeShift(
+    applied_ns=0, source="none applied: MSD camera, IMU and gt stamps share one device clock; every stream moves by the same start_time_ns"
+)
+"""What dataforge did to the IMU stamps relative to the cameras: nothing."""
+
+
+def write_sensor_metadata_layer(identity: SequenceIdentity, staged: Path, noise: ImuCalibration) -> None:
+    """Write the sensor_metadata layer: the headset IMU's noise model and its (zero) applied time shift.
+
+    It stacks onto the base layer under the same recording id, like gt, and needs only the device's
+    ``calibration.json``, so it is rebuilt without the archive.
+
+    Args:
+        identity: The sequence's identity; its recording id is the base layer's.
+        staged: Where to write the rrd (``writing.atomic_write`` publishes it).
+        noise: The device's noise model, from ``dataforge.basalt.parse_imu_noise``.
+    """
+    with writing.recording_to(staged, recording_id=identity.recording_id, send_properties=False) as recording:
+        recording.log(schema.imu_path(RIG, IMU), noise, UNSHIFTED_IMU, static=True)
+        recording.send_property(paths.SENSOR_METADATA_LAYER, rr.AnyValues(source="the device's calibration.json (basalt IMU noise model)"))

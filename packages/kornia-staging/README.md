@@ -31,6 +31,7 @@ Module paths mirror the destination module paths.
 | kornia-staging-3d | kornia-rs / kornia-3d |
 | kornia-staging-algebra | kornia-rs / kornia-algebra |
 | kornia-staging-io | kornia-rs / kornia-io |
+| kornia-staging-vt | kornia-rs / kornia-io (shared Apple VideoToolbox format + session crate) |
 | kornia-staging-sensors | kornia-slam / kornia-sensors |
 | kornia-staging-slam | kornia-slam |
 | kornia-staging-sensor-iio | sensor-rt / proposed sensor-iio |
@@ -62,6 +63,8 @@ and its required numeric checks before committing a staged item.
 The GPU gate also tests the patched wgpu poll scheduler. On a fresh Cargo home,
 fetch its standalone test dependencies once with `cargo fetch --locked --manifest-path
 packages/kornia-staging/target/patch/cubecl-wgpu-0.11.0-pre.3/Cargo.toml` after patch preparation.
+
+Archived Lean 4 proofs and receipts for the FAST/pyramid/scan/window scalar reference functions are stored in the NAS archive (`/mnt/nas/ssd-8tb/scratch/slam-rs-anneal-2x/proofs-archive-21401816e/`, commit `21401816e`).
 
 ## Numerical layouts
 
@@ -101,7 +104,7 @@ nalgebra types directly. Conversions at camera boundaries change storage only.
 | 4x4 pooling | robocap-live `kornia_ext/pool.rs` | kornia-rs / kornia-imgproc / resize | staged | - |
 | Scaled zero-border bilinear remap | robocap-live `kornia_ext/remap.rs` | kornia-rs / kornia-imgproc / interpolation::remap | staged | - |
 | Heatmap peaks | robocap-live `kornia_ext/heatmap.rs` | kornia-rs / kornia-imgproc / features | staged | - |
-| Basalt oriented BRIEF at given u16 keypoints (intensity-centroid angle, `pattern_31` as `i8`, optional box smoothing), bit-identical to Basalt; 256-bit Hamming and mutual matcher with strict ties | RootSLAM `keypoints.cpp` (`computeAngles`, `computeDescriptors`, `matchDescriptors`) | kornia-rs / kornia-imgproc / features | staged | - |
+| 256-bit Hamming (`kornia_imgproc::features::hamming_distance`) and mutual matcher with strict ties; oriented rBRIEF at caller keypoints moved to upstream patch `patches/kornia-imgproc-4414701-orb-describe-u8.patch` (`OrbDetector::describe_u8_into`) | RootSLAM `keypoints.cpp` (`matchDescriptors`) | kornia-rs / kornia-imgproc / features | staged / upstream patch | - |
 | Minimum enclosing circle | robocap-live `hands/circles.rs` | kornia-rs / kornia-imgproc / contours::min_enclosing_circle | staged | - |
 | Strided u8-shift8 ingestion and sparse u16 bilinear values/gradients (dense conversion uses upstream cast_and_scale) | slam-rs `image.rs` | kornia-rs / kornia-imgproc / color, interpolation | staged | - |
 | Floor-halved integer u16 Gaussian downsampling and reusable PyramidPlanU16 | slam-rs `pyramid.rs` | kornia-rs / kornia-imgproc / `pyramid` | staged | - |
@@ -112,8 +115,8 @@ nalgebra types directly. Conversions at camera boundaries change storage only.
 | Stateless forward/backward CPU patch tracking and reusable storage | slam-rs `frontend/tracker/cpu.rs`, `patch_soa.rs`, `storage.rs` | kornia-rs / kornia-imgproc / `optical_flow::patch_tracker` | staged | - |
 | Batched tracking protocol and identity-keyed template caches | slam-rs `frontend/tracker.rs`, `tracker/cpu.rs` | kornia-slam / kornia-slam / `tracking::optical_flow` | staged | - |
 | IIO scan decoder and configurable Linux RAII buffer owner | robocap-recorder `iio.rs`, `device.rs`; robocap-live `capture/iio.rs`, `capture/device.rs` | sensor-rt / sensor-iio | staged | - |
-| Rust MPLANE capture (no C), clock flags, leased MMAP planes and copied/borrowed luma | robocap-live `capture/camera.rs`, `v4l2_mplane.c`; robocap-recorder `camera.rs`, `native/camera.c` (C cores ported to Rust) | kornia-rs / kornia-io / v4l::mplane | staged | - |
-| Annex-B splitter and subprocess H.264 encoder | robocap-live log/video.rs | kornia-rs / kornia-io::video | staged | - |
+| Rust MPLANE capture (no C), clock flags, leased MMAP planes, DMA-BUF `VIDIOC_EXPBUF` export, and copied/borrowed luma | robocap-live `capture/camera.rs`, `v4l2_mplane.c`; robocap-recorder `camera.rs`, `native/camera.c` (C cores ported to Rust) | kornia-rs / kornia-io / v4l::mplane | staged | - |
+| Annex-B splitter, subprocess H.264 encoder, direct Rockchip MPP DMA-BUF encoder (`dlopen`), and unified `H264Encoder` | robocap-live `log/video.rs`, `log/mpp_direct.rs` | kornia-rs / kornia-io::video | staged | - |
 | H.264/AV1 packets to borrowed luma planes with explicit limited/full/unknown range | slam-rs-cli decode.rs + native/dav1d.c | kornia-rs / kornia-io::video | staged | - |
 | Minimal MP4 demuxer (HEVC tracks), HEVC Annex B remux, Insta360 `.insv` trailer and clip reader | new (slam-rs fisheye/360) | kornia-rs / kornia-io::container | staged | - |
 | N-camera body rig and IMU corrections | slam-rs calib.rs, robocap-live frame.rs | kornia-slam / kornia-sensors::rig | deferred: no consumer reads it | - |
@@ -125,9 +128,15 @@ nalgebra types directly. Conversions at camera boundaries change storage only.
 | Visual-inertial initialisation from a moving window for multi-centre rigs and any bearing model: track consensus, gravity-norm-constrained closed form, gyro/accel bias refinement, typed verdict; its own window preintegration (every frame from `t_0`, f64, no covariance), not kornia-sensors' keyframe-interval one | new for the slam-rs fisheye/360 inertial bootstrap (Martinelli 2014; Kaiser et al. 2017) | kornia-slam / kornia-slam / `init::inertial` | staged | - |
 | SE(3) pose-graph optimization: RootSLAM's Ceres `PoseGraph3dErrorTerm` residual with analytic Jacobians, exact minimum-degree block-sparse f64 Cholesky over 6x6 blocks, LM with fixed-pose gauge, per-edge information and RootSLAM's keep-first rule for parallel edges (replaces upstream kornia-3d's dense, numeric-Jacobian `pgo` for map-sized graphs) | RootSLAM `loop_closing.cpp` / `loop_closing.h` Ceres PGO | kornia-slam / kornia-slam / `pgo` | staged | - |
 | Global square-root BA in f32: landmark QR blocks, Givens landmark damping with exact undo, Jacobi scaling, implicit block-Jacobi PCG with a pose-major reduction, LM, rootba rel-pose rows | RootSLAM `thirdparty/rootba` (`qr/`, `solver/linearizor_qr.cpp`, `rel_pose_block.hpp`) | kornia-slam / kornia-slam / `sqrt_ba::{global, damping, pcg, rel_pose}`; goldens vs rootba `bal`: `pixi run -e kornia-staging --frozen kornia-staging-gba-golden` | staged | - |
-| Global BA PCG on the device: block GEMV + pose-major CSR reduce, PCG kernels with compensated fixed-order f32 sums and on-device termination, paging below the binding limit, `probe_pcg` round trip; `sqrt_ba::{PcgLane, solve_global_with}` seam. Layering: kornia-staging-gpu depends on kornia-staging-slam here for `PcgLane`/`ReducedSystem` only; upstream, the kernels stay in kornia-gpu over plain slices and `GpuPcg` moves to kornia-slam behind a `gpu` feature | new (RootSLAM port e1; rootba's PCG is CPU only) | proposed kornia-gpu / `linalg`; band + speed lane: `cargo test --release -p kornia-staging-gpu --features wgpu --test gba_lanes -- --ignored` | staged | - |
 | CubeCL runtime, storage/subgroup probes and typed failures; pinned patch preparation | slam-rs `gpu/runtime.rs`, patches and prepare helper | proposed kornia-gpu / runtime; CubeCL patches | staged | [#1135](https://github.com/kornia/kornia-rs/issues/1135), [#1139](https://github.com/kornia/kornia-rs/issues/1139) |
+| Device channel: park the idle worker, unpark on publication | cubecl-common 0.11.0-pre.3 `device/handle/channel.rs` | cubecl-common | staged (temporary patch); fixed upstream in tracel-ai/cubecl#1806 (0.11.3); drop at the next bump | [tracel-ai/cubecl#1806](https://github.com/tracel-ai/cubecl/pull/1806) |
 | Wgpu polling wakeup | cubecl-wgpu 0.11.0-pre.3 compute/{poll,stream,timings} | cubecl-wgpu | staged (temporary patch) | - |
+| Vulkan 1.1 and Qualcomm Adreno 740: buffer device addresses through `VK_KHR_buffer_device_address`, compute builtins as separate `Input` variables | cubecl-wgpu 0.11.0-pre.3 `backend/vulkan.rs`; cubecl-spirv 0.11.0-pre.3 `ops/builtin.rs`, `compiler.rs` | cubecl-wgpu, cubecl-spirv | staged (temporary patch); the builtins part is a backport of tracel-ai/cubecl#1872; drop at >= 0.12.0-pre.1 | [tracel-ai/cubecl#1872](https://github.com/tracel-ai/cubecl/pull/1872) |
+| Persistent Metal (MSL) shader source cache (`patches/cubecl-wgpu-0.11.0-pre.3-msl-cache.patch`) | cubecl-wgpu 0.11.0-pre.3 `compiler/wgsl.rs`, `compute/server.rs` | cubecl-wgpu | staged (temporary patch) | - |
+| Single-submit compute + readback fold (`patches/cubecl-wgpu-0.11.0-pre.3-read-single-submit.patch`) | cubecl-wgpu 0.11.0-pre.3 `compute/{schedule,server,stream}.rs` | cubecl-wgpu | staged (temporary patch) | - |
+| Coalesced multi-resource staging readback (`patches/cubecl-wgpu-0.11.0-pre.3-coalesced-readback.patch`) | cubecl-wgpu 0.11.0-pre.3 `compute/{controller,stream}.rs` | cubecl-wgpu | staged (temporary patch) | - |
+| Encoder-ordered `StagingBelt` uploads (`patches/cubecl-wgpu-0.11.0-pre.3-staging-belt-uploads.patch`) | cubecl-wgpu 0.11.0-pre.3 `compute/stream.rs` | cubecl-wgpu | staged (temporary patch) | - |
+| Per-stream `wgpu::BindGroup` cache with dealloc-epoch invalidation (`patches/cubecl-wgpu-0.11.0-pre.3-bind-group-cache.patch`) | cubecl-wgpu 0.11.0-pre.3 `compute/{server,storage,stream}.rs` | cubecl-wgpu | staged (temporary patch) | - |
 | Persistent u16 GPU pyramids | slam-rs `gpu/pyramid.rs`, `gpu/kernels/pyramid.rs` | proposed kornia-gpu / `pyramid` | staged | [#1135](https://github.com/kornia/kornia-rs/issues/1135), [#1139](https://github.com/kornia/kornia-rs/issues/1139) |
 | GPU FAST scan and packed cell selection | slam-rs `gpu/detect`, FAST and cell kernels | proposed kornia-gpu / `features` | staged | [#1135](https://github.com/kornia/kornia-rs/issues/1135), [#1139](https://github.com/kornia/kornia-rs/issues/1139) |
 | Fused forward/backward SE(2) KLT, persistent dispatch storage and finite/trig helpers | slam-rs `gpu/kernels/klt_fused.rs`, reusable parts of `gpu/track*` | proposed kornia-gpu / `optical_flow` | staged | [#1135](https://github.com/kornia/kornia-rs/issues/1135), [#1139](https://github.com/kornia/kornia-rs/issues/1139) |

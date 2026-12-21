@@ -288,6 +288,8 @@ def slot_encoder(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """``encode_videos`` with its slot protocol (``nvenc_slot`` in ``tmp_path``, tracked per thread) and a fake torchcodec encoder."""
     import contextlib
 
+    from simplecv import nvenc
+
     from dataforge import video_encoding
     from dataforge.datasets import insta360
 
@@ -300,7 +302,7 @@ def slot_encoder(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
             finally:
                 SLOTS_HELD.count = 0
 
-    monkeypatch.setattr(video_encoding, "NVENC_SLOT_DIR", tmp_path / "slots")
+    monkeypatch.setattr(nvenc, "NVENC_SLOT_DIR", tmp_path / "slots")
     monkeypatch.setattr(insta360, "nvenc_slot", tracked_slot)
     monkeypatch.setattr("torchcodec.encoders.Encoder", FakeEncoder)
 

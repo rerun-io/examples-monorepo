@@ -1,5 +1,5 @@
 fn main() {
-    #[cfg(feature = "decoder")]
+    #[cfg(feature = "decoder-dav1d")]
     if std::env::var("CARGO_CFG_TARGET_FAMILY").as_deref() == Ok("unix") {
         println!("cargo:rerun-if-env-changed=DAV1D_INCLUDE_DIR");
         println!("cargo:rerun-if-env-changed=CONDA_PREFIX");

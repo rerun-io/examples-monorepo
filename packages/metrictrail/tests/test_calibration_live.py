@@ -111,7 +111,8 @@ def test_the_map_sends_only_what_changed_and_clears_dropped_keyframes(tmp_path: 
     assert steps[f"/{f0}/points"] == [3, 12]  # re-sent only when it changed
     assert steps[f"/{f0}"] == [3, 12] and steps[f"/{f0}/camera"] == [3, 12]  # pose and pinhole too
     assert steps[f"/{entities.calibration_keyframe(18)}/points"] == [9, 12]
-    assert 9 in steps["/" + entities.calibration_keyframe(3)]  # the Clear of the dropped keyframe
+    f3: str = entities.calibration_keyframe(3)
+    assert all(9 in steps[path] for path in (f"/{f3}", f"/{f3}/camera", f"/{f3}/points"))  # the flat Clears of the dropped keyframe
     video: dict[str, list[int]] = timeline_values(rrd, entities.VIDEO_TIMELINE)
     assert 18 * 33_333_333 in video["/" + entities.CALIBRATION_PATH]  # also on the input video's timeline
 

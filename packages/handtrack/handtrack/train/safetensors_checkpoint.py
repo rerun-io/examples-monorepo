@@ -29,15 +29,21 @@ TRAINING_STATE_KEY: str = "handtrack.training_state"
 SGD_KEY: str = "handtrack.sgd"
 
 
+InputConvention = Literal["as_stored", "upright", "legacy"]
+"""as_stored: every camera as stored, the way the device delivers it (DetNet since 2026-12-03). Older cards: upright (GSI / RoboCap
+cameras 2-3 and UmeTrack turned before the net, by the since-removed ``UPRIGHT_TURNS``) or legacy (Quest 3 portrait frames turned
+sideways, every other camera as stored)."""
+
+
 @serde(deny_unknown_fields=True)
 @dataclass(frozen=True, slots=True)
 class ModelCard:
     """What a weights file is: which version, which input, where it came from and how it scored."""
 
     version: str
-    """The release name, e.g. ``mix1-upright`` or ``0929``."""
-    input_convention: Literal["upright", "legacy"]
-    """upright: cameras mounted upside down are turned 180 degrees before the net; legacy: every camera as calibrated."""
+    """The release name, e.g. ``train-640`` or ``0929``."""
+    input_convention: InputConvention
+    """How the net's input was made (``InputConvention``)."""
     run_id: str
     """The training run, e.g. ``robocap-mix-1``."""
     step: int | None

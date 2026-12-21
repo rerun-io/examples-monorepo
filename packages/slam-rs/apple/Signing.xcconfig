@@ -1,0 +1,3 @@
+// The team id lives in the git-ignored Signing.local.xcconfig (DEVELOPMENT_TEAM = <id>).
+#include? "Signing.local.xcconfig"
+SLAM_LIB_DIR = $(PROJECT_DIR)/../../../target/aarch64-apple-ios/release

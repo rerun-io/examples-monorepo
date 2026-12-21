@@ -67,7 +67,7 @@ class Config:
     """How the frame directory and the pose artifact are named."""
     frame_root: Path | None = None
     """Parent of the frame directories; default: the protocol's MetricTrail data root."""
-    benchmark_root: Path = Path("/mnt/nas/ssd-8tb/datasets/VSLAM-LAB-Benchmark")
+    benchmark_root: Path = Path("/mnt/nas/ssd-8tb/datasets/dataforge-raw/VSLAM-LAB-Benchmark")
     """VSLAM-LAB benchmark root (``<root>/<DATASET>/<sequence>/{rgb.csv,groundtruth.csv}``)."""
     vslamlab_dir: Path = Path("/tmp/metrictrail-scratch/vslamlab/VSLAM-LAB")
     """VSLAM-LAB checkout with an installed ``vslamlab`` pixi env."""

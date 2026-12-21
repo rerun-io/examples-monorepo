@@ -16,21 +16,24 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import ClassVar, Generic, TypeVar
+from typing import ClassVar, Generic, Self, TypeVar
 
 import rerun as rr
 import rerun.blueprint as rrb
 from rerun.catalog import DatasetEntry
 from serde import serde
+from simplecv.catalog_layers import ChunkMap
 from simplecv.run_record import RunStart, start_run, write_run_record
 
 from dataforge import paths, video_encoding, writing
 from dataforge.identity import SequenceIdentity
+from dataforge.layer_validation import LayerSpec
 from dataforge.timing import SequenceTimer
+from dataforge.transports import RemoteFiles
 from dataforge.writing import TableFields
 
 RUN_ENVIRONMENT: tuple[str, ...] = (*paths.ENVIRONMENT, *video_encoding.ENVIRONMENT)
@@ -48,9 +51,36 @@ class DataforgeDatasetConfig:
     _target: type
     """Dataset class instantiated by ``setup()``."""
 
+    sequences: tuple[str, ...] | None = None
+    """Only these sequences (``<dataset> --sequences a b``); None selects every one. An entry names a sequence by its key,
+    its recording id or any one part and may match several; an entry that matches nothing is an error. A dataset that
+    selects while it discovers or downloads (``DataforgeDataset.selects_in_discover``) takes the keys its docs name instead."""
+
+    def __post_init__(self) -> None:
+        """Refuse an empty selection and drop repeated entries, before any discover or download sees them.
+
+        A repeated entry would make a dataset that builds its work list from the entries (umetrack, aria_gen2_pilot)
+        schedule one recording twice; a subclass with its own ``__post_init__`` calls this one first.
+        """
+        if self.sequences is None:
+            return
+        if not self.sequences:
+            raise ValueError("--sequences names no sequence: drop it to select every one")
+        self.sequences = tuple(dict.fromkeys(self.sequences))
+
+    @property
+    def smoke_segments(self) -> tuple[str, ...]:
+        """The 2 segments ``--tier smoke`` runs, pinned by hand per dataset (``dataforge.tiers``): cheap ones from
+        different archives that still cover multi-row register, preview and table paths. Empty when there is no fixed corpus."""
+        return ()
+
+    def with_sequences(self, sequences: tuple[str, ...]) -> Self:
+        """This config narrowed to ``sequences``, the keys a tier selected from ``remote_sequences`` (``dataforge.tiers``)."""
+        return replace(self, sequences=sequences)
+
     @property
     def name(self) -> str:
-        """Catalog dataset name and the ``dataset`` part of every ``SequenceIdentity``.
+        """The ``dataset`` part of every ``SequenceIdentity``; ``dataforge-register`` names the catalog dataset ``dataforge-<name>``.
 
         The command itself for a fixed dataset; a dataset that serves many
         corpora from one command (wildcap) derives a per-instance name.
@@ -77,16 +107,19 @@ class RemoteSequence:
     """One sequence as the source lists it, before anything is downloaded (``dataforge-download --list-remote``).
 
     Lets a caller with a small disk fetch, convert and prune in batches: download and convert with
-    ``--sequences`` set to a batch of keys, then delete that batch's ``files``.
+    ``<dataset> --sequences <key> ...`` naming a batch of keys, then delete that batch's ``files``.
     """
 
     key: str
     """Value the dataset config's ``sequences`` accepts to download or convert just this sequence."""
-    size_bytes: int
-    """Bytes ``download()`` fetches for ``files``; shared files (calibration, models, annotations) are not counted."""
+    size_bytes: int | None
+    """Bytes ``download()`` fetches for ``files``; shared files (calibration, models, annotations) are not counted. None when
+    the source lists the row without its size: the dataset's ``row_size`` fetches it when a tier reaches the row."""
     files: tuple[str, ...]
     """Raw-root-relative paths only this sequence uses, safe to delete once it is converted; empty when the
     source packs several sequences into one archive."""
+    group: str = ""
+    """The dataset's natural group the sequence belongs to (task, scene, subject, split); tiers stratify over it."""
 
 
 ConfigT = TypeVar("ConfigT", bound=DataforgeDatasetConfig)
@@ -94,6 +127,89 @@ ConfigT = TypeVar("ConfigT", bound=DataforgeDatasetConfig)
 
 SourceT = TypeVar("SourceT")
 """Raw-tree handle ``discover()`` hands to ``convert()`` (an episode dir, a parsed segment record, …)."""
+
+
+def select_sequences(  # noqa: UP047 — beartype requires legacy generics
+    discovered: list[tuple[SequenceIdentity, SourceT]], sequences: tuple[str, ...] | None
+) -> list[tuple[SequenceIdentity, SourceT]]:
+    """The generic selection rule: keep the pairs whose ``sequence_key``, ``recording_id`` or one part an entry names.
+
+    An entry may match several sequences. The result keeps discovery order (sequences that share a raw archive stay
+    together for prefetch) and holds each sequence once, however many entries match it. None keeps every pair.
+
+    Raises:
+        ValueError: One or more entries match nothing; the error names every one of them.
+    """
+    if sequences is None:
+        return discovered
+    wanted: set[str] = set(sequences)
+    matched: set[str] = set()
+    selected: list[tuple[SequenceIdentity, SourceT]] = []
+    for identity, source in discovered:
+        hits: set[str] = wanted & {identity.sequence_key, identity.recording_id, *identity.parts}
+        if hits:
+            selected.append((identity, source))
+            matched |= hits
+    unmatched: list[str] = [entry for entry in dict.fromkeys(sequences) if entry not in matched]
+    if unmatched:
+        raise ValueError(f"No sequence matches {', '.join(map(repr, unmatched))} among {len(discovered)} discovered sequences")
+    return selected
+
+
+def stem_readings(tail: str) -> list[tuple[str, ...]]:
+    """Every way to read a recording id after its ``<dataset>__`` prefix as identity parts (non-empty, no ``__``).
+
+    One reading, unless a part ends or starts with an underscore beside a ``__`` joint: ``day___episode`` reads as
+    ``("day_", "episode")`` or ``("day", "_episode")``.
+    """
+    readings: list[tuple[str, ...]] = [(tail,)] if tail and "__" not in tail else []
+    for index in range(1, len(tail) - 1):
+        if tail.startswith("__", index) and "__" not in tail[:index]:
+            readings += [(tail[:index], *rest) for rest in stem_readings(tail[index + 2 :])]
+    return readings
+
+
+def select_recordings(files: list[Path], dataset: str, sequences: tuple[str, ...] | None) -> list[Path]:
+    """The layer files (stem = recording id) of ``dataset`` that ``sequences`` names, for the verbs that read files.
+
+    The generic rule, read from file names without decoding them: an entry is the stem itself, a key whose recording id
+    is the stem or begins it at a ``__`` joint (a budget tier names a listed row, e.g. a Harmony4D zip of several
+    segments), or a part of every reading of the stem (``stem_readings``). A part that only some readings hold is
+    ambiguous, and the error asks for the full recording id instead of guessing. None keeps every file.
+
+    Raises:
+        ValueError: An entry is ambiguous for some file, or one or more entries match no file.
+    """
+    if sequences is None:
+        return files
+    encoded: dict[str, str] = {}
+    for entry in sequences:
+        try:
+            encoded[entry] = SequenceIdentity(dataset, (entry,)).recording_id
+        except ValueError:  # not a key (a recording id holds "__"); it can still be the stem itself
+            continue
+    matched: set[str] = set()
+    ambiguous: list[str] = []
+    selected: list[Path] = []
+    for path in files:
+        readings: list[tuple[str, ...]] = stem_readings(path.stem.removeprefix(f"{dataset}__"))
+        hits: set[str] = set()
+        for entry in sequences:
+            prefix: str | None = encoded.get(entry)
+            row: bool = prefix is not None and path.stem.startswith(f"{prefix}__")  # a listed row holding several segments
+            if path.stem in (entry, prefix) or row or (readings and all(entry in parts for parts in readings)):
+                hits.add(entry)
+            elif any(entry in parts for parts in readings):
+                ambiguous.append(f"{entry!r} in {path.stem}")
+        if hits:
+            selected.append(path)
+            matched |= hits
+    if ambiguous:
+        raise ValueError(f"A part may belong to either side of a '__' joint ({', '.join(ambiguous)}): name the full recording id")
+    unmatched: list[str] = [entry for entry in sequences if entry not in matched]
+    if unmatched:
+        raise ValueError(f"No sequence matches {', '.join(map(repr, unmatched))} among {len(files)} recordings")
+    return selected
 
 
 class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
@@ -114,10 +230,11 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
         """The convert command's run identity (``simplecv.run_record.start_run``), taken before any sequence and shared by
         its sequences; None outside it, where each layer takes a fresh one when it opens."""
 
-    def targets(self, identity: SequenceIdentity) -> dict[str, Path]:
-        """Layer destinations for one sequence; a ``FrameLimitedConfig`` preview lands in its own tree."""
+    def targets(self, identity: SequenceIdentity, *, force: bool = False) -> dict[str, Path]:
+        """Layer files for one sequence (``paths.write_target``): the current version of each written layer, and under
+        ``force`` a new version beside it, never the registered file; a ``FrameLimitedConfig`` preview lands in its own tree."""
         frame_limit: int | None = self.config.frame_limit if isinstance(self.config, FrameLimitedConfig) else None
-        return paths.layer_targets(identity, self.layers, frame_limit=frame_limit)
+        return {layer: paths.write_target(target, force=force) for layer, target in paths.layer_targets(identity, self.layers, frame_limit=frame_limit).items()}
 
     def pending_layers(self, identity: SequenceIdentity, *, force: bool, roots: Iterable[Path]) -> tuple[dict[str, Path], list[str]]:
         """First half of a conversion: the sequence's targets and, in order, the layers it still has to write.
@@ -126,7 +243,7 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
         protected inputs, before anything is read. A layer already published is pending
         only under ``force``.
         """
-        targets: dict[str, Path] = self.targets(identity)
+        targets: dict[str, Path] = self.targets(identity, force=force)
         paths.require_outside([*targets.values(), paths.work_root()], roots=roots)
         pending: list[str] = [layer for layer, target in targets.items() if not writing.should_skip(target, force=force)]
         return targets, pending
@@ -160,15 +277,42 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
         with ExitStack() as stack:
             together({layer: stack.enter_context(self.layer_recording(identity, layer, targets[layer])) for layer in rest})
 
+    final_per_raw: ClassVar[float] = 1.0
+    """Final layer bytes per raw byte, measured on converted data; tiers estimate a segment's output from its listed raw size."""
+
+    segments_per_row: ClassVar[float] = 1.0
+    """Converted segments per listed ``remote_sequences`` row (1.0 when each row is one segment; higher for multi-segment archive listings)."""
+
+    gpu_layers: ClassVar[tuple[str, ...]] = ()
+    gpu_reads_raw: ClassVar[bool] = False
+    gpu_layer_specs: ClassVar[dict[str, LayerSpec]] = {}
+    gpu_step: ClassVar[str] = "dataforge-soma-x"
+
+    def raw_lock(self, key: str) -> AbstractContextManager[None]: return nullcontext()
+
+    def gpu_command(self, sequences: tuple[str, ...] | None) -> list[str]:
+        return ["pixi", "run", "--frozen", "-e", "dataforge-soma-x", self.gpu_step, "--dataset", self.config.name, *(("--sequences", *sequences) if sequences else ())]
+
+    trail_rigs: ClassVar[tuple[int, ...]] = ()
+    """Moving rigs that get a derived head trail (``dataforge-trail``, layer ``trail``) and whose 3D views show it; empty
+    for a dataset whose pose layers write their own trails (rig datasets, GSI) or whose rigs never move."""
+
+    trail_follow: ClassVar[bool] = False
+    """The ``trail`` layer also writes each trail rig's level follow frame (``schema.follow_path``), for a layout whose
+    chase is a ``blueprints.FollowChase``; the base layer must state the world's axes at the root."""
+
+    path_sources: ClassVar[tuple[str, ...]] = ()
+    """Run sources whose whole path a pose layer writes (``/world/runs/<source>/trajectory``) from the trail rigs' own poses.
+    The card excludes them, and the segment layout then drops the derived whole path, which would draw the same line twice."""
+
     optimized_layers: ClassVar[tuple[str, ...]] = ()
     """Small columnar layers compacted before publication; mesh layers must keep their boundaries."""
 
     @contextmanager
-    def layer_recording(
-        self, identity: SequenceIdentity, layer: str, target: Path, blueprint: rrb.Blueprint | None = None
-    ) -> Iterator[rr.RecordingStream]:
+    def layer_recording(self, identity: SequenceIdentity, layer: str, target: Path, blueprint: rrb.Blueprint | None = None, *, started_at: str | None = None, exclusive: bool = False) -> Iterator[rr.RecordingStream]:
         """Open one layer's atomic recording (``writing.atomic_recording``); on a clean exit it gets its run record
-        (:mod:`simplecv.run_record`), timed from the sequence's start.
+        (:mod:`simplecv.run_record`), timed from the sequence's start: ``started_at`` (ISO 8601) for a caller that times
+        each segment itself (``dataforge-soma-x``), else the dataset's own timer.
 
         Only the base layer embeds a blueprint (``blueprint``, else the dataset's default) and Rerun's own
         ``RecordingInfo``; a derived layer stacks onto it under the same recording id.
@@ -181,32 +325,85 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
         """
         base: bool = layer == paths.BASE_LAYER
         run: RunStart = self.run if self.run is not None else start_run(self.config, source=Path(__file__), environment=RUN_ENVIRONMENT)
-        sequence: RunStart = replace(run, started=datetime.fromisoformat(self.timer.started_at))
+        sequence: RunStart = replace(run, started=datetime.fromisoformat(self.timer.started_at if started_at is None else started_at))
         with writing.atomic_recording(
             target,
             recording_id=identity.recording_id,
             default_blueprint=(self.default_blueprint() if blueprint is None else blueprint) if base else None,
             send_properties=base,
             optimize=layer in self.optimized_layers,
+            exclusive=exclusive,
+            chunks=self.layer_chunks(identity),
         ) as recording:
             yield recording
             write_run_record(recording, sequence.finish(layer, identity.recording_id))
+
+    def layer_chunks(self, identity: SequenceIdentity) -> ChunkMap | None:
+        """A map every chunk of the sequence's layers passes through before publication; None (most datasets) writes them as logged."""
+        return None
+
+    @property
+    def keeps_raw(self) -> bool:
+        """Whether converting leaves the raw files: the GPU step reads them later, or they are the dataset's ``source_layer``."""
+        return self.gpu_reads_raw or self.source_layer is not None
+
+    source_layer: ClassVar[str | None] = None
+    """A layer registered from the source's own file instead of a converted one (``source_uri``); None for most datasets."""
+
+    def source_uri(self, recording_id: str) -> str:
+        """Where the catalog reads the ``source_layer`` of one segment.
+
+        Raises:
+            NotImplementedError: The dataset registers no source file.
+        """
+        raise NotImplementedError(f"{self.config.name} registers no {self.source_layer} layer")
 
     @abstractmethod
     def download(self) -> None:
         """Fetch (or verify) the raw corpus this dataset converts from."""
 
+    def remote_files(self) -> RemoteFiles | None:
+        """The selected rows' files, for ``dataforge-tier``'s streaming engine (``apis.tier.stream``), after fetching the files
+        the rows share (models, calibration). None (the default): ``dataforge-tier`` downloads batch by batch through ``download()``."""
+        return None
+
     def remote_sequences(self) -> list[RemoteSequence]:
         """Every sequence the source offers, without downloading it; see ``RemoteSequence``."""
         raise NotImplementedError(f"{type(self).__name__} cannot list its source")
+
+    def row_size(self, row: RemoteSequence) -> int:
+        """``row``'s bytes as listed; a source that lists rows without sizes fetches one row's here (``tiers.select`` calls it
+        only for the rows it reaches)."""
+        if row.size_bytes is None:
+            raise ValueError(f"{type(self).__name__} listed {row.key} without a size and fetches none")
+        return row.size_bytes
+
+    def raw_present(self, row: RemoteSequence) -> bool: return bool(row.files) and all((self.raw_root / name).exists() for name in row.files)
 
     @abstractmethod
     def discover(self) -> list[tuple[SequenceIdentity, SourceT]]:
         """Walk the raw tree once, pairing every convertible sequence with its source."""
 
     def sequences(self) -> list[SequenceIdentity]:
-        """Identities of every convertible sequence found on disk."""
-        return [identity for identity, _ in self.discover()]
+        """Identities of the selected sequences, the ones ``dataforge-convert`` converts (``selected``)."""
+        return [identity for identity, _ in self.selected()]
+
+    def selected(self) -> list[tuple[SequenceIdentity, SourceT]]:
+        """The discovered ``(identity, source)`` pairs ``config.sequences`` selects; ``discover()`` stays the raw inventory."""
+        return self.select(self.discover())
+
+    selects_in_discover: ClassVar[bool] = False
+    """True when ``discover()`` already narrows to ``config.sequences`` by the dataset's own rule (archive prefixes, exact
+    release names, ...); ``select`` then keeps every pair instead of filtering again by the generic rule."""
+
+    download_selects: ClassVar[bool] = False
+    """True when ``download()`` honours ``config.sequences``; ``dataforge-download`` refuses a selection otherwise."""
+
+    def select(self, discovered: list[tuple[SequenceIdentity, SourceT]]) -> list[tuple[SequenceIdentity, SourceT]]:
+        """The discovered pairs ``config.sequences`` selects, by ``select_sequences`` unless ``selects_in_discover``."""
+        if self.selects_in_discover:
+            return discovered
+        return select_sequences(discovered, self.config.sequences)
 
     def prefetch(self, identity: SequenceIdentity, source: SourceT, *, force: bool) -> None:
         """Optionally fetch raw inputs on a background thread.
@@ -217,6 +414,25 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
     def prefetch_next(self, identity: SequenceIdentity, source: SourceT, *, current_source: SourceT, force: bool) -> None:
         """Prefetch with the current source available for shared scratch budgets."""
         self.prefetch(identity, source, force=force)
+
+    def raw_files(self, identity: SequenceIdentity, source: SourceT) -> tuple[Path, ...]:
+        """The raw files ``download`` fetched for this sequence, its share of files other sequences also use included, all under
+        ``raw_root``. ``dataforge-convert`` deletes them once the sequence's layers are written, a shared one after its last
+        selected user, unless ``--keep-raw``.
+
+        Empty, the default, keeps every raw file: our own captures (RoboCap, SelfCap, WildCap, Insta360) and raw data that
+        cannot be fetched again stay. Files a dataset's doc promises a rebuild without the network reads stay too (LaMAria's
+        ground truth, MSD's calibration, the ASL datasets' csv and yaml files); other derived-layer rebuilds download again.
+        """
+        return ()
+
+    @property
+    def raw_root(self) -> Path:
+        """The directory raw deletion never leaves: the config's ``root``."""
+        root: object = getattr(self.config, "root", None)
+        if not isinstance(root, Path):
+            raise TypeError(f"{type(self.config).__name__} has no root to delete raw files under")
+        return root
 
     @abstractmethod
     def convert(self, identity: SequenceIdentity, source: SourceT, *, force: bool) -> Path:
@@ -250,6 +466,16 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
         A dataset whose layout depends on what the catalog holds reads ``entry``; by default the layouts are fixed.
         """
         return self.default_blueprint(), self.table_blueprint()
+
+    def extra_blueprints(self) -> list[tuple[str, rrb.Blueprint]]:
+        """Further named segment layouts ``dataforge-register`` publishes beside the default: ``(suffix, layout)`` pairs,
+        registered under ``suffix`` itself (names are per dataset; the ``.rbl`` file name starts with the catalog name, so the
+        retiring sweep finds it) and never as the default (e.g. a layout that adds a derived layer's views).
+
+        Every run republishes them with the defaults, so the sweep that retires older blueprints keeps them. Most datasets
+        have none.
+        """
+        return []
 
     def register_assets(self, entry: DatasetEntry, output_root: Path) -> None:
         """Register the dataset's shared static models as catalog assets, after its layers are registered.

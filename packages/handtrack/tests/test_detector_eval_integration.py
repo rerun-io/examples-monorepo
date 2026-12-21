@@ -20,6 +20,14 @@ DEPLOYED: Path = Path.home() / "handtrack-data/checkpoints/detnet-demo-0929.weig
 HOLDOUT: Path = Path(__file__).parents[1] / "configs/detector_holdout.json"
 
 
+@pytest.fixture(autouse=True)
+def _release_cuda_cache():
+    """The evaluation leaves several GB in this process's CUDA cache (7.5 GiB allocated at its peak); later tests that start a CUDA
+    subprocess need it back."""
+    yield
+    torch.cuda.empty_cache()
+
+
 def test_two_names_for_one_model_score_the_same_frames_identically(tmp_path: Path) -> None:
     if not torch.cuda.is_available():
         pytest.skip("the evaluation decodes on NVDEC")

@@ -16,8 +16,8 @@ import rerun.blueprint as rrb
 from conftest import assert_raw_root_guarded, read_back, read_chunks, recording_properties
 
 from dataforge import paths
-from dataforge.datasets import dataset_defaults
 from dataforge.datasets.base import DataforgeDataset, FrameLimitedConfig
+from dataforge.datasets.registry import dataset_defaults
 from dataforge.identity import SequenceIdentity
 
 LAYERS: tuple[str, ...] = (paths.BASE_LAYER, paths.HAND_POSE_LAYER, paths.BODY_POSE_LAYER, paths.BODY_MESH_LAYER)
@@ -90,15 +90,18 @@ def test_every_layer_carries_the_run_record_of_the_conversion_that_wrote_it(outp
 
 
 def test_a_reused_dataset_records_each_conversions_own_identity(output_root: Path, tmp_path: Path) -> None:
-    """Outside the convert command the record is taken per layer, never kept: a changed config shows in the next run."""
+    """Outside the convert command the record is taken per layer, never kept: a changed config shows in the next run. The
+    forced rerun writes a new version beside the first file and never rewrites it (a catalog may hold it open)."""
     dataset = ToyDataset(ToyConfig(root=tmp_path / "raw"))
     base: Path = output_root / paths.BASE_LAYER / f"{IDENTITY.recording_id}.rrd"
     dataset.convert(IDENTITY, None, force=False)
     first: object = recording_properties(read_back(base), f"run_{paths.BASE_LAYER}")["config"]
     dataset.config.root = tmp_path / "raw-moved"
-    dataset.convert(IDENTITY, None, force=True)
-    second: object = recording_properties(read_back(base), f"run_{paths.BASE_LAYER}")["config"]
+    rebuilt: Path = dataset.convert(IDENTITY, None, force=True)
+    assert rebuilt == base.parent / f"v{paths.RUN_STAMP}" / base.name
+    second: object = recording_properties(read_back(rebuilt), f"run_{paths.BASE_LAYER}")["config"]
     assert first != second and second == repr(dataset.config)
+    assert recording_properties(read_back(base), f"run_{paths.BASE_LAYER}")["config"] == first, "the first file is untouched"
 
 
 def test_a_published_layer_is_pending_again_only_under_force(output_root: Path, tmp_path: Path) -> None:

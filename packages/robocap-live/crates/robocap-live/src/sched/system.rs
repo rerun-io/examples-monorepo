@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use serde::Serialize;
+pub use slam_rs::sched::{CoreLayout, detect_big_little};
 
 use super::{SchedError, stage_error};
 
@@ -14,72 +15,7 @@ use super::{SchedError, stage_error};
 ///
 /// [`SchedError::CpuList`] when it does not parse.
 pub fn parse_cpu_list(text: &str) -> Result<Option<Vec<usize>>, SchedError> {
-    let text = text.trim();
-    if text.is_empty() || text == "none" || text == "off" {
-        return Ok(None);
-    }
-    let bad = || SchedError::CpuList(text.to_owned());
-    let mut cpus = Vec::new();
-    for part in text.split(',') {
-        match part.split_once('-') {
-            Some((a, b)) => {
-                let (a, b): (usize, usize) = (a.trim().parse().map_err(|_| bad())?, b.trim().parse().map_err(|_| bad())?);
-                if b < a {
-                    return Err(bad());
-                }
-                cpus.extend(a..=b);
-            }
-            None => cpus.push(part.trim().parse().map_err(|_| bad())?),
-        }
-    }
-    cpus.sort_unstable();
-    cpus.dedup();
-    Ok(Some(cpus))
-}
-
-/// A big.LITTLE machine's cores, by `cpu_capacity` and cpufreq policy.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CoreLayout {
-    /// One cpufreq policy of top-capacity cores, for SLAM: the last one (cpus 6-7 on the RK3588, on Cap B the best-binned pair at
-    /// 1024 vs 1003 for 4-5; on Cap A all four A76s report 1024). One policy, because schedutil clocks a policy by its busiest
-    /// core: spread over two policies, SLAM's half-busy cores sit at 408 MHz.
-    pub fastest: Vec<usize>,
-    /// Every core at least half the top capacity (the four A76s).
-    pub big: Vec<usize>,
-    /// The rest (the A55s at ~410).
-    pub little: Vec<usize>,
-}
-
-/// The cores by `/sys/devices/system/cpu/cpu*/cpu_capacity` and `cpufreq/related_cpus`; `None` when the machine is not big.LITTLE.
-pub fn detect_big_little() -> Option<CoreLayout> {
-    let mut capacities = Vec::new();
-    for cpu in 0..256 {
-        let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity");
-        match std::fs::read_to_string(&path) {
-            Ok(text) => capacities.push((cpu, text.trim().parse::<u32>().ok()?)),
-            Err(_) if cpu > 0 && !Path::new(&format!("/sys/devices/system/cpu/cpu{cpu}")).exists() => break,
-            Err(_) => return None,
-        }
-    }
-    let policy_of = |cpu: usize| {
-        let text = std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/related_cpus")).ok()?;
-        text.split_whitespace().map(|c| c.parse().ok()).collect::<Option<Vec<usize>>>()
-    };
-    split_big_little(&capacities, &policy_of)
-}
-
-/// [`detect_big_little`] on `(cpu, capacity)` pairs; `policy_of(cpu)` = the cores sharing `cpu`'s cpufreq policy, `None` when
-/// unknown (then `fastest` is every top-capacity core).
-fn split_big_little(capacities: &[(usize, u32)], policy_of: &dyn Fn(usize) -> Option<Vec<usize>>) -> Option<CoreLayout> {
-    let max = capacities.iter().map(|(_, c)| *c).max()?;
-    let top: Vec<usize> = capacities.iter().filter(|(_, c)| *c == max).map(|(cpu, _)| *cpu).collect();
-    let fastest = match top.last().and_then(|&cpu| policy_of(cpu)) {
-        Some(policy) => top.iter().copied().filter(|cpu| policy.contains(cpu)).collect(),
-        None => top,
-    };
-    let big: Vec<usize> = capacities.iter().filter(|(_, c)| 2 * *c >= max).map(|(cpu, _)| *cpu).collect();
-    let little: Vec<usize> = capacities.iter().filter(|(_, c)| 2 * *c < max).map(|(cpu, _)| *cpu).collect();
-    (!little.is_empty()).then_some(CoreLayout { fastest, big, little })
+    slam_rs::sched::parse_cpu_list_strict(text).map_err(SchedError::CpuList)
 }
 
 /// Pin the calling thread to `cpus` (threads it spawns afterwards inherit the mask).
@@ -88,79 +24,18 @@ fn split_big_little(capacities: &[(usize, u32)], policy_of: &dyn Fn(usize) -> Op
 ///
 /// [`SchedError::Stage`] when `sched_setaffinity` refuses.
 pub fn pin_current_thread(cpus: &[usize]) -> Result<(), SchedError> {
-    #[cfg(target_os = "linux")]
-    {
-        // SAFETY: a zeroed cpu_set_t is the empty set; CPU_SET writes inside it for cpu < CPU_SETSIZE (checked); pid 0 = the
-        // calling thread.
-        unsafe {
-            let mut set: libc::cpu_set_t = std::mem::zeroed();
-            libc::CPU_ZERO(&mut set);
-            for &cpu in cpus {
-                if cpu >= libc::CPU_SETSIZE as usize {
-                    return Err(stage_error("affinity", format!("cpu {cpu} out of range")));
-                }
-                libc::CPU_SET(cpu, &mut set);
-            }
-            if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) != 0 {
-                return Err(stage_error("affinity", format!("sched_setaffinity {cpus:?}: {}", std::io::Error::last_os_error())));
-            }
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = cpus;
-    Ok(())
+    slam_rs::sched::pin_current_thread(cpus)
+        .map_err(|error| stage_error("affinity", format!("sched_setaffinity {cpus:?}: {error}")))
 }
 
-/// Set the calling thread's `uclamp.min` (0..=1024; threads it spawns afterwards inherit it): schedutil then runs the core at
-/// no less than about that share of its top frequency while the thread is runnable. SLAM is mostly serial, so its two cores sit
-/// ~50 % busy and schedutil leaves them at ~1.4 of 2.35 GHz without it (Cap B). Needs `CONFIG_UCLAMP_TASK` (the cap kernels
-/// have it); the clamp ends with the thread, nothing system-wide changes.
+/// Set the calling thread's `uclamp.min` (0..=1024; threads it spawns afterwards inherit it).
 ///
 /// # Errors
 ///
 /// [`SchedError::Stage`] when `sched_setattr` refuses (no uclamp support, value out of range).
 pub fn set_uclamp_min(min: u32) -> Result<(), SchedError> {
-    #[cfg(target_os = "linux")]
-    {
-        /// `struct sched_attr` (SCHED_ATTR_SIZE_VER1 = 56 bytes).
-        #[repr(C)]
-        struct SchedAttr {
-            size: u32,
-            sched_policy: u32,
-            sched_flags: u64,
-            sched_nice: i32,
-            sched_priority: u32,
-            sched_runtime: u64,
-            sched_deadline: u64,
-            sched_period: u64,
-            sched_util_min: u32,
-            sched_util_max: u32,
-        }
-        const SCHED_FLAG_KEEP_POLICY: u64 = 0x08;
-        const SCHED_FLAG_KEEP_PARAMS: u64 = 0x10;
-        const SCHED_FLAG_UTIL_CLAMP_MIN: u64 = 0x20;
-        let attr = SchedAttr {
-            size: std::mem::size_of::<SchedAttr>() as u32,
-            sched_policy: 0,
-            sched_flags: SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS | SCHED_FLAG_UTIL_CLAMP_MIN,
-            sched_nice: 0,
-            sched_priority: 0,
-            sched_runtime: 0,
-            sched_deadline: 0,
-            sched_period: 0,
-            sched_util_min: min.min(1024),
-            sched_util_max: 1024,
-        };
-        // SAFETY: sched_setattr(pid 0 = this thread, a fully initialised sched_attr of the size it declares, flags 0); the kernel
-        // only reads the struct.
-        let result = unsafe { libc::syscall(libc::SYS_sched_setattr, 0, &attr as *const SchedAttr, 0u32) };
-        if result != 0 {
-            return Err(stage_error("uclamp", format!("sched_setattr uclamp.min {min}: {}", std::io::Error::last_os_error())));
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = min;
-    Ok(())
+    slam_rs::sched::set_uclamp_min(min)
+        .map_err(|error| stage_error("uclamp", format!("sched_setattr uclamp.min {min}: {error}")))
 }
 
 /// Per-thread-name CPU use from `/proc/self/task/*/stat` (Linux), as % of one core.
@@ -350,38 +225,5 @@ impl Drop for CpuFreqCap {
                 eprintln!("robocap-live: restoring {} to {previous} failed: {error}", path.display());
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cpu_lists_parse() -> Result<(), SchedError> {
-        assert_eq!(parse_cpu_list("4-7")?, Some(vec![4, 5, 6, 7]));
-        assert_eq!(parse_cpu_list("0,2-3,2")?, Some(vec![0, 2, 3]));
-        assert_eq!(parse_cpu_list("none")?, None);
-        assert!(parse_cpu_list("7-4").is_err() && parse_cpu_list("a").is_err());
-        Ok(())
-    }
-
-    /// SLAM gets one cpufreq policy of the top-capacity cores, also when all four A76s report the same capacity (Cap A).
-    #[test]
-    fn the_fastest_cores_are_one_cpufreq_policy() {
-        let policy = |cpu: usize| Some(match cpu {
-            0..=3 => vec![0, 1, 2, 3],
-            4 | 5 => vec![4, 5],
-            _ => vec![6, 7],
-        });
-        let cap_a: Vec<(usize, u32)> = (0..8).map(|cpu| (cpu, if cpu < 4 { 414 } else { 1024 })).collect();
-        let cap_b: Vec<(usize, u32)> = (0..8).map(|cpu| (cpu, [414, 414, 414, 414, 1003, 1003, 1024, 1024][cpu])).collect();
-        for capacities in [&cap_a, &cap_b] {
-            let layout = split_big_little(capacities, &policy);
-            assert_eq!(layout, Some(CoreLayout { fastest: vec![6, 7], big: vec![4, 5, 6, 7], little: vec![0, 1, 2, 3] }));
-        }
-        let unknown_policy = split_big_little(&cap_a, &|_| None);
-        assert_eq!(unknown_policy.map(|layout| layout.fastest), Some(vec![4, 5, 6, 7]), "without cpufreq: every top-capacity core");
-        assert_eq!(split_big_little(&[(0, 1024), (1, 1024)], &policy), None, "not big.LITTLE");
     }
 }

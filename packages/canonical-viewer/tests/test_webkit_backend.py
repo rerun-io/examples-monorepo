@@ -1,6 +1,6 @@
-"""WebKit gets WebGPU unless it is desktop Safari (patches/re_renderer-0.44.0-webkit-webgpu.patch).
+"""WebKit gets WebGPU unless it is desktop Safari (patches/re_renderer-0.46.1-webkit-webgpu.patch).
 
-Rerun 0.44 sends every WebKit browser to WebGL, so on iPadOS the gsplat extension falls back to its non-compute renderer
+Rerun 0.46 sends every WebKit browser to WebGL, so on iPadOS the gsplat extension falls back to its non-compute renderer
 (speckled splats). Playwright's WebKit offers WebGPU and, like desktop Safari, has `window.safari`; without that object
 it stands in for iPadOS and iOS Safari. The canonical web viewer must draw splats with the compute kernels there and stay
 on WebGL in desktop Safari.

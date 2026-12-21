@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import rerun as rr
+from jaxtyping import Float64
 from numpy import ndarray
 
 T = TypeVar("T")  # simplecv still supports Python 3.10, so no PEP 695 type parameters here.
@@ -39,6 +40,14 @@ def unwrap_singleton_lists(value: Any) -> Any:
     while isinstance(value, list) and len(value) == 1 and isinstance(value[0], list):
         value = value[0]
     return value
+
+
+def flatten_floats(column: pa.Array | pa.ChunkedArray) -> Float64[ndarray, " n_values"]:
+    """Unwrap nested Arrow lists of non-null numeric scalars into a flat float64 array."""
+    values: pa.Array = (column.combine_chunks() if isinstance(column, pa.ChunkedArray) else column).drop_null()
+    while pa.types.is_list(values.type) or pa.types.is_large_list(values.type) or pa.types.is_fixed_size_list(values.type):
+        values = values.flatten()
+    return np.asarray(values.to_numpy(zero_copy_only=False), dtype=np.float64)
 
 
 def first_valid_value(

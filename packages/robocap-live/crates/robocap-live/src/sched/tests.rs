@@ -156,6 +156,10 @@ fn lossless_slam_run(
     config.slam.overrides.push(
         crate::slam::parse_override(&format!("port.frontend_lag={lag}")).expect("boolean override"),
     );
+    config.slam.overrides.push(
+        crate::slam::parse_override("config.vio_init_min_calm_ms=0")
+            .expect("calm window override"),
+    );
     let rows = Arc::new(Mutex::new(Vec::new()));
     let sink = PoseSink {
         rows: rows.clone(),
@@ -518,7 +522,6 @@ impl HandTracking for DetNetTracker {
             nets.detnet(&[NetFrame {
                 pixels: &frame,
                 top: 0,
-                half_turn: false,
             }])?;
         }
         Ok(HandFrameResult {

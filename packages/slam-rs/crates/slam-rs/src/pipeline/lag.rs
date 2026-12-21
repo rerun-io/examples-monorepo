@@ -30,6 +30,7 @@ impl<S: Scalar> Vio<S> {
     /// # Errors
     /// The estimator's measurement, joint-solve or marginalization errors.
     pub fn flush(&mut self) -> Result<Option<VioResult>, VioError> {
+        self.frontend.discard_lookahead();
         self.last_deferred = None;
         self.overlap_timings = OverlapTimings::default();
         let result = if let Some(observations) = self.pending_observations.take() {
@@ -37,11 +38,11 @@ impl<S: Scalar> Vio<S> {
             let t_ns = observations.t_ns;
             self.last_deferred = self
                 .estimator
-                .finish_deferred_keyframe(self.frontend.cpu_pool().as_ref())?
+                .finish_deferred_keyframe(self.estimator_pool.as_ref())?
                 .map(Box::new);
             let outcome = self
                 .estimator
-                .process_frame(observations, self.frontend.cpu_pool().as_ref())?;
+                .process_frame(observations, self.estimator_pool.as_ref())?;
             self.overlap_timings.estimator_ns = duration_ns(mark);
             Some(self.accept_outcome(t_ns, outcome)?)
         } else {
@@ -64,39 +65,56 @@ impl<S: Scalar> Vio<S> {
                 .process_frame_input(t_ns, self.frames.view(), prediction, &self.masks)?;
             return Ok(None);
         }
-        // The frontend owns these workers while the estimator runs beside it.
+        // On the CPU lane the frontend owns `estimator_pool` while the estimator runs beside it;
+        // on the GPU lane the CPU pool is free and accelerates estimator linearization/QR.
         let Self {
             frontend,
             estimator,
             frames,
             masks,
+            estimator_pool,
+            lag_worker,
             ..
         } = self;
-        let (flow, estimated, wait_ns) = std::thread::scope(|scope| -> Result<_, VioError> {
-            let worker = std::thread::Builder::new()
-                .name("slam-rs-estimator".to_owned())
-                .spawn_scoped(scope, || {
-                    let mark = std::time::Instant::now();
-                    let deferred = estimator.finish_deferred_keyframe(None)?;
-                    let outcome = observations
-                        .map(|frame| {
-                            let t_ns = frame.t_ns;
-                            estimator
-                                .process_frame(frame, None)
-                                .map(|result| (t_ns, result))
-                        })
-                        .transpose()?;
-                    Ok::<_, estimator::EstimatorError>((outcome, deferred, duration_ns(mark)))
+        let est_pool = if frontend.backend() == crate::Backend::Gpu {
+            estimator_pool.as_ref()
+        } else {
+            None
+        };
+        let run_est = || -> Result<_, estimator::EstimatorError> {
+            let mark = std::time::Instant::now();
+            let deferred = estimator.finish_deferred_keyframe(est_pool)?;
+            let outcome = observations
+                .map(|frame| {
+                    let t_ns = frame.t_ns;
+                    estimator
+                        .process_frame(frame, est_pool)
+                        .map(|result| (t_ns, result))
                 })
-                .map_err(|error| VioError::EstimatorThread(error.to_string()))?;
-            let flow = frontend
+                .transpose()?;
+            Ok((outcome, deferred, duration_ns(mark)))
+        };
+        let Some(worker_pool) = lag_worker.as_ref() else {
+            return Err(VioError::EstimatorThread(
+                "lag worker not initialized".to_owned(),
+            ));
+        };
+        let mut estimated = None;
+        let mut flow = Ok(());
+        let mut wait_mark = None;
+        worker_pool.in_place_scope(|scope| {
+            scope.spawn(|_| {
+                if let Ok(run) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_est)) {
+                    estimated = Some(run);
+                }
+            });
+            flow = frontend
                 .process_frame_input(t_ns, frames.view(), prediction, masks)
                 .map(|_| ());
-            let mark = std::time::Instant::now();
-            let estimated = worker.join().map_err(|_| VioError::EstimatorPanicked);
-            Ok((flow, estimated, duration_ns(mark)))
-        })?;
-        let (outcome, deferred, estimator_ns) = estimated??;
+            wait_mark = Some(std::time::Instant::now());
+        });
+        let (outcome, deferred, estimator_ns) = estimated.ok_or(VioError::EstimatorPanicked)??;
+        let wait_ns = wait_mark.map_or(0, duration_ns);
         self.pending_observations = None;
         self.last_deferred = deferred.map(Box::new);
         self.overlap_timings = OverlapTimings {
@@ -116,36 +134,34 @@ impl<S: Scalar> Vio<S> {
         latest: &types::PoseVelBiasState<f64>,
     ) -> Result<frontend::flow::PosePrediction, VioError> {
         self.drop_frontend_imu_through(latest.t_ns);
-        let predict = |until_ns: i64| -> Result<_, VioError> {
-            if until_ns == latest.t_ns {
+        let previous_t_ns = self.last_frame_t_ns.unwrap_or(latest.t_ns);
+        let (nav0, g) = (latest.pose_vel_state(), self.gravity());
+        let predict_at = |target: i64| -> Result<crate::lie::Se3<f64>, VioError> {
+            if target == latest.t_ns {
                 return Ok(latest.t_w_i);
             }
-            let mut samples = self.frontend_imu.iter();
             let mut pim = kornia_staging_sensors::imu::IntegratedImuMeasurement::new(
                 latest.t_ns,
                 &latest.bias_gyro,
                 &latest.bias_accel,
             );
-            crate::imu::accumulate_to(
+            let mut samples = self.frontend_imu.iter();
+            crate::imu::accumulate_state_to(
                 &mut pim,
                 None,
                 || {
                     samples
                         .next()
-                        .map(|sample| super::calibrated(&self.calib_f32, sample))
+                        .map(|s| super::calibrated(&self.calib_f32, s))
                 },
                 latest.t_ns,
-                until_ns,
-                &self.frontend_noise,
+                target,
             )?;
-            Ok(pim
-                .predict_state(&latest.pose_vel_state(), &self.gravity())
-                .t_w_i)
+            Ok(pim.predict_state(&nav0, &g).t_w_i)
         };
-        let previous_t_ns = self.last_frame_t_ns.unwrap_or(latest.t_ns);
         Ok(frontend::flow::PosePrediction {
-            t_w_i_previous: predict(previous_t_ns)?.cast(),
-            t_w_i_current: predict(t_ns)?.cast(),
+            t_w_i_previous: predict_at(previous_t_ns)?.cast(),
+            t_w_i_current: predict_at(t_ns)?.cast(),
         })
     }
 }

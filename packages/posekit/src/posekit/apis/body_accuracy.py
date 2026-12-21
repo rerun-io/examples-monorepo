@@ -146,7 +146,7 @@ def save_comparison(
     import rerun as rr
     import rerun.blueprint as rrb
 
-    from posekit.body_rerun import log_people, set_annotation_context
+    from posekit.body_rerun import PeopleLogger, set_annotation_context
 
     reference = next(iter(results.values()))
     assert reference.keypoints.xyz_camera is not None
@@ -161,7 +161,7 @@ def save_comparison(
         rgb = image.cpu().numpy()
         for name, result in results.items():
             root: str = f"/{name}"
-            log_people(result, rgb, Path(root))
+            PeopleLogger(Path(root)).log(result, rgb)
             columns.append(rrb.Vertical(
                 rrb.Spatial2DView(name=f"{name}: image", origin=f"{root}/cam/pinhole"),
                 rrb.Spatial3DView(

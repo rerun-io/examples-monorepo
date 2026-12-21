@@ -3,9 +3,20 @@
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 from simplecv.camera_parameters import Fisheye62Parameters
 
-from dataforge.datasets.robocap import RobocapConfig, RobocapDataset, build_blueprint
+from dataforge.datasets.robocap import (
+    IMU_DEVICE,
+    LIVE_APPLICATION_ID,
+    MAG_DEVICE,
+    MAG_NAME,
+    RIG,
+    RobocapConfig,
+    RobocapDataset,
+    build_blueprint,
+)
+from dataforge.logging_toolkit import ImuChannel, log_imu, log_magnetometer
 from dataforge.robocap_kalibr import CAMERA_DISPLAY_ORDER
 from dataforge.writing import atomic_recording
 
@@ -18,7 +29,7 @@ class Config:
     """Destination recording path; must not already exist."""
     source_device: str = "f408193e6447b3b0"
     """Device identifier whose factory calibration supplies the display geometry."""
-    root: Path = Path("/mnt/nas/ssd-8tb/datasets/robocap")
+    root: Path = RobocapConfig.root
     """RoboCap dataset root containing factory calibration and mesh assets."""
 
 
@@ -33,9 +44,13 @@ def main(config: Config) -> None:
         raise ValueError(f"Calibration for {config.source_device} is missing cameras: {', '.join(missing_cameras)}")
     with atomic_recording(
         config.output,
-        application_id="robocap",
+        application_id=LIVE_APPLICATION_ID,
         # Contract with the Rust display loader: "{calibration_device}-display".
         recording_id=f"{config.source_device}-display",
         default_blueprint=build_blueprint(list(CAMERA_DISPLAY_ORDER)),
     ) as recording:
         dataset.log_scene(recording, cameras)
+        # The live recorder streams the samples; the asset carries the static sensor nodes a converted recording has.
+        empty: ImuChannel = ImuChannel(times_ns=np.zeros(0, dtype=np.int64), values_xyz=np.zeros((0, 3), dtype=np.float64))
+        log_imu(recording, RIG, IMU_DEVICE, gyro=empty, accel=empty, name=f"dev{IMU_DEVICE}")
+        log_magnetometer(recording, RIG, MAG_DEVICE, field=empty, name=MAG_NAME)

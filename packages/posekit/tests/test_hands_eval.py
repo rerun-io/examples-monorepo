@@ -184,6 +184,6 @@ def test_detnet_models_take_their_own_input_convention() -> None:
 
     config = tyro.cli(HandsEvalConfig, args=["--models", "detnet", "detnet-legacy", "--detnet-onnx", "/x/new.onnx", "--detnet-legacy-onnx", "/x/old.onnx"])
     assert config.models == ("detnet", "detnet-legacy")
-    # Upright: UmeTrack's front camera is mounted a quarter turn; legacy: Quest 3 portrait frames were turned once.
-    assert DETNET_TURNS["detnet"] == {"dataforge-hot3d-quest3": 0, "dataforge-umetrack": 3}
+    # As stored: no turns; legacy: Quest 3 portrait frames were turned once.
+    assert DETNET_TURNS["detnet"] == {}  # trained on cameras as stored
     assert DETNET_TURNS["detnet-legacy"] == {"dataforge-hot3d-quest3": 1, "dataforge-umetrack": 0}

@@ -131,3 +131,47 @@ def test_forked_readers_keep_their_handles_and_extractions_independent(tmp_path:
         assert reader.read_member(f"{TOP}/data0/index.csv").startswith(b"filename")
     assert not list((tmp_path / "first").rglob("*.png"))
     assert not list((tmp_path / "second").rglob("*.png"))
+
+
+def test_parallel_member_reads_match_zipfile_and_check_the_crc(tmp_path: Path) -> None:
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+
+    from dataforge.archives import ParallelZipReader
+
+    path = tmp_path / "a.zip"
+    payloads = {f"seq/cam/frame_{i:03d}.png": os.urandom(1000 + i) + bytes(5000) for i in range(40)}
+    with zipfile.ZipFile(path, "w") as out:
+        for i, (name, data) in enumerate(payloads.items()):
+            out.writestr(name, data, compress_type=zipfile.ZIP_STORED if i % 2 else zipfile.ZIP_DEFLATED)
+    with zipfile.ZipFile(path) as archive, ParallelZipReader(archive) as reader:
+        with ThreadPoolExecutor(8) as pool:
+            read = dict(zip(payloads, pool.map(reader.read_member, payloads), strict=True))
+        assert read == payloads
+        with pytest.raises(KeyError):
+            reader.read_member("missing.png")
+    # A flipped byte in a stored member's data fails its CRC.
+    raw = bytearray(path.read_bytes())
+    with zipfile.ZipFile(path) as archive:
+        info = archive.getinfo("seq/cam/frame_001.png")
+    data_start = info.header_offset + 30 + len(info.filename.encode()) + len(info.extra)
+    raw[data_start + 10] ^= 0xFF
+    path.write_bytes(bytes(raw))
+    with zipfile.ZipFile(path) as archive, ParallelZipReader(archive) as reader, pytest.raises(ValueError, match="CRC"):
+        reader.read_member("seq/cam/frame_001.png")
+
+
+def test_parallel_reader_forks_close_independently_and_keep_one_directory_per_stream(tmp_path: Path) -> None:
+    from dataforge.archives import ParallelZipReader
+
+    path = tmp_path / "a.zip"
+    with zipfile.ZipFile(path, "w") as out:
+        for name in ("seq/cam0/a.png", "seq/cam0/b.png", "seq/cam1/a.png"):
+            out.writestr(name, name.encode())
+    with zipfile.ZipFile(path) as archive, ParallelZipReader(archive) as reader:
+        with reader.fork(tmp_path / "first") as first, reader.fork(tmp_path / "second") as second:
+            assert list(first.iter_members(["seq/cam0/a.png", "seq/cam0/b.png"])) == [b"seq/cam0/a.png", b"seq/cam0/b.png"]
+            assert second.read_member("seq/cam1/a.png") == b"seq/cam1/a.png"
+        assert reader.read_member("seq/cam0/b.png") == b"seq/cam0/b.png", "the parent outlives its forks"
+        with pytest.raises(ValueError):
+            list(reader.iter_members(["seq/cam0/a.png", "seq/cam1/a.png"]))

@@ -21,7 +21,7 @@ use super::{EstimatorError, SqrtKeypointVio, WindowRole, duration_ns, fixed_keyf
 use crate::config::KeyframeMargCriteria;
 use crate::lie::Se3;
 use crate::marg::{
-    MarginalizeInputs, MarginalizeOptions, MarginalizeSchedule, marginalize as marginalize_window,
+    MarginalizeInputs, MarginalizeOptions, MarginalizeSchedule, marginalize_with_scratch,
 };
 use crate::types::{FrameId, LandmarkId};
 
@@ -89,6 +89,15 @@ pub(super) struct MarginalizationOutcome {
     pub elapsed_ns: u64,
 }
 
+/// Marginalization schedule computed after optimization and before the square-root reduction.
+pub(super) struct PlannedMarg {
+    mark: std::time::Instant,
+    states_to_remove: usize,
+    pub(super) schedule: MarginalizeSchedule,
+    pub(super) excluded: Option<BTreeSet<LandmarkId>>,
+    evictions: Vec<KeyframeEviction>,
+}
+
 impl<S: Scalar> SqrtKeypointVio<S> {
     /// Move the newest keyframe outside the ordinary budget when requested.
     /// Long-term keyframes are never eviction candidates. Consume the request even
@@ -104,8 +113,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         self.take_ltkf = false;
     }
 
-    /// Run marginalization and return its decisions and duration.
-    /// Components stay empty or zero if the trigger does not fire.
+    /// Plan and run square-root marginalization in one call.
     ///
     /// # Errors
     /// Returns [`EstimatorError`] for missing candidate frames, prior-order mismatch
@@ -113,15 +121,30 @@ impl<S: Scalar> SqrtKeypointVio<S> {
     pub(super) fn marginalize(
         &mut self,
         num_points_connected: &BTreeMap<FrameId, usize>,
-        lost_landmarks: &BTreeSet<LandmarkId>,
+        lost_landmarks: BTreeSet<LandmarkId>,
+        pool: Option<&crate::frontend::parallel::WorkPool>,
     ) -> Result<MarginalizationOutcome, EstimatorError> {
-        if !self.opt_started {
+        let Some(planned) = self.plan_marginalization(num_points_connected, lost_landmarks)? else {
             return Ok(MarginalizationOutcome::default());
+        };
+        self.run_marginalization(planned, pool)
+    }
+
+    /// Build the marginalization schedule and evict excess keyframes from `kf_ids` without
+    /// yet running the square-root reduction. Returns `None` when the window does not need
+    /// marginalization on this frame.
+    pub(super) fn plan_marginalization(
+        &mut self,
+        num_points_connected: &BTreeMap<FrameId, usize>,
+        lost_landmarks: BTreeSet<LandmarkId>,
+    ) -> Result<Option<PlannedMarg>, EstimatorError> {
+        if !self.opt_started {
+            return Ok(None);
         }
         if !(self.ba.frame_poses.len() > self.ltkfs.len() + self.max_kfs
             || self.ba.frame_states.len() >= self.max_states)
         {
-            return Ok(MarginalizationOutcome::default());
+            return Ok(None);
         }
         let mark: std::time::Instant = std::time::Instant::now();
 
@@ -138,7 +161,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         };
 
         // every pose block that is neither a keyframe nor a
-        // long-term keyframe. The ordering assertion of happens inside
+        // long-term keyframe. The ordering assertion happens inside
         // `marg::marginalize`, which rebuilds the same `AbsOrderMap`.
         let mut poses_to_marg: BTreeSet<FrameId> = BTreeSet::new();
         for frame_id in self.ba.frame_poses.keys().copied() {
@@ -184,28 +207,55 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             states_to_marg_all,
             states_to_marg_vel_bias,
         };
+        Ok(Some(PlannedMarg {
+            mark,
+            states_to_remove,
+            schedule,
+            excluded: self
+                .config
+                .vio_marg_lost_landmarks
+                .then_some(lost_landmarks),
+            evictions,
+        }))
+    }
+
+    /// Execute the square-root reduction and window shrink for a planned marginalization.
+    pub(super) fn run_marginalization(
+        &mut self,
+        planned: PlannedMarg,
+        pool: Option<&crate::frontend::parallel::WorkPool>,
+    ) -> Result<MarginalizationOutcome, EstimatorError> {
+        let PlannedMarg {
+            mark,
+            states_to_remove,
+            schedule,
+            excluded,
+            evictions,
+        } = planned;
+        let last_state_to_marg = schedule.last_state_to_marg;
         // The evicted keyframes' final values, before the window drops them.
         self.stamp_marginalized(&schedule.kfs_to_marg);
         let inputs: MarginalizeInputs<'_, S> = MarginalizeInputs {
             schedule: &schedule,
             imu_lin_data: Some(self.imu_lin_data()),
-            lost_landmarks: Some(lost_landmarks),
+            lost_landmarks: excluded.as_ref(),
             // Fix the same long-term keyframes as optimization.
             fixed_frames: fixed_keyframes(&self.config, &self.ltkfs),
             options: MarginalizeOptions {
-                marg_lost_landmarks: self.config.vio_marg_lost_landmarks,
+                marg_lost_landmarks: excluded.is_some(),
             },
         };
-        let output = marginalize_window(
+        let output = marginalize_with_scratch(
+            &mut self.marg_scratch,
             &mut self.ba,
             &mut self.marg_data,
             &mut self.imu_meas,
             &inputs,
+            pool,
         )?;
 
-        //  and : the two estimator-side maps
-        // `marg::marginalize` does not own. A demoted keyframe keeps both — it
-        // is still in the window as a pose.
+        // The two estimator-side maps `marg::marginalize` does not own.
+        // A demoted keyframe keeps both — it is still in the window as a pose.
         self.last_marginalized.clear();
         for frame_id in schedule
             .states_to_marg_all
@@ -408,10 +458,13 @@ impl<S: Scalar> SqrtKeypointVio<S> {
     /// world frame, projected onto the horizontal plane.
     ///
     /// Camera 0 exists: [`SqrtKeypointVio::new`] refuses a rig of fewer than
-    /// two cameras.
+    /// one camera.
     fn forward_vector_2d(&self, frame_id: FrameId) -> Result<(S, S), EstimatorError> {
         let t_w_i: Se3<S> = self.keyframe_pose(frame_id)?;
-        let t_w_c0: Se3<S> = t_w_i * self.ba.calib.t_i_c[0];
+        let t_w_c0: Se3<S> = t_w_i
+            * *self
+                .ba
+                .extrinsic(crate::types::TimeCamId::new(frame_id, 0))?;
         let fwd: Vector3<S> = t_w_c0.rotation * Vector3::new(S::zero(), S::zero(), S::one());
         Ok((fwd[0], fwd[1]))
     }

@@ -7,6 +7,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import rerun as rr
 from rerun.catalog import CatalogClient, DatasetEntry
+from simplecv.imu_calibration import ImuTimeShift
 
 from dataforge import paths, schema, writing
 from dataforge.datasets.robocap import CAMERA_TO_IMU_OFFSET_NS, LEGACY_TIME_SHIFT_SOURCE, FactoryCalibration, RobocapConfig, RobocapDataset
@@ -21,7 +22,7 @@ class Config:
     """Persistent metadata-layer directory, visible at the same path to the catalog server."""
     catalog_url: str = "rerun+http://127.0.0.1:51235"
     """Existing catalog; its base and result layers remain registered."""
-    root: Path = Path("/mnt/nas/ssd-8tb/datasets/robocap")
+    root: Path = RobocapConfig.root
     """Corpus root containing factory calibration directories."""
     segments: tuple[str, ...] = ()
     """Registered legacy session IDs; empty selects every RoboCap session with factory calibration and no factory time shift."""
@@ -41,7 +42,6 @@ def main(config: Config) -> None:
         .reader(index=None).to_arrow_table()
     )
     dataset: RobocapDataset = RobocapDataset(RobocapConfig(root=config.root))
-    shift_column: str = f"{schema.imu_path(0, 0)}:applied_time_shift_ns"
     factories: dict[str, FactoryCalibration] = {}
     for segment in selected:
         parts: list[str] = segment.split("__")
@@ -49,12 +49,13 @@ def main(config: Config) -> None:
             raise ValueError(f"not a legacy RoboCap session ID: {segment}")
         # A recording that already states a shift other than the legacy one was converted with its cap's factory shift;
         # legacy metadata would contradict its IMU samples.
-        stated: list[object] = (
-            statics.filter(pc.field("rerun_segment_id") == segment)[shift_column].drop_null().to_pylist() if shift_column in statics.column_names else []
-        )
         try:
-            if stated not in ([], [[-CAMERA_TO_IMU_OFFSET_NS]]):
-                raise ValueError(f"{segment}: states applied_time_shift_ns {stated}, not the legacy {-CAMERA_TO_IMU_OFFSET_NS}")
+            try:
+                stated: int | None = ImuTimeShift.from_catalog(statics.filter(pc.field("rerun_segment_id") == segment), schema.imu_path(0, 0)).applied_ns
+            except ValueError as error:
+                raise ValueError(f"{segment}: {error}") from error
+            if stated not in (None, -CAMERA_TO_IMU_OFFSET_NS):
+                raise ValueError(f"{segment}: states an applied IMU shift of {stated} ns, not the legacy {-CAMERA_TO_IMU_OFFSET_NS}")
             factories[segment] = dataset.factory_calibration(parts[1])
         except (ValueError, FileNotFoundError) as error:
             if config.segments:

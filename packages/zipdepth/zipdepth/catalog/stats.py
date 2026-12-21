@@ -12,7 +12,7 @@ class BuilderStats:
     """Mutable counters owned by one sample builder."""
 
     blob_decode: float = 0.0
-    """PromptDA PNG blob decode time in seconds."""
+    """Depth decode time in seconds: depth videos and ultrawide PNGs in the dataset, depth upload in the builder."""
     augment: float = 0.0
     """Orientation, target construction, and augmentation time in seconds."""
     samples_built: int = 0
@@ -36,7 +36,7 @@ class CatalogDatasetStats:
     jpeg_decode: float = 0.0
     """Rectified ultrawide JPEG decode time in seconds."""
     blob_decode: float = 0.0
-    """PromptDA PNG blob decode time in seconds."""
+    """Depth decode time in seconds: depth videos and ultrawide PNGs in the dataset, depth upload in the builder."""
     augment: float = 0.0
     """Orientation, target construction, and augmentation time in seconds."""
     samples_built: int = 0

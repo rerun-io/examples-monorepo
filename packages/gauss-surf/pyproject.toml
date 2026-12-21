@@ -28,12 +28,8 @@ min_confidence = 60
 ignore_names = [
     "rr_config",
     "recover_derived_layers",
-    "consistency_mask_fraction",
     "kind",
-    "fx",
-    "fy",
-    "cx",
-    "cy",
+    "forward",
     "frames_per_second",
     "wide_depth",
     "ultrawide_depth",

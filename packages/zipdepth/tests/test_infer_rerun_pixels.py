@@ -8,7 +8,7 @@ import cv2
 import pytest
 import rerun as rr
 import torch
-from rerun.experimental import ViewerClient
+from rerun import Viewer
 from simplecv.rerun_log_utils import RerunTyroConfig
 
 pytestmark = pytest.mark.golden
@@ -29,7 +29,7 @@ def test_saved_recording_renders(tmp_path: Path) -> None:
 
     rerun_bin = Path(sys.executable).parent / "rerun"  # the env's own viewer, never a stale PATH install
     shot = tmp_path / "shot.png"
-    with ViewerClient.spawn(headless=True, port=9899, hide_welcome_screen=True, executable_path=str(rerun_bin)) as viewer:
+    with Viewer.spawn(headless=True, port=9899, hide_welcome_screen=True, executable_path=str(rerun_bin)) as viewer:
         rr.init("zipdepth_pixel_check", default_enabled=True, strict=True)
         rr.connect_grpc(url=viewer.url)
         rr.log_file_from_path(rrd)

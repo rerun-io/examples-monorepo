@@ -27,19 +27,15 @@ import threading
 import time
 from collections.abc import Generator, Iterator
 from dataclasses import dataclass, field
-from io import BytesIO
 
 import av
 import numpy as np
-import pyarrow as pa
-import rerun as rr
 from jaxtyping import Bool, Float64, Int64, UInt8
 from numpy import ndarray
 from rerun.catalog import DatasetEntry
-from scipy.spatial.transform import Rotation
-from simplecv.catalog_video_codec import CatalogCodecName
+from simplecv.catalog_calibration import CatalogCameraCalibration, RigPoses, read_camera_models, read_rig_poses
+from simplecv.catalog_video_codec import CatalogCodecName, decode_on_cpu
 from simplecv.catalog_video_reader import CatalogVideoReader, StreamIndex, StreamPackets, iter_chunks, read_video_index
-from simplecv.rrd_query_utils import first_valid_value
 
 from robocap_live import _core
 
@@ -48,8 +44,6 @@ CAMERA_NAMES: tuple[str, ...] = tuple(_core.CAMERA_NAMES)
 RIG_ENTITY: str = "/world/rig_00"
 CAMERA_ENTITIES: tuple[str, ...] = tuple(f"{RIG_ENTITY}/cam_{camera:02d}" for camera in range(len(CAMERA_NAMES)))
 TIMELINE: str = "video_time"
-CHILD_FROM_PARENT: int = rr.components.TransformRelation.ChildFromParent.value
-"""``Transform3D:relation`` of a camera node: the extrinsic is camera-from-rig."""
 
 
 # --- framesets and poses -----------------------------------------------------------------------------------------------
@@ -131,93 +125,53 @@ def nearest_poses(frame_t_ns: Int64[ndarray, " f"], poses: CatalogPoses, toleran
 # --- the catalog -------------------------------------------------------------------------------------------------------
 
 
-def _floats(statics: pa.Table, column: str) -> Float64[ndarray, " n"]:
-    return np.asarray(first_valid_value(statics[column], component_name=column), dtype=np.float64).ravel()
-
-
-def _text(statics: pa.Table, column: str) -> str:
-    value: object = first_valid_value(statics[column], component_name=column)
-    if isinstance(value, list):
-        value = value[0]
-    if not isinstance(value, str):
-        raise ValueError(f"static {column} is not text: {value!r}")
-    return value
-
-
 def read_rig(dataset: DatasetEntry, segment_id: str, source: str) -> _core.Rig:
-    """The six cameras' extrinsics, intrinsics and Fisheye62 coefficients from the segment's statics (the ``base`` layer).
-
-    Rerun stores ``mat3x3`` and the Pinhole K column-major as float32; widening them to float64 is exact. The rig's
-    ``device`` is the segment's device id (the serial in the segment id); the hands do not use it.
-
-    Raises:
-        ValueError: If a camera is out of order, its extrinsic is not camera-from-rig, or its lens is not Kannala-Brandt.
-    """
-    entities: list[str] = [*CAMERA_ENTITIES, *(f"{camera}/pinhole" for camera in CAMERA_ENTITIES)]
-    statics: pa.Table = dataset.filter_segments(segment_id).filter_contents(entities).reader(index=None).to_arrow_table()
+    """The six cameras' extrinsics, intrinsics and Fisheye62 coefficients from the segment's statics (the ``base`` layer)."""
     where: str = f"{source} {segment_id}"
     try:
-        cam_from_rig: Float64[ndarray, "c 4 4"] = np.tile(np.eye(4), (len(CAMERA_NAMES), 1, 1))
-        resolution: Float64[ndarray, "c 2"] = np.zeros((len(CAMERA_NAMES), 2))
-        focal: Float64[ndarray, "c 2"] = np.zeros((len(CAMERA_NAMES), 2))
-        principal: Float64[ndarray, "c 2"] = np.zeros((len(CAMERA_NAMES), 2))
-        fisheye62: Float64[ndarray, "c 8"] = np.zeros((len(CAMERA_NAMES), 8))
+        models: dict[str, CatalogCameraCalibration] = read_camera_models(dataset, segment_id, CAMERA_ENTITIES)
+        n: int = len(CAMERA_NAMES)
+        cam_from_rig: Float64[ndarray, "c 4 4"] = np.empty((n, 4, 4), dtype=np.float64)
+        resolution: Float64[ndarray, "c 2"] = np.empty((n, 2), dtype=np.float64)
+        focal: Float64[ndarray, "c 2"] = np.empty((n, 2), dtype=np.float64)
+        principal: Float64[ndarray, "c 2"] = np.empty((n, 2), dtype=np.float64)
+        fisheye62: Float64[ndarray, "c 8"] = np.empty((n, 8), dtype=np.float64)
         names: list[str] = []
         for camera, entity in enumerate(CAMERA_ENTITIES):
-            names.append(_text(statics, f"{entity}:name"))
-            if int(_floats(statics, f"{entity}:Transform3D:relation")[0]) != CHILD_FROM_PARENT:
-                raise ValueError(f"{where}: {entity}'s extrinsic is not ChildFromParent (camera from rig)")
-            cam_from_rig[camera, :3, :3] = _floats(statics, f"{entity}:Transform3D:mat3x3").reshape(3, 3, order="F")
-            cam_from_rig[camera, :3, 3] = _floats(statics, f"{entity}:Transform3D:translation")
-            intrinsics: Float64[ndarray, "3 3"] = _floats(statics, f"{entity}/pinhole:Pinhole:image_from_camera").reshape(3, 3, order="F")
-            focal[camera] = (intrinsics[0, 0], intrinsics[1, 1])
-            principal[camera] = (intrinsics[0, 2], intrinsics[1, 2])
-            resolution[camera] = _floats(statics, f"{entity}/pinhole:Pinhole:resolution")
-            model: str = _text(statics, f"{entity}/pinhole:simplecv.components.DistortionModel")
-            coefficients: Float64[ndarray, " k"] = _floats(statics, f"{entity}/pinhole:simplecv.components.DistortionCoefficients")
-            if model != "kannala_brandt" or len(coefficients) != 8:
-                raise ValueError(f"{where}: {entity} has {model} with {len(coefficients)} coefficients; expected Fisheye62 [k1..k6, p1, p2]")
-            fisheye62[camera] = coefficients
+            entry: CatalogCameraCalibration = models[entity]
+            if entry.node_name is None:
+                raise ValueError(f"{entity}:name is missing")
+            if entry.distortion is None or entry.distortion.model != "kannala_brandt" or len(entry.distortion.coefficients) != 8:
+                got: str = "none" if entry.distortion is None else f"{entry.distortion.model} ({len(entry.distortion.coefficients)})"
+                raise ValueError(f"{entity} has {got}; expected kannala_brandt Fisheye62 [k1..k6, p1, p2]")
+            names.append(entry.node_name)
+            cam_from_rig[camera] = entry.pinhole.extrinsics.cam_T_world
+            intr = entry.pinhole.intrinsics
+            assert intr.k_matrix is not None
+            focal[camera] = (intr.k_matrix[0, 0], intr.k_matrix[1, 1])
+            principal[camera] = (intr.k_matrix[0, 2], intr.k_matrix[1, 2])
+            resolution[camera] = (float(intr.width), float(intr.height))
+            fisheye62[camera] = entry.distortion.coefficients
         parts: list[str] = segment_id.split("__")
         device: str = parts[1] if len(parts) > 2 else segment_id
         return _core.Rig(names=names, resolution_wh=resolution, cam_from_rig=cam_from_rig, focal=focal, principal=principal,
-                         fisheye62=fisheye62, source=f"{source} {segment_id}", device=device)
+                         fisheye62=fisheye62, source=where, device=device)
     except (KeyError, ValueError) as error:
         raise ValueError(f"{where}: {error}") from error
 
 
 def read_poses(dataset: DatasetEntry, segment_id: str) -> CatalogPoses:
     """``/world/rig_00``'s temporal Transform3D on ``video_time`` (the ``slam_rs`` layer), sorted, finite rows only."""
-    quaternion_column: str = f"{RIG_ENTITY}:Transform3D:quaternion"
-    translation_column: str = f"{RIG_ENTITY}:Transform3D:translation"
-    table: pa.Table = (dataset.filter_segments(segment_id).filter_contents([RIG_ENTITY]).reader(index=TIMELINE)
-                       .select(TIMELINE, quaternion_column, translation_column).to_arrow_table())
-    t_ns: Int64[ndarray, " r"] = np.asarray(table[TIMELINE].combine_chunks().cast(pa.int64()))
-    quaternion: Float64[ndarray, "r 4"] = _list_rows(table[quaternion_column], 4)
-    translation: Float64[ndarray, "r 3"] = _list_rows(table[translation_column], 3)
-    valid: Bool[ndarray, " r"] = np.isfinite(quaternion).all(axis=1) & np.isfinite(translation).all(axis=1) & (np.linalg.norm(quaternion, axis=1) > 0)
-    order: Int64[ndarray, " p"] = np.flatnonzero(valid)[np.argsort(t_ns[valid], kind="stable")]
-    world_from_rig: Float64[ndarray, "p 4 4"] = np.tile(np.eye(4), (len(order), 1, 1))
-    world_from_rig[:, :3, :3] = Rotation.from_quat(quaternion[order]).as_matrix()  # xyzw, normalised
-    world_from_rig[:, :3, 3] = translation[order]
-    return CatalogPoses(t_ns[order], world_from_rig)
-
-
-def _list_rows(column: pa.ChunkedArray, width: int) -> Float64[ndarray, "r w"]:
-    """A ``list<fixed_size_list<width>>`` component column as one row per table row; NaN where the row has no value."""
-    out: Float64[ndarray, "r w"] = np.full((len(column), width), np.nan)
-    for row, cell in enumerate(column.to_pylist()):
-        if cell:
-            out[row] = np.asarray(cell[0] if isinstance(cell[0], list) else cell, dtype=np.float64)[:width]
-    return out
+    poses: RigPoses = read_rig_poses(dataset.filter_segments(segment_id), RIG_ENTITY, TIMELINE)
+    return CatalogPoses(poses.t_ns, poses.world_from_rig())
 
 
 # --- decoding ----------------------------------------------------------------------------------------------------------
 
 
 def y_planes(chunks: Iterator[StreamPackets], codec: CatalogCodecName, threads: int) -> Iterator[UInt8[ndarray, "h w"]]:
-    """The camera's frames in order, a chunk of whole GOPs at a time, as the decoder's Y plane (libavcodec on the CPU, no
-    range conversion).
+    """The camera's frames in order, a chunk of whole GOPs at a time, as the decoder's Y plane (libavcodec on the CPU through
+    ``decode_on_cpu``, no container, no range conversion).
 
     The CPU on purpose: NVDEC (torchcodec) hands out RGB only, so its luma would be a colour conversion of the raw Y plane
     this layer must equal (see the module docstring).
@@ -234,17 +188,12 @@ def y_planes(chunks: Iterator[StreamPackets], codec: CatalogCodecName, threads: 
         if packets.lead:
             # Frames are consumed by position: a frame before the first keyframe, which cannot decode, would shift them all.
             raise ValueError(f"the stream starts mid-GOP: its first {packets.lead} samples precede its first keyframe")
-        container: av.container.InputContainer = av.open(BytesIO(packets.mp4(codec)), mode="r")
-        with container:
-            stream: av.video.stream.VideoStream = container.streams.video[0]
-            stream.thread_type = "AUTO"
-            stream.thread_count = threads
-            for frame in container.decode(stream):
-                if frame.format.name not in ("yuv420p", "yuvj420p", "nv12", "gray"):
-                    raise ValueError(f"decoded pixel format {frame.format.name}: no plain Y plane")
-                plane: av.video.plane.VideoPlane = frame.planes[0]
-                padded: UInt8[ndarray, "h stride"] = np.frombuffer(plane, dtype=np.uint8).reshape(frame.height, plane.line_size)
-                yield padded[:, : frame.width]
+        for frame in decode_on_cpu(packets.samples, codec, threads):
+            if frame.format.name not in ("yuv420p", "yuvj420p", "nv12", "gray"):
+                raise ValueError(f"decoded pixel format {frame.format.name}: no plain Y plane")
+            plane: av.video.plane.VideoPlane = frame.planes[0]
+            padded: UInt8[ndarray, "h stride"] = np.frombuffer(plane, dtype=np.uint8).reshape(frame.height, plane.line_size)
+            yield padded[:, : frame.width]
 
 
 @dataclass(frozen=True, slots=True)

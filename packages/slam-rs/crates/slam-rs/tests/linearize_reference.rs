@@ -501,7 +501,7 @@ fn the_q2_rows_are_orthogonal_to_the_landmark_columns() {
     let (_, lqr) = linearize(&problem);
     for block in lqr.landmark_blocks() {
         let (num_rows, _, _, lm_idx, _) = block.layout();
-        let storage: &DMatrix<f64> = block.storage();
+        let storage: DMatrix<f64> = block.storage();
         // Rows 3 .. num_rows - 3 are `Q₂`; the last three are the (zero)
         // damping rows.
         let mut worst: f64 = 0.0;

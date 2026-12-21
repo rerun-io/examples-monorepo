@@ -1,6 +1,5 @@
 """Read the laser-GT subset of a CA-1M tar without altering pixels."""
 
-import io
 import json
 import re
 import tarfile
@@ -8,9 +7,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeAlias
 
+import depth_png
 import numpy as np
 from jaxtyping import Float64
-from PIL import Image
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,16 +59,15 @@ def _decode_frame(timestamp_ns: int, parts: FrameParts) -> Ca1mFrame:
     if intrinsics_33.shape != (3, 3):
         raise ValueError(f"CA-1M frame {timestamp_ns} K has shape {intrinsics_33.shape}, expected (3, 3)")
 
-    # Header-level validation only: the PNG bytes are forwarded unchanged, so a
-    # full pixel decode per frame (millions across the corpus) buys nothing.
-    # Mode "I;16" is PIL's 16-bit grayscale; verify() checks stream integrity.
-    with Image.open(io.BytesIO(parts["depth"])) as image:
-        resolution_wh: tuple[int, int] = image.size
-        image_format: str | None = image.format
-        image_mode: str = image.mode
-        image.verify()
-    if image_format != "PNG" or image_mode != "I;16":
-        raise ValueError(f"CA-1M frame {timestamp_ns} depth must be a 2D uint16 PNG, got {image_format} {image_mode}")
+    # The PNG bytes are forwarded unchanged; the full decode (depth_png, Rust) proves the stream is a whole 2D uint16
+    # greyscale PNG and gives its size.
+    try:
+        depth_hw: np.ndarray = depth_png.decode(parts["depth"], threads=1)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"CA-1M frame {timestamp_ns} depth must be a 2D uint16 PNG: {error}") from error
+    if depth_hw.dtype != np.uint16 or depth_hw.ndim != 2:
+        raise ValueError(f"CA-1M frame {timestamp_ns} depth must be a 2D uint16 PNG, got {depth_hw.dtype} {depth_hw.shape}")
+    resolution_wh: tuple[int, int] = (depth_hw.shape[1], depth_hw.shape[0])
     return Ca1mFrame(timestamp_ns, faro_from_camera_44, parts["depth"], intrinsics_33, resolution_wh)
 
 

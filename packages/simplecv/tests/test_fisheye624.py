@@ -144,3 +144,53 @@ def test_valid_radius_and_image_bounds_reject_pixels() -> None:
     pixels: Float64[ndarray, "3 2"] = fisheye624.project(camera, points)
     np.testing.assert_array_equal(pixels[0], [320.0, 240.0])
     assert np.isnan(pixels[1:]).all()
+
+
+def test_project_frame_params_matches_project_bit_for_bit(entry: dict) -> None:
+    """Unified fisheye624.project with per-frame params (direct or indexed) matches frame-by-frame bit-for-bit."""
+    base: Fisheye624Parameters = camera_of(entry)
+    points: Float64[ndarray, "n 3"] = np.array(entry["points_cam"], dtype=np.float64)
+    rng = np.random.default_rng(13)
+    per_point_params: Float64[ndarray, "n 15"] = np.tile(base.params, (len(points), 1))
+    per_point_params[:, :3] += rng.uniform(-0.5, 0.5, (len(points), 3))
+    per_point_params[:, 3:] += rng.uniform(-1e-4, 1e-4, (len(points), 12))
+    expected_uv: Float64[ndarray, "n 2"] = np.empty((len(points), 2), dtype=np.float64)
+    for i in range(len(points)):
+        cam_i = Fisheye624Parameters(
+            name=base.name,
+            width=base.width,
+            height=base.height,
+            params=per_point_params[i],
+            rig_T_cam=base.rig_T_cam,
+            max_solid_angle=base.max_solid_angle,
+            valid_radius=base.valid_radius,
+        )
+        expected_uv[i] = fisheye624.project(cam_i, points[i : i + 1])[0]
+    indexed_uv: Float64[ndarray, "n 2"] = fisheye624.project(
+        base, points, frame_params=per_point_params, frame_indices=np.arange(len(points), dtype=np.int64)
+    )
+    np.testing.assert_array_equal(indexed_uv, expected_uv)
+    # Origin (0, 0, 0) must stay NaN (not divide by zero) for both static and per-frame paths.
+    origin: Float64[ndarray, "1 3"] = np.zeros((1, 3), dtype=np.float64)
+    assert np.isnan(fisheye624.project(base, origin)).all()
+    assert np.isnan(fisheye624.project(base, origin, frame_params=per_point_params[:1], frame_indices=np.zeros(1, dtype=np.int64))).all()
+    with pytest.raises(ValueError, match="together"):
+        fisheye624.project(base, points, frame_params=per_point_params)
+
+
+def test_every_row_of_rotate_cw90_params_turns_the_image_a_quarter_clockwise(entry: dict) -> None:
+    """Each row of a batch, checked by geometry, not by the scalar wrapper: the ray ``(x, y, z)`` lands at ``(u, v)`` through
+    the original lens and the turned ray ``(-y, x, z)`` at ``(h - 1 - v, u)`` through the turned one."""
+    from dataclasses import replace
+
+    camera: Fisheye624Parameters = camera_of(entry)
+    batched: Float64[ndarray, "3 15"] = np.stack([camera.params, camera.params * 1.01, camera.params * 0.99])
+    rotated: Float64[ndarray, "3 15"] = fisheye624.rotate_cw90_params(batched, camera.height)
+    points: Float64[ndarray, "n 3"] = np.array(entry["points_cam"], dtype=np.float64)
+    points = points[points[:, 2] > 0.1]  # in front: project_no_checks divides by z
+    turned: Float64[ndarray, "n 3"] = np.stack([-points[:, 1], points[:, 0], points[:, 2]], axis=1)
+    for row in range(len(batched)):
+        uv: Float64[ndarray, "n 2"] = fisheye624.project_no_checks(replace(camera, params=batched[row]), points)
+        turned_uv: Float64[ndarray, "n 2"] = fisheye624.project_no_checks(replace(camera, params=rotated[row]), turned)
+        np.testing.assert_allclose(turned_uv, np.stack([camera.height - 1 - uv[:, 1], uv[:, 0]], axis=1), rtol=0.0, atol=1e-9)
+

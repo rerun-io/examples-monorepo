@@ -1,5 +1,6 @@
 """The shared catalog layer writer and registrar: atomic files, get-or-create datasets, layer registration and properties."""
 
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -61,6 +62,22 @@ def test_an_exclusive_write_refuses_an_existing_target(tmp_path: Path) -> None:
 
 
 @pytest.mark.integration
+def test_a_chunk_map_rewrites_every_chunk_and_keeps_their_boundaries(tmp_path: Path) -> None:
+    """``chunks=``: each published chunk is the map of a logged one; without ``optimize`` the chunks stay as logged."""
+
+    def renamed(chunk: rrc.Chunk) -> list[rrc.Chunk]:
+        return [chunk.with_entity_path(str(chunk.entity_path).replace("/logged", "/mapped"))]
+
+    target: Path = tmp_path / "segment.rrd"
+    with atomic_recording(target, application_id="simplecv-test", recording_id="segment", send_properties=False, chunks=renamed) as recording:
+        for step in range(3):
+            recording.set_time("frame", sequence=step)
+            recording.log("/logged/points", rr.Points3D([[float(step), 0.0, 0.0]]))
+            recording.flush()
+    paths: list[str] = [str(chunk.entity_path) for chunk in rrc.RrdReader(target).stream().to_chunks() if not str(chunk.entity_path).startswith("/__")]
+    assert paths and set(paths) == {"/mapped/points"}
+
+
 def test_layers_register_and_merge_their_property_groups(tmp_path: Path) -> None:
     """A derived layer written with ``send_properties=False`` keeps the base's ``RecordingInfo``; distinct groups merge;
     a column two layers share takes the value of the layer registered last."""
@@ -194,3 +211,26 @@ def test_an_optimized_recording_keeps_its_layout(tmp_path: Path) -> None:
     reader = rrc.RrdReader(target)
     assert reader.blueprints(), "the optimized file lost its blueprint"
     assert "/doc" in {str(chunk.entity_path) for chunk in reader.stream().to_chunks()}
+
+
+def test_an_optimized_recording_is_staged_outside_the_target_directory_and_published_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The unoptimized recording goes to the local temp directory, not beside the target (on NFS: one write, not three
+    transfers); a failure leaves the old target and no file behind."""
+    scratch: Path = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    target: Path = tmp_path / "out" / "pose.rrd"
+    with atomic_recording(target, application_id="stage-test", recording_id="seg", send_properties=False, optimize=True) as recording:
+        recording.log("/points", rr.Points3D([[0.0, 0.0, 0.0]]))
+        [staged] = list(scratch.glob("*/pose.rrd"))
+        assert [path.name for path in target.parent.iterdir() if path.suffix == ".tmp"] != [], "the publication temp file sits beside the target"
+    assert not staged.exists() and list(scratch.iterdir()) == [], "the staging directory goes"
+    assert list(target.parent.iterdir()) == [target]
+    published: bytes = target.read_bytes()
+    with (
+        pytest.raises(RuntimeError, match="writer failed"),
+        atomic_recording(target, application_id="stage-test", recording_id="seg", send_properties=False, optimize=True) as recording,
+    ):
+        recording.log("/points", rr.Points3D([[1.0, 1.0, 1.0]]))
+        raise RuntimeError("writer failed")
+    assert target.read_bytes() == published and list(target.parent.iterdir()) == [target] and list(scratch.iterdir()) == []

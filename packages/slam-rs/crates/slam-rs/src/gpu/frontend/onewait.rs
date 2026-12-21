@@ -28,8 +28,6 @@ pub(super) enum Phase {
 
 pub(super) struct OneWait<P: Pattern, R: Runtime> {
     params: cubecl::server::Handle,
-    selected: cubecl::server::Handle,
-    occupied: cubecl::server::Handle,
     pub(super) io: cubecl::server::Handle,
     plan: FusedKltPlan<P, R>,
     grid: CellGrid,
@@ -39,6 +37,9 @@ pub(super) struct OneWait<P: Pattern, R: Runtime> {
     /// Comptime model tag shared by every camera of the rig.
     model: u32,
     cells: usize,
+    /// Scratch and last-uploaded stereo parameter buffers so unchanged frames skip `client.write`.
+    params_buf: Vec<f32>,
+    last_uploaded_params: Vec<f32>,
     pub(super) phase: Phase,
 }
 
@@ -100,6 +101,9 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
         }
         let (columns, rows) = select.grid.dimensions();
         let cells = columns * rows;
+        if cells == 0 || cells > kernels::onewait::FUSED_SELECT_MAX_CELLS {
+            return Ok(false);
+        }
         let lanes = cameras.len() - 1;
         let fits = self.one_wait.as_ref().is_some_and(|state| {
             state.grid == select.grid
@@ -114,6 +118,7 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
             Some(existing) if fits => existing,
             slot => {
                 let plan = self.tracker.plan_like(cells, lanes)?;
+                // The plan keeps the same I/O buffer for this grid and camera count.
                 let io = plan.result_handle(cells * lanes)?;
                 let device_cameras = cameras
                     .iter()
@@ -127,13 +132,10 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
                         what: "stereo allocation",
                     },
                     || {
+                        let param_len =
+                            camera_params_start(model) + lanes * per_camera_params(model);
                         Ok::<_, FrontendError>(OneWait {
-                            params: self.client.empty(
-                                (camera_params_start(model) + lanes * per_camera_params(model))
-                                    * size_of::<f32>(),
-                            ),
-                            selected: self.client.empty((1 + cells * 2) * size_of::<f32>()),
-                            occupied: self.client.empty((1 + cells) * size_of::<u32>()),
+                            params: self.client.empty(param_len * size_of::<f32>()),
                             io,
                             plan,
                             grid: select.grid,
@@ -142,13 +144,17 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
                             device_cameras,
                             model,
                             cells,
+                            params_buf: Vec::with_capacity(param_len),
+                            last_uploaded_params: Vec::new(),
                             phase: Phase::Off,
                         })
                     },
                 )?)
             }
         };
-        let mut params = vec![
+        let params = &mut state.params_buf;
+        params.clear();
+        params.extend([
             depth,
             config.port_redetect_survivor_ratio,
             last_detect_count as f32,
@@ -158,7 +164,7 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
             } else {
                 0.0
             },
-        ];
+        ]);
         params.extend(state.device_cameras[0].device_parameters());
         let mut pairs = Vec::with_capacity(lanes);
         for camera in 1..cameras.len() {
@@ -170,24 +176,26 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
             pairs.push((&pyramids[0], &pyramids[camera]));
         }
 
-        guarded(
-            GpuError::DeviceLost {
-                what: "stereo parameters",
-            },
-            || {
-                self.client
-                    .write(&state.params, cubecl::bytes::Bytes::from_elems(params));
-                Ok::<_, FrontendError>(())
-            },
-        )?;
+        if f32::as_bytes(&state.last_uploaded_params) != f32::as_bytes(&state.params_buf) {
+            let payload = cubecl::bytes::Bytes::from_elems(state.params_buf.clone());
+            guarded(
+                GpuError::DeviceLost {
+                    what: "stereo parameters",
+                },
+                || {
+                    self.client.write(&state.params, payload);
+                    Ok::<_, FrontendError>(())
+                },
+            )?;
+            state.last_uploaded_params.clone_from(&state.params_buf);
+        }
         state.plan.set_exit_step_px(self.tracker.exit_step_px())?;
-        // SAFETY: stereo_inputs writes complete records before this launch on the same stream.
+        // SAFETY: select_stereo writes complete records before this launch on the same stream.
         let launch = unsafe {
             state
                 .plan
                 .prepare_device(&pairs, (arena, arena), cells * lanes)?
         };
-        state.io = state.plan.result_handle(cells * lanes)?;
         state.phase = Phase::Prepared(Box::new(launch));
         Ok(true)
     }
@@ -213,6 +221,12 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
             state.phase = Phase::Off;
             return Ok(());
         };
+        if state.cells > keys[0].size_in_used() as usize / size_of::<u32>() {
+            return Err(GpuError::DeviceReadFailed {
+                what: "one-wait cell key buffer",
+            }
+            .into());
+        }
         let klt = match std::mem::replace(&mut state.phase, Phase::Submitted) {
             Phase::Prepared(klt) => klt,
             phase => {
@@ -224,8 +238,6 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
             &self.client,
             submission::Launch::Stereo(StereoLaunch {
                 stereo_params: state.params.clone(),
-                selected: state.selected.clone(),
-                occupied: state.occupied.clone(),
                 io: state.io.clone(),
                 klt,
                 grid: state.grid,
@@ -271,10 +283,14 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
             }
             .into());
         }
+        // Lane zero still holds camera zero's temporal results. Publishing
+        // stereo below replaces it, so capture the survivor count once.
+        let survivors = self.tracker.result(0).tracked().len();
+        let budget = usize::saturating_sub(self.tracker.capacity(), survivors);
         let values = f32::from_bytes(&bytes);
         for (lane, input) in inputs.iter().enumerate() {
             let count = input.positions.len();
-            if count > state.cells {
+            if count > state.cells.min(budget) {
                 return Err(GpuError::DeviceReadFailed {
                     what: "one-wait corner count",
                 }
@@ -303,8 +319,6 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
 
 pub(in crate::gpu) struct StereoLaunch {
     stereo_params: cubecl::server::Handle,
-    selected: cubecl::server::Handle,
-    occupied: cubecl::server::Handle,
     io: cubecl::server::Handle,
     klt: Box<FusedLaunch>,
     grid: CellGrid,
@@ -320,8 +334,6 @@ impl StereoLaunch {
     pub(in crate::gpu) fn run<R: Runtime>(self, client: &ComputeClient<R>) {
         let Self {
             stereo_params,
-            selected,
-            occupied,
             io,
             klt,
             grid,
@@ -334,70 +346,30 @@ impl StereoLaunch {
             keys,
         } = self;
         let (columns, rows) = grid.dimensions();
-
-        // SAFETY: Packed temporal storage has FUSED_RUNS coefficients per point;
-        // occupancy has a count plus one entry per cell. The kernel bounds the
-        // rounded-up launch.
+        let keys_len = keys.size_in_used() as usize / size_of::<u32>();
+        let params_len = camera_params_start(model) + per_camera_params(model) * (cameras - 1);
+        let count = cells * (cameras - 1);
+        // SAFETY: `prepare_one_wait` caps `cells <= FUSED_SELECT_MAX_CELLS`; buffers match grid/camera counts.
         unsafe {
-            kernels::onewait::occupancy::launch_unchecked::<R>(
+            kernels::onewait::select_stereo::launch_unchecked::<R>(
                 client,
-                CubeCount::Static(cells.div_ceil(64) as u32, 1, 1),
+                CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(64),
                 BufferArg::from_raw_parts(temporal_io, temporal_len),
-                BufferArg::from_raw_parts(occupied.clone(), 1 + cells),
+                BufferArg::from_raw_parts(keys, keys_len),
+                BufferArg::from_raw_parts(stereo_params, params_len),
+                BufferArg::from_raw_parts(io, FUSED_RUNS * count),
                 temporal_count,
                 columns,
                 rows,
                 grid.x_start,
                 grid.y_start,
                 grid.cell,
-            );
-        }
-
-        // SAFETY: The scanner supplied one packed key buffer. Params and selected
-        // storage were allocated for this grid and camera count; selection runs as
-        // one unit.
-        unsafe {
-            kernels::onewait::select::launch_unchecked::<R>(
-                client,
-                CubeCount::Static(1, 1, 1),
-                CubeDim::new_1d(1),
-                BufferArg::from_raw_parts(occupied.clone(), 1 + cells),
-                BufferArg::from_raw_parts(
-                    keys.clone(),
-                    keys.size_in_used() as usize / size_of::<u32>(),
-                ),
-                BufferArg::from_raw_parts(
-                    stereo_params.clone(),
-                    camera_params_start(model) + per_camera_params(model) * (cameras - 1),
-                ),
-                BufferArg::from_raw_parts(selected.clone(), 1 + cells * 2),
-                columns,
-                rows,
-            );
-        }
-        let count = cells * (cameras - 1);
-
-        // SAFETY: There is one stereo candidate per cell and non-host camera.
-        // Selected/params use the same grid, and io holds FUSED_RUNS values per
-        // candidate. Extra launch units check count.
-        unsafe {
-            kernels::onewait::stereo_inputs::launch_unchecked::<R>(
-                client,
-                CubeCount::Static(count.div_ceil(64) as u32, 1, 1),
-                CubeDim::new_1d(64),
-                BufferArg::from_raw_parts(selected.clone(), 1 + cells * 2),
-                BufferArg::from_raw_parts(
-                    stereo_params.clone(),
-                    camera_params_start(model) + per_camera_params(model) * (cameras - 1),
-                ),
-                BufferArg::from_raw_parts(io.clone(), FUSED_RUNS * count),
-                cells,
                 count,
                 model,
             );
         }
-        // SAFETY: The prepared pass follows stereo_inputs on the same client stream.
+        // SAFETY: The prepared pass follows select_stereo on the same client stream.
         unsafe {
             (*klt).run(client);
         }
@@ -425,9 +397,7 @@ mod tests {
     #[test]
     fn one_wait_takes_any_single_model_device_rig() {
         let msd = rig(include_str!("../../../tests/fixtures/msdmg_calib.json"));
-        let robocap = rig(include_str!(
-            "../../../../../configs/robocap_calib_downscale3.json"
-        ));
+        let robocap = rig(crate::robocap::CAP_A_CALIBRATION);
         assert_eq!(rig_device_model(&msd), Some(MODEL_BROWN8));
         assert_eq!(rig_device_model(&robocap), Some(MODEL_KB4));
         // Mixed models compile to different kernels: the rig stays on the host path.

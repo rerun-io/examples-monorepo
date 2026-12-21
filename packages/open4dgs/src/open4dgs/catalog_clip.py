@@ -35,11 +35,9 @@ from rerun.catalog import CatalogClient, DatasetEntry
 from simplecv.catalog_calibration import CatalogCameraCalibration, camera_models_from_static_table, read_lens
 from simplecv.catalog_rig_layout import CatalogCamera, CatalogRigLayout, catalog_components, parse_rig_layout
 from simplecv.catalog_video import CatalogVideo, catalog_video_from_table
-from simplecv.catalog_video_codec import wrap_mp4
 from simplecv.catalog_video_reader import StreamIndex, read_video_index, select_decode_device
 from simplecv.rrd_query_utils import first_valid_value
 from simplecv.sensors.camera.vicon_radial import ViconRadialLens
-from simplecv.video_io import bind_cuda_device
 from torch import Tensor
 
 from open4dgs.roi_cameras import VirtualCamera, fit_virtual_camera, virtual_to_source_pixels
@@ -418,7 +416,7 @@ def read_catalog_clip(
     """
     if roi is not None and not undistort:
         raise ValueError("roi needs undistort=True (the virtual cameras are pinholes)")
-    from torchcodec.decoders import VideoDecoder
+    from simplecv.packet_decode import decode_rgb
 
     decode_on: torch.device = decode_device if decode_device is not None else torch.device(select_decode_device())
     entry: DatasetEntry = CatalogClient(catalog_url).get_dataset(dataset)
@@ -488,11 +486,8 @@ def read_catalog_clip(
         positions: list[int] = [int(np.searchsorted(times[first:], frame)) for frame in frames.tolist()]
         if any(times[first + p] != f for p, f in zip(positions, frames.tolist(), strict=True)):
             raise ValueError(f"{video}: some clip frames have no packet")
-        bind_cuda_device(str(decode_on))
         # The clip's window of packets, not the stream's: the table above holds only the clip.
-        mp4: bytes = wrap_mp4(stream.samples[first:], stream.keyframes[first:], max(1, round(fps)), codec=stream.codec)
-        decoder = VideoDecoder(mp4, device=str(decode_on), seek_mode="exact", num_ffmpeg_threads=0)
-        decoded: UInt8[Tensor, "t 3 h w"] = decoder.get_frames_at(positions).data
+        decoded: UInt8[Tensor, "t 3 h w"] = decode_rgb(stream.codec, decode_on, stream.samples[first:], positions, stream.keyframes[first:])
         if (decoded.shape[3], decoded.shape[2]) != stored_wh:
             raise ValueError(f"{video}: decoded {decoded.shape[3]}x{decoded.shape[2]}, the pinhole says {stored_wh}")
         lens: ViconRadialLens | None = read_lens(static, node) if undistort else None
@@ -525,7 +520,7 @@ def read_catalog_clip(
         else:
             K[index] = torch.from_numpy(scale_intrinsics(k_matrix, stored_wh, target_wh).astype(np.float32))
             world_T_cam[index] = torch.from_numpy(pose.astype(np.float32))
-        del decoder, decoded, grid
+        del decoded, grid
     return MultiViewClip(
         camera_names=tuple(camera.name for camera in chosen),
         frames=tuple(out_frames),

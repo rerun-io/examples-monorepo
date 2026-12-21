@@ -101,7 +101,7 @@ def build_blueprint(camera_names: list[str]) -> rrb.Blueprint:
                 ),
                 blueprints.cursor_window(None),
             ],
-            trail: blueprints.trail_window_range(),
+            trail: blueprints.cursor_window(blueprints.TRAIL_WINDOW_S),
         },
         # A chase eye close behind and above the head, aimed at where the hands work: the cap and both hands fill the view.
         eye_controls=blueprints.follow_eye_controls(RIG_FORWARD, RIG_UP, back_m=0.45, up_m=0.25, ahead_m=0.35, aim_down_m=0.25),

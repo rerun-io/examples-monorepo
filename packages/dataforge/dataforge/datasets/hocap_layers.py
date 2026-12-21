@@ -1,5 +1,8 @@
 """HO-Cap layer writers using the shared hand, object, mesh and video writers."""
 
+import colorsys
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 from zipfile import ZipFile
@@ -7,26 +10,35 @@ from zipfile import ZipFile
 import numpy as np
 import pyarrow as pa
 import rerun as rr
-from jaxtyping import Bool, Float32, Float64, UInt32
+from jaxtyping import Bool, Float32, Float64, UInt8, UInt16, UInt32
 from numpy import ndarray
 from simplecv.camera_parameters import BrownConradyDistortion, Extrinsics, Intrinsics, PinholeParameters
+from simplecv.depth_video import encode_depth_av1, log_depth_video
 from simplecv.ops.mano.mano_np import MANOLayerNP
 
-from dataforge import hands, meshes, objects, schema, writing
+from dataforge import hands, meshes, objects, paths, schema, writing
+from dataforge.archives import MemberReader
 from dataforge.datasets.hocap_mesh import textured_glb
 from dataforge.datasets.hocap_source import (
     CLOCK_SOURCE,
+    DEPTH_METER,
     EGO_RIG,
     FRAME_RATE,
     MANO_SIDES,
+    MASK_BACKGROUND,
     SOURCE_REVISION,
     HandLabels,
     HocapCamera,
     SequenceData,
+    decode_depth_png,
+    depth_codes,
+    mask_class_lut,
+    mask_slots,
     pose_matrices,
     posed_rows,
     present_rows,
     read_labels,
+    read_masks,
 )
 from dataforge.identity import SequenceIdentity
 from dataforge.logging_toolkit import (
@@ -39,24 +51,50 @@ from dataforge.logging_toolkit import (
     log_video_stream,
     time_column,
 )
+from dataforge.masks import CLASS_ID_ENCODE_THREADS, write_class_id_masks
 from dataforge.timing import SequenceTimer
 from dataforge.video_encoding import AV1_CQ, AV1_GOP, FrameSource, encode_frames_to_mp4, parallel_clips, work_dir
+
+DEPTH_WORKERS: int = 2
+"""Cameras of a sequence decoded at once; bounds memory at two cameras' codes (614 KB a frame, 1.5 GB for 2,457 frames)."""
+DEPTH_DECODE_THREADS: int = 4
+"""PNG-decoding threads per depth camera."""
 
 MANO_BATCH: int = 64
 """Frames per MANO forward pass; bounds the vertex buffer of one call."""
 
 
+def segmentation_class_descriptions(classes: Sequence[str]) -> list[rr.ClassDescription]:
+    """The mask classes of ``mask_classes``: 1 + each dataset-wide index, then a transparent background.
+
+    Objects get golden-ratio hues so neighbouring ids differ; each hand keeps dataforge's colour of that side (``HAND_ALBEDO``),
+    so its mask matches its mesh.
+    """
+    colors: dict[str, tuple[int, int, int]] = {"RIGHT_HAND": hands.HAND_ALBEDO["right"][:3], "LEFT_HAND": hands.HAND_ALBEDO["left"][:3]}
+    descriptions: list[rr.ClassDescription] = []
+    for index, name in enumerate(classes):
+        hue: tuple[float, float, float] = colorsys.hsv_to_rgb((index * 0.61803398875) % 1.0, 0.75, 1.0)
+        color: tuple[int, int, int] = colors.get(name, (int(hue[0] * 255), int(hue[1] * 255), int(hue[2] * 255)))
+        descriptions.append(rr.ClassDescription(info=rr.AnnotationInfo(id=1 + index, label=name, color=color)))
+    descriptions.append(rr.ClassDescription(info=rr.AnnotationInfo(id=MASK_BACKGROUND, label="background", color=(0, 0, 0, 0))))
+    return descriptions
+
+
 def write_base(
-    recording: rr.RecordingStream, scene: SequenceData, subject: ZipFile, key: str, identity: SequenceIdentity, timer: SequenceTimer
+    recording: rr.RecordingStream,
+    scene: SequenceData,
+    subject: MemberReader,
+    key: str,
+    identity: SequenceIdentity,
+    timer: SequenceTimer,
 ) -> None:
     """Write native color streams, calibrated rigs and a dense PV pose track."""
     rr.log("/", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True, recording=recording)
     rr.log("/", annotation_context(), static=True, recording=recording)
 
     def encode(source: HocapCamera, clip: Path) -> None:
-        # Python 3.12 ZipFile serialises shared reads with _SharedFile's lock.
         count: int = encode_frames_to_mp4(
-            (subject.read(f"{key}/{source.serial}/color_{index:06d}.jpg") for index in range(scene.count)),
+            (subject.read_member(f"{key}/{source.serial}/color_{index:06d}.jpg") for index in range(scene.count)),
             clip,
             source=FrameSource("jpeg"),
             fps=FRAME_RATE,
@@ -121,6 +159,43 @@ def write_base(
     )
 
 
+def write_depth(recording: rr.RecordingStream, scene: SequenceData, subject: MemberReader, key: str) -> None:
+    """Shipped depth of each RealSense camera as a 10-bit AV1 ``DepthVideoStream`` under its pinhole, coloured by its video.
+
+    The PNGs are already registered to the colour camera (the authors' toolkit back-projects them with the colour intrinsics),
+    so no depth calibration is logged. ``DEPTH_WORKERS`` cameras at a time decode all their PNGs before taking an NVENC slot,
+    so a slot is held only while its encoder runs.
+    """
+
+    def encode(camera: HocapCamera) -> list[bytes]:
+        def decode(index: int) -> UInt16[ndarray, "h w"]:
+            return depth_codes(decode_depth_png(subject.read_member(f"{key}/{camera.serial}/depth_{index:06d}.png")))
+
+        with ThreadPoolExecutor(max_workers=DEPTH_DECODE_THREADS) as decoders:  # zlib and libpng release the GIL
+            codes: list[UInt16[ndarray, "h w"]] = list(decoders.map(decode, range(scene.count)))
+        return encode_depth_av1(codes, scratch=paths.work_root())
+
+    with ThreadPoolExecutor(max_workers=DEPTH_WORKERS) as pool:
+        for camera, samples in zip(scene.exo, pool.map(encode, scene.exo), strict=True):
+            log_depth_video(
+                recording,
+                schema.depth_path(camera.rig, 0),
+                samples,
+                times_ns=scene.times_ns,
+                frame_indices=scene.frame_indices,
+                meter=DEPTH_METER,
+                color_reference=schema.video_path(camera.rig, 0),
+            )
+
+
+def write_masks(recording: rr.RecordingStream, scene: SequenceData, labels: MemberReader, key: str, *, members: frozenset[str], classes: Sequence[str]) -> None:
+    slots: dict[int, str] = mask_slots(scene.meta.object_ids)
+    lut: UInt8[ndarray, "256"] = mask_class_lut(slots, classes)
+    context: rr.AnnotationContext = rr.AnnotationContext(segmentation_class_descriptions(classes))
+    with ThreadPoolExecutor(max_workers=CLASS_ID_ENCODE_THREADS) as encoders, ThreadPoolExecutor(max_workers=len(scene.exo)) as cameras:
+        list(cameras.map(lambda cam: write_class_id_masks(recording, schema.segmentation_path(cam.rig, 0), context, read_masks(labels, key, cam.serial, scene.count, members=members, slots=slots, lut=lut), times_ns=scene.times_ns, frame_indices=scene.frame_indices, pool=encoders), scene.exo))
+
+
 def write_hands(recording: rr.RecordingStream, scene: SequenceData, archive: ZipFile, key: str, *, members: frozenset[str]) -> None:
     """Write shipped 3D/2D labels and every MANO parameter, including missing rows."""
     labels: HandLabels = read_labels(archive, key, scene, members=members)
@@ -152,14 +227,15 @@ def write_hands(recording: rr.RecordingStream, scene: SequenceData, archive: Zip
 
 
 def write_hand_meshes(recording: rr.RecordingStream, scene: SequenceData) -> None:
-    """Evaluate the shipped PCA parameters in small batches; clear missing rows."""
+    """Evaluate the shipped PCA parameters in small batches; a static triangle list, and a Clear on rows without a hand."""
     for side, mano in zip(MANO_SIDES, scene.mano, strict=True):
         if side not in scene.meta.mano_sides:
             continue
         model: MANOLayerNP = MANOLayerNP(side=side, betas=scene.betas, use_pca=True)
         path: str = schema.hand_mesh_path(side)
         faces: UInt32[ndarray, "f 3"] = np.asarray(model.f, dtype=np.uint32)
-        meshes.log_mesh_static(recording, path, albedo_factor=hands.HAND_ALBEDO[side])
+        # The triangle list once, statically (as SOMA-X and DAS-Ego): on a frame row the 0.44 viewer can meet vertices first.
+        meshes.log_mesh_topology(recording, path, topology=faces, albedo_factor=hands.HAND_ALBEDO[side])
         for start in range(0, scene.count, MANO_BATCH):
             batch: slice = slice(start, start + MANO_BATCH)
             parameters: Float32[ndarray, "n 51"] = mano[batch]
@@ -168,9 +244,8 @@ def write_hand_meshes(recording: rr.RecordingStream, scene: SequenceData) -> Non
             if np.any(valid):
                 result: tuple[Float32[ndarray, "k v 3"], Float32[ndarray, "k 21 3"]] = model(parameters[valid, :48], parameters[valid, 48:])
                 vertices = result[0]
-            meshes.log_mesh_batch(
-                recording, path, times_ns=scene.times_ns[batch], frame_indices=scene.frame_indices[batch], vertices=vertices, trusted=valid.tolist(),
-                topology=faces,
+            meshes.log_mesh_frames(
+                recording, path, times_ns=scene.times_ns[batch], frame_indices=scene.frame_indices[batch], vertices=vertices, trusted=valid.tolist()
             )
 
 

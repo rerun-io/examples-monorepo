@@ -1,0 +1,19 @@
+{
+  "targetTemplates": {
+    "AppTransportSecurity": {
+      "info": {
+        "properties": {
+          "NSAppTransportSecurity": {
+            "NSAllowsLocalNetworking": true,
+            "NSExceptionDomains": {
+              "ts.net": {
+                "NSIncludesSubdomains": true,
+                "NSExceptionAllowsInsecureHTTPLoads": true
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

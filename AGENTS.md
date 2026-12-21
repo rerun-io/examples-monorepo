@@ -110,6 +110,9 @@ that run on numpy + rerun-sdk; `slam-rs-catalog` = the catalog readers, tracking
 tyro apis, which expect `simplecv`/`dataforge` from the consumer workspace). The `slam-rs-pkg`
 environment installs both outputs exactly as an external repo would and `slam-rs-pkg-check` imports
 them; run it after touching the recipe or the package layout.
+somafit (a Mojo extension) follows the same split: its development, prod and `dataforge-soma-x` environments install it
+editable and build the extension with the `_somafit-build` task; only `somafit-pkg` (`somafit-pkg-check`) installs the
+recipe's conda package.
 
 Two rules learned the hard way:
 
@@ -150,6 +153,8 @@ BeartypeException: tuple[type[Exception], ...] = (sys.modules["beartype.roar"].B
 `PIXI_DEV_MODE=1` means "beartype is on in this process": code that cannot run under it (`torch.compile`, ONNX
 export) reads it and stays eager. Only the `tests/conftest.py` of packages that reach such code (monoprior, posekit,
 zipdepth, handtrack, slam-rs and their dependents) sets it, with `os.environ.setdefault`.
+
+**Iterate on smoke.** Dataset work (blueprints, download, convert, layers, previews) runs on `--tier smoke`; `small` is the throughput test and `full` the corpus. Tiers: `packages/dataforge/README.md#tiers`.
 
 **`tools/` scripts must be thin shims** — the Tyro `Config` dataclass and `main()` belong in the
 package (e.g. `<module>/apis/<name>.py`) so tests can import them and beartype checks them; the
@@ -213,6 +218,10 @@ function when it has meaningful reuse, hides real complexity, names a domain
 concept, or improves testability. Thin wrappers that only pass through
 arguments or hide a single call should usually be inlined at the call site.
 
+**Reuse first.** Before writing a helper, grep `packages/simplecv`, `packages/dataforge` and the package itself for
+code that already does the job (`atomic_write`, an `Mp4Reader` retag, a coefficient type), and call it. When it lacks
+one argument, extend the shared helper; when that is its own task, name it in a comment as the twin to merge into.
+
 **Ruff** — line length 150, rules: E, F, UP, B, SIM, I. Ignored: E501, F722/F821 (jaxtyping), UP037/UP040, SIM901.
 
 **pyrefly** config is monorepo-wide in root `pyrefly.toml`; do not add `[tool.pyrefly]` to per-package `pyproject.toml`. When you add a package, register it in `pyrefly.toml` in **three** places: `search-path` and `site-package-path` (omit these and imports of the new module resolve to `missing-import`), and `project-includes` (omit it and the package's files aren't typechecked at all). For unavoidable stub false-positives from compiled/untyped deps (e.g. `depthai`), add a per-package `pyrefly-baseline.json` and wire it via `PYREFLY_EXTRA_ARGS = "--baseline pyrefly-baseline.json"` in `[feature.<name>.activation.env]` (see `simplecv`, `live-rerun`).
@@ -237,9 +246,9 @@ are checked on the way in; the rest of the code holds typed objects, never dicts
   trajectories, per-frame model outputs and sample tables live in Rerun (an `.rrd`,
   registered as a catalog layer when the segment is on the catalog), and pyserde carries
   only the metadata that names them. The test is the role of the data, not its size.
-- **Data artifacts are Rerun recordings** (`.rrd` / catalog); no Parquet, npz or JSON data files. One named exception: the RKNN
-  conversion hand-off (`handtrack/data/array_table.py` -> `robocap-live/tools/rknn_convert.py`) stays Parquet because rknn-toolkit2
-  pins numpy <=1.26.4 and rerun-sdk needs numpy >=2; revisit when Rockchip supports numpy 2.
+- **Data artifacts are Rerun recordings** (`.rrd` / catalog); no Parquet, npz or JSON data files. Two named exceptions:
+  1. The RKNN conversion hand-off (`handtrack/data/array_table.py` -> `robocap-live/tools/rknn_convert.py`) stays Parquet because rknn-toolkit2 pins numpy <=1.26.4 and rerun-sdk needs numpy >=2; revisit when Rockchip supports numpy 2.
+  2. `somafit`'s precomputed SOMA-X hand tables (`somafit_tables.safetensors`, validated into `@serde` `HandTables` at load) are a `.safetensors` file: fixed numeric model tables, not a recording.
 - Data that belongs to a recording or a model (camera calibration, quantization ranges, goldens, eval outputs) lives inside a .rrd (static entities + recording properties), not in JSON sidecars.
 - **No npz/npy.** Never write them: not for outputs, caches, intermediates, test
   fixtures or frozen references. A frozen reference that a golden test needs is an
@@ -307,8 +316,9 @@ exporting `pub const EXTENSION`, listed in `canonical_viewer::EXTENSIONS`. Build
 viewer stays inside packages/canonical-viewer (`rerun-canonical`, `viewer-probe`, the web entry), so every run carries
 every extension and every Rerun patch. Where each kind of change goes: "Kinds of viewer change" in
 `packages/canonical-viewer/README.md`. `ci/tests/test_one_rerun_viewer.py` enforces the rule.
-Before you change the viewer (a format, visualizer, view class, patch, bump, platform, WebKit, consumer, release or
-rollback), read the repo skill `canonical-viewer-extend` (`.agents/skills/canonical-viewer-extend/SKILL.md`).
+Before you change the viewer (a format, visualizer, view class, patch, catalog server patch, bump, platform, WebKit,
+consumer, release or rollback), read the repo skill `canonical-viewer-extend`
+(`.agents/skills/canonical-viewer-extend/SKILL.md`).
 
 Gradio apps embed the same viewer through ai-demos' conda `gradio-rerun-canonical` (see **Testing Rerun builds**). An
 environment installed while it took gradio-rerun from PyPI (every env that composes `common`, before 2026-11-28) loses
@@ -317,18 +327,24 @@ and a second install does not repair it (`import gradio_rerun` then finds an emp
 environment once: `pixi clean -e <env>`, then `pixi install --locked -e <env>`. The fdanyone envs, which built
 `recipes/gradio-rerun-src` as a conda package, upgrade in place.
 
-### Rerun 0.44 names: old -> new
+### Rerun 0.46 names: old -> new
 
 Do not guess Rerun names from memory. Old spellings fail or emit a `DeprecationWarning`;
 treat that warning as a bug in new code.
 
-| Old (fails or warns in 0.44) | 0.44 form |
+| Old (fails or warns in 0.46) | 0.46 form |
 |---|---|
 | `rr.Transform3D(..., from_parent=True)` | `rr.Transform3D(..., relation=rr.TransformRelation.ChildFromParent)` |
 | `rr.Transform3D(..., from_parent=False)` | omit it (default `ParentFromChild`) |
-| `rerun.experimental.RrdReader` (also `Chunk`, `LazyChunkStream`, `LazyStore`, lenses, `McapReader`) | `rerun.chunk.<Name>`; `ParquetReader`, `Mp4Reader`, `ViewerClient` stay in `rerun.experimental` |
+| `rerun.experimental.RrdReader` (also `Chunk`, `LazyChunkStream`, `LazyStore`, lenses, `McapReader`; the aliases are gone in 0.46) | `rerun.chunk.<Name>`; `ParquetReader`, `Mp4Reader`, `LeRobotReader`, `Hdf5Reader` stay in `rerun.experimental` |
 | `rerun.experimental.send_chunks` | `rr.send_chunks` |
-| `rerun.datatypes` | `rerun.encodings` |
+| `rerun.experimental.ViewerClient` (warns) | `rerun.Viewer`, same methods |
+| `rrb.TimePanel(play_state=...)` (removed) | `rerun.Viewer.connect().set_time(play_state=...)` on a running viewer; `PreviewsConfig(play_state=)` is unchanged |
+| `rr.Clear(recursive=True)`, `rr.Clear.recursive()`, Rust `Clear::recursive()` (warn) | a flat `rr.Clear()` (now the default) on each child entity |
+| `rr.serve_grpc()` on a fixed 9876 | it picks a free port when 9876 is taken: `uri = rr.serve_grpc()`, then `rr.serve_web_viewer(connect_to=uri)` |
+| `rerun.datatypes` (Python and Rust `rerun::datatypes::{Blob, UVec3D, ...}`) | `rerun.encodings` / `rerun::encodings` |
+| Rust crate `re_server`; Cargo feature `oss_server` of `rerun`/`rerun-cli` | `re_db_local`; feature `db_local` |
+| `REDAP_TOKEN`, `RERUN_REDAP_*` env vars | `RERUN_DB_TOKEN`, `RERUN_DB_*` |
 | `rerun.catalog.DatasetView` | `rerun.catalog.DatasetSelection` |
 | `rerun.catalog.RegistrationHandle` | `rerun.catalog.RegistrationOperation` |
 | `rr.recording.load_recording(path)` (removed) | `rerun.chunk.RrdReader(path).store()` (a `LazyStore`) or `.stream()` |
@@ -343,17 +359,21 @@ treat that warning as a bug in new code.
 | MCP viewer tools `rerun_*` (`mcp__rerun__rerun_get_state`) | `viewer_*` (`mcp__rerun__viewer_get_state`) |
 | JS web viewer snake_case (`set_time({ play_state })`, `get_state().active_store_id`) | camelCase (`setTime({ playState })`, `getState().activeStoreId`) |
 
+Behaviour changes with no rename: a static `Clear` also hides rows in dataframe queries (0.46); `rerun server` and
+`rr.server.Server` register only the first recording of a multi-recording `.rrd` (0.45); the dataloader needs
+torch >= 2.11, and its `ImageDecoder` decodes with TorchCodec (falls back to Pillow with a warning).
+
 The npm `@rerun-io/web-viewer` sends usage data by default since 0.44: pages we publish pass
 `{ analytics: "off" }` to `WebViewer.start` (iframes: `&analytics=off`).
 
 Check `rerun --version` first. Each release lists its breaking changes in the changeset at
-<https://rerun.io/docs/changelog> (for example `changeset-0-44`).
+<https://rerun.io/docs/changelog> (for example `changeset-0-46`).
 
 ### OSS catalog file-descriptor limits
 
 Rerun 0.34.1 keeps one descriptor open per registered `.rrd`. One ARKitScenes
 dataset uses 5,015 × 7 = 35,105, so two exceed 65,536 during the second `gt`
-layer. `arkitscenes-download-serve` uses `ulimit -n 524288`; restart the server
+layer. `dataforge-serve` uses `ulimit -n 524288`; restart the server
 to inherit it. This is a capacity workaround—the upstream fix is open-on-demand
 files or an LRU descriptor pool.
 
@@ -395,7 +415,7 @@ re-registers from disk on start (then `Restart=on-failure` becomes safe).
 
 **The conda-forge `rerun-sdk` pin is the source of truth.** Every environment takes
 `rerun-sdk` from conda-forge as a conda dependency with a named channel,
-`rerun-sdk = { version = "==0.44.0", channel = "https://prefix.dev/conda-forge" }`: the
+`rerun-sdk = { version = "0.46.*", channel = "https://prefix.dev/conda-forge" }`: the
 `ai-demos` channel carries its own rerun-sdk builds, and channel priority would pick
 those. pixi-build packages (the slam-rs recipe) declare it as a normal conda run
 dependency and resolve against the same package.
@@ -404,13 +424,14 @@ The primary workspace lane is `[feature.common.dependencies]`; `rerun-prerelease
 it for the catalog/stream environments. The PyPI extras are spelled out beside each pin
 as packages: `catalog` = conda `pandas` + PyPI `datafusion ==54.0.0` (its conda build pins
 `libprotobuf`/`libabseil` against the opencv/ffmpeg/torchcodec stack), `dataloader` = conda
-`torchvision` + `av` + `pillow` (torch comes from the environment). Lanes that also carry
-simplecv hold `python-dateutil <3` beside the pin: the conda rerun-sdk (ipykernel →
-jupyter_client) would pull 4.x, and PyPI `s3fs` → `aiobotocore` needs <3. prefix.dev's conda-to-PyPI hash
+`torchvision` + `av` + `pillow` (torch >= 2.11 comes from the environment; TorchCodec from `[feature.torchcodec]`).
+Lanes that also carry simplecv hold `python-dateutil <3` beside the pin: pandas would pull 4.x, and PyPI `s3fs` →
+`aiobotocore` needs <3. prefix.dev's conda-to-PyPI hash
 mapping gives the conda `rerun-sdk` its PyPI name, so uv treats it as installed and adds no second copy (check a re-lock
 for zero PyPI `rerun-sdk` entries); the same holds for `gradio`. gradio-rerun is the canonical viewer's build, not
 PyPI's: ai-demos' conda `gradio-rerun-canonical`, which ai-demos builds from `recipes/gradio-rerun-src` (the canonical
-web viewer embedded) at a pinned commit of this repository, at the same version as `rerun-sdk`.
+web viewer embedded) at a pinned commit of this repository, at the same version as `rerun-sdk`; its exact
+`rerun-sdk ==<version>` run dependency is what fixes the patch level the `X.Y.*` pins resolve to.
 `conda-pypi-map-ai-demos.json` maps it to the PyPI name `gradio-rerun`, so a PyPI requirement on gradio-rerun resolves
 to it. `[feature.common]` and `[feature.fdanyone-rerun]` pin its version and build; `ci/tests/test_one_rerun_viewer.py`
 fails on a PyPI gradio-rerun, a `gradio-rerun-src` env dependency, or two different pins.
@@ -425,30 +446,32 @@ To bump, in one change:
    `rerun-canonical` and `gradio-rerun-canonical` recipes to that commit (ai-demos README, "Canonical viewer"), and once
    they are published a pull request here pins the new `gradio-rerun-canonical` version and build in `[feature.common]`
    and `[feature.fdanyone-rerun]` — never separately;
-3. the Rust `rerun`/`re_*` crates to match exactly (matching that release's egui family):
+3. the Rust `rerun`/`re_*` crates to the same series, from crates.io (`version = "0.46"`):
    `packages/robocap-live`, `packages/slam-rs`, the gsplat custom viewer
    (`packages/gsplat-rust-renderer/crates/*/Cargo.toml`), the depth-video viewer
-   (`packages/depth-video-viewer/Cargo.toml`) and the canonical viewer (`packages/canonical-viewer/rust/Cargo.toml`,
+   (`packages/depth-video-viewer/Cargo.toml`, whose `[patch]` paths name the canonical checkout's `rerun-<tag>` and
+   `re_rav1d-<rev>` directories; `ci/tests/test_depth_video_patch_paths.py` checks them) and the canonical viewer (`packages/canonical-viewer/rust/Cargo.toml`,
    its `[patch]` paths, and `RERUN_TAG`/`RERUN_COMMIT` with regenerated patches in
    `canonical_viewer/apis/prepare_rerun.py`, and `rerun_version` in its conda `recipe/recipe.yaml`); re-lock their Cargo with
    `cargo update -p <crate>@<old>` for the re_* family, not a blanket update, or the viewer
-   silently loses protocol/tooling parity. 0.44.0 is not on crates.io (its egui is unreleased):
-   the crates are git dependencies on rerun-io/rerun tag `0.44.0`, with a `[patch.crates-io]` for
-   egui, the egui crates and re_mp4 at the revisions in that tag's `Cargo.lock`;
+   silently loses protocol/tooling parity. egui, egui_crates and re_mp4 also come from crates.io at the versions
+   in that tag's `Cargo.lock` (egui 0.38, re_mp4 0.6 for 0.46.1); a release whose egui is unreleased needs git
+   dependencies on the rerun-io/rerun tag plus a `[patch.crates-io]` for egui at that tag's revisions again.
+   The canonical checkout (`RERUN_TAG`) stays one exact tag; `ci/tests/test_rerun_pins.py` checks every pin, recipe,
+   manifest and patch path against the series;
 4. re-lock Pixi on linux-64 and Cargo.
 
 The gsplat custom viewer pins its own lane: `[feature.gsplat-rust-renderer.dependencies]`
 and `[feature.hexels.dependencies]` (hexels logs recordings for that viewer). It moves with
 the viewer's Rust port. Brush stays on its own glam; the viewer converts at the gsplat-core boundary.
 
-Several lanes restate the exact pin rather than composing `common`:
+Several lanes restate the pin rather than composing `common`:
 `[feature.mv-api-catalog-register-mac]` and `[feature.slam-rs-osx]` (macOS), `[feature.fdanyone-rerun]` (gradio and
 `gradio-rerun-canonical` only: its envs do not compose `common`),
 `[feature.agent-traces]` (torch-free), `[feature.selfcap-soma]`, `[feature.depth-video-viewer]`
 (moves with its viewer's `re_*` crates) and `[feature.canonical-viewer]` (the stock viewer its parity golden
-compares against). They are tagged
-`# pin-bump: hold`; a bump that misses one leaves that lane a release behind, and for
-the Mac lanes no linux gate and no `pixi lock --check` can see it.
+compares against). `ci/tests/test_rerun_pins.py` fails when one differs from `[feature.common]`'s: for the Mac
+lanes no linux gate and no `pixi lock --check` would see a missed bump.
 
 To test an **unreleased** Rerun build, go back to PyPI for that test only: replace the
 lane's conda `rerun-sdk` pin with `rerun-sdk = { version = "==<ver>", extras = [...] }` in
@@ -463,6 +486,7 @@ release ships.
 
 - **kornia-staging patched CubeCL bootstrap** — run `pixi run -e kornia-staging --frozen kornia-staging-patch-deps` once per fresh checkout (also on macOS). Cargo's path override needs the prepared `packages/kornia-staging/target/patch/` tree; the Pixi Cargo tasks prepare it automatically. The bump runbook is beside `[patch.crates-io]` in the package's `Cargo.toml`.
 - **kornia-staging patched CubeCL offline test cache** — from `packages/kornia-staging`, run `pixi run -e kornia-staging --frozen cargo fetch --locked --manifest-path target/patch/cubecl-common-0.11.0-pre.3/Cargo.toml` and `pixi run -e kornia-staging --frozen cargo fetch --locked --manifest-path target/patch/cubecl-wgpu-0.11.0-pre.3/Cargo.toml` once per Cargo home before the CubeCL park and wgpu poll tests (also on macOS). The prepared crate resolves standalone; an offline `test-log` miss means this cache is incomplete.
+- **depth-video-viewer bare Cargo / rust-analyzer bootstrap** — run `pixi run -e canonical-viewer --frozen canonical-viewer-prepare` once per checkout first: the crate's `[patch]` sections build it against the patched Rerun checkout under `packages/canonical-viewer/target/patch/`.
 - **gsplat bare Cargo / rust-analyzer bootstrap** — activate a gsplat Pixi environment once per checkout to link the installed patched `brush-src` tree at `target/brush-src`; Cargo uses path overrides (bump runbook: `packages/gsplat-rust-renderer/Cargo.toml`).
 
 - **Never use pip** — all dependency management goes through Pixi

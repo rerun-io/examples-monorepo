@@ -25,7 +25,8 @@ from harmony4d_synthetic import (
 )
 from simplecv.sensors.camera.fisheye62 import project_fisheye62
 
-from dataforge.datasets.harmony4d_layers import aria_camera, ego_rig, encode_job, exo_camera, exo_scale, person_index
+from dataforge import projections
+from dataforge.datasets.harmony4d_layers import ego_rig, exo_camera, exo_scale, person_index
 from dataforge.datasets.harmony4d_source import PersonTrack, Sequence, ZipSequenceFiles, load_pickle, read_aria_calibration, read_sequence
 from dataforge.video_encoding import halvings
 
@@ -70,9 +71,14 @@ def test_aria_frames_are_turned_upright(sequence: Sequence) -> None:
     # a quarter turn clockwise maps device (u, v) to (H - 1 - v, u).
     cx = (height - 1) / 2
     cy = (width - 1) / 2
-    point = np.array([[0.2, 1.0, 0.0]])  # world: 1 m ahead (+y), 0.2 m to the right (+x)
+    point = np.array([[[0.2, 1.0, 0.0]]])  # world: 1 m ahead (+y), 0.2 m to the right (+x)
     expected_u = cx + (ARIA_FOCAL + 0.001) * np.arctan(0.2)
-    np.testing.assert_allclose(rgb.project(0, point)[0], [height - 1 - cy, expected_u], atol=1e-6)
+    world_T_upright, upright_base, upright_params = rgb.upright_poses_and_params(1)
+    proj_cam = projections.ProjectionCamera(
+        pose=projections.MovingPose(world_T_cam=world_T_upright),
+        lens=projections.Fisheye624Lens(upright_base, frame_params=upright_params),
+    )
+    np.testing.assert_allclose(projections.project_points(proj_cam, point)[0, 0], [height - 1 - cy, expected_u], atol=1e-4)
 
 
 def test_aria_rig_is_the_rgb_camera_and_slams_sit_beside_it(sequence: Sequence) -> None:
@@ -172,10 +178,3 @@ def test_rig_slots_and_stored_sizes(sequence: Sequence) -> None:
     assert [camera.number for camera in sequence.exo] == [1, 2]
     assert [ego_rig(glasses) for glasses in sequence.glasses] == [91]
     assert halvings(3840, 2160) == 1 and halvings(1408, 1408) == 0 and halvings(480, 640) == 0
-
-
-def test_encode_refuses_frames_that_do_not_match_the_logged_lens(sequence: Sequence, files: ZipSequenceFiles, tmp_path: Path) -> None:
-    pytest.importorskip("turbojpeg", reason="PyTurboJPEG is a dataforge-env dependency")
-    job = encode_job(files, "exo/cam01/images", sequence.frames, tmp_path / "cam01.mp4", (1, 2), aria_camera(sequence.glasses[0], 0))
-    with pytest.raises(ValueError, match="the logged lens is"):
-        job()

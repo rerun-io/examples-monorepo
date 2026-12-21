@@ -1,0 +1,9 @@
+# Raw file types of insta360, read from one Insta360 X4-series SD-card dump: DCIM and MISC, 38 clips, file names only (tools/dev/doc_inventory.py pin).
+Camera*/LRV_*_*_*_*.lrv
+Camera*/LRV_*_*_*_*.lrv.pb
+Camera*/VID_*_*_*_*.insv
+Camera*/VID_*_*_*_*.insv.pb
+DCIM/.editinfo_list.list
+DCIM/fileinfo_list.list
+MISC/RECRST_IDX*.SUCC
+MISC/VID_*_*_*_*.insv.thumb*x*

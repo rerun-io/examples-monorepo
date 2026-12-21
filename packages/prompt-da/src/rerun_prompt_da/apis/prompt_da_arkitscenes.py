@@ -2,43 +2,48 @@
 
 This module reads RGB, prompt depth, confidence, calibration, and poses from a
 local Rerun catalog, completes depth frame-by-frame, fuses a final TSDF mesh,
-and writes a replaceable ``promptda`` layer back to the dataset.
+and writes a replaceable ``promptda`` layer back to the dataset. The depth is a
+10-bit ``DepthVideoStream`` encoded as the dataforge ARKit depth layer is
+(the same ``DEPTH_METER``, ``simplecv.depth_video``'s QP, GOP and chunk defaults).
 """
 
 import ctypes
 import gc
 from collections.abc import Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
-import depth_png
 import numpy as np
-import open3d as o3d
 import pyarrow as pa
 import rerun as rr
 import torch
 import torch.nn.functional as F
-from arkitscenes_download.ingest.blueprint import DEPTH_RANGE_MM, make_blueprint
-from arkitscenes_download.ingest.catalog import DEFAULT_CATALOG_URL, ORIENTATIONS
-from arkitscenes_download.ingest.cells import landscape_quarter_turns, portrait_from_segment_row
-from arkitscenes_download.ingest.paths import DEPTH_PROMPTDA, PROMPTDA_MESH, TIMELINE
-from arkitscenes_download.ingest.recording import atomic_recording
+from arkitscenes_download.cells import landscape_quarter_turns
+from arkitscenes_download.paths import (
+    APPLICATION_ID,
+    CATALOG_NAME,
+    DEFAULT_CATALOG_URL,
+    DEPTH_METER,
+    DEPTH_PROMPTDA,
+    DEPTH_RANGE_CODES,
+    PROMPTDA_MESH,
+    VIDEO_WIDE,
+)
 from einops import rearrange
 from jaxtyping import Float, UInt8, UInt16
 from numpy import ndarray
 from rerun.catalog import CatalogClient, DatasetEntry, OnDuplicateSegmentLayer, RegistrationOperation
 from rerun.experimental.dataloader import RerunIterableDataset
 from simplecv.camera_parameters import Intrinsics, rescale_intri
-from simplecv.catalog_layers import register_named_blueprint
-from simplecv.ops.tsdf_depth_fuser import Open3DFuser, log_fused_mesh
-from simplecv.rerun_log_utils import mesh_bounding_geometry
+from simplecv.catalog_layers import atomic_recording
+from simplecv.depth_video import DEPTH_CHUNK_FRAMES, codes_from_millimetres, encode_depth_av1, log_depth_video
+from simplecv.rerun_live_mesh import front_faced_mesh
 from torch import Tensor
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from rerun_prompt_da.apis.arkitscenes_shared import (
-    ARKITSCENES_DATASET,
     NATIVE_FPS,
     connect_catalog,
     filter_depth_for_fusion,
@@ -47,8 +52,9 @@ from rerun_prompt_da.apis.arkitscenes_shared import (
     stride_for,
 )
 from rerun_prompt_da.apis.prompt_da_trt_polycam import network_image_hw
-from rerun_prompt_da.promptda_stream import PromptDABatch, PromptDACollate, promptda_dataset
+from rerun_prompt_da.promptda_stream import PromptDABatch, PromptDACollate, prompt_mm_per_code, promptda_dataset
 from rerun_prompt_da.trt_predictor import PromptDATrtPredictor
+from rerun_prompt_da.tsdf_fusion import TsdfRsFuser
 
 PROMPTDA_LAYER = "promptda"
 
@@ -68,10 +74,9 @@ class PDAArkitScenesConfig:
     """Process every segment that does not yet have a PromptDA layer."""
     catalog_url: str = DEFAULT_CATALOG_URL
     """URL of the local Rerun catalog server."""
-    dataset_name: str = "arkitscenes-v2"
-    """Catalog dataset to read segments from and register layers on. Distinct from
-    ``ARKITSCENES_DATASET``, which is the recording application id shared by every
-    layer RRD regardless of which catalog dataset serves them."""
+    dataset_name: str = CATALOG_NAME
+    """Catalog dataset to read segments from and register layers on (``dataforge-register arkitscenes`` creates it, with the
+    "with PromptDA" layout among its blueprints)."""
     output_dir: Path = Path("data/promptda")
     """Directory for generated layer RRDs (``<output_dir>/<segment_id>.rrd``, corpus layer-major naming)."""
     target_fps: float = 10.0
@@ -87,8 +92,6 @@ class PDAArkitScenesConfig:
     fusion is decode-bound so finer voxels are effectively free in wall time)."""
     register: bool = True
     """Register each completed RRD as a replacement PromptDA layer."""
-    update_blueprint: bool = True
-    """Register portrait and landscape blueprints containing PromptDA views."""
 
 
 @dataclass(slots=True)
@@ -127,36 +130,59 @@ class CompletedPromptDABatch:
     """Native frame height and width in catalog orientation."""
 
 
-def log_promptda_frame(
-    recording: rr.RecordingStream, timestamp_ns: int, predicted_depth_hw: UInt16[ndarray, "h w"]
-) -> None:
-    """Log one encoded PromptDA depth frame on the layer's duration timeline.
+@dataclass(slots=True)
+class PromptDADepthVideo:
+    """PromptDA depth gathered into whole chunks: each full chunk is encoded and logged as one ``DepthVideoStream`` chunk.
 
-    Args:
-        recording: PromptDA layer recording stream.
-        timestamp_ns: Frame timestamp on ``video_time``, in nanoseconds.
-        predicted_depth_hw: Full-resolution uint16 depth in millimetres with shape ``(H, W)``.
+    A chunk of ``DEPTH_CHUNK_FRAMES`` (whole GOPs) is its own encode, so a segment never holds more than one chunk of
+    full-resolution depth and every chunk starts on a keyframe. Call ``flush`` once after the last frame.
     """
-    rr.set_time(TIMELINE, duration=np.timedelta64(timestamp_ns, "ns"), recording=recording)
-    rr.log(
-        DEPTH_PROMPTDA,
-        # TODO(rerun#upstream): drop depth_range once the viewer auto-ranges encoded depth (see DEPTH_RANGE_MM in ingest/blueprint.py).
-        rr.EncodedDepthImage(blob=depth_png.encode(np.ascontiguousarray(predicted_depth_hw)), media_type="image/png", meter=1000.0, depth_range=DEPTH_RANGE_MM),
-        recording=recording,
-    )
+
+    recording: rr.RecordingStream
+    """PromptDA layer recording stream."""
+    times_ns: list[int] = field(default_factory=list)
+    """``video_time`` of each pending frame, in nanoseconds."""
+    codes: list[UInt16[ndarray, "h w"]] = field(default_factory=list)
+    """Pending frames as depth-video codes."""
+    logged_static: bool = False
+    """The static components went out with the first chunk."""
+
+    def add(self, timestamp_ns: int, predicted_depth_hw: UInt16[ndarray, "h w"]) -> None:
+        """Queue one full-resolution millimetre depth frame; a full chunk is encoded and logged at once."""
+        self.times_ns.append(timestamp_ns)
+        self.codes.append(codes_from_millimetres(predicted_depth_hw, DEPTH_METER))
+        if len(self.codes) == DEPTH_CHUNK_FRAMES:
+            self.flush()
+
+    def flush(self) -> None:
+        """Encode and log the pending frames; the first chunk also logs the static components."""
+        if not self.codes:
+            return
+        log_depth_video(
+            self.recording,
+            DEPTH_PROMPTDA,
+            encode_depth_av1(self.codes),
+            times_ns=np.asarray(self.times_ns, dtype=np.int64),
+            frame_indices=None,
+            meter=DEPTH_METER,
+            color_reference=f"/{VIDEO_WIDE}",
+            depth_range=DEPTH_RANGE_CODES,
+            with_static=not self.logged_static,
+        )
+        self.times_ns, self.codes, self.logged_static = [], [], True
 
 
 def fuse_and_log_batch(
     batch: CompletedPromptDABatch,
-    recording: rr.RecordingStream,
-    fuser: Open3DFuser,
+    depth_video: PromptDADepthVideo,
+    fuser: TsdfRsFuser,
     max_depth_meter: float,
 ) -> int:
     """Log and fuse one completed batch in row order.
 
     Args:
         batch: CPU-resident inference results and matching sensor metadata.
-        recording: PromptDA layer recording stream.
+        depth_video: The layer's PromptDA depth stream.
         fuser: Segment TSDF accumulator.
         max_depth_meter: Furthest predicted depth retained for fusion, in metres.
 
@@ -169,7 +195,7 @@ def fuse_and_log_batch(
         predicted_depth_hw: UInt16[ndarray, "h w"] = np.ascontiguousarray(np.rot90(batch.depth_mm_bhw[row], -batch.quarter_turns))
         fusion_depth_hw: UInt16[ndarray, "fh fw"] = np.ascontiguousarray(np.rot90(batch.depth_model_mm_bhw[row], -batch.quarter_turns))
         confidence_hw: UInt8[ndarray, "h2 w2"] = batch.confidence_bhw[row]
-        log_promptda_frame(recording, timestamp_ns, predicted_depth_hw)
+        depth_video.add(timestamp_ns, predicted_depth_hw)
         filtered_depth_hw: UInt16[ndarray, "h w"] = filter_depth_for_fusion(
             fusion_depth_hw,
             confidence_hw,
@@ -219,6 +245,7 @@ def grid_batches(
         collate_fn=PromptDACollate(
             samples,
             device,
+            prompt_mm_per_code(dataset_entry, segment_id),
             quarter_turns=quarter_turns,
             timestamp_step_ns=round(1_000_000_000 / NATIVE_FPS) * stride,
         ),
@@ -229,7 +256,6 @@ def grid_batches(
 def run_segment(
     batches: Iterable[PromptDABatch],
     segment_id: str,
-    portrait: bool,
     rrd_path: Path,
     predictor: PromptDATrtPredictor,
     *,
@@ -242,7 +268,6 @@ def run_segment(
     Args:
         batches: Landscape-oriented inference batches in timeline order.
         segment_id: Catalog segment identifier (the recording id).
-        portrait: Whether the segment's embedded blueprint uses the portrait layout.
         rrd_path: Layer RRD destination; written atomically.
         predictor: Cached TensorRT PromptDA predictor.
         max_depth_range_meter: Furthest predicted depth retained for TSDF fusion.
@@ -250,13 +275,14 @@ def run_segment(
         expected_frames: Frames the source could have produced, for the skipped count.
     """
     rrd_path.parent.mkdir(parents=True, exist_ok=True)
-    fuser: Open3DFuser = Open3DFuser(fusion_resolution=depth_fusion_resolution, max_fusion_depth=max_depth_range_meter)
+    fuser: TsdfRsFuser = TsdfRsFuser(voxel_size_m=depth_fusion_resolution, max_depth_m=max_depth_range_meter)
     inferred_frames: int = 0
     pending_batch: Future[int] | None = None
     with (
-        atomic_recording(rrd_path, segment_id, send_properties=False) as recording,
+        atomic_recording(rrd_path, application_id=APPLICATION_ID, recording_id=segment_id, send_properties=False) as recording,
         ThreadPoolExecutor(max_workers=1, thread_name_prefix="promptda-rrd") as executor,
     ):
+        depth_video: PromptDADepthVideo = PromptDADepthVideo(recording)
         for batch in tqdm(batches, desc=f"PromptDA {segment_id}", unit="batch"):
             inference_result: tuple[UInt16[ndarray, "b h w"], UInt16[ndarray, "b nh nw"]] = run_promptda_batch(
                 predictor,
@@ -294,27 +320,16 @@ def run_segment(
                 world_T_cam_b44=batch.world_T_cam_b44,
                 stored_hw=batch.stored_hw,
             )
-            pending_batch = executor.submit(fuse_and_log_batch, completed_batch, recording, fuser, max_depth_range_meter)
+            pending_batch = executor.submit(fuse_and_log_batch, completed_batch, depth_video, fuser, max_depth_range_meter)
         if pending_batch is not None:
             inferred_frames += pending_batch.result()
+        depth_video.flush()
         if inferred_frames == 0:
             raise RuntimeError(f"segment {segment_id!r} produced zero inferred frames")
-        mesh: o3d.geometry.TriangleMesh = fuser.get_mesh()
-        mesh.compute_vertex_normals()
-        vertices: Float[ndarray, "n 3"] = np.asarray(mesh.vertices)
-        log_fused_mesh(PROMPTDA_MESH, mesh, recording=recording)
-        # Embed the PromptDA layout in this layer, framed on the fused mesh (the
-        # same per-sequence treatment the base layer gives the ARKit mesh). Sent at
-        # the end of the stream so it wins blueprint activation when the segment's
-        # layers load together in the viewer.
-        if len(vertices) > 0:
-            rr.send_blueprint(
-                make_blueprint(portrait=portrait, framing=mesh_bounding_geometry(vertices), include_promptda=True),
-                recording=recording,
-            )
-    # Open3D's TSDF churn leaves ~0.6 GB of freed native pages per segment resident in
-    # glibc arenas (measured: OOM at 142 GB after 234 segments). The fuser, executor and
-    # recording are out of scope here, so return those pages to the OS at the boundary.
+        rr.log(PROMPTDA_MESH, front_faced_mesh(fuser.get_mesh()), static=True, recording=recording)
+    # Per-segment native churn (measured with the Open3D fuser: ~0.6 GB of freed pages per segment stayed resident in
+    # glibc arenas, OOM at 142 GB after 234 segments). The fuser, executor and recording are out of scope here, so
+    # return those pages to the OS at the boundary.
     gc.collect()
     _MALLOC_TRIM(0)
     skipped_decodes: int = 0 if expected_frames is None else expected_frames - inferred_frames
@@ -324,7 +339,6 @@ def run_segment(
 def process_segment(
     dataset_entry: DatasetEntry,
     segment_id: str,
-    portrait: bool,
     quarter_turns: int,
     config: PDAArkitScenesConfig,
     predictor: PromptDATrtPredictor,
@@ -334,7 +348,6 @@ def process_segment(
     return run_segment(
         batches,
         segment_id,
-        portrait,
         config.output_dir / f"{segment_id}.rrd",
         predictor,
         max_depth_range_meter=config.max_depth_range_meter,
@@ -369,7 +382,6 @@ def main(config: PDAArkitScenesConfig) -> None:
         image_hw=network_image_hw((1440, 1920), config.max_image_size),
         batch_size=config.batch_size,
     )
-    portrait_by_id: dict[str, bool] = {str(row["rerun_segment_id"]): portrait_from_segment_row(row) for row in rows}
     quarter_turns_by_id: dict[str, int] = {str(row["rerun_segment_id"]): landscape_quarter_turns(row) for row in rows}
     results: list[SegmentResult] = []
     registration_handles: list[RegistrationOperation] = []
@@ -377,7 +389,6 @@ def main(config: PDAArkitScenesConfig) -> None:
         result: SegmentResult = process_segment(
             dataset_entry,
             segment_id,
-            portrait_by_id[segment_id],
             quarter_turns_by_id[segment_id],
             config,
             predictor,
@@ -393,15 +404,6 @@ def main(config: PDAArkitScenesConfig) -> None:
             )
     for registration_handle in registration_handles:
         registration_handle.wait()
-
-    if config.register and config.update_blueprint:
-        # The portrait/landscape pair is shared with the ARKitScenes ingest under the same names: replace whatever
-        # holds them, and leave the dataset's other blueprints (the segment-table one) alone.
-        for orientation, is_portrait in ORIENTATIONS:
-            blueprint_path: Path = config.output_dir / f"{ARKITSCENES_DATASET}-{orientation}.rbl"
-            blueprint_path.parent.mkdir(parents=True, exist_ok=True)
-            make_blueprint(portrait=is_portrait, include_promptda=True).save(f"arkitscenes-{orientation}", blueprint_path)
-            register_named_blueprint(dataset_entry, blueprint_path.resolve().as_uri(), orientation, set_default=is_portrait)
 
     print(f"segments processed: {len(results)}")
     print(f"frames inferred: {sum(r.inferred_frames for r in results)}")

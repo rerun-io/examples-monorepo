@@ -7,10 +7,13 @@ import cv2
 import numpy as np
 import open3d as o3d
 import pyarrow as pa
-from arkitscenes_download.ingest.paths import TIMELINE
+import torch
+import torch.nn.functional as functional
+from arkitscenes_download.paths import TIMELINE
 from jaxtyping import Float32, Int64, UInt8, UInt16
 from numpy import ndarray
 from scipy.spatial.transform import Rotation
+from torch import Tensor
 
 from gauss_surf.catalog import SegmentReader, TimedeltaNs, _single_instance, match_exact_timestamps, table_timestamps
 from gauss_surf.contracts import RIG_QUATERNION_COLUMN, RIG_TRANSLATION_COLUMN, ULTRAWIDE_QUATERNION_COLUMN, ULTRAWIDE_TRANSLATION_COLUMN
@@ -219,6 +222,42 @@ def undistort_rgb(
     return rectified_hw3
 
 
+class BatchedUndistortion:
+    """Reuse one device grid with OpenCV INTER_LINEAR sampling and zero borders."""
+
+    def __init__(self, remap: Undistortion, device: torch.device) -> None:
+        source: Float32[Tensor, "h w 2"] = torch.from_numpy(np.stack((remap.source_x_hw, remap.source_y_hw), axis=-1)).to(device=device)
+        height: int = source.shape[0]
+        width: int = source.shape[1]
+        # One zero pixel on each edge covers the entire support of bilinear sampling.
+        source[..., 0].clamp_(-1.0, float(width))
+        source[..., 1].clamp_(-1.0, float(height))
+        base: Float32[Tensor, "h w 2"] = source.floor()
+        base[..., 0].clamp_(max=width - 1)
+        base[..., 1].clamp_(max=height - 1)
+        fraction: Float32[Tensor, "h w 2"] = source - base
+        self.dx: Float32[Tensor, "h w 1"] = fraction[..., :1]
+        self.dy: Float32[Tensor, "h w 1"] = fraction[..., 1:]
+        self.left: Int64[Tensor, "h w"] = base[..., 0].long() + 1
+        self.top: Int64[Tensor, "h w"] = base[..., 1].long() + 1
+
+    def __call__(self, frames: UInt8[Tensor, "b h w 3"]) -> UInt8[Tensor, "b h w 3"]:
+        """Rectify a uint8 RGB batch of shape (B,H,W,3) on its input device."""
+        if frames.shape[1:3] != self.left.shape or frames.shape[-1] != 3:
+            raise ValueError("Undistortion remap dimensions must match the RGB frame")
+        padded: UInt8[Tensor, "b ph pw 3"] = functional.pad(frames, (0, 0, 1, 1, 1, 1))
+
+        # OpenCV 5's RGB path interpolates horizontally then vertically with fused multiply-add.
+        def horizontal(y: Int64[Tensor, "h w"]) -> Float32[Tensor, "b h w 3"]:
+            left: Float32[Tensor, "b h w 3"] = padded[:, y, self.left].float()
+            right: Float32[Tensor, "b h w 3"] = padded[:, y, self.left + 1].float()
+            return torch.addcmul(left, right - left, self.dx)
+
+        upper: Float32[Tensor, "b h w 3"] = horizontal(self.top)
+        lower: Float32[Tensor, "b h w 3"] = horizontal(self.top + 1)
+        return torch.addcmul(upper, lower - upper, self.dy).round().to(torch.uint8)
+
+
 def depth_meters_to_uint16_mm(depth_m_hw: Float32[ndarray, "h w"]) -> UInt16[ndarray, "h w"]:
     """Quantize metre z-depth to uint16 millimetres with a zero invalid sentinel.
 
@@ -369,21 +408,21 @@ def raycast_batch_z_depth(
     K_rect_33: Float32[ndarray, "3 3"],
     world_from_camera_b44: Float32[ndarray, "batch 4 4"],
     image_wh: tuple[int, int],
+    *,
+    rescale_to_camera_z: bool = False,
 ) -> Float32[ndarray, "batch h w"]:
     """Raycast several camera poses into z-depth with one Embree traversal.
 
-    ``create_rays_pinhole`` builds unnormalized camera directions ``(x, y, 1)``,
-    whose camera-space z component is exactly ``1.0``. ``t_hit`` is therefore
-    already z-depth and the per-ray rescale that :func:`raycast_z_depth`
-    performs is a no-op (measured maximum absolute difference 1.9e-6). Skipping
-    it, and casting a whole batch of frames in a single ``cast_rays`` call,
-    removes the dominant per-frame cost of the ultrawide depth pass.
+    The depth-only batch CLI uses the pinhole hit parameter. The paired signal
+    stage preserves the per-ray float32 rescale because even a sub-micrometre
+    difference can change the stored millimetre at a rounding boundary.
 
     Args:
         scene: Open3D tensor raycasting scene containing the world-space mesh.
         K_rect_33: float32 rectified pinhole intrinsics shaped ``3 3``.
         world_from_camera_b44: float32 camera-to-world transforms shaped ``batch 4 4``.
         image_wh: Output image width and height.
+        rescale_to_camera_z: Match the single-frame raycast exactly.
 
     Returns:
         float32 camera-space z-depth in metres shaped ``batch h w``. Misses are zero.
@@ -395,19 +434,14 @@ def raycast_batch_z_depth(
     if len(world_from_camera_b44) == 0:
         raise ValueError("Batched raycasting requires at least one camera pose")
     K_33: Float32[ndarray, "3 3"] = np.asarray(K_rect_33, dtype=np.float32)
+    camera_from_world: Float32[ndarray, "batch 4 4"] = np.linalg.inv(world_from_camera_b44)
     rays_bhw6: Float32[ndarray, "batch h w 6"] = np.stack(
-        [
-            scene.create_rays_pinhole(
-                o3d.core.Tensor(K_33),
-                o3d.core.Tensor(np.linalg.inv(world_from_camera_44).astype(np.float32)),
-                width,
-                height,
-            ).numpy()
-            for world_from_camera_44 in world_from_camera_b44
-        ]
+        [scene.create_rays_pinhole(o3d.core.Tensor(K_33), o3d.core.Tensor(pose), width, height).numpy() for pose in camera_from_world]
     )
-    raycast: dict[str, o3d.core.Tensor] = scene.cast_rays(o3d.core.Tensor(rays_bhw6.reshape(-1, 6)))
-    depth_bhw: Float32[ndarray, "batch h w"] = raycast["t_hit"].numpy().astype(np.float32).reshape(len(world_from_camera_b44), height, width)
+    raycast: dict[str, o3d.core.Tensor] = scene.cast_rays(o3d.core.Tensor.from_numpy(rays_bhw6))
+    depth_bhw: Float32[ndarray, "batch h w"] = raycast["t_hit"].numpy()
+    if rescale_to_camera_z:
+        depth_bhw *= np.einsum("bj,bhwj->bhw", camera_from_world[:, 2, :3], rays_bhw6[..., 3:])
     depth_bhw[~np.isfinite(depth_bhw)] = 0.0
     depth_bhw[depth_bhw <= 0.0] = 0.0
     return depth_bhw

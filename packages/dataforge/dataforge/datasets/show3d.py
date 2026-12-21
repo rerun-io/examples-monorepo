@@ -10,10 +10,11 @@ from typing import ClassVar, Literal
 import pyarrow as pa
 import pyarrow.parquet as pq
 import rerun.blueprint as rrb
+from huggingface_hub import hf_hub_download
 from serde import from_dict
 
 from dataforge import archives, blueprints, paths, schema, transports, writing
-from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig
+from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, RemoteSequence
 from dataforge.datasets.show3d_captions import Caption, write_captions_layer
 from dataforge.datasets.show3d_hands import (
     HandFrame,
@@ -110,17 +111,29 @@ class Show3dConfig(DataforgeDatasetConfig):
     """Split to discover from the union of both indexes."""
     object_scenes_first: bool = True
     """Prioritize scenes with an object-pose annotation."""
-    keep_raw: bool = False
-    """Keep source MP4s after success; small sidecars are always kept."""
     revision: str = REVISION
     """Pinned Hub commit; a deliberate override must be a full lowercase commit SHA."""
 
     def __post_init__(self) -> None:
+        super().__post_init__()
         transports.require_commit_sha(self.revision)
+
+    @property
+    def smoke_segments(self) -> tuple[str, ...]:
+        """The smallest scenes covering hand and object optional annotations (Hub listing sizes, 2026-12-07)."""
+        return (
+            "SAN822/dumbbell_tapping_fcb5",  # the smallest with hand pose (32 MB): hand_pose and hand_mesh
+            "SPI102/keyboard_toss-away_83ef",  # the smallest with object pose (76 MB): object_pose and object_mesh
+        )
 
 
 class Show3dDataset(DataforgeDataset[Show3dConfig, IndexRow]):
     """Publish each missing layer, then remove only the scene videos."""
+
+    selects_in_discover = True
+    """``discover()`` takes scene ids or ``subject/scene`` keys and fails on one absent from the split."""
+    download_selects = True
+    """``download()`` fetches the shared indexes and checks the selection against them; scenes come at convert."""
 
     layers: tuple[str, ...] = (
         paths.BASE_LAYER,
@@ -131,6 +144,10 @@ class Show3dDataset(DataforgeDataset[Show3dConfig, IndexRow]):
         paths.HAND_MESH_LAYER,
     )
     """SHOW3D publication and loading order."""
+
+    final_per_raw = 0.61
+    """The full corpus in ``dataforge-show3d-rrd`` (all 2,130 listed scenes, 564.5 GB listed -> 344.2 GB over the six layers,
+    2026-12-07); the 2026-12-01 smoke run's two scenes wrote 0.67 and 0.71."""
 
     def download(self) -> None:
         transports.hf_fetch(
@@ -147,6 +164,38 @@ class Show3dDataset(DataforgeDataset[Show3dConfig, IndexRow]):
             f"object scenes={sum(source.has_object_pose for _, source in sources)}"
         )
         print("  convert fetches one scene bundle at a time; calibration and annotations are retained")
+
+    def remote_files(self) -> transports.RemoteFiles:
+        """One row per selected scene: every file under ``scenes/<key>/`` and its hand pose, caption and object pose; the indexes,
+        hand profiles and object meshes (``download``) come first. Convert then finds its inputs on disk (``fetch_missing``)."""
+        self.download()
+        listed: dict[str, list[transports.HfFileInfo]] = scene_files(transports.hf_list_files(REPO_ID, self.config.revision))
+        rows: dict[str, list[transports.HfFileInfo]] = {identity.sequence_key: listed.get(identity.sequence_key, []) for identity, _ in self.discover()}
+        return transports.RemoteFiles(
+            {key: transports.hf_jobs(REPO_ID, files, local_dir=self.config.root, revision=self.config.revision) for key, files in rows.items()}
+        )
+
+    def raw_files(self, identity: SequenceIdentity, source: IndexRow) -> tuple[Path, ...]:
+        """Every file of the scene's streamed row: what is under ``scenes/<key>/`` and its hand pose, caption and object pose.
+        The indexes, hand profiles and object meshes other scenes share stay."""
+        key: str = identity.sequence_key
+        scene: list[Path] = [path for path in (self.config.root / "scenes" / key).rglob("*") if path.is_file()]
+        return (*scene, *(self.config.root / name for name in (hand_pose_file(key), caption_file(key), object_pose_file(key))))
+
+    def remote_sequences(self) -> list[RemoteSequence]:
+        """Every scene of the indexes (``subject/scene``, grouped by subject: one person's hands and objects), sized from one Hub
+        listing: its ``scenes/`` files plus its hand pose, caption and object pose; the two index parquets come from the Hub cache."""
+        indexed: set[str] = set()
+        for split in ("train", "test"):
+            table: pa.Table = pq.read_table(
+                hf_hub_download(REPO_ID, f"dataset_index_{split}.parquet", repo_type="dataset", revision=self.config.revision), columns=["subject_id", "scene_id", "num_frames"]
+            )
+            indexed.update(f"{row['subject_id']}/{row['scene_id']}" for row in table.to_pylist() if row["num_frames"] > 0)
+        return [
+            RemoteSequence(key, sum(file.size_bytes for file in files), tuple(file.path for file in files), group=key.split("/")[0])
+            for key, files in scene_files(transports.hf_list_files(REPO_ID, self.config.revision)).items()
+            if key in indexed
+        ]
 
     def discover(self) -> list[tuple[SequenceIdentity, IndexRow]]:
         pairs: list[tuple[SequenceIdentity, IndexRow]] = []
@@ -194,7 +243,7 @@ class Show3dDataset(DataforgeDataset[Show3dConfig, IndexRow]):
 
     def wanted_layers(self, identity: SequenceIdentity, source: IndexRow, *, force: bool) -> dict[str, bool]:
         """Layers selected by availability and existing outputs."""
-        targets: dict[str, Path] = self.targets(identity)
+        targets: dict[str, Path] = self.targets(identity, force=force)
         mesh: str | None = mesh_name(source.object_alias)
         return {
             paths.BASE_LAYER: not writing.should_skip(targets[paths.BASE_LAYER], force=force),
@@ -225,7 +274,7 @@ class Show3dDataset(DataforgeDataset[Show3dConfig, IndexRow]):
         self.fetch_missing(self.planned_files(identity, source, wants=wants))
 
     def convert(self, identity: SequenceIdentity, source: IndexRow, *, force: bool) -> Path:
-        targets: dict[str, Path] = self.targets(identity)
+        targets: dict[str, Path] = self.targets(identity, force=force)
         alias: str = source.object_alias
         mesh: str | None = mesh_name(alias)
         wants: dict[str, bool] = self.wanted_layers(identity, source, force=force)
@@ -309,9 +358,6 @@ class Show3dDataset(DataforgeDataset[Show3dConfig, IndexRow]):
             written.append(paths.HAND_MESH_LAYER)
         if clock is not None:  # a captions-only rebuild reads no frame clock and reports no capture length
             self.timer.capture_s = float(clock.times_ns[-1] - clock.times_ns[0]) / 1e9
-        if wants[paths.BASE_LAYER] and not self.config.keep_raw:
-            for video in scene_dir.glob("*.mp4"):
-                video.unlink()
         print(f"done {identity.sequence_key}: {', '.join(written)}")
         return targets[paths.BASE_LAYER]
 
@@ -359,6 +405,21 @@ class Show3dDataset(DataforgeDataset[Show3dConfig, IndexRow]):
             rrb.Spatial3DView(name="Scene", origin="/world", contents=preview_world_contents(), eye_controls=CARD_EYE),
             blueprints.camera_view(headset.source_name, headset.rig, headset.cam, contents=pane_contents(headset)),
         )
+
+
+def scene_files(listing: list[transports.HfFileInfo]) -> dict[str, list[transports.HfFileInfo]]:
+    """Each scene's files in a Hub listing, by ``subject/scene``: everything under ``scenes/<key>/`` plus its hand pose,
+    caption and object pose, in key order."""
+    scenes: dict[str, list[transports.HfFileInfo]] = {}
+    for file in listing:
+        parts: list[str] = file.path.split("/")
+        if parts[0] == "scenes" and len(parts) > 3:
+            scenes.setdefault("/".join(parts[1:3]), []).append(file)
+    annotation: dict[str, str] = {name: key for key in scenes for name in (hand_pose_file(key), caption_file(key), object_pose_file(key))}
+    for file in listing:
+        if file.path in annotation:
+            scenes[annotation[file.path]].append(file)
+    return dict(sorted(scenes.items()))
 
 
 def metadata_files(key: str) -> list[str]:

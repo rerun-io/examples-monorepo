@@ -1,6 +1,6 @@
 """tartanair: the download of one trajectory's zip members, and the NED -> RDF conversions of the converter.
 
-The unit tests use in-memory zips on the fake Hub and hand-made poses and IMU samples. The integration test converts the first
+The unit tests serve in-memory zips through a fake CDN (``hub_zip.HubZip``'s resolve and range GET) and use hand-made poses and IMU samples. The integration test converts the first
 2 s of a downloaded trajectory and reads the layers back the way a consumer does; it skips naming the trajectory
 when the raw data is not on this machine.
 """
@@ -22,30 +22,70 @@ if TYPE_CHECKING:
     from dataforge.datasets.tartanair import CameraSet
 
 
-def test_download_lands_only_the_trajectory_members_from_the_pinned_zips_and_resumes(
+def test_download_lands_only_the_camera_set_members_from_the_pinned_zips_and_resumes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from hub_fake import HubStore  # pyrefly: ignore[missing-import]
+    from dataforge import hub_zip
+    from dataforge.datasets.tartanair import TartanAirConfig
 
-    from dataforge.datasets import tartanair
-    from dataforge.datasets.tartanair import CAMERA_SETS, HF_REPO, HF_REVISION, TartanAirConfig
-
-    hub = HubStore({HF_REPO: HF_REVISION})
-    archives: list[str] = ["imu", *(f"image_{camera.name}" for cameras in CAMERA_SETS.values() for camera in cameras)]
-    for archive in archives:
+    zips: dict[str, bytes] = {}
+    for archive in ("imu", "image_lcam_fish", "image_rcam_fish", "image_lcam_front"):
         members: dict[str, bytes] = {f"Env/Data_easy/{number}/{archive}/{number}.txt": number.encode() * 100 for number in ("P000", "P001")}
-        hub.add(HF_REPO, f"Env/Data_easy/{archive}.zip", zip_bytes(members), lfs=True)
-    hub.install(monkeypatch, tartanair)
+        zips[f"Env/Data_easy/{archive}.zip"] = zip_bytes(members)
+    resolved: list[str] = []
+
+    def resolve(self: hub_zip.HubZip) -> tuple[str, int]:  # the CDN URL is the zip's repo path in this fake
+        path: str = self.path
+        resolved.append(path)
+        if path not in zips:
+            raise RuntimeError(f"{path}: resolve answered HTTP 404, not a redirect to the CDN")
+        return path, len(zips[path])
+
+    monkeypatch.setattr(hub_zip.HubZip, "resolve", resolve)
+    monkeypatch.setattr(hub_zip.HubZip, "get", lambda self, span: zips[self.url][span.start : span.stop])
     config = TartanAirConfig(root=tmp_path, trajectories=("Env/easy/P000",))
     config.setup().download()
-    landed: list[str] = sorted(path.relative_to(tmp_path).as_posix() for path in tmp_path.rglob("*.txt"))
+    archives: list[str] = ["imu", "image_lcam_fish", "image_rcam_fish"]
+    landed: list[str] = sorted(path.relative_to(tmp_path).as_posix() for path in tmp_path.rglob("*") if path.is_file())
     assert landed == sorted(f"Env/Data_easy/P000/{archive}/P000.txt" for archive in archives)
-    assert [call.paths[0] for call in hub.calls] == [f"Env/Data_easy/{archive}.zip" for archive in archives]
+    assert resolved == [f"Env/Data_easy/{archive}.zip" for archive in archives]
     assert capsys.readouterr().out.rstrip().endswith("0 already complete")
     config.setup().download()
     assert capsys.readouterr().out.rstrip().endswith(f"; {len(archives)} already complete")
     with pytest.raises(FileNotFoundError, match="no member under Env/Data_easy/P002/"):
         TartanAirConfig(root=tmp_path, trajectories=("Env/easy/P002",)).setup().download()
+
+
+def test_download_gives_every_worker_thread_its_own_session_and_reads_each_zip_once_per_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from dataforge import hub_zip
+    from dataforge.datasets.tartanair import TartanAirConfig
+
+    zips: dict[str, bytes] = {}
+    for archive in ("imu", "image_lcam_fish", "image_rcam_fish"):
+        members: dict[str, bytes] = {f"Env/Data_easy/{number}/{archive}/{number}.txt": number.encode() * 100 for number in ("P000", "P001")}
+        zips[f"Env/Data_easy/{archive}.zip"] = zip_bytes(members)
+    resolved: list[str] = []
+    sessions: dict[threading.Thread, set[int]] = {}  # thread objects, not idents: a finished pool's idents are reused
+
+    def resolve(self: hub_zip.HubZip) -> tuple[str, int]:
+        path: str = self.path
+        resolved.append(path)
+        return path, len(zips[path])
+
+    def get(self: hub_zip.HubZip, span: hub_zip.Span) -> bytes:
+        sessions.setdefault(threading.current_thread(), set()).add(id(self.session_of()))
+        return zips[self.url][span.start : span.stop]
+
+    monkeypatch.setattr(hub_zip.HubZip, "resolve", resolve)
+    monkeypatch.setattr(hub_zip.HubZip, "get", get)
+    TartanAirConfig(root=tmp_path, trajectories=("Env/easy/P000", "Env/easy/P001")).setup().download()
+    assert sorted(resolved) == sorted(zips)  # both trajectories from one read of each zip
+    assert all(len(ids) == 1 for ids in sessions.values())
+    assert len({session for ids in sessions.values() for session in ids}) == len(sessions)
 
 
 def test_rig_pose_of_a_north_east_down_pose_in_the_z_up_world() -> None:
@@ -184,14 +224,25 @@ def test_two_seconds_of_a_real_trajectory_agree_across_gt_gyro_and_frames(
     ((identity, source),) = dataset.discover()
     base: rrc.ChunkStore = read_back(dataset.convert(identity, source, force=False))
     gt: rrc.ChunkStore = read_back(dataset.targets(identity)[paths.GT_LAYER])
+    metadata: rrc.ChunkStore = read_back(dataset.targets(identity)[paths.SENSOR_METADATA_LAYER])
 
     rig: dict[str, object] = static_values(base, schema.rig_path(0))
     assert rig["reference"] == "imu_00"
-    imu_node: dict[str, object] = static_values(base, schema.imu_path(0, 0))
-    assert imu_node["applied_time_shift_ns"] == 0
+    assert "applied_ns" not in static_values(base, schema.imu_path(0, 0))  # IMU metadata lives in its own layer
+    imu_node: dict[str, object] = static_values(metadata, schema.imu_path(0, 0))
+    assert imu_node["applied_ns"] == 0  # simplecv.ImuTimeShift
+    assert static_values(metadata, schema.WORLD)["magnitude_ms2"] == 9.8  # simplecv.Gravity
     for name in ("gyro_noise_density", "accel_noise_density", "gyro_bias_random_walk", "accel_bias_random_walk", "rate_hz"):
         assert imu_node[name] > 0.0  # pyrefly: ignore[unsupported-operation]
     assert recording_properties(base, "capture")["start_time_ns"] == 0
+    # table_fields() names columns by string, so a renamed property would strand a card field silently.
+    written: set[str] = {
+        name for store in (base, gt) for name in store.reader(index=None, contents="/__properties/**").to_arrow_table().column_names if name.startswith("property:")
+    }
+    fields = dataset.table_fields()
+    declared: set[str] = {field.column for field in (*fields.cards, *fields.table)}
+    assert declared, "tartanair shows every property column unless it names the ones a card should carry"
+    assert declared <= written, f"table_fields() names columns no layer writes: {sorted(declared - written)}"
     frame_ns: list[int] = []
     for index, camera in enumerate(CAMERA_SETS[camera_set]):
         pinhole: dict[str, object] = static_values(base, schema.pinhole_path(0, index))
@@ -215,3 +266,23 @@ def test_two_seconds_of_a_real_trajectory_agree_across_gt_gyro_and_frames(
             integrated = integrated * Rotation.from_rotvec(0.5 * (rates[j] + rates[j + 1]) * 0.01)
         relative: Rotation = world_R_rig[first].inv() * world_R_rig[last]
         assert np.degrees((integrated.inv() * relative).magnitude()) < 0.5
+
+
+def test_imu_metadata_states_a_zero_shift_on_the_imu_and_the_synthesis_gravity_once_on_the_world(tmp_path: Path) -> None:
+    import rerun as rr
+    import rerun.chunk as rrc
+    from conftest import read_back, static_values  # pyrefly: ignore[missing-import]
+
+    from dataforge import schema
+    from dataforge.datasets import tartanair
+
+    path: Path = tmp_path / "imu.rrd"
+    with rr.RecordingStream("tartanair-test", recording_id="t") as recording:
+        recording.save(path)
+        tartanair.log_imu_metadata(recording)
+    store: rrc.ChunkStore = read_back(path)
+    imu_node: dict[str, object] = static_values(store, schema.imu_path(0, 0))
+    assert imu_node["applied_ns"] == 0  # simplecv.ImuTimeShift
+    assert imu_node["rate_hz"] == 100.0  # simplecv.ImuCalibration, the synthetic 100 Hz
+    assert "gravity_ms2" not in imu_node, "gravity is the world's, stated once on /world"
+    assert static_values(store, "/world")["magnitude_ms2"] == 9.8  # simplecv.Gravity: the value the synthetic IMU used

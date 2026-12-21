@@ -37,18 +37,19 @@ from colsfm.database import (
 )
 from colsfm.export import (
     EVERY_FRAME_METADATA_SUBPATH,
+    KEYFRAME_METADATA_SUBPATH,
     write_colmap_model,
-    write_optimised_frames_meta,
     write_pose_files,
     write_tum_file,
 )
 from colsfm.extrinsic_refinement import ExtrinsicRefinementOptions, ExtrinsicRefinementResult, refine_extrinsics
-from colsfm.features import ExtractionReport, FeatureOptions, extract_features
+from colsfm.features import ExtractionReport, FeatureOptions, ResidentFeatureCache, extract_features
 from colsfm.frame_manifest import FrameSource
 from colsfm.frame_poses import every_frame_meta
 from colsfm.frames import colour_points
 from colsfm.frames_meta import FRAMES_META_NAME, FramesMeta, RigFrame, read_frames_meta, write_frames_meta
 from colsfm.geometry import TumPose
+from colsfm.imu import ImuTrack
 from colsfm.keyframe_selection import KeyframeSelection, apply_selection, select_keyframes
 from colsfm.loop_closure import (
     LoopClosureConfig,
@@ -68,6 +69,7 @@ from colsfm.matching import (
 )
 from colsfm.pairs import pair_mix, select_pairs
 from colsfm.pose_graph import PoseGraphEdge, PoseGraphResult, RigNode, sequential_edges, solve_pose_graph
+from colsfm.prior_alignment import align_reconstruction, transform_frames_meta
 from colsfm.reconstruction import PosedModel, build_reconstruction, gauge_camera_params_id
 from colsfm.retrieval import RetrievalIndex, build_retrieval_index
 from colsfm.rig_geometry import RigFrameIndex, rig_frame_index, rig_geometry
@@ -79,6 +81,8 @@ from colsfm.run_lifecycle import (
 )
 from colsfm.run_report import (
     ExtrinsicChange,
+    PriorAlignment,
+    ViBaReport,
     extrinsic_changes,
     write_loop_edges,
 )
@@ -257,7 +261,7 @@ def run_keyframe_selection_stage(options: SelectionOptions) -> KeyframeSelection
 
 
 def run_feature_extraction_stage(
-    options: PipelineOptions, selected: FramesMeta, feature_options: FeatureOptions, frames: FrameSource
+    options: PipelineOptions, selected: FramesMeta, feature_options: FeatureOptions, frames: FrameSource, feature_cache: ResidentFeatureCache | None = None,
 ) -> ExtractionReport:
     """Create the COLMAP database and run ALIKED over the selected keyframes.
 
@@ -281,6 +285,7 @@ def run_feature_extraction_stage(
         options.input_dir,
         [keyframe.image_name for keyframe in selected.keyframes],
         feature_options,
+        feature_cache=feature_cache,
         frames=frames,
     )
 
@@ -308,7 +313,7 @@ def run_pair_selection_stage(selected: FramesMeta, config: CusfmConfig) -> list[
     return pairs
 
 
-def run_matching_stage(options: PipelineOptions, pairs: Sequence[ImagePair], matching_options: MatchingOptions, frames: FrameSource) -> MatchReport:
+def run_matching_stage(options: PipelineOptions, pairs: Sequence[ImagePair], matching_options: MatchingOptions, frames: FrameSource, feature_cache: ResidentFeatureCache | None = None) -> MatchReport:
     """Match and verify every selected pair into the database.
 
     Args:
@@ -321,7 +326,7 @@ def run_matching_stage(options: PipelineOptions, pairs: Sequence[ImagePair], mat
         The match report: per-pair raw and inlier counts, the device used and the
         wall time.
     """
-    return match_pairs(options.database_path, list(pairs), matching_options, frames)
+    return match_pairs(options.database_path, list(pairs), matching_options, frames, feature_cache)
 
 
 @dataclass(frozen=True, slots=True)
@@ -383,6 +388,7 @@ def run_loop_closure_stage(
     *,
     enabled: bool,
     frames: FrameSource | None = None,
+    feature_cache: ResidentFeatureCache | None = None,
     loop_pairs_in_mapper: LoopPairsInMapper = "pose-checked",
 ) -> LoopClosureStageResult:
     """Retrieve, match and verify loop candidates.
@@ -411,7 +417,11 @@ def run_loop_closure_stage(
         return LoopClosureStageResult(edges=[], num_pairs_matched=0)
     _warn_about_closed_loop_gates(pose_graph_config)
 
-    descriptors: dict[int, Descriptors] = read_descriptors_from_database(database_path)
+    descriptors: dict[int, Descriptors] = (
+        read_descriptors_from_database(database_path)
+        if feature_cache is None
+        else {image_id: item.descriptors_fp16.numpy().astype(np.float32) for image_id, item in feature_cache.images.items()}
+    )
     if not descriptors:
         print("[colsfm] loop closure: the database holds no descriptors; no loop edges")
         return LoopClosureStageResult(edges=[], num_pairs_matched=0)
@@ -430,7 +440,11 @@ def run_loop_closure_stage(
     config: LoopClosureConfig = LoopClosureConfig.from_pose_graph(pose_graph_config)
     # Read once and handed to the plan: the keypoints are the same file either side of
     # the batch match, and on RoboCap they are 148 MB.
-    keypoints: dict[int, Keypoints] = read_keypoints_batch(database_path, index.image_ids, dtype=np.float64)
+    keypoints: dict[int, Keypoints] = (
+        read_keypoints_batch(database_path, index.image_ids, dtype=np.float64)
+        if feature_cache is None
+        else {image_id: feature_cache.images[image_id].keypoints_xy.astype(np.float64) for image_id in index.image_ids}
+    )
 
     # Learned before the loop stage matches anything: the database holds stage 4's pairs only.
     rig_index: RigFrameIndex = rig_frame_index(frames_meta)
@@ -454,8 +468,11 @@ def run_loop_closure_stage(
         f"{len(plan.mapper_only_rig_pairs)} more rig pairs beyond the prior bound but inside the {radius_m:.1f} m covisibility radius "
         "matched for the mapper only"
     )
+    if feature_cache is not None:
+        # Retrieval has already read descriptors; release GPU cache before any FlexGlue pass runs.
+        feature_cache.retain_for_loops = False
     if missing_pairs:
-        match_pairs(database_path, missing_pairs, matching_options, frames)
+        match_pairs(database_path, missing_pairs, matching_options, frames, feature_cache)
 
     # One handle for the whole verification pass: a plan of tens of thousands of pairs
     # would otherwise pay a SQLite open and close per `match_fn` call.
@@ -665,6 +682,32 @@ def run_extrinsic_refinement_stage(
     )
 
 
+def run_vi_ba_stage(
+    options: PipelineOptions,
+    model: PosedModel,
+    meta: FramesMeta,
+    track: ImuTrack,
+    *,
+    depth_threshold: float,
+) -> ViBaReport | None:
+    """Refine the mapped reconstruction with the pre-probed IMU track, performing no catalog I/O."""
+    from colsfm.vi_ba import refine_visual_inertial
+
+    stamps: dict[int, int] = {f.synced_sample_id: f.timestamp_microseconds * 1000 for f in meta.rig_frames()}
+    report: ViBaReport | None = refine_visual_inertial(
+        model.reconstruction,
+        model.reference,
+        track,
+        stamps,
+        threads=options.ba_num_threads or options.num_threads,
+        refine_camera_model=options.refine_camera_model,
+        depth_threshold=depth_threshold,
+    )
+    if report is None:
+        print(f"[colsfm] IMU off ({options.imu}): no covered rig intervals")
+    return report
+
+
 @dataclass(frozen=True, slots=True)
 class ExportStageResult:
     """Stage 8: the four artifacts a cuSFM run leaves behind."""
@@ -678,6 +721,8 @@ class ExportStageResult:
     """Points that got a colour from the source imagery."""
     pose_files: list[Path]
     """Every TUM trajectory written, per-camera files first."""
+    prior_alignment: PriorAlignment | None = None
+    """Similarity applied to the model and poses before publication."""
 
 
 def run_export_stage(
@@ -700,16 +745,23 @@ def run_export_stage(
     """
     num_coloured: int = colour_points(mapping.reconstruction, frames)
     print(f"[colsfm] export: coloured {num_coloured}/{mapping.num_points3D} points from the source imagery")
-    write_colmap_model(options.output_dir, mapping.reconstruction)
     # `camera_to_world` comes straight off the adjusted reconstruction, so it stays
     # consistent with whatever extrinsics were just written next to it.
-    optimised: FramesMeta = write_optimised_frames_meta(options.output_dir, mapped_meta, optimised_camera_poses(mapping.reconstruction), "ALIGNMENT")
+    optimised: FramesMeta = mapped_meta.with_camera_to_world(optimised_camera_poses(mapping.reconstruction), "ALIGNMENT")
     registered: set[int] = {int(image_id) for image_id, image in mapping.reconstruction.images.items() if image.has_pose}
     every_frame: FramesMeta = every_frame_meta(input_meta, optimised, registered)
+    alignment: PriorAlignment | None = align_reconstruction(mapping.reconstruction, input_meta) if options.align_to_prior else None
+    transform: pycolmap.Sim3d | None = alignment.sim3d() if alignment is not None else None
+    # Align vehicle poses separately because a similarity scales offsets but calibration stays metric.
+    written: list[Path] = write_pose_files(options.output_dir, every_frame, alignment=transform)
+    if transform is not None:
+        optimised = transform_frames_meta(optimised, transform)
+        every_frame = transform_frames_meta(every_frame, transform)
+    write_colmap_model(options.output_dir, mapping.reconstruction)
+    write_frames_meta(options.output_dir / KEYFRAME_METADATA_SUBPATH, optimised)
     write_frames_meta(options.output_dir / EVERY_FRAME_METADATA_SUBPATH, every_frame)
-    written: list[Path] = write_pose_files(options.output_dir, every_frame)
     print(
         f"[colsfm] export: sparse/ model, kpmap/keyframes/{FRAMES_META_NAME}, every-frame poses for {len(every_frame.rig_frames())} rig frames "
         f"({len(optimised.rig_frames())} mapped), {len(written)} TUM files"
     )
-    return ExportStageResult(optimised=optimised, every_frame=every_frame, num_coloured=num_coloured, pose_files=written)
+    return ExportStageResult(optimised=optimised, every_frame=every_frame, num_coloured=num_coloured, pose_files=written, prior_alignment=alignment)

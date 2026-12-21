@@ -25,11 +25,10 @@ from dataforge.datasets.hot3d_layers import write_object_meshes, write_object_po
 from dataforge.datasets.hot3d_source import DEVICES, Device, Hot3dSource, Metadata, manifest_path, read_asset_census
 from dataforge.datasets.hot3d_vrs import Scene, read_scene
 from dataforge.identity import SequenceIdentity
-from dataforge.jpeg import decode_jpeg_frames, jpeg_frame_source
 from dataforge.objects import strip_texture_transform
 from dataforge.records import read_json
 from dataforge.umetrack_hands import read_hand_profile
-from dataforge.video_encoding import AV1_CQ, AV1_GOP, encode_frames_to_mp4
+from dataforge.video_encoding import AV1_CQ, AV1_GOP, FrameSource, encode_frames_to_mp4
 from dataforge.vrs import VrsFile, VrsImageReader
 
 
@@ -165,17 +164,8 @@ def test_nvenc_native_color_gray_rotation_and_no_b_frames(hot3d_source: tuple[De
                 break
         clip = tmp_path / f"{index}.mp4"
         jpegs = [record.image for record in islice(VrsImageReader(scene.vrs, model.stream_id).images(), 3)]
-        frame_source = jpeg_frame_source(jpegs[0])
         count = encode_frames_to_mp4(
-            decode_jpeg_frames(jpegs, source=frame_source),
-            clip,
-            source=frame_source,
-            fps=30,
-            cq=AV1_CQ,
-            gop=AV1_GOP,
-            rotate_cw_quarter_turns=1,
-            filter_threads=1,
-            ffmpeg=nvenc_ffmpeg,
+            jpegs, clip, source=FrameSource("jpeg"), fps=30, cq=AV1_CQ, gop=AV1_GOP, rotate_cw_quarter_turns=1, ffmpeg=nvenc_ffmpeg
         )
         assert count == 3
         with av.open(str(clip)) as container:

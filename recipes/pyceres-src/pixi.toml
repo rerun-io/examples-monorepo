@@ -1,0 +1,6 @@
+[package]
+name = "pyceres-src"
+version = "2.7.0.2eeeca7"
+
+[package.build]
+backend = { name = "pixi-build-rattler-build", version = "*" }

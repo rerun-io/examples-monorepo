@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use kornia_image::{Image, ImageSize};
 
+use super::geometry::pyramid_level_fits;
 use super::u16::pyrdown_floor_u16_with_scratch;
 
 /// Opaque identity of one complete pyramid build.
@@ -73,17 +74,12 @@ pub enum PyramidPlanError {
 /// Rejects reductions whose source is smaller than three pixels per side,
 /// and input dimensions that cannot fit in a u16 allocation.
 pub fn check_u16_geometry(size: ImageSize, max_level: usize) -> Result<(), PyramidPlanError> {
-    let (mut width, mut height) = (size.width, size.height);
-    for _ in 0..max_level {
-        if width < 3 || height < 3 {
-            return Err(PyramidPlanError::TooSmall {
-                width: size.width,
-                height: size.height,
-                max_level,
-            });
-        }
-        width /= 2;
-        height /= 2;
+    if !pyramid_level_fits(size.width, size.height, max_level) {
+        return Err(PyramidPlanError::TooSmall {
+            width: size.width,
+            height: size.height,
+            max_level,
+        });
     }
     let layout_error = || PyramidPlanError::LayoutOverflow {
         width: size.width,
@@ -168,12 +164,25 @@ impl PyramidPlanU16 {
             });
         }
         self.generation = BuildGeneration::next();
-        self.levels[0]
-            .as_slice_mut()
-            .copy_from_slice(source.as_slice());
-        for level in 1..self.levels.len() {
-            let (lower, upper) = self.levels.split_at_mut(level);
-            pyrdown_floor_u16_with_scratch(&lower[level - 1], &mut upper[0], &mut self.scratch);
+        let (base, reduced) = self.levels.split_at_mut(1);
+        let mut copy = || base[0].as_slice_mut().copy_from_slice(source.as_slice());
+        // Read the first reduction directly from the source. In the caller's
+        // pool a second worker can copy level zero while the levels build.
+        let parallel = !self.scratch.is_empty()
+            && source.as_slice().len() >= 256 * 1024
+            && crate::caller_pool_threads().is_some();
+        let reduce = || {
+            let mut input = source;
+            for output in reduced {
+                pyrdown_floor_u16_with_scratch(input, output, &mut self.scratch);
+                input = output;
+            }
+        };
+        if parallel {
+            rayon::join(reduce, copy);
+        } else {
+            copy();
+            reduce();
         }
         Ok(())
     }

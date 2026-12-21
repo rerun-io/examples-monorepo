@@ -15,7 +15,7 @@ from typing import ClassVar, TypeVar
 import rerun.blueprint as rrb
 
 from dataforge import blueprints, paths, schema, writing
-from dataforge.datasets.base import DataforgeDataset, FrameLimitedConfig
+from dataforge.datasets.base import DataforgeDataset, FrameLimitedConfig, RemoteSequence
 from dataforge.datasets.mamma_body import PosedPerson, SmplxBody, fetch_models
 from dataforge.datasets.mamma_download import fetch_sequence, verify_release
 from dataforge.datasets.mamma_layers import (
@@ -96,7 +96,7 @@ class MammaConfig(FrameLimitedConfig):
     """Registry key and CLI subcommand; ``--family`` picks the catalog dataset."""
     _target: type = field(default_factory=lambda: MammaDataset)
     family: Family | SynFamily = "eval"
-    """Catalog family to work on; also the catalog dataset (``mamma-<family>``). ``syn`` and ``syn-bedlam`` are MammaSyn."""
+    """Catalog family to work on; also the catalog dataset (``dataforge-mamma-<family>``). ``syn`` and ``syn-bedlam`` are MammaSyn."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "mamma")
     """Release root, read only."""
     model_root: Path = field(default_factory=lambda: paths.raw_root() / "mamma-body-models")
@@ -111,8 +111,39 @@ class MammaConfig(FrameLimitedConfig):
 
     @property
     def name(self) -> str:
-        """Catalog dataset and identity ``dataset`` part: one per family."""
+        """Identity ``dataset`` part, and the catalog dataset after the ``dataforge-`` prefix: one per family."""
         return f"{self.command}-{self.family}"
+
+    @property
+    def smoke_segments(self) -> tuple[str, ...]:
+        """Per family, two of its smallest sequences that differ in what they ship."""
+        smoke: dict[Family | SynFamily, tuple[str, ...]] = {
+            "eval": (
+                "extra/070525_BedlamLab_Eval_WarmUp_00202_1",  # Extra: the only set with markers (0.38 GB)
+                "dance/250225_WestCoastSwing_Improv22_03675_03676_1",  # Dance: 32 cameras, per-vertex visibility, two people (0.45 GB)
+            ),
+            "markerless-dance": (
+                "140725_Breakdancemarkers_Improv_2_03686_1_1_1",  # the smallest (0.29 GB), one dancer
+                "050825_WestCoastSwing_UnderArmTurn_03688_03689_1",  # a couple dance (0.36 GB)
+            ),
+            "markerless-multiple-people": (
+                "260216_MultiMama_3_hands_stack_huddle_110001_1",  # the smallest (0.25 GB), 3 people
+                "260216_MultiMama_6_pass_clap_111111_1",  # 6 people, the most a sequence holds (0.35 GB)
+            ),
+            "markerless-iphones": (
+                "indoors/crossing_arms",  # converted by the 2026-12-01 smoke run
+                "outdoors/tapping_on_shoulder",  # the smallest outdoor one (0.26 GB)
+            ),
+            "syn": (
+                "harmony4d_train_1_NC_200_00_contact/be_HsuS3iLSSWWZ_seq_000129",  # Interactions with contact labels (0.31 GB), converted 2026-12-01
+                "interhand_2-6_NC_200_01/be_LGVHtwB-Rwek_seq_000108",  # Hands: the smallest of its dataset directory (0.96 GB)
+            ),
+            "syn-bedlam": (
+                "20221019_1_250_highbmihand_closeup_suburb_c/seq_000000",  # a closeup batch: shipped turned a quarter, turned back
+                "20221024_3-10_100_batch01handhair_static_highSchoolGym/seq_000000",  # static camera, 3-10 people (the smallest batch)
+            ),
+        }
+        return smoke[self.family]
 
     def setup(self) -> DataforgeDataset:
         """The MPI families' dataset, or MammaSyn's for ``syn`` and ``syn-bedlam``."""
@@ -138,8 +169,20 @@ def select_sequences(config: MammaConfig, pairs: list[tuple[SequenceIdentity, So
     return [(identity, source) for identity, source in pairs if identity.sequence_key in config.sequences]
 
 
+def refuse_selection_without_fetch_into(config: MammaConfig) -> None:
+    """``download`` verifies the whole release in place and fetches only with ``fetch_into``: a selection without it would be
+    accepted and then ignored, so it is refused before any fetch."""
+    if config.sequences is not None and config.fetch_into is None:
+        raise ValueError(f"dataforge-download mamma --family {config.family} verifies the whole release; --sequences needs --fetch-into")
+
+
 class MammaDataset(DataforgeDataset[MammaConfig, MammaSequence]):
     """Convert one sequence at a time from the release in place."""
+
+    selects_in_discover = True
+    """``discover()`` takes exact sequence keys (``select_sequences``)."""
+    download_selects = True
+    """``download()`` takes a selection only with ``--fetch-into`` (it refuses one without) and checks every key first."""
 
     @property
     def family(self) -> Family:
@@ -166,7 +209,11 @@ class MammaDataset(DataforgeDataset[MammaConfig, MammaSequence]):
         return SmplxBody(self.config.model_root)
 
     def download(self) -> None:
-        """Fetch the SMPL-X models and verify the release in place; with ``fetch_into``, prove the MPI download on ``sequences``."""
+        """Fetch the SMPL-X models and verify the release in place; with ``fetch_into``, prove the MPI download on ``sequences``.
+
+        Every selected key must name a verified sequence before the first proof fetch: a typo fails the run instead of
+        shrinking the proof."""
+        refuse_selection_without_fetch_into(self.config)
         fetched: int = fetch_models(self.config.model_root)
         sequences, problems = verify_release(self.config.root, self.family)
         print(f"{self.config.name} download: {len(sequences)} sequences verified in place under {self.config.root}; {fetched} SMPL-X file(s) fetched")
@@ -176,14 +223,32 @@ class MammaDataset(DataforgeDataset[MammaConfig, MammaSequence]):
             if self.config.sequences is None:
                 raise ValueError("--fetch-into proves the MPI download on chosen sequences: name them with --sequences (the release is ~221 GB)")
             paths.require_outside([self.config.fetch_into], roots=[*paths.NAS_RAW_ROOTS, self.config.root])
-            for sequence in sequences:
-                key: str = SequenceIdentity(self.config.name, sequence.parts).sequence_key
-                if key in self.config.sequences:
-                    mismatches: list[str] = fetch_sequence(self.config.root, sequence, self.config.fetch_into)
-                    problems += mismatches
-                    print(f"  fetched {key} from the MPI server: {mismatches or 'identical to the release copy'}")
+            inventory: list[tuple[SequenceIdentity, MammaSequence]] = [(SequenceIdentity(self.config.name, sequence.parts), sequence) for sequence in sequences]
+            for identity, sequence in select_sequences(self.config, inventory, "sequence"):
+                mismatches: list[str] = fetch_sequence(self.config.root, sequence, self.config.fetch_into)
+                problems += mismatches
+                print(f"  fetched {identity.sequence_key} from the MPI server: {mismatches or 'identical to the release copy'}")
         if problems:
             raise ValueError(f"{self.config.name}: {len(problems)} problem(s) in the release, listed above")
+
+    final_per_raw = 0.35
+    """The full run of 2026-10-11 (all 251 sequences, ``docs/mamma.md`` Timing): 220 GB of release files became 77 GB of rrds.
+    Per family it spreads from 0.11 (eval, iPhones) to 0.50 (Dance) and 0.72 (multiple people)."""
+
+    def remote_sequences(self) -> list[RemoteSequence]:
+        """The family's sequences in the release under ``root``, sized from the files on disk: the release is read in place (the
+        MPI server needs a sign-in), so its local tree is the listing. Grouped by the path above the sequence (``singles``,
+        ``indoors``), else by collection; ``files`` is empty, since the release is never deleted."""
+        found, _ = discover_sequences(self.config.root, self.family)
+        return [
+            RemoteSequence(
+                "/".join(sequence.parts),
+                sum(path.stat().st_size for path in sequence.directory.rglob("*") if path.is_file()),
+                (),
+                group="/".join(sequence.parts[:-1]) or sequence.collection,
+            )
+            for sequence in found
+        ]
 
     def discover(self) -> list[tuple[SequenceIdentity, MammaSequence]]:
         found, skipped = discover_sequences(self.config.root, self.family)

@@ -14,12 +14,13 @@ import rerun as rr
 import rerun.blueprint as rrb
 import torch
 import torch.multiprocessing
-from arkitscenes_download.ingest.blueprint import DEPTH_RANGE_MM
-from arkitscenes_download.ingest.paths import (
+from arkitscenes_download.paths import (
     CAM_WIDE,
+    DATASET,
     DEPTH,
+    DEPTH_RANGE_MM,
+    PINHOLE_DEPTH,
     PINHOLE_WIDE,
-    PINHOLE_WIDE_LOWRES,
     RIG,
     TIMELINE,
     VIDEO_WIDE,
@@ -37,7 +38,7 @@ from tqdm import tqdm
 
 from rerun_prompt_da.apis.arkitscenes_shared import ARKITSCENES_DATASET
 from rerun_prompt_da.apis.prompt_da_trt_polycam import network_image_hw
-from rerun_prompt_da.promptda_stream import PromptDABatch, PromptDACollate, promptda_dataset
+from rerun_prompt_da.promptda_stream import PromptDABatch, PromptDACollate, prompt_mm_per_code, promptda_dataset
 from rerun_prompt_da.trt_predictor import PromptDATrtPredictor, preprocess_batch
 
 CLOUD_CATALOG_URL: str = "rerun://api.latest.cloud.rerun.io:443"
@@ -60,8 +61,8 @@ class CatalogDataConfig:
     """Catalog server URL."""
     dataset_name: str = ARKITSCENES_DATASET
     """Catalog dataset entry name."""
-    segments: tuple[str, ...] = ("42899799",)
-    """Segment ids to process sequentially; empty runs every registered segment."""
+    segments: tuple[str, ...] = (f"{DATASET}__42899799",)
+    """Recording ids (``arkitscenes__<video_id>``) to process sequentially; empty runs every registered segment."""
 
 
 @dataclass
@@ -94,7 +95,7 @@ def stream_blueprint(portrait: bool) -> rrb.Blueprint:
             rrb.Vertical(
                 rrb.Spatial2DView(name="RGB", origin=PINHOLE_WIDE, contents=["$origin/video"]),
                 rrb.Spatial2DView(
-                    name="prompt (ARKit LiDAR)", origin=PINHOLE_WIDE_LOWRES, overrides={f"/{DEPTH}": depth_range}
+                    name="prompt (ARKit LiDAR)", origin=PINHOLE_DEPTH, overrides={f"/{DEPTH}": depth_range}
                 ),
                 rrb.Spatial2DView(
                     name="PromptDA", origin=PINHOLE_PROMPTDA, overrides={f"/{DEPTH_PROMPTDA_STREAM}": depth_range}
@@ -127,7 +128,7 @@ def process_segment(dataset: DatasetEntry, segment_id: str, config: Config, pred
     # num_workers stays 0: the NVDEC decoder is CUDA-stateful and the collate tracks
     # its position on the sampling grid, so both need natural order in this process.
     loader: DataLoader = DataLoader(
-        samples, batch_size=config.batch_size, num_workers=0, collate_fn=PromptDACollate(samples, device)
+        samples, batch_size=config.batch_size, num_workers=0, collate_fn=PromptDACollate(samples, device, prompt_mm_per_code(dataset, segment_id))
     )
     grid_slots: int = samples.sample_index.total_samples
     first_batch: bool = True
@@ -170,7 +171,7 @@ def process_segment(dataset: DatasetEntry, segment_id: str, config: Config, pred
             prompt_mm_hw: UInt16[ndarray, "stored_prompt_h stored_prompt_w"] = batch.prompt_mm_bhw[row]
             predicted_mm_hw: UInt16[ndarray, "pred_h pred_w"] = predicted_mm_bhw[row]
             log_pinhole(PINHOLE_WIDE, K_native_33, batch.stored_hw, batch.stored_hw)
-            log_pinhole(PINHOLE_WIDE_LOWRES, K_native_33, batch.stored_hw, prompt_mm_hw.shape)
+            log_pinhole(PINHOLE_DEPTH, K_native_33, batch.stored_hw, prompt_mm_hw.shape)
             log_pinhole(PINHOLE_PROMPTDA, K_native_33, batch.stored_hw, predicted_mm_hw.shape)
             rr.log(DEPTH, rr.DepthImage(prompt_mm_hw, meter=1000.0))
             rr.log(DEPTH_PROMPTDA_STREAM, rr.DepthImage(predicted_mm_hw, meter=1000.0))

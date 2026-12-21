@@ -1,78 +1,55 @@
-//! `DepthVideoStream`: depth carried in the luma plane of a video stream.
-//!
-//! Out-of-tree scaffolding: a custom archetype made of built-in component types, deleted once `DepthVideoStream`
-//! ships in Rerun. Its descriptors are those of the in-tree prototype (`rerun.archetypes.DepthVideoStream`), so a
-//! recording works in both viewers. The Python helper in `depth_video_viewer/log.py` writes them with the stock SDK.
-//!
-//! All fields except `sample` are typically logged statically once per entity; `sample` is logged once per frame,
-//! as for `VideoStream`:
-//! - `codec` (required): only AV1 decodes at full bit depth here;
-//! - `sample`: one AV1 temporal unit per frame, no B-frames;
-//! - `meter`: linear codes per meter, `1000 / u` for codes in units of `u` millimetres (default 1000);
-//! - `use_log` (`Bool`): the codes are log codes (`crate::codes`) over `depth_min` to `depth_max` (`Scalar`, metres);
-//!   `meter` is then unused. Without it the codes are linear, as in older recordings;
-//! - `colormap` (default: Rerun's depth colormap);
-//! - `depth_range`: visible range in decoded units: codes for linear codes (default `[0, 2^bit_depth - 1]`), metres
-//!   for log codes (default `[depth_min, depth_max]`);
-//! - `point_fill_ratio`: 3D point radius as a fraction of the projected pixel size.
-
 use re_viewer::external::re_sdk_types::{
-    ArchetypeName, Component as _, ComponentDescriptor, ComponentIdentifier, ComponentType,
+    Archetype as _, ArchetypeName, Component as _, ComponentDescriptor, ComponentIdentifier,
+    archetypes::EncodedImage,
     components,
+    reflection::{
+        ArchetypeFieldFlags as Flags, ArchetypeFieldReflection, ArchetypeReflection,
+        reflection as sdk_reflection,
+    },
 };
 
-/// The archetype name the descriptors carry.
 pub const ARCHETYPE: &str = "rerun.archetypes.DepthVideoStream";
+pub const DEFAULT_METER: f32 = 1000.0;
 
-#[derive(Clone, Copy)]
-pub enum Field {
-    Codec,
-    Sample,
-    Meter,
-    UseLog,
-    DepthMin,
-    DepthMax,
-    Colormap,
-    DepthRange,
-    PointFillRatio,
+macro_rules! fields {
+    ($($variant:ident, $name:literal, $ty:ident, $display:literal, $flags:expr, $doc:literal;)+) => {
+        #[derive(Clone, Copy)]
+        pub enum Field { $($variant,)+ }
+
+        impl Field {
+            pub const ALL: &'static [Self] = &[$(Self::$variant,)+];
+
+            fn reflection(self) -> ArchetypeFieldReflection {
+                match self {
+                    $(Self::$variant => ArchetypeFieldReflection {
+                        name: $name, display_name: $display, component_type: components::$ty::name(),
+                        docstring_md: $doc, flags: $flags,
+                    },)+
+                }
+            }
+        }
+    };
+}
+
+fields! {
+    Codec, "codec", VideoCodec, "Codec", Flags::REQUIRED, "AV1 or H.265 (native only).";
+    Sample, "sample", VideoSample, "Sample", Flags::empty(), "One AV1 temporal unit or H.265 Annex B access unit per frame, no B-frames.";
+    Meter, "meter", DepthMeter, "Meter", Flags::UI_EDITABLE, "Linear codes per meter: `1000 / u` for `u` mm codes.";
+    UseLog, "use_log", Bool, "Use log", Flags::empty(), "Logarithmic codes over `depth_min`..`depth_max` (m).";
+    DepthMin, "depth_min", Scalar, "Depth min", Flags::empty(), "Minimum depth (m) for log or `LeRobot` codes.";
+    DepthMax, "depth_max", Scalar, "Depth max", Flags::empty(), "Maximum depth (m) for log or `LeRobot` codes.";
+    Shift, "shift", Scalar, "Shift", Flags::empty(), "LeRobot offset (m) before log; when set, code 0 means depth_min.";
+    Colormap, "colormap", Colormap, "Colormap", Flags::UI_EDITABLE, "Depth colormap.";
+    DepthRange, "depth_range", ValueRange, "Depth range", Flags::UI_EDITABLE, "Visible range in decoded units.";
+    PointFillRatio, "point_fill_ratio", FillRatio, "Point fill ratio", Flags::UI_EDITABLE, "3D point radius as a fraction of projected pixel size.";
+    MagnificationFilter, "magnification_filter", MagnificationFilter, "Magnification filter", Flags::UI_EDITABLE, "2D zoom filter (default: nearest).";
+    ColorReference, "color_reference", EntityPath, "Color reference", Flags::UI_EDITABLE, "Registered colour `VideoStream` entity for the 3D cloud (empty = colormap).";
 }
 
 impl Field {
-    const ALL: [Self; 9] = [
-        Self::Codec,
-        Self::Sample,
-        Self::Meter,
-        Self::UseLog,
-        Self::DepthMin,
-        Self::DepthMax,
-        Self::Colormap,
-        Self::DepthRange,
-        Self::PointFillRatio,
-    ];
-
-    /// Field name and component type.
-    fn name_and_type(self) -> (&'static str, ComponentType) {
-        match self {
-            Self::Codec => ("codec", components::VideoCodec::name()),
-            Self::Sample => ("sample", components::VideoSample::name()),
-            Self::Meter => ("meter", components::DepthMeter::name()),
-            Self::UseLog => ("use_log", components::Bool::name()),
-            Self::DepthMin => ("depth_min", components::Scalar::name()),
-            Self::DepthMax => ("depth_max", components::Scalar::name()),
-            Self::Colormap => ("colormap", components::Colormap::name()),
-            Self::DepthRange => ("depth_range", components::ValueRange::name()),
-            Self::PointFillRatio => ("point_fill_ratio", components::FillRatio::name()),
-        }
-    }
-
     pub fn descriptor(self) -> ComponentDescriptor {
-        let (field, component_type) = self.name_and_type();
-        let archetype = ArchetypeName::from(ARCHETYPE);
-        ComponentDescriptor {
-            archetype: Some(archetype),
-            component: ComponentIdentifier::from_archetype_field(archetype, field),
-            component_type: Some(component_type),
-        }
+        self.reflection()
+            .component_descriptor(ArchetypeName::from(ARCHETYPE))
     }
 
     pub fn component(self) -> ComponentIdentifier {
@@ -80,34 +57,123 @@ impl Field {
     }
 }
 
-pub fn all_components() -> Vec<ComponentDescriptor> {
-    Field::ALL.map(Field::descriptor).to_vec()
+pub fn reflection() -> (ArchetypeName, ArchetypeReflection) {
+    (
+        ArchetypeName::from(ARCHETYPE),
+        ArchetypeReflection {
+            display_name: "Depth video stream",
+            deprecation_summary: None,
+            scope: None,
+            fields: Field::ALL.iter().copied().map(Field::reflection).collect(),
+        },
+    )
 }
 
-/// Viewer default for `meter`: one unit is one millimetre.
-pub const DEFAULT_METER: f32 = 1000.0;
+pub fn all_components() -> Vec<ComponentDescriptor> {
+    Field::ALL.iter().copied().map(Field::descriptor).collect()
+}
 
-/// Viewer default for `point_fill_ratio`: points as wide as a pixel.
-pub const DEFAULT_POINT_FILL_RATIO: f32 = 1.0;
+/// `EncodedSegmentationImage`: class IDs as a lossless PNG.
+#[derive(Clone, Copy)]
+pub struct Mask;
+
+impl Mask {
+    pub fn name() -> ArchetypeName {
+        "rerun.archetypes.EncodedSegmentationImage".into()
+    }
+
+    pub fn component(field: &str) -> ComponentIdentifier {
+        ComponentIdentifier::from_archetype_field(Self::name(), field)
+    }
+
+    pub fn reflection() -> ArchetypeReflection {
+        // Inherit the SDK's wire types and field flags.
+        let mut schema = sdk_reflection().archetypes[&EncodedImage::name()].clone();
+        schema.display_name = "Encoded segmentation image";
+        schema.fields.retain_mut(|f| {
+            f.docstring_md = match f.name {
+                "blob" => "A grayscale or indexed PNG containing class IDs.",
+                "media_type" => "The PNG media type (`image/png`).",
+                "opacity" => "Opacity of the segmentation overlay.",
+                "draw_order" => f.docstring_md,
+                _ => return false,
+            };
+            true
+        });
+        schema
+    }
+
+    pub fn descriptors() -> Vec<ComponentDescriptor> {
+        Self::reflection()
+            .fields
+            .iter()
+            .map(|f| f.component_descriptor(Self::name()))
+            .collect()
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The Python helper and the prototype write `DepthVideoStream:<field>` under the full archetype name.
     #[test]
-    fn descriptors_match_the_python_helper() {
-        let codec = Field::Codec.descriptor();
+    fn descriptors_and_reflection_match() {
+        let (codec, fill) = (
+            Field::Codec.descriptor(),
+            Field::PointFillRatio.descriptor(),
+        );
         assert_eq!(codec.component.as_str(), "DepthVideoStream:codec");
         assert_eq!(codec.archetype.unwrap().as_str(), ARCHETYPE);
         assert_eq!(codec.component_type, Some(components::VideoCodec::name()));
+        assert_eq!(fill.component_type, Some(components::FillRatio::name()));
+        assert_eq!(fill.component.as_str(), "DepthVideoStream:point_fill_ratio");
+
+        let (name, refl) = reflection();
+        assert_eq!(name.as_str(), ARCHETYPE);
+        let described: Vec<_> = refl
+            .fields
+            .iter()
+            .map(|f| f.component_descriptor(name))
+            .collect();
+        assert_eq!(described, all_components());
+        assert!(described.contains(&Field::Shift.descriptor()));
         assert_eq!(
-            Field::PointFillRatio.descriptor().component_type,
-            Some(components::FillRatio::name())
+            Field::Shift.descriptor().component_type,
+            Some(components::Scalar::name())
         );
         assert_eq!(
-            Field::PointFillRatio.component().as_str(),
-            "DepthVideoStream:point_fill_ratio"
+            refl.required_fields().map(|f| f.name).collect::<Vec<_>>(),
+            ["codec"]
         );
+        let editable: Vec<_> = refl
+            .fields
+            .iter()
+            .filter(|f| f.is_ui_editable())
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(
+            editable,
+            [
+                "meter",
+                "colormap",
+                "depth_range",
+                "point_fill_ratio",
+                "magnification_filter",
+                "color_reference"
+            ]
+        );
+
+        let mask = Mask::reflection();
+        let req: Vec<_> = mask.required_fields().collect();
+        assert_eq!(req.len(), 1);
+        assert_eq!(
+            req[0].component(Mask::name()).as_str(),
+            "EncodedSegmentationImage:blob"
+        );
+        assert_eq!(
+            Some(req[0].component_type),
+            EncodedImage::descriptor_blob().component_type
+        );
+        assert_eq!(mask.fields.len(), 4);
     }
 }

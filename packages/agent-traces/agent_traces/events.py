@@ -1,12 +1,13 @@
 """Provider-neutral events at the parser, turn, and recording boundaries."""
 
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Literal, TypeAlias
 
 Scalar: TypeAlias = str | int | float | bool
 ToolKind: TypeAlias = Literal["shell", "file_read", "file_edit", "web_search", "mcp", "subagent", "plan", "image", "other"]
+AgentRelation: TypeAlias = Literal["subagent", "workflow", "swarm", "other"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,6 +168,15 @@ class Usage:
     cache_creation_1h_tokens: int | None = None
     """Tokens written to the one-hour cache."""
 
+    def add(self, other: "Usage") -> "Usage":
+        """Sum two usage records while keeping absent counters None when neither reports them."""
+        totals: dict[str, int | None] = {}
+        for counter in fields(Usage):
+            mine: int | None = getattr(self, counter.name)
+            theirs: int | None = getattr(other, counter.name)
+            totals[counter.name] = None if mine is None and theirs is None else (mine or 0) + (theirs or 0)
+        return Usage(**totals)
+
 
 @dataclass(frozen=True, slots=True)
 class UsageSample:
@@ -217,12 +227,18 @@ class TimedRecord:
 
 @dataclass(frozen=True, slots=True)
 class AgentMetadata:
-    """Optional provider labels for a child agent."""
+    """Lineage and optional provider labels for one folded child agent."""
 
     agent_type: str = ""
     """Provider role or agent type."""
     description: str = ""
-    """Provider description or nickname."""
+    """Provider description, nickname or child title."""
+    parent_agent_id: str = ""
+    """Parent agent identifier; empty string means direct child of the main agent."""
+    spawn_call_id: str = ""
+    """Parent tool call identifier that spawned this child, when known."""
+    relation: AgentRelation = "subagent"
+    """How this child relates to its parent."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,7 +257,7 @@ class Session:
     """Child events keyed by thread identifier."""
     skipped: Counter[str]
     """Omitted records by reason."""
-    agent: Literal["claude", "codex"] = "claude"
+    agent: Literal["claude", "codex", "antigravity", "opencode"] = "claude"
     """Provider."""
     source_sha256: str = ""
     """Fingerprint of transcript inputs and consumed extra inputs."""

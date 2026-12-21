@@ -8,7 +8,7 @@ use rerun::RecordingStream;
 
 use super::{
     COUNTERS_PATH, CROP_LABEL_HALF_SIZE, Content, FPS_PATH, LOG_STATUS_PATH, Layer, RIG_PATH, RUN_PATH, SLAM_STATUS_PATH, SceneSnapshot, TIMELINE,
-    TIMINGS_PATH, confidence_rgb, hand3d_path, mesh_path, pane_path, rgb, transform_from_isometry,
+    TIMINGS_PATH, TRAJECTORY_COLOR, confidence_rgb, hand3d_path, mesh_path, pane_path, rgb, transform_from_isometry,
 };
 use crate::frame::{NUM_CAMERAS, SMALL_SIZE};
 
@@ -193,9 +193,14 @@ fn relative_depth_component(d_rel_mm: &[f32; 21]) -> rerun::SerializedComponentB
 /// # Errors
 ///
 /// The SDK's error if a component fails to serialise.
-pub fn write_record(rec: &RecordingStream, record: &FrameRecord<'_>, content: Content) -> Result<(), rerun::RecordingStreamError> {
+pub fn write_record(
+    rec: &RecordingStream,
+    record: &FrameRecord<'_>,
+    content: Content,
+    space: super::PaneSpace,
+) -> Result<(), rerun::RecordingStreamError> {
     rec.set_time(TIMELINE, rerun::TimeCell::from_duration_nanos(record.scene.t_ns));
-    write_hands(rec, record, content.pane_scale())?;
+    write_hands(rec, record, space.scale())?;
     if content == Content::Full {
         write_scene(rec, record)?;
     }
@@ -211,7 +216,7 @@ fn write_hands(rec: &RecordingStream, record: &FrameRecord<'_>, k: f32) -> Resul
                 if let Some(vertices) = mesh {
                     let mut mesh = rerun::Mesh3D::update_fields().with_vertex_positions(vertices.iter().copied());
                     if let Some(triangles) = triangles {
-                        mesh = mesh.with_triangle_indices(triangles.iter().map(|&[a, b, c]| rerun::datatypes::UVec3D::new(a, b, c)));
+                        mesh = mesh.with_triangle_indices(triangles.iter().map(|&[a, b, c]| rerun::encodings::UVec3D::new(a, b, c)));
                     }
                     rec.log(mesh_path(side), &mesh)?;
                 }
@@ -276,7 +281,11 @@ fn write_scene(rec: &RecordingStream, record: &FrameRecord<'_>) -> Result<(), re
         rec.log(RIG_PATH, &rerun::Transform3D::clear_fields())?;
     }
     if let Some(edge) = scene.edge {
-        let line = rerun::LineStrips3D::update_fields().with_strips([edge.to_vec()]);
+        // Carry colour and radius with each strip instead of pre-logging static style chunks: Rerun 0.46 flags a 3D view error
+        // if LineStrips3D:colors/radii exist on an entity before any LineStrips3D:strips have been logged.
+        let line = rerun::LineStrips3D::new([edge.to_vec()])
+            .with_colors([rgb(TRAJECTORY_COLOR)])
+            .with_radii([0.004]);
         rec.log(format!("{RUN_PATH}/trajectory"), &line)?;
         rec.log(format!("{RUN_PATH}/trail"), &line)?;
     }

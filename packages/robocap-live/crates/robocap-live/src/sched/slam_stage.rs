@@ -30,7 +30,9 @@ use std::time::{Duration, Instant};
 
 use crate::downsample::SmallImages;
 use crate::frame::SLAM_CAMERAS;
-use crate::slam::{RateSelector, SlamConfig, SlamEstimator, SlamLane, SlamPose, SlamStatus};
+use crate::slam::{
+    RateSelector, SlamConfig, SlamError, SlamEstimator, SlamLane, SlamPose, SlamStatus,
+};
 use kornia_staging_sensors::imu::CombinedImuSample;
 
 use super::{SchedError, Shared, Stage, stage_error};
@@ -149,7 +151,12 @@ pub(super) fn slam_loop(
         if lookahead.is_some() {
             stats.with(|s| s.counters.slam_lookahead += 1);
         }
-        let pose = match slam.track_with_lookahead(index, t, images, lookahead) {
+        let reset_at = slam
+            .pending_index()
+            .map_or(index, |pending| pending.min(index));
+        let pose = match with_guard_resets(shared, &mut slam, reset_at, |slam| {
+            slam.track_with_lookahead(index, t, images, lookahead)
+        }) {
             Ok(pose) => pose,
             Err(error) => {
                 stats.with(|s| s.counters.slam_failures += 1);
@@ -160,7 +167,7 @@ pub(super) fn slam_loop(
                     format_args!("estimator error at frameset {index}: {error}"),
                 )?;
                 Some(SlamPose {
-                    resets: slam.resets,
+                    resets: slam.resets(),
                     ..SlamPose::untracked(index, t, SlamStatus::Failed)
                 })
             }
@@ -225,7 +232,7 @@ fn restart_slam(
     shared.stats.with(|s| s.counters.slam_resets += 1);
     eprintln!(
         "robocap-live: SLAM reset {}: {}",
-        slam.resets,
+        slam.resets(),
         cause.to_string().replace(['\r', '\n'], " ")
     );
     Ok(())
@@ -248,7 +255,7 @@ fn skip_frame(
 /// selected frame from ever reaching SLAM. Also used on EOF/stop, before closing the pose store.
 fn flush_slam(shared: &Shared, slam: &mut SlamEstimator) -> Result<(), SchedError> {
     if let Some(pending_index) = slam.pending_index() {
-        match slam.flush() {
+        match with_guard_resets(shared, slam, pending_index, SlamEstimator::flush) {
             Ok(Some(pose)) => {
                 shared.stats.record(Stage::SlamFlush, slam.last_call().0);
                 publish_slam(shared, pose);
@@ -266,4 +273,22 @@ fn flush_slam(shared: &Shared, slam: &mut SlamEstimator) -> Result<(), SchedErro
         }
     }
     Ok(())
+}
+
+/// Run one estimator call; when it returns `Ok` after divergence-guard resets, restart the pose store at `reset_at` and
+/// count them.
+fn with_guard_resets<T>(
+    shared: &Shared,
+    slam: &mut SlamEstimator,
+    reset_at: u64,
+    call: impl FnOnce(&mut SlamEstimator) -> Result<T, SlamError>,
+) -> Result<T, SlamError> {
+    let before = slam.resets();
+    let out = call(slam);
+    let added = slam.resets() - before;
+    if out.is_ok() && added > 0 {
+        shared.poses.reset(reset_at);
+        shared.stats.with(|s| s.counters.slam_resets += added);
+    }
+    out
 }

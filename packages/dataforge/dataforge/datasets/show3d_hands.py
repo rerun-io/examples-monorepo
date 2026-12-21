@@ -183,6 +183,7 @@ def write_hand_mesh_layer(identity: SequenceIdentity, clock: FrameClock, frames:
     only frames with a wrist and confidence > ``HAND_TRUST``, and writes an empty
     vertex row on every other frame so the viewer's latest-at never holds a stale mesh.
     """
+    skinned: dict[str, pa.Array] = {}
     with writing.atomic_recording(target, recording_id=identity.recording_id, send_properties=False) as recording:
         for side in hands.HAND_SIDES:
             poses: list[HandPose] = [frame.hand_poses[side.key] for frame in frames]
@@ -198,3 +199,5 @@ def write_hand_mesh_layer(identity: SequenceIdentity, clock: FrameClock, frames:
                 wrists[row, :3, 3] = pose.wrist_translation
                 wrists[row, 3, 3] = 1.0
             log_hand_meshes(recording, side, model, angles, wrists, trusted, times_ns=clock.times_ns, frame_indices=clock.frame_indices)
+            skinned[f"skinned_frames_{side.name}"] = pa.array([int(trusted.sum())], type=pa.int64())
+        recording.send_property(paths.HAND_MESH_LAYER, rr.AnyValues(trust_threshold=pa.array([HAND_TRUST], type=pa.float64()), **skinned))

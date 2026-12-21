@@ -34,9 +34,10 @@ from handtrack.data.catalog import (
     read_rig,
     read_statics,
 )
+from handtrack.data.rrd_video import RrdVideo
 from handtrack.data.segment_labels import SegmentLabels, segment_labels
 from handtrack.geometry.camera import CameraRig
-from handtrack.geometry.letterbox import NET_HEIGHT, NET_WIDTH, Letterbox
+from handtrack.geometry.letterbox import NET_HEIGHT, NET_WIDTH, Letterbox, as_stored
 from handtrack.hand.pose import HandPose
 from handtrack.models.detnet import Detections
 from handtrack.results import BoxSource, SegmentTrack, TrackMetadata
@@ -57,8 +58,8 @@ class SegmentData:
     timeline: HandTimeline
     labels: SegmentLabels
     """Ground truth for every timeline row, in row order."""
-    videos: tuple[ChunkedVideoDecoder, ...]
-    """One per camera, in ``rig.names`` order, over one shared reader."""
+    videos: tuple[ChunkedVideoDecoder, ...] | tuple[RrdVideo, ...]
+    """One per camera, in ``rig.names`` order, over one shared reader (or each from the base ``.rrd``: ``eval.coco_segment``)."""
     camera_angles: tuple[float, ...] = ()
     """Native camera roll for UmeTrack perspective crops (``catalog.camera_angles``). SHOW3D and HOT3D: 0 degrees (UmeTrack gets the native image and its own camera model);
     measured 2026-09-29 on 600 frames of show3d__HLU829: -90 -> L 40 / R 128 mm, 0 -> 28 / 46 mm, +90 -> 64 / 46 mm; the hands prefer
@@ -113,8 +114,9 @@ def decoded_frames(data: SegmentData, frames: int, device: torch.device) -> Iter
         position: Int64[ndarray, "f"] = np.clip(np.searchsorted(video.index.t_ns, times), 0, len(video) - 1)
         positions.append(position)
         matched.append(video.index.t_ns[position] == times)
-    for begin in range(0, frames, DECODE_CHUNK):
-        end: int = min(begin + DECODE_CHUNK, frames)
+    rows: int = DECODE_CHUNK if len(data.videos) <= 4 else DECODE_CHUNK // 4  # GSI's six 1080p cameras: 8 rows, ~0.6 GB less GPU memory
+    for begin in range(0, frames, rows):
+        end: int = min(begin + rows, frames)
         per_camera: list[UInt8[Tensor, "m 480 640"]] = []
         native: list[UInt8[Tensor, "m h w"]] = []
         for camera, decoder in enumerate(data.videos):
@@ -131,7 +133,7 @@ def decoded_frames(data: SegmentData, frames: int, device: torch.device) -> Iter
 
 @dataclass(frozen=True, slots=True)
 class DetNetAlone:
-    """DetNet on every frame and camera, net frame, on the CPU."""
+    """DetNet on every frame and camera, in its own net frame (``as_stored`` letterboxes), on the CPU."""
 
     circle: Float32[Tensor, "f c 2 3"]
     probability: Float32[Tensor, "f c 2"]
@@ -151,8 +153,11 @@ def run_tracker(
 ) -> TrackerRun:
     """Track rows 0..frames-1 in order; with ``detnet_alone``, also run DetNet on every camera of every decoded frame.
 
-    Without a tracker only the DetNet-alone pass runs (a quick DetNet evaluation).
+    Without a tracker only the DetNet-alone pass runs (a quick DetNet evaluation). The tracker's frames carry its legacy letterbox,
+    which turns Quest 3 portrait cameras sideways; DetNet-alone letterboxes the same decoded pixels as stored (``as_stored``).
     """
+    detnet_letterboxes: tuple[Letterbox, ...] = as_stored(data.letterboxes)
+    turned: bool = detnet_letterboxes != data.letterboxes
     start: float = time.perf_counter()
     results: list[FrameResult] = []
     circles: list[Float32[Tensor, "m c 2 3"]] = []
@@ -174,7 +179,10 @@ def run_tracker(
         m: int = chunk.shape[0]
         if detnet_alone is not None:
             alone_start: float = time.perf_counter()
-            detections: Detections = detnet_alone(chunk.reshape(m * cameras, NET_HEIGHT, NET_WIDTH), begin, torch.arange(cameras).repeat(m))
+            images: UInt8[Tensor, "m c 480 640"] = (
+                torch.stack([letterbox.apply(native) for letterbox, native in zip(detnet_letterboxes, decoded.native, strict=True)], dim=1) if turned else chunk
+            )
+            detections: Detections = detnet_alone(images.reshape(m * cameras, NET_HEIGHT, NET_WIDTH), begin, torch.arange(cameras).repeat(m))
             circles.append(detections.circle.reshape(m, cameras, 2, 3))
             probabilities.append(detections.probability.reshape(m, cameras, 2))
             detnet_alone_s += time.perf_counter() - alone_start
@@ -246,7 +254,7 @@ def detnet_alone_track(data: SegmentData, alone: DetNetAlone, meta: TrackMetadat
     f: int = alone.probability.shape[0]
     cameras: int = alone.probability.shape[1]
     reported: Bool[Tensor, "f c 2"] = alone.probability > threshold
-    box: Float32[Tensor, "f c 2 4"] = torch.where(reported[..., None], camera_boxes(data.letterboxes, alone.circle), torch.nan)
+    box: Float32[Tensor, "f c 2 4"] = torch.where(reported[..., None], camera_boxes(as_stored(data.letterboxes), alone.circle), torch.nan)
     source: Int8[Tensor, "f c 2"] = torch.where(reported, int(BoxSource.DETNET), int(BoxSource.NONE)).to(torch.int8)
     return SegmentTrack(
         meta=meta,

@@ -1,0 +1,58 @@
+[project]
+name = "somafit"
+version = "0.1.0"
+description = "dataforge's SOMA-X hand fit (py-soma-x PoseInversion) as one Mojo source for the GPU and the CPU"
+requires-python = ">=3.12"
+dependencies = ["numpy", "scipy", "jaxtyping", "safetensors", "pyserde", "orjson", "tomli-w"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["somafit"]
+# The recipe builds the extension in place; *.so is git-ignored, which hatch would otherwise honour.
+artifacts = ["somafit/_somafit_mojo.so"]
+exclude = ["somafit/mojo"]
+
+[tool.pytest.ini_options]
+# pytest-beartype: beartype checks somafit only while pytest runs (AGENTS.md, Beartype).
+beartype_packages = ["somafit"]
+# A package imported before pytest-beartype's hook (e.g. by tests/conftest.py) would go unchecked: fail instead.
+filterwarnings = ["error::pytest_beartype.roar.PytestBeartypeOptionPackagesWarning"]
+markers = [
+    "integration: needs the MANO pickles and the precomputed SOMA-X tables (runs on the GPU where present) (run: pixi run -e somafit-dev tests-integration)",
+    "golden: reference comparison against stored ground truth (run: pixi run -e somafit-dev tests-golden)",
+]
+addopts = "-m 'not integration and not golden'"
+
+[tool.ruff]
+line-length = 150
+
+[tool.ruff.lint]
+select = ["E", "F", "UP", "B", "SIM", "I"]
+ignore = [
+    "E501",   # Line too long
+    "F722",   # jaxtyping forward annotation false positive
+    "F821",   # jaxtyping forward annotation false positive
+    "UP037",  # Remove quotes false positive with jaxtyping
+    "UP040",  # PEP 695 `type` does not parse on our Python 3.10/3.11 envs, and beartype errors name only the alias, not the shape
+]
+
+[tool.vulture]
+paths = ["somafit", "tests"]
+ignore_names = [
+    # The session fixture the asset-needing tests take through pytest.mark.usefixtures.
+    "assets",
+    # numpy reads it: the base of a GPU result's arrays (fitter._PinnedOwner).
+    "__array_interface__",
+    # The reader API (somafit.mano): what a source that ships MANO's transl adds to it; dataforge's tests use it.
+    "rest_joints",
+    # HandTables fields: HandTables.runtime_buffers hands every table to the runtimes by field name (dataclasses.fields);
+    # soma_revision is the provenance the header carries.
+    "soma_revision", "tmpl_*", "mano_bary", "xlo_bary", "d[iw]", "l8[nw]", "m_*", "x_*", "rbf_col", "rs_vid", "lvl_joints",
+    "row_*", "bw_*", "pair_*", "r5_*", "binc_*", "blk_*", "sub_*", "chol_*",
+]
+exclude = ["*/.pixi/*", "*/__pycache__/*"]
+sort_by_size = true
+min_confidence = 60

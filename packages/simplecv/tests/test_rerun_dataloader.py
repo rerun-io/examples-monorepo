@@ -20,7 +20,6 @@ from rerun.experimental.dataloader import DecodeRequest, FieldBatch  # noqa: E40
 from torch import Tensor  # noqa: E402
 
 import simplecv.rerun_dataloader as rerun_dataloader  # noqa: E402
-from simplecv.catalog_video_codec import wrap_mp4  # noqa: E402
 from simplecv.catalog_video_reader import ChunkedVideoDecoder, select_decode_device  # noqa: E402
 from simplecv.rerun_dataloader import SegmentNvdecDecoder  # noqa: E402
 from simplecv.testing import encode_h264  # noqa: E402
@@ -78,11 +77,9 @@ def test_the_segment_decoder_decodes_on_nvdec_from_a_real_catalog(tmp_path: Path
             indexes=[rr.TimeColumn("video_time", duration=times)],
             columns=rr.VideoStream.columns(sample=[s for s, _ in samples], is_keyframe=[k for _, k in samples]),
         )
-    from torchcodec.decoders import VideoDecoder
+    from simplecv.packet_decode import decode_rgb
 
-    whole: Tensor = VideoDecoder(wrap_mp4([s for s, _ in samples], [k for _, k in samples], 30, codec="h264"), device="cuda").get_frames_at(
-        list(range(len(samples)))
-    ).data
+    whole: Tensor = decode_rgb("h264", torch.device("cuda"), [s for s, _ in samples], list(range(len(samples))))
     with rr.server.Server(datasets={"test": [path]}) as server:
         decoder = SegmentNvdecDecoder(server.client().get_dataset("test"), "cam/video", "video_time", torch.device(select_decode_device()))
         requests: list[DecodeRequest] = [DecodeRequest(row, "segment", times[index], (row,), (row,), True) for row, index in enumerate((0, 7, 8, 41, 79))]

@@ -213,7 +213,7 @@ def compare_blueprint(layout: Layout, brush_name: str, hexels_name: str, fps: fl
     """Brush left, Hexels right, metrics below (titled with `hardware_note`); the orbit plays in a loop."""
     brush: rrb.Spatial3DView = splat_view(brush_name, BRUSH_ENTITY)
     hexels: rrb.Spatial3DView = splat_view(hexels_name, HEXELS_ENTITY)
-    time_panel: rrb.TimePanel = rrb.TimePanel(timeline=ORBIT_TIMELINE, play_state="playing", loop_mode="all", fps=fps, state="collapsed")
+    time_panel: rrb.TimePanel = rrb.TimePanel(timeline=ORBIT_TIMELINE, loop_mode="all", fps=fps, state="collapsed")
     if layout != "compare":
         return rrb.Blueprint(brush if layout == "brush" else hexels, time_panel, collapse_panels=True)
     table: rrb.DataframeView = rrb.DataframeView(

@@ -547,6 +547,34 @@ def test_test_split_converts_only_base_and_captions(tmp_path: Path, tiny_scene: 
     assert {path.parent.name for path in (tmp_path / "output").glob("*/*.rrd")} == {"base", "captions"}
     assert recording_properties(read_back(target), "episode")["split"] == "test"
     assert recording_properties(read_back(dataset.targets(identity)["captions"]), "captions")["overall_caption"] == "Wave both hands."
-    assert not list(scene_dir.glob("*.mp4"))
+    assert set(scene_dir.glob("*.mp4")) <= set(dataset.raw_files(identity, source)), "convert keeps its videos; RawCleanup owns them"
     videos = [chunk for chunk in read_chunks(target) if "VideoStream:sample" in chunk.to_record_batch().schema.names]
     assert sum(chunk.num_rows for chunk in videos) == 8
+
+
+def test_a_converted_scene_leaves_none_of_its_streamed_files(tmp_path: Path) -> None:
+    """``dataforge-tier`` streams every file of a scene's row (videos, sidecars, calibration, its hand pose, caption and
+    object pose); once the scene converts, ``RawCleanup`` deletes them all. The indexes and hand profiles other scenes
+    share stay, and so does everything under ``--keep-raw``."""
+    from dataforge.apis.convert import RawCleanup
+    from dataforge.datasets.show3d import Show3dConfig
+    from dataforge.datasets.show3d_source import caption_file, hand_pose_file, hand_profile_file, object_pose_file
+    from dataforge.timing import ConvertRecord
+
+    key: str = "subject/toy_pick-up_abcd"
+    streamed: list[str] = [
+        f"scenes/{key}/headset0.mp4", f"scenes/{key}/blur_info/headset0.mp4.json", f"scenes/{key}/metadata/frame_info.json",
+        f"scenes/{key}/camera_calibration/headset0.json", hand_pose_file(key), caption_file(key), object_pose_file(key),
+    ]  # fmt: skip
+    shared: list[str] = ["dataset_index_train.parquet", hand_profile_file("subject")]
+    identity: SequenceIdentity = SequenceIdentity("show3d", tuple(key.split("/")))
+    source = index_row(subject_id="subject", scene_id="toy_pick-up_abcd", split="train")
+    for keep in (True, False):
+        for name in (*streamed, *shared):
+            (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / name).write_bytes(b"x")
+        cleanup = RawCleanup(Show3dConfig(root=tmp_path).setup(), [(identity, source)], keep=keep)
+        cleanup.converted(ConvertRecord("show3d", identity.recording_id, "v", "2026-12-09T00:00:00+00:00", {}, 0.1, 1.0, {}, "test", False))
+        cleanup.prune()
+        left: set[str] = {path.relative_to(tmp_path).as_posix() for path in tmp_path.rglob("*") if path.is_file()}
+        assert left == ({*streamed, *shared} if keep else set(shared)), keep

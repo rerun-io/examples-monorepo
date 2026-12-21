@@ -1,0 +1,50 @@
+[package]
+name = "kornia-staging-vt"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Shared AV1/H.264/H.265 bitstream config and Apple VideoToolbox hardware decoder"
+
+[dependencies]
+bytes = "1"
+scuffle-av1 = "0.1.4"
+thiserror = "2"
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "CFBase",
+  "CFData",
+  "CFDictionary",
+  "CFNumber",
+  "CFString",
+] }
+objc2-core-media = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "CMBase",
+  "CMBlockBuffer",
+  "CMFormatDescription",
+  "CMSampleBuffer",
+  "CMTime",
+] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "CVBase",
+  "CVBuffer",
+  "CVImageBuffer",
+  "CVPixelBuffer",
+  "CVReturn",
+] }
+objc2-video-toolbox = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "VTBase",
+  "VTDecompressionProperties",
+  "VTDecompressionSession",
+  "VTErrors",
+  "VTSession",
+  "VTUtilities",
+  "bitflags",
+  "objc2-core-media",
+  "objc2-core-video",
+] }

@@ -38,7 +38,7 @@ import rerun as rr
 import rerun.blueprint as rrb
 
 from dataforge import blueprints, paths, schema, transports, writing
-from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig
+from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, RemoteSequence
 from dataforge.identity import SequenceIdentity
 from dataforge.logging_toolkit import log_rig_node, log_video_stream
 
@@ -98,7 +98,7 @@ class WildcapConfig(DataforgeDatasetConfig):
 
     @property
     def name(self) -> str:
-        """Catalog dataset name and identity ``dataset`` part: ``wildcap-<corpus>``."""
+        """Identity ``dataset`` part, ``wildcap-<corpus>``; the catalog dataset is ``dataforge-wildcap-<corpus>``."""
         return f"{self.command}-{self.corpus}"
 
 
@@ -158,7 +158,7 @@ def build_blueprint(exo: list[str], ego: list[str], *, exo_page: int = 8, ego_pa
     groups: list[rrb.Container] = [
         paged(views, name, page) for name, views, page in (("Ego", ego_views, ego_page), ("Exo", exo_views, exo_page)) if views
     ]
-    return rrb.Blueprint(rrb.Vertical(*groups), collapse_panels=True)
+    return rrb.Blueprint(rrb.Vertical(*groups), blueprints.time_panel(), collapse_panels=True)
 
 
 class WildcapDataset(DataforgeDataset[WildcapConfig, Path]):
@@ -192,10 +192,7 @@ class WildcapDataset(DataforgeDataset[WildcapConfig, Path]):
 
     def table_blueprint(self) -> rrb.Blueprint:
         """Cheap preview card: the first exo camera's video, nothing else decoded."""
-        return rrb.Blueprint(
-            blueprints.camera_view("exo 0", 0, 0),
-            collapse_panels=True,
-        )
+        return rrb.Blueprint(blueprints.camera_view("exo 0", 0, 0), blueprints.time_panel(), collapse_panels=True)
 
     def download(self) -> None:
         """Verify the local tree; WildCap is user-assembled and has no upstream fetch."""
@@ -203,6 +200,23 @@ class WildcapDataset(DataforgeDataset[WildcapConfig, Path]):
         if missing:
             raise FileNotFoundError(f"WildCap tree at {self.config.root} is missing: {', '.join(missing)}")
         print(f"wildcap: {self.config.root} — {len(self.sequences())} convertible capture(s)")
+
+    final_per_raw: ClassVar[float] = 1.0
+    """Unmeasured (2026-12-07: no converted wildcap output found on this host or the NAS). The base stores the mp4s'
+    video streams as they are, so close to 1 is expected."""
+
+    def remote_sequences(self) -> list[RemoteSequence]:
+        """Every discovered capture with the bytes of the mp4s convert reads; the tree is local and nothing is deleted."""
+        return [
+            # One group: the raw tree names no day or device, and a corpus is one topology family (one dataset).
+            RemoteSequence(
+                key=identity.sequence_key,
+                size_bytes=sum(path.stat().st_size for group in ("exo", "ego") for path in group_videos(capture_dir, group)),
+                files=(),
+                group=self.config.corpus,
+            )
+            for identity, capture_dir in self.discover()
+        ]
 
     def discover(self) -> list[tuple[SequenceIdentity, Path]]:
         """Pair every capture directory holding at least one readable mp4 with its path."""
@@ -219,7 +233,7 @@ class WildcapDataset(DataforgeDataset[WildcapConfig, Path]):
         No root ``ViewCoordinates``, no ``Pinhole``, no transforms — see the
         module docstring; those belong to the calibration/localization layers.
         """
-        target: Path = paths.rrd_path(paths.output_root(), layer=paths.BASE_LAYER, identity=identity)
+        target: Path = self.targets(identity, force=force)[paths.BASE_LAYER]
         if writing.should_skip(target, force=force):
             print(f"skip {identity.sequence_key} → {target}")
             return target

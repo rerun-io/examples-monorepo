@@ -15,20 +15,30 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import cv2
 import numpy as np
 import pyarrow as pa
 import torch
-from arkitscenes_download.ingest.catalog import DEFAULT_CATALOG_URL
-from arkitscenes_download.ingest.cells import component_instance, landscape_quarter_turns, portrait_from_segment_row
-from arkitscenes_download.ingest.layer_batch import LayerBatchSummary, run_layer_batch, segment_ids_from_selection
-from arkitscenes_download.ingest.paths import CONFIDENCE, DEPTH, FRAME_SELECTION_WIDE, PINHOLE_WIDE, RIG, TIMELINE, VIDEO_WIDE
-from arkitscenes_download.ingest.timestamps import match_exact_timestamps, table_timestamps
+from arkitscenes_download.cells import component_instance, landscape_quarter_turns
+from arkitscenes_download.layer_batch import LayerBatchSummary, run_layer_batch, segment_ids_from_selection
+from arkitscenes_download.paths import (
+    CATALOG_NAME,
+    CONFIDENCE,
+    DEFAULT_CATALOG_URL,
+    DEPTH,
+    FRAME_SELECTION_WIDE,
+    PINHOLE_WIDE,
+    RIG,
+    TIMELINE,
+    VIDEO_WIDE,
+)
+from arkitscenes_download.timestamps import match_exact_timestamps, table_timestamps
 from datafusion import col
 from jaxtyping import Float64, UInt16
 from numpy import ndarray
 from rerun.catalog import CatalogClient, DatasetEntry, OnDuplicateSegmentLayer
 from simplecv.catalog_video_reader import ChunkedVideoDecoder, open_decoders
+from simplecv.depth_video import DepthVideo, depth_codes_at, millimetres_per_code, read_catalog_depth_video
+from simplecv.segmentation_media import decode_segmentation_png
 
 from rerun_prompt_da.apis.arkitscenes_shared import connect_catalog, world_t_cam_from_pose
 from rerun_prompt_da.apis.prompt_da_arkitscenes import (
@@ -42,8 +52,7 @@ from rerun_prompt_da.trt_predictor import PromptDATrtPredictor
 
 CHOSEN_SHARPNESS_COLUMN: str = f"/{FRAME_SELECTION_WIDE}:sharpness"
 """Sparse chosen-wide-frame component written by gauss-surf frame selection."""
-DEPTH_BLOB_COLUMN: str = f"/{DEPTH}:EncodedDepthImage:blob"
-CONFIDENCE_COLUMN: str = f"/{CONFIDENCE}:SegmentationImage:buffer"
+CONFIDENCE_COLUMN: str = f"/{CONFIDENCE}:EncodedSegmentationImage:blob"
 INTRINSICS_COLUMN: str = f"/{PINHOLE_WIDE}:Pinhole:image_from_camera"
 POSE_TRANSLATION_COLUMN: str = f"/{RIG}:Transform3D:translation"
 POSE_QUATERNION_COLUMN: str = f"/{RIG}:Transform3D:quaternion"
@@ -59,7 +68,7 @@ class PDAChosenConfig:
     """Newline-separated segment identifiers for batch mode; mutually exclusive with ``video_id``."""
     catalog_url: str = DEFAULT_CATALOG_URL
     """URL of the local Rerun catalog server."""
-    dataset_name: str = "arkitscenes-v2"
+    dataset_name: str = CATALOG_NAME
     """Catalog dataset to read segments from and register layers on."""
     output_dir: Path = Path("data/promptda")
     """Directory for generated layer RRDs (``<output_dir>/<video_id>.rrd``, corpus layer-major naming)."""
@@ -85,40 +94,38 @@ def chosen_batches(
 ) -> Iterator[PromptDABatch]:
     """Yield inference batches for exactly the segment's chosen wide packets.
 
-    Reads the chosen timestamps with latest-at prompt depth, confidence,
-    intrinsics, and pose in one catalog query, then decodes those packets
-    (and only those) on NVDEC from the chunks that hold them.
+    Reads the chosen timestamps with latest-at confidence, intrinsics, and pose
+    in one catalog query, then decodes those packets (and only those) on NVDEC
+    from the chunks that hold them. The prompt depth is a ``DepthVideoStream``,
+    so a latest-at sample is no picture by itself: its whole stream is read and
+    decoded in order (256x192, over a thousand frames a second on the CPU),
+    keeping the frames the chosen timestamps land on.
     """
-    view = dataset.filter_segments(video_id).filter_contents(
-        [f"/{FRAME_SELECTION_WIDE}", f"/{DEPTH}", f"/{CONFIDENCE}", f"/{PINHOLE_WIDE}", f"/{RIG}"]
-    )
+    view = dataset.filter_segments(video_id).filter_contents([f"/{FRAME_SELECTION_WIDE}", f"/{CONFIDENCE}", f"/{PINHOLE_WIDE}", f"/{RIG}"])
     if CHOSEN_SHARPNESS_COLUMN not in set(view.arrow_schema().names):
         raise RuntimeError(f"segment {video_id} has no registered frame_selection layer (column {CHOSEN_SHARPNESS_COLUMN!r} absent)")
     table: pa.Table = (
         view.reader(index=TIMELINE, fill_latest_at=True)
         .filter(col(f'"{CHOSEN_SHARPNESS_COLUMN}"').is_not_null())
-        .select(TIMELINE, DEPTH_BLOB_COLUMN, CONFIDENCE_COLUMN, INTRINSICS_COLUMN, POSE_TRANSLATION_COLUMN, POSE_QUATERNION_COLUMN)
+        .select(TIMELINE, CONFIDENCE_COLUMN, INTRINSICS_COLUMN, POSE_TRANSLATION_COLUMN, POSE_QUATERNION_COLUMN)
         .sort(TIMELINE)
         .to_arrow_table()
     )
     if table.num_rows == 0:
         raise RuntimeError(f"segment {video_id} frame_selection layer contains no chosen wide rows")
+    prompt_depth: DepthVideo = read_catalog_depth_video(dataset.filter_segments(video_id), DEPTH, TIMELINE)
+    prompt_codes_nhw: UInt16[ndarray, "n ph pw"] = depth_codes_at(prompt_depth.samples, prompt_depth.times_ns, table_timestamps(table).astype(np.int64))
+    # Codes to millimetres at the stream's meter; 1023 codes of 6 mm stay inside uint16.
+    prompts_mm_nhw: UInt16[ndarray, "n ph pw"] = prompt_codes_nhw * np.uint16(millimetres_per_code(prompt_depth.meter))
 
     device: torch.device = torch.device("cuda")
     decoder: ChunkedVideoDecoder = open_decoders(dataset, video_id, [VIDEO_WIDE], TIMELINE, device)[0]
     packet_indices_n: ndarray = match_exact_timestamps(decoder.index.times, table_timestamps(table))
 
     for batch_start in range(0, table.num_rows, batch_size):
-        # Convert one batch at a time: the PNG blob cells are large as Python lists.
         batch_rows: list[dict[str, Any]] = table.slice(batch_start, batch_size).to_pylist()
         packet_indices: list[int] = [int(i) for i in packet_indices_n[batch_start : batch_start + batch_size]]
-        prompts_hw: list[UInt16[ndarray, "ph pw"]] = []
-        for row in batch_rows:
-            blob_u8 = np.asarray(component_instance(row[DEPTH_BLOB_COLUMN], DEPTH_BLOB_COLUMN), dtype=np.uint8)
-            prompt_hw = cv2.imdecode(blob_u8, cv2.IMREAD_UNCHANGED)
-            if prompt_hw is None or prompt_hw.dtype != np.uint16:
-                raise RuntimeError(f"segment {video_id}: prompt depth blob failed to decode as uint16 PNG")
-            prompts_hw.append(prompt_hw)
+        prompts_hw: list[UInt16[ndarray, "ph pw"]] = list(prompts_mm_nhw[batch_start : batch_start + batch_size])
         world_T_cam_44: list[Float64[ndarray, "4 4"]] = [
             world_t_cam_from_pose(
                 np.asarray(component_instance(row[POSE_TRANSLATION_COLUMN], POSE_TRANSLATION_COLUMN), dtype=np.float64),
@@ -132,7 +139,7 @@ def chosen_batches(
             list(decoder.get_frames_at(packet_indices)),
             [torch.from_numpy(prompt_hw) for prompt_hw in prompts_hw],
             [
-                torch.from_numpy(np.asarray(component_instance(row[CONFIDENCE_COLUMN], CONFIDENCE_COLUMN), dtype=np.uint8).reshape(prompt_hw.shape))
+                torch.from_numpy(decode_segmentation_png(bytes(component_instance(row[CONFIDENCE_COLUMN], CONFIDENCE_COLUMN))).reshape(prompt_hw.shape))
                 for row, prompt_hw in zip(batch_rows, prompts_hw, strict=True)
             ],
             # Rerun stores Pinhole image_from_camera flattened column-major.
@@ -167,12 +174,10 @@ def main(config: PDAChosenConfig) -> None:
 
     def generate(video_id: str, rrd_path: Path) -> str:
         row: dict[str, Any] = row_by_id[video_id]
-        portrait: bool = portrait_from_segment_row(row)
         quarter_turns: int = landscape_quarter_turns(row)
         result: SegmentResult = run_segment(
             chosen_batches(dataset, video_id, quarter_turns, config.batch_size),
             video_id,
-            portrait,
             rrd_path,
             predictor(),
             max_depth_range_meter=config.max_depth_range_meter,

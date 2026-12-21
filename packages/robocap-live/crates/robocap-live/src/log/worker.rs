@@ -1,5 +1,6 @@
 //! Prepare scene snapshots, save every accepted frame, and own encoder/file shutdown.
 
+use crate::capture::mag::MagSample;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -18,7 +19,7 @@ use crate::frame::Luma;
 use crate::frame::NUM_CAMERAS;
 use crate::hands::HandFrameResult;
 use crate::sched::FrameTimings;
-use kornia_staging_io::video::H264Encoder;
+use kornia_staging_io::video::ProcessEncoder;
 
 /// A frameset as the worker holds it.
 pub(super) struct FrameItem {
@@ -28,23 +29,13 @@ pub(super) struct FrameItem {
     pub(super) slam_status: String,
     pub(super) hands: Option<HandFrameResult>,
     pub(super) timings: FrameTimings,
+    pub(super) imu: Vec<scene::ImuRow>,
     pub(super) received: Instant,
-}
-
-/// The save stream, shared by the worker and the encoder readers, so the worker can close it early (low disk) for all of them.
-pub(super) type SaveSlot = Arc<std::sync::Mutex<Option<RecordingStream>>>;
-
-fn with_save(slot: &SaveSlot, f: impl FnOnce(&RecordingStream)) {
-    if let Ok(guard) = slot.lock()
-        && let Some(rec) = guard.as_ref()
-    {
-        f(rec);
-    }
 }
 
 /// Where an encoder's access units go: the save stream and the preview queue, every one of them (the preview sender gates).
 pub(super) struct VideoSink {
-    pub(super) save: SaveSlot,
+    pub(super) save: Option<RecordingStream>,
     pub(super) preview: Option<PreviewQueue>,
     pub(super) counters: Arc<LogCounters>,
     /// The number of this camera's next sample.
@@ -55,7 +46,9 @@ impl VideoSink {
     pub(super) fn send(&mut self, sample: VideoSample) {
         LogCounters::add(&self.counters.video_samples, 1);
         LogCounters::add(&self.counters.video_bytes, sample.data.len() as u64);
-        with_save(&self.save, |save| log_video_sample(save, &sample));
+        if let Some(save) = &self.save {
+            log_video_sample(save, &sample);
+        }
         let Some(queue) = &self.preview else { return };
         queue.offer(PreviewItem::Video {
             seq: self.seq,
@@ -71,48 +64,17 @@ pub(super) fn log_video_sample(rec: &RecordingStream, sample: &VideoSample) {
         rerun::TimeCell::from_duration_nanos(sample.t_ns),
     );
     // A clone of the shared blob: no bytes are copied (the save stream and the preview log the same buffer).
-    let video = rerun::VideoStream::update_fields()
-        .with_sample(sample.data.clone())
-        .with_is_keyframe(sample.keyframe);
+    // Rerun 0.46 treats `is_keyframe` as a sparse marker: log `true` on keyframes only so `rrd optimize` GoP-rebatches.
+    let mut video = rerun::VideoStream::update_fields().with_sample(sample.data.clone());
+    if sample.keyframe {
+        video = video.with_is_keyframe(true);
+    }
     // Serialisation of a byte blob cannot fail in practice; a failure is dropped with the sample.
     let _ = rec.log(scene::video_path(sample.camera), &video);
 }
 
-pub(super) fn log_image(
-    rec: &RecordingStream,
-    camera: usize,
-    t_ns: i64,
-    luma: &Luma,
-) -> Result<(), rerun::RecordingStreamError> {
-    rec.set_time(scene::TIMELINE, rerun::TimeCell::from_duration_nanos(t_ns));
-    let size = luma.size();
-    rec.log(
-        scene::image_path(camera),
-        &rerun::Image::from_l8(luma_blob(luma), [size.width as u32, size.height as u32]),
-    )
-}
-
-/// The image's pixels as a Rerun blob that borrows them: an Arrow buffer over the image's own memory, which holds a reference
-/// to the image until Rerun drops the buffer (kornia's `from_borrowed` keepalive, the other way round). No bytes are copied.
-pub(super) fn luma_blob(luma: &Luma) -> rerun::datatypes::Blob {
-    let pixels: &[u8] = luma.as_slice();
-    // Arrow asks the owner to be unwind-safe; it only keeps the image alive and is never read, so asserting it is sound.
-    let owner: Arc<dyn rerun::external::arrow::alloc::Allocation> =
-        Arc::new(std::panic::AssertUnwindSafe(luma.clone()));
-    // SAFETY: `pixels` is the whole pixel slice of the image `owner` keeps alive, so it stays valid for `pixels.len()` bytes as
-    // long as the buffer exists; the image sits behind an `Arc` that is now shared, so nobody can get `&mut` to it and write.
-    let buffer = unsafe {
-        rerun::external::arrow::buffer::Buffer::from_custom_allocation(
-            std::ptr::NonNull::from(pixels).cast::<u8>(),
-            pixels.len(),
-            owner,
-        )
-    };
-    buffer.into()
-}
-
 pub(super) struct EncoderState {
-    pub(super) encoder: H264Encoder,
+    pub(super) encoder: ProcessEncoder,
     pub(super) cpu_seconds: f64,
 }
 
@@ -120,10 +82,13 @@ pub(super) struct Worker {
     pub(super) shutdown: Arc<Shutdown>,
     pub(super) finalizer: Option<JoinHandle<Result<(), LogError>>>,
     pub(super) video: VideoMode,
-    pub(super) video_cameras: Vec<usize>,
     pub(super) encoders: Vec<Option<EncoderState>>,
-    pub(super) save: SaveSlot,
+    pub(super) save: Option<RecordingStream>,
+    /// True when `Logger::new` created `save` itself (so `Worker` flushes & closes it); false when the caller owns it.
+    pub(super) owns_save: bool,
     pub(super) save_path: Option<PathBuf>,
+    /// The save stream also serves a gRPC server: low disk ends only its file, the stream goes on.
+    pub(super) serves_live: bool,
     pub(super) save_min_free_bytes: u64,
     pub(super) last_disk_check: Instant,
     pub(super) preview: Option<PreviewQueue>,
@@ -131,9 +96,12 @@ pub(super) struct Worker {
     pub(super) state: RecordState,
     pub(super) delivered: DeliveredState,
     pub(super) content: scene::Content,
+    pub(super) pane_space: scene::PaneSpace,
     pub(super) notice: Option<String>,
     pub(super) fps_window: VecDeque<Instant>,
     pub(super) last_worker_ms: f64,
+    pub(super) mag: Option<std::sync::mpsc::Receiver<MagSample>>,
+    pub(super) time_origin: Arc<super::TimeOrigin>,
 }
 
 const FPS_WINDOW: usize = 30;
@@ -180,14 +148,20 @@ impl Worker {
         self.counters
             .encoder_cpu_ms
             .store((cpu * 1e3) as u64, Ordering::Relaxed);
-        let save = self.save.lock().ok().and_then(|mut slot| slot.take());
-        if let Some(save) = save {
-            self.finalizer = Some(finalize_save(
+        // A low-disk finalizer may still be closing the file; the end of the run waits for it too.
+        let mut finalizers: Vec<_> = self.finalizer.take().into_iter().collect();
+        if self.owns_save
+            && let Some(save) = self.save.take()
+        {
+            finalizers.push(finalize_save(
                 save,
+                false,
                 deadline.saturating_duration_since(Instant::now()),
             )?);
+        } else {
+            drop(self.save.take());
         }
-        if let Some(finalizer) = self.finalizer.take() {
+        for finalizer in finalizers {
             while !finalizer.is_finished() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -219,33 +193,13 @@ impl Worker {
                     } else {
                         if encoder.encoder.frames_in() % 30 == 0
                             && let Some(seconds) = process_cpu_seconds(encoder.encoder.process_id())
-                            {
-                                encoder.cpu_seconds = seconds;
-                            }
-                    }
-                }
-            }
-            VideoMode::Raw => {
-                for (camera, image) in item.small.iter().enumerate() {
-                    let Some(image) = image else { continue };
-                    if !self.video_cameras.contains(&camera) {
-                        continue;
-                    }
-                    with_save(&self.save, |save| {
-                        if let Err(error) = log_image(save, camera, item.t_ns, image) {
-                            self.counters.error("save image", &error);
+                        {
+                            encoder.cpu_seconds = seconds;
                         }
-                    });
-                    if let Some(preview) = &self.preview {
-                        preview.offer(PreviewItem::Image {
-                            camera,
-                            t_ns: item.t_ns,
-                            luma: image.clone(),
-                        });
                     }
                 }
             }
-            VideoMode::Off => {}
+            VideoMode::Colour1080p | VideoMode::Off => {}
         }
         self.fps_window.push_back(item.received);
         if self.fps_window.len() > FPS_WINDOW + 1 {
@@ -277,13 +231,30 @@ impl Worker {
             notice: self.notice.clone(),
             ..prepared
         });
-        with_save(&self.save, |save| {
+        if let Some(save) = &self.save {
             if let Err(error) =
-                scene::write_record(save, &self.delivered.record(&snapshot), self.content)
+                scene::write_record(save, &self.delivered.record(&snapshot), self.content, self.pane_space)
             {
                 self.counters.error("save record", &error);
             }
-        });
+            if self.content == scene::Content::Full {
+                if let Err(error) = scene::log_imu(save, &item.imu) {
+                    self.counters.error("save imu", &error);
+                }
+                let rows: Vec<scene::MagRow> = self
+                    .mag
+                    .iter()
+                    .flat_map(|rx| rx.try_iter())
+                    .map(|s| scene::MagRow {
+                        t_ns: self.time_origin.relative_ns(s.timestamp_ns),
+                        field: s.field,
+                    })
+                    .collect();
+                if let Err(error) = scene::log_mag(save, &rows) {
+                    self.counters.error("save magnetometer", &error);
+                }
+            }
+        }
         if let Some(preview) = &self.preview {
             preview.offer(PreviewItem::Frame(snapshot));
         }
@@ -305,7 +276,14 @@ impl Worker {
         if free >= self.save_min_free_bytes {
             return Ok(None);
         }
-        let Some(save) = self.save.lock().ok().and_then(|mut slot| slot.take()) else {
+        if self.counters.save_stopped.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let Some(save) = (if self.serves_live {
+            self.save.clone()
+        } else {
+            self.save.take()
+        }) else {
             return Ok(None);
         };
         let message = format!(
@@ -317,13 +295,16 @@ impl Worker {
         eprintln!("robocap-live log: {message}");
         self.counters.save_stopped.store(true, Ordering::Relaxed);
         // Retain completion: Logger::finish must report this flush, including a failure after low disk stopped saving.
-        self.finalizer = Some(finalize_save(save, Duration::from_secs(5))?);
+        self.finalizer = Some(finalize_save(save, self.serves_live, Duration::from_secs(5))?);
         Ok(Some(message))
     }
 }
 
+/// Flush `save`, then end its file: by dropping the stream, or, `keep_live`, by finalizing only the file sink (Rerun's
+/// `finalize_deferred_sinks`), so its gRPC server goes on.
 fn finalize_save(
     save: RecordingStream,
+    keep_live: bool,
     timeout: Duration,
 ) -> Result<JoinHandle<Result<(), LogError>>, LogError> {
     std::thread::Builder::new()
@@ -332,8 +313,12 @@ fn finalize_save(
             let result = save
                 .flush_with_timeout(timeout)
                 .map_err(|e| LogError::Invalid(format!("flushing the save file: {e}")));
-            // RecordingStream::drop can wait too; it remains inside the owned finalizer's deadline.
-            drop(save);
+            // Ending the file can wait too; it remains inside the owned finalizer's deadline.
+            if keep_live {
+                save.finalize_deferred_sinks();
+            } else {
+                drop(save);
+            }
             result
         })
         .map_err(|e| LogError::Invalid(format!("save finalizer thread: {e}")))

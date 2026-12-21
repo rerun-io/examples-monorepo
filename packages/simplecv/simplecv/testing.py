@@ -11,7 +11,7 @@ import av
 import numpy as np
 import pyarrow as pa
 import rerun as rr
-from jaxtyping import UInt8
+from jaxtyping import UInt8, UInt16
 from numpy import ndarray
 from pyarrow import ChunkedArray
 from rerun.catalog import DatasetEntry
@@ -20,12 +20,13 @@ from simplecv.catalog_video import CatalogVideo, catalog_video_from_table
 from simplecv.rrd_query_utils import RRDQuerySession, first_valid_value
 
 
-def encode_h264(frames: int, gop: int, seed: int = 0, *, width: int = 96, height: int = 64) -> list[tuple[bytes, bool]]:
-    """Moving noise (every frame distinct), closed GOPs of ``gop`` frames, no B-frames: one ``(sample, is_keyframe)`` a frame."""
+def encode_h264(frames: int, gop: int, seed: int = 0, *, width: int = 96, height: int = 64, refs: int | None = None) -> list[tuple[bytes, bool]]:
+    """Moving noise (every frame distinct), closed GOPs of ``gop`` frames, no B-frames: one ``(sample, is_keyframe)`` a frame.
+    ``refs`` sets the SPS's reference frames (libx264's default otherwise)."""
     codec = av.CodecContext.create("libx264", "w")
     codec.width, codec.height, codec.pix_fmt = width, height, "yuv420p"
     codec.time_base = Fraction(1, 30)
-    codec.options = {"g": str(gop), "keyint_min": str(gop), "bf": "0", "sc_threshold": "0"}
+    codec.options = {"g": str(gop), "keyint_min": str(gop), "bf": "0", "sc_threshold": "0", **({"refs": str(refs)} if refs else {})}
     base: UInt8[ndarray, "h w 3"] = np.random.default_rng(seed).integers(0, 255, (height, width, 3), dtype=np.uint8)
     samples: list[tuple[bytes, bool]] = []
     for index in range(frames):
@@ -34,6 +35,58 @@ def encode_h264(frames: int, gop: int, seed: int = 0, *, width: int = 96, height
         samples += [(bytes(packet), bool(packet.is_keyframe)) for packet in codec.encode(frame)]
     samples += [(bytes(packet), bool(packet.is_keyframe)) for packet in codec.encode(None)]
     return samples
+
+
+def encode_depth_av1(codes: UInt16[ndarray, "n h w"], gop: int, *, pix_fmt: str = "yuv420p10le") -> list[tuple[bytes, bool]]:
+    """10-bit depth codes as lossless AV1 (libaom), keyframe every ``gop`` frames: one ``(sample, is_keyframe)`` a frame.
+
+    Lossless, so a decoder must return ``codes`` exactly. ``yuv420p10le`` with flat chroma is the layout the NVENC
+    depth layers carry; ``gray10le`` is depth-video-viewer's monochrome encode.
+    """
+    codec = av.CodecContext.create("libaom-av1", "w")
+    codec.width, codec.height, codec.pix_fmt = codes.shape[2], codes.shape[1], pix_fmt
+    codec.time_base = Fraction(1, 30)
+    codec.gop_size, codec.max_b_frames = gop, 0
+    codec.options = {"aom-params": "lossless=1", "usage": "realtime", "cpu-used": "8", "keyint_min": str(gop)}
+    samples: list[tuple[bytes, bool]] = []
+    for index, frame_codes in enumerate(codes):
+        frame = av.VideoFrame(codec.width, codec.height, pix_fmt)
+        luma = frame.planes[0]
+        np.frombuffer(luma, dtype=np.uint16).reshape(luma.height, luma.line_size // 2)[:, : luma.width] = frame_codes
+        for chroma in frame.planes[1:]:
+            np.frombuffer(chroma, dtype=np.uint16)[:] = 512  # neutral 10-bit chroma
+        frame.pts = index
+        samples += [(bytes(packet), bool(packet.is_keyframe)) for packet in codec.encode(frame)]
+    samples += [(bytes(packet), bool(packet.is_keyframe)) for packet in codec.encode(None)]
+    return samples
+
+
+def patch_picture(height: int = 64, width: int = 96) -> UInt8[ndarray, "h w 3"]:
+    """Four flat patches from dark to bright: a range or matrix read wrong moves every one of them by 10 levels or more."""
+    picture: UInt8[ndarray, "h w 3"] = np.zeros((height, width, 3), dtype=np.uint8)
+    for column, colour in enumerate([(20, 30, 40), (200, 60, 30), (40, 180, 220), (230, 230, 220)]):
+        picture[:, column * width // 4 : (column + 1) * width // 4] = colour
+    return picture
+
+
+def encode_picture_h264(picture: UInt8[ndarray, "h w 3"], full_range: bool | None, frames: int = 4, pix_fmt: str = "yuv420p") -> list[bytes]:
+    """Lossless H.264 access units of ``picture`` as BT.709 YUV; the SPS describes full or limited range, or (None) nothing."""
+    codec = av.CodecContext.create("libx264", "w")
+    codec.width, codec.height, codec.pix_fmt = picture.shape[1], picture.shape[0], pix_fmt
+    codec.time_base = Fraction(1, 30)
+    if full_range is not None:
+        codec.color_range = 2 if full_range else 1
+        codec.colorspace = codec.color_primaries = codec.color_trc = 1  # BT.709
+    codec.options = {"crf": "0", "bf": "0"}
+    yuv = av.VideoFrame.from_ndarray(picture, format="rgb24").reformat(
+        format=pix_fmt, dst_colorspace=1, dst_color_range=1 if full_range is False else 2
+    )
+    samples: list[bytes] = []
+    for index in range(frames):
+        frame = av.VideoFrame.from_ndarray(yuv.to_ndarray(), format=pix_fmt)
+        frame.pts = index
+        samples += [bytes(packet) for packet in codec.encode(frame)]
+    return samples + [bytes(packet) for packet in codec.encode(None)]
 
 
 def whole_column(dataset: DatasetEntry, segment: str, entities: Sequence[str], timeline: str) -> tuple[CatalogVideo, ...]:

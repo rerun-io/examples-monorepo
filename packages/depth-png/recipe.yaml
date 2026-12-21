@@ -17,9 +17,15 @@ build:
   number: 0
   script:
     # pixi reuses the host prefix across source builds, and files left there are packaged: drop an earlier install.
-    - export SP_DIR="$(${{ PYTHON }} -c 'import sysconfig; print(sysconfig.get_path("platlib"))')"
+    - export SP_DIR="$("${{ PYTHON }}" -c 'import sysconfig; print(sysconfig.get_path("platlib"))')"
     - rm -rf "$SP_DIR/depth_png" "$SP_DIR"/depth_png-*.dist-info
-    - ${{ PYTHON }} -m pip install . -vv --no-deps --no-build-isolation
+    # conda-forge's rust activation puts -Wl,-rpath,$PREFIX/lib into the target RUSTFLAGS, which cargo splits at spaces:
+    # a prefix with a space (the Mac mini's "/Volumes/External macOS") breaks the build. CARGO_ENCODED_RUSTFLAGS takes
+    # precedence and separates flags by 0x1f, so pass the same flags there with each prefix kept whole.
+    - if: osx
+      then:
+        - 'flags="${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS//"$PREFIX"/@PREFIX@}" && read -ra parts <<< "$flags" && export CARGO_ENCODED_RUSTFLAGS="$(IFS=$''\x1f''; echo "${parts[*]//@PREFIX@/$PREFIX}")"'
+    - '"${{ PYTHON }}" -m pip install . -vv --no-deps --no-build-isolation'
 
 requirements:
   build:

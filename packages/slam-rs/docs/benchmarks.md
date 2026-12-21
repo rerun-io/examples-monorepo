@@ -1,9 +1,13 @@
 # Benchmarks
 
 Everything measured about slam-rs, with the commands that produced it. The
-README shows the chart and the summary; this page holds the rows.
+README shows a summary; this page holds the rows.
 
 ## Every Monado SLAM Dataset recording
+
+<p align="center">
+  <img src="../media/msd-benchmark-2026-09-16.png" alt="slam-rs fast profile on the RTX 5090 GPU lane against Basalt on every Monado SLAM Dataset recording: ATE per recording on a log scale for the Index, G2 and Odyssey+ headsets, and whole-clip replay speed against the Basalt C++ reference on the ten gated clips" width="1000" />
+</p>
 
 Fast profile, GPU lane, RTX 5090, one pass, decode `cpu_gray8_dav1d_1thread`.
 ATE is RMSE in centimetres against the catalog ground truth after rigid SE(3)
@@ -111,6 +115,12 @@ Measured 2026-09-16 on `215ad203`, core `40c7ab243c22`, decode `cpu_gray8_dav1d_
 <!-- msd-sweep:end -->
 
 ## Where the time goes
+
+<p align="center">
+  <img src="../media/perf-2026-09-16.png" alt="Left: a fast-profile tracker call on the RTX 5090 GPU lane split by stage for MIO10 and MGO07, with the median marked. Right: fast-profile tracker medians on the RTX 5090, the GB10 Spark and the Apple M4, GPU lane against CPU lane." width="1000" />
+</p>
+
+The chart is from 2026-09-16 (`215ad203`), before the December 2026 speed work (#1048, #1050).
 
 A catalog replay is decode-bound: 73–75 % of samples in dav1d and the gray8 reformat,
 17–18 % in the tracker, 6 % in Python glue (py-spy over `MIO07` and `MGO07`).

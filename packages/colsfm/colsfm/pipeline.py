@@ -65,13 +65,12 @@ Ordering notes worth knowing before reading the code:
   references give the same `cam_T_world`, so nothing about stage 7's result
   depends on which one was used (`colsfm.reconstruction`).
 * **The two learned stages have their own backends.** `--features-backend` picks RaCo-ALIKED on TensorRT
-  (`colsfm.features_raco`, the default) or COLMAP's own ALIKED; `--matching-backend` picks FlexGlue on TensorRT
-  (`colsfm.flexglue_trt`, the default), LightGlue+ on TensorRT (`colsfm.matching_trt`), COLMAP's LightGlue, or COLMAP's
+  (`colsfm.features_raco`, the default) or COLMAP's own ALIKED; `--matching-backend` picks the hybrid matcher on TensorRT
+  (`colsfm.matching_raco_batched`, the default: pose-guided MNN, FlexGlue revisit anchors, batched LightGlue+), FlexGlue on TensorRT
+  (`colsfm.flexglue_trt`), COLMAP's LightGlue, or COLMAP's
   ONNX Runtime FlexGlue (the parity reference). They are independent, and the choice is invisible past
   the database: all write the same keypoint and descriptor columns and leave the
-  same matches and two-view geometries. The `pycolmap` matcher is the only one
-  that cannot see a per-match score, so it is the only one that substitutes a grid
-  subsample for the blob's real SSC spatial NMS.
+  same matches and two-view geometries.
 * **`--use-gpu` governs the ONNX stages only.** ALIKED and LightGlue run on the
   GPU; the Ceres solves stay on the CPU by default, as the blob's own
   `keypoints_mapper_main` and `pose_graph_main` do (docs/open-pipeline-plan.md,
@@ -100,22 +99,23 @@ from colsfm.config import CusfmConfig
 from colsfm.database import (
     ImagePair,
 )
-from colsfm.features import ExtractionReport
+from colsfm.features import ExtractionReport, ResidentFeatureCache
 from colsfm.frame_manifest import FrameSource
 from colsfm.frames import open_frame_source
 from colsfm.frames_meta import FRAMES_META_NAME, FramesMeta, RigFrame, write_frames_meta
-from colsfm.inference import frames_device
+from colsfm.inference import frames_device, release_cuda_cache
 from colsfm.mapping import MappingOptions, MappingResult
 from colsfm.matching import (
     MatchingOptions,
     MatchReport,
 )
-from colsfm.prior_alignment import align_run_directory
+from colsfm.reconstruction import PosedModel
 from colsfm.run_config import PipelineOptions, ResolvedRun, SelectionOptions, plan_runs_extrinsic_stage, resolve_run
 from colsfm.run_lifecycle import (
     EXTRINSIC_REFINEMENT_STAGE,
     KEYFRAME_DIR_NAME,
     SUMMARY_NAME,
+    VI_BA_STAGE,
     CheapStageName,
     RunWorkspace,
     StageLedger,
@@ -130,6 +130,7 @@ from colsfm.run_report import (
     FocalChange,
     MappingStats,
     PipelineSummary,
+    ViBaReport,
     camera_model_changes,
 )
 from colsfm.stages import (
@@ -147,6 +148,7 @@ from colsfm.stages import (
     run_pair_selection_stage,
     run_pose_graph_stage,
     run_reconstruction_stage,
+    run_vi_ba_stage,
 )
 
 # ══════════════════════════════════════════════════════════════════════════════════════
@@ -303,7 +305,7 @@ def run_pipeline(options: PipelineOptions, observer: PipelineObserver | None = N
     # matching and loop closure had already been paid for and the previous run's
     # database had already been deleted.
     resolved: ResolvedRun = resolve_run(options)
-    stages: tuple[StageName, ...] = stage_names(plan_runs_extrinsic_stage(options))
+    stages: tuple[StageName, ...] = stage_names(plan_runs_extrinsic_stage(options), vi_ba=resolved.imu is not None)
     workspace: RunWorkspace = open_workspace(options.output_dir, stages)
     # Every stage writes into the staging directory, the database included, because
     # the stages take an options object whose `output_dir` is that directory. The
@@ -315,8 +317,6 @@ def run_pipeline(options: PipelineOptions, observer: PipelineObserver | None = N
     try:
         watcher.run_started(staged, stages, frames)
         summary: PipelineSummary = _run_stages(options, staged, resolved, workspace.ledger, watcher, started, frames)
-        if options.align_to_prior:
-            summary = replace(summary, prior_alignment=align_run_directory(workspace.staging_dir, workspace.staging_dir))
     except BaseException as error:
         workspace.fail(f"{type(error).__name__}: {error}")
         raise
@@ -370,8 +370,11 @@ def _run_stages(
     config: CusfmConfig = selection.config
 
     # ── 2. feature extraction ────────────────────────────────────────────────────────
+    feature_cache: ResidentFeatureCache | None = None
+    if resolved.features.backend == "raco" and resolved.matching_backend == "hybrid":
+        feature_cache = ResidentFeatureCache(retain_for_loops=options.loop_closure)
     with timed_stage(ledger, "feature_extraction"), watcher.stage_scope("feature_extraction"):
-        extraction: ExtractionReport = run_feature_extraction_stage(staged, selection.selected, resolved.features, frames)
+        extraction: ExtractionReport = run_feature_extraction_stage(staged, selection.selected, resolved.features, frames, feature_cache)
     watcher.on_feature_extraction(extraction)
 
     # ── 3. pair selection ────────────────────────────────────────────────────────────
@@ -384,7 +387,7 @@ def _run_stages(
     # candidates with settings of its own is exactly the drift this prevents.
     matching_options: MatchingOptions = resolved.matching_options(config)
     with timed_stage(ledger, "matching"), watcher.stage_scope("matching"):
-        matching: MatchReport = run_matching_stage(staged, pairs, matching_options, frames)
+        matching: MatchReport = run_matching_stage(staged, pairs, matching_options, frames, feature_cache)
     watcher.on_matching(matching)
 
     # ── 5. loop closure ──────────────────────────────────────────────────────────────
@@ -396,8 +399,11 @@ def _run_stages(
             matching_options,
             enabled=options.loop_closure,
             frames=frames,
+            feature_cache=feature_cache,
             loop_pairs_in_mapper=options.loop_pairs_in_mapper,
         )
+    del feature_cache
+    release_cuda_cache()
     watcher.on_loop_closure(loops)
 
     # ── 6. pose graph ────────────────────────────────────────────────────────────────
@@ -420,10 +426,6 @@ def _run_stages(
     changes: tuple[ExtrinsicChange, ...] = ()
     rounds_run: int = 0
     focals: tuple[FocalChange, ...] = ()
-    if options.refine_camera_model and mapping.refined_extrinsics is not None:
-        # The mapper freed the rig and the intrinsics; `sparse/` is written from its reconstruction, and so is this.
-        mapped_meta = with_colmap_intrinsics(pose_graph.frames_meta.with_extrinsics(mapping.refined_extrinsics), mapping.reconstruction)
-        changes, focals = camera_model_changes(pose_graph.frames_meta, mapped_meta, mapping.refined_extrinsics)
     if plan_runs_extrinsic_stage(options):
         with timed_stage(ledger, EXTRINSIC_REFINEMENT_STAGE), watcher.stage_scope(EXTRINSIC_REFINEMENT_STAGE):
             refinement: ExtrinsicRefinementStageResult = run_extrinsic_refinement_stage(
@@ -435,6 +437,26 @@ def _run_stages(
         changes = refinement.changes
         rounds_run = refinement.rounds_run
 
+    # ── 7c. visual-inertial bundle adjustment ────────────────────────────────────────
+    vi_report: ViBaReport | None = None
+    if resolved.imu is not None:
+        with timed_stage(ledger, VI_BA_STAGE), watcher.stage_scope(VI_BA_STAGE):
+            vi_report = run_vi_ba_stage(
+                options,
+                PosedModel(mapping.reconstruction, mapping.reference),
+                mapped_meta,
+                resolved.imu,
+                depth_threshold=config.vision_mapping.depth_threshold,
+            )
+            if vi_report is not None:
+                print(f"[colsfm] VI-BA {to_json(vi_report)}")
+
+    # `MappingResult.refined_extrinsics` reads the live reconstruction, and stage 7b excludes
+    # `refine_camera_model`, so one pass after VI-BA covers both visual and visual-inertial runs.
+    if options.refine_camera_model and mapping.refined_extrinsics is not None:
+        mapped_meta = with_colmap_intrinsics(pose_graph.frames_meta.with_extrinsics(mapping.refined_extrinsics), mapping.reconstruction)
+        changes, focals = camera_model_changes(pose_graph.frames_meta, mapped_meta, mapping.refined_extrinsics)
+
     # ── 8. export ────────────────────────────────────────────────────────────────────
     with timed_stage(ledger, "export"), watcher.stage_scope("export"):
         export: ExportStageResult = run_export_stage(staged, selection.frames_meta, mapped_meta, mapping, frames)
@@ -443,6 +465,7 @@ def _run_stages(
     summary: PipelineSummary = PipelineSummary(
         options=options,
         git_sha=git_sha(),
+        vi_ba=vi_report,
         num_input_keyframes=len(selection.frames_meta.keyframes),
         num_selected_keyframes=len(selection.selected.keyframes),
         num_rig_frames=len(selection.rig_frames),
@@ -457,6 +480,7 @@ def _run_stages(
         extrinsic_changes=changes,
         extrinsic_refinement_rounds_run=rounds_run,
         focal_changes=focals,
+        prior_alignment=export.prior_alignment,
     )
     (staged.output_dir / SUMMARY_NAME).write_text(to_json(summary) + "\n")
     print(

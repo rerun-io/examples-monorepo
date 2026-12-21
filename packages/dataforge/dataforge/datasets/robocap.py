@@ -30,7 +30,7 @@ therefore ``t_imu_ns - offset``, where ``offset`` is the cap's own factory camer
 drift (session 28, 2026-11-26). A serial missing from ``CAPS``, a missing calibration folder or a SLAM camera without a
 time shift stops the conversion. One shift serves all four cameras because slam-rs matches them into framesets within
 1 ms and gives a frameset one time; Cap A's per-camera factory shifts spread 6.7 ms, so the recording states the spread
-(``time_shift_spread_ns``) and each camera's own shift. Nothing is resampled: raw
+(``ImuTimeShift.spread_ns``) and each camera's own shift. Nothing is resampled: raw
 samples land at their native rate. ``video_time`` is deliberately a *duration*
 timeline — retagging it as ``timestamp`` would render the boot clock as
 1970-01-01T00:00:25. Segments recorded within one boot share the axis, which
@@ -60,11 +60,11 @@ from numpy import ndarray
 from serde import SerdeError, serde
 from serde.yaml import from_yaml
 from simplecv.camera_parameters import Fisheye62Parameters
-from simplecv.imu_calibration import ImuCalibration
+from simplecv.imu_calibration import CameraImuTimeOffset, ImuCalibration, ImuTimeShift
 from yaml import YAMLError
 
 from dataforge import blueprints, paths, schema, transports, writing
-from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig
+from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, RemoteSequence
 from dataforge.identity import SequenceIdentity
 from dataforge.logging_toolkit import ImuChannel, log_camera_node, log_imu, log_rig_node, log_video_stream
 from dataforge.robocap_kalibr import (
@@ -88,11 +88,11 @@ CAMERA_TO_IMU_OFFSET_NS: int = 14_902_432
 before 2026-11-27 carries, whatever its cap; only the calibration backfill states it. Conversions use the cap's own
 factory shift (``FactoryCalibration.mean_time_shift_ns``)."""
 LEGACY_TIME_SHIFT_SOURCE: str = "DataForge legacy RoboCap ingestion; Basalt kCameraToImuOffsetNs; Cap A four-camera factory median, applied to every cap"
-"""``time_shift_source`` of a recording whose IMU samples carry ``CAMERA_TO_IMU_OFFSET_NS``."""
+"""``ImuTimeShift.source`` of a recording whose IMU samples carry ``CAMERA_TO_IMU_OFFSET_NS``."""
 TIME_SHIFT_CAMERAS: tuple[str, ...] = ("left_front", "right_front", "left", "right")
 """The cameras whose factory ``timeshift_cam_imu`` the IMU shift averages: the ones slam-rs's RoboCap rig feeds."""
 FACTORY_TIME_SHIFT_SOURCE: str = f"DataForge RoboCap ingestion; mean factory Kalibr timeshift_cam_imu of {', '.join(TIME_SHIFT_CAMERAS)}"
-"""``time_shift_source`` of a recording whose IMU samples carry the cap's ``FactoryCalibration.mean_time_shift_ns``."""
+"""``ImuTimeShift.source`` of a recording whose IMU samples carry the cap's ``FactoryCalibration.mean_time_shift_ns``."""
 IMAGE_PLANE_DISTANCE: float = 0.025
 """Frustum length in metres."""
 RIG: int = 0
@@ -102,9 +102,14 @@ RIG_REFERENCE: str = "imu_00"
 so the rig's reference sensor is the IMU node, not a camera."""
 IMU_DEVICE: int = 0
 """v1 logs the middle IMU (``dev0``) only. TODO(dataforge): also emit dev1/dev2."""
-RUN_SOURCE: str = "basalt"
-"""Processing source of the pose layer the blueprints already lay out; nothing writes it yet."""
-EXTRA_RUN_SOURCES: tuple[str, ...] = (schema.SLAM_RS_SOURCE, schema.SLAM_RS_VIO_SOURCE)
+MAG_DEVICE: int = 0
+"""The cap's one magnetometer (``MAGWriter_dev3``), ``mag_00``. The live recorder logs its field; the converter does not read
+the ``MAGWriter`` db yet."""
+MAG_NAME: str = "dev3"
+"""The vendor's name for that magnetometer (``MAGWriter_dev3``), logged as the node's name."""
+RUN_SOURCE: str = schema.SLAM_RS_SOURCE
+"""Pose run the chase eye tracks: the slam-rs catalog result layer's final, loop-closed poses."""
+EXTRA_RUN_SOURCES: tuple[str, ...] = (schema.SLAM_RS_VIO_SOURCE,)
 """Further pose runs RoboCap sessions carry: the slam-rs catalog result layer writes its final
 run and its raw causal VIO run, and both get the same dim path and trail window."""
 SESSION_DIR_RE: re.Pattern[str] = re.compile(r"^(?P<device>[0-9a-f]+)_session_(?P<session>\d+)$")
@@ -120,6 +125,10 @@ MESH_MAT3X3: list[list[float]] = [
     [0.0, -1.0, 0.0],
 ]
 """Rz(-80deg) @ Rx(-90deg), the rotation half of the same hand-tuned alignment."""
+
+
+CHASE: blueprints.ChaseEye = blueprints.ChaseEye("+z", 3.0)
+"""The chase eye of both blueprints: z up, 3 m behind the slam-rs trail."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,14 +238,22 @@ class RobocapConfig(DataforgeDatasetConfig):
     """RoboCap capture-rig recordings (6 fisheye cameras, 3 IMUs, no labels)."""
 
     command: ClassVar[str] = "robocap"
-    """Registry key, catalog dataset name, and identity ``dataset`` part."""
+    """Registry key and identity ``dataset`` part."""
 
     _target: type = field(default_factory=lambda: RobocapDataset)
     """Dataset class instantiated by ``setup()``."""
-    root: Path = Path("/mnt/nas/ssd-8tb/datasets/robocap")
+    root: Path = Path("/mnt/nas/ssd-8tb/datasets/dataforge-raw/robocap")
     """Corpus root holding ``<device>_session_<N>/`` and the factory calibration."""
     mesh_path: Path | None = None
     """Cap mesh glb; defaults to ``<root>/robocap-mesh/3DModel.glb`` when None."""
+
+    @property
+    def smoke_segments(self) -> tuple[str, ...]:
+        """Both caps (each has its own calibration and time shift), at their shortest sessions."""
+        return (
+            "f408193e6447b3b0/s00000065",  # Cap A, its smallest session
+            "fe6fede545c972fa/s00000027",  # Cap B, its smallest session
+        )
 
 
 def read_imu_channel(database: sqlite3.Connection, table: str, scale: float, offset_ns: int) -> ImuChannel:
@@ -308,32 +325,15 @@ def video_epoch_ns(video_path: Path) -> int:
     return int(comment) * 1_000
 
 
-def follow_eye_controls() -> rrb.EyeControls3D:
-    """First-person eye controls aligned with RoboCap's rig frame.
-
-    Hand-placed, not derived: RoboCap's six cameras do not make a front pair
-    whose baseline names an up axis, so the numbers below come from the cap mesh
-    alignment instead.
-    """
-    return blueprints.eye_controls_from_pose(
-        # Rig-frame coordinates: the dev0 IMU frame's -Z is the wearer's up
-        # (the cap mesh alignment maps scan-up there).
-        position=(0.8, -0.8, -0.6),
-        # The rig origin coincides with the front-stereo cameras (left_front is
-        # ~4 cm away), so this lines the view up with where the wearer faces.
-        look_target=(0.0, 0.0, 0.0),
-        eye_up=(0.0, 0.0, -1.0),
-    )
-
-
-def build_blueprint(camera_names: list[str]) -> rrb.Blueprint:
-    """Default layout: 3D rig + a grid of camera panes over gyro/accel plots.
+def build_blueprint(camera_names: list[str], shape: blueprints.ScreenShape = blueprints.ScreenShape.DESKTOP) -> rrb.Blueprint:
+    """Default layout: 3D rig + a grid of camera panes over gyro/accel/magnetometer plots.
 
     Mirrors basalt's ``basalt_vio_blueprint.py`` layout, on exoego:v2 paths.
 
     Args:
         camera_names: Full canonical camera labels in ``cam_00..cam_NN`` order;
             callers pass ``list(CAMERA_DISPLAY_ORDER)`` so panes stay stable.
+        shape: The screen to arrange for (``blueprints.rig_blueprint``); recordings and the live stream carry ``DESKTOP``.
 
     Returns:
         The blueprint embedded in every RoboCap base-layer rrd.
@@ -344,15 +344,47 @@ def build_blueprint(camera_names: list[str]) -> rrb.Blueprint:
         rig=RIG,
         run_source=RUN_SOURCE,
         extra_run_sources=EXTRA_RUN_SOURCES,
-        eye_controls=follow_eye_controls(),
-        plots=[
+        chase=CHASE,
+        plots=sensor_plots(),
+        shape=shape,
+    )
+
+
+def sensor_plots() -> list[rrb.TimeSeriesView]:
+    """The three sensor panes both layouts share: gyroscope and accelerometer of ``imu_00``, the field of ``mag_00``."""
+    return [
+        *(
             blueprints.sensor_plot(name, schema.imu_path(RIG, IMU_DEVICE), contents)
             for name, contents in (
                 ("Gyroscope", schema.gyro_path(RIG, IMU_DEVICE)),
                 ("Accelerometer", schema.accel_path(RIG, IMU_DEVICE)),
             )
-        ],
-    )
+        ),
+        blueprints.sensor_plot("Magnetometer", schema.mag_path(RIG, MAG_DEVICE), schema.field_path(RIG, MAG_DEVICE)),
+    ]
+
+
+LIVE_APPLICATION_ID: str = "robocap"
+"""The live recorder's application id: a blueprint applies only to recordings of the same application."""
+
+
+def write_layouts(directory: Path) -> list[Path]:
+    """Write ``build_blueprint`` for every ``blueprints.ScreenShape`` as ``robocap-<shape>.rbl``, under the live recorder's
+    application id, for clients that open the one matching their screen (the iOS apps: ``scripts/ios/ScreenShape.swift``).
+
+    Args:
+        directory: Destination directory (created); existing files are overwritten.
+
+    Returns:
+        The written files, in ``ScreenShape`` order.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    for shape in blueprints.ScreenShape:
+        path: Path = directory / f"robocap-{shape}.rbl"
+        build_blueprint(list(CAMERA_DISPLAY_ORDER), shape).save(LIVE_APPLICATION_ID, str(path))
+        written.append(path)
+    return written
 
 
 def build_table_blueprint(camera_names: list[str]) -> rrb.Blueprint:
@@ -369,13 +401,19 @@ def build_table_blueprint(camera_names: list[str]) -> rrb.Blueprint:
         len(camera_names),
         rig=RIG,
         run_source=RUN_SOURCE,
-        eye_controls=follow_eye_controls(),
+        chase=CHASE,
+        extra_run_sources=EXTRA_RUN_SOURCES,
         front_pane=blueprints.camera_view(CAMERA_DISPLAY_ORDER[0], RIG, 0),
     )
 
 
 class RobocapDataset(DataforgeDataset[RobocapConfig, RobocapSource]):
     """Converts RoboCap sessions into exoego:v2 base-layer recordings."""
+
+    final_per_raw: ClassVar[float] = 1.0
+    """Measured 0.996 (2026-12-07): 7 sessions with their raw folders still on the corpus root (Cap A 63/64/65/67, Cap B
+    27/28/29), 120.7 GB of raw session files against 120.2 GB of base + sensor_metadata in their ``timing/convert.jsonl``
+    (``<root>/rrd-*`` runs of 2026-11-27..29 and ``dataforge-rrd/smoke/robocap``). Convert remuxes the videos and adds the IMU."""
 
     def default_blueprint(self) -> rrb.Blueprint:
         """Corpus-wide layout: every RoboCap rig has the same six cameras."""
@@ -406,6 +444,19 @@ class RobocapDataset(DataforgeDataset[RobocapConfig, RobocapSource]):
         video_less_session_dirs: list[Path] = sorted(set(session_dirs) - discovered_dirs)
         if video_less_session_dirs:
             print(f"  warning: session directories contain no videos: {', '.join(path.name for path in video_less_session_dirs)}")
+
+    def remote_sequences(self) -> list[RemoteSequence]:
+        """Every discovered session with the bytes of its folder; the corpus is local and nothing is deleted after convert."""
+        return [
+            # Group by cap: each cap has its own calibration and time shift, so a smoke run covers both.
+            RemoteSequence(
+                key=identity.sequence_key,
+                size_bytes=sum(path.stat().st_size for path in source.session_dir.iterdir() if path.is_file()),
+                files=(),
+                group=source.device,
+            )
+            for identity, source in self.discover()
+        ]
 
     def discover(self) -> list[tuple[SequenceIdentity, RobocapSource]]:
         """Pair every ``(device, session)`` on disk with its directory and the segments inside."""
@@ -482,14 +533,22 @@ class RobocapDataset(DataforgeDataset[RobocapConfig, RobocapSource]):
 
     # ── conversion ────────────────────────────────────────────────────────
     def convert(self, identity: SequenceIdentity, source: RobocapSource, *, force: bool) -> Path:
-        """Write one session's base-layer rrd: every segment merged on the shared device clock.
+        """Write one session's sensor_metadata layer and its base-layer rrd: every segment merged on the shared device clock.
 
         A stream that cannot be placed on the clock (a missing ``comment`` epoch
         tag, a defect in the corpus) degrades to a warning and a gap in that
         camera's stream — one bad file must not lose the rest of a session.
         """
-        target: Path = paths.rrd_path(paths.output_root(), layer=paths.BASE_LAYER, identity=identity)
+        targets: dict[str, Path] = self.targets(identity, force=force)
+        target: Path = targets[paths.BASE_LAYER]
+        metadata_target: Path = targets[paths.SENSOR_METADATA_LAYER]
         if writing.should_skip(target, force=force):
+            if not metadata_target.exists():
+                # Which shift the base's IMU stamps carry is not known here: a legacy base carries CAMERA_TO_IMU_OFFSET_NS.
+                print(
+                    f"  warning: {target} has no sensor_metadata layer; reconvert it with --force, or run "
+                    "dataforge-robocap-calibration for a legacy session"
+                )
             print(f"skip {identity.sequence_key} → {target}")
             return target
 
@@ -528,8 +587,6 @@ class RobocapDataset(DataforgeDataset[RobocapConfig, RobocapSource]):
             # Deliberately NO ViewCoordinates at "/": the pose layer owns the root
             # ViewCoordinates (its world is gravity-aligned Z-up).
             self.log_scene(recording, {name: cameras[name] for name in camera_names})
-            camera_entities: dict[str, str] = {name: schema.cam_path(RIG, CAMERA_DISPLAY_ORDER.index(name)) for name in camera_names}
-            self.log_sensor_metadata(recording, factory, camera_entities, applied_shift_ns=factory.mean_time_shift_ns, time_shift_source=FACTORY_TIME_SHIFT_SOURCE)
 
             frames_per_camera: dict[str, int] = dict.fromkeys(camera_names, 0)
             for cam_name in camera_names:
@@ -558,6 +615,10 @@ class RobocapDataset(DataforgeDataset[RobocapConfig, RobocapSource]):
                 num_timed_segments=len(segment_starts_ns),
                 segment_starts_ns=ordered_segment_starts_ns,
             )
+            # Last, inside the base's block: the metadata describes this base, so it is published only once the base is written.
+            camera_entities: dict[str, str] = {name: schema.cam_path(RIG, CAMERA_DISPLAY_ORDER.index(name)) for name in camera_names}
+            with self.layer_recording(identity, paths.SENSOR_METADATA_LAYER, metadata_target) as metadata:
+                self.log_sensor_metadata(metadata, factory, camera_entities, applied_shift_ns=factory.mean_time_shift_ns, time_shift_source=FACTORY_TIME_SHIFT_SOURCE)
 
         print(f"done {identity.sequence_key} → {target} ({len(camera_names)} cameras, {len(source.segments)} segments, {max(frames_per_camera.values())} frames)")
         return target
@@ -611,18 +672,16 @@ class RobocapDataset(DataforgeDataset[RobocapConfig, RobocapSource]):
                 source=str(noise_path.relative_to(self.config.root)),
             ), static=True)
         recording.log(
-            imu_entity,
-            rr.AnyValues(applied_time_shift_ns=-applied_shift_ns, time_shift_source=time_shift_source, time_shift_spread_ns=factory.time_shift_spread_ns),
-            static=True,
+            imu_entity, ImuTimeShift(applied_ns=-applied_shift_ns, source=time_shift_source, spread_ns=factory.time_shift_spread_ns), static=True
         )
         for name, entity in camera_entities.items():
             camera: _FactoryCamera | None = factory.cameras.get(name)
             if camera is None or camera.entry.timeshift_cam_imu is None:
                 continue
-            recording.log(entity, rr.AnyValues(
-                camera_imu_time_offset_ns=round(camera.entry.timeshift_cam_imu * 1e9),
-                time_offset_reference=imu_entity,
-                time_offset_source=f"{camera.path.relative_to(self.config.root)}#cam{camera.index}",
+            recording.log(entity, CameraImuTimeOffset(
+                offset_ns=round(camera.entry.timeshift_cam_imu * 1e9),
+                reference=imu_entity,
+                source=f"{camera.path.relative_to(self.config.root)}#cam{camera.index}",
             ), static=True)
 
     def _log_mesh(self, recording: rr.RecordingStream) -> None:

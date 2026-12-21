@@ -28,31 +28,45 @@ class DatasetProperties:
     """Catalog dataset name."""
     vio_config: Path
     """Dataset configuration path, relative to slam.toml."""
-    video_time_is_absolute: bool = field(default=False, skip_if_default=True)
-    """Whether the recordings' ``video_time`` already is the device clock (VSLAM-LAB keeps each benchmark's own stamps).
-
-    False is MSD, whose ``video_time`` is relative to ``property:capture:start_time_ns``;
-    :func:`slam_rs.catalog_feed.dataset_rig` turns it into the feed's rig profile.
-    """
-    frameset_tolerance_ns: int = field(default=0, skip_if_default=True)
-    """How far a camera's frame may sit from cam0's and still join its frameset; 0 demands the identical frame list in every camera.
-
-    EuRoC's raw cameras share stamps, but the VSLAM-LAB conversion keeps cam1 by frame count, not by stamp:
-    MH_04_difficult loses one stereo pair and V2_03_difficult its last 295, so it matches framesets instead.
-    """
 
 
 @serde(type_check=coerce, deny_unknown_fields=True)
 @dataclass(slots=True, frozen=True)
 class RobocapConfig:
-    """RoboCap device and estimator files; Rust owns the rig facts."""
+    """RoboCap device, VIO configuration and the replay's camera choice; the segment states the rig and its calibration."""
 
     device_id: str
     """The device whose sessions the catalog holds: segment ids are ``robocap__<device_id>__<session_id>``."""
     vio_config: str
     """VIO configuration selected for replay, relative to the package root."""
-    calibration: str
-    """Rig calibration selected for replay, at the core rig profile's downscale, relative to the package root."""
+    cameras: tuple[str, ...]
+    """The cameras replay feeds, by ``name`` static, in feed order: the four coverage cameras of the six."""
+    downscale: int
+    """Integer downscale replay applies to frames and intrinsics."""
+
+
+ARKITSCENES_DATASET: str = "dataforge-arkitscenes"
+"""The dataset whose segments run with :class:`ArkitscenesConfig` (``arkitscenes__<video id>`` segments)."""
+
+
+@serde(type_check=coerce, deny_unknown_fields=True)
+@dataclass(slots=True, frozen=True)
+class ArkitscenesConfig:
+    """ARKitScenes' VIO config and what its segments leave open: the camera and the IMU model a replay assumes when a
+    segment states none."""
+
+    vio_config: str
+    """VIO configuration (mono-inertial), relative to the package root."""
+    cameras: tuple[str, ...]
+    """The cameras replay feeds, by ``name`` static or ``cam_NN`` id."""
+    downscale: int
+    """Integer downscale replay applies to frames and intrinsics."""
+    imu_noise: tuple[float, float, float, float]
+    """Gyro and accel noise densities, gyro and accel bias random walks, for a segment that states no noise model."""
+    imu_time_shift_ns: int
+    """The IMU time shift its conversion applied, for a segment that states none."""
+    capture_start_time_ns: int
+    """The capture start on ``video_time``, for a segment that states none."""
 
 
 @serde(type_check=coerce, deny_unknown_fields=True)
@@ -68,6 +82,8 @@ class SlamConfig:
     """Estimator configurations by dataset."""
     robocap: RobocapConfig
     """RoboCap camera selection and estimator files."""
+    arkitscenes: ArkitscenesConfig
+    """ARKitScenes camera choice and IMU model."""
     package_root: Path = field(skip=True, default=SLAM_CONFIG_PATH.parent, compare=False)
     """Directory containing slam.toml; estimator file paths are relative to it."""
 
@@ -101,6 +117,15 @@ class SlamConfig:
         """The VIO config RoboCap sessions run with, overlaid like :meth:`vio_config_text`."""
         return self._config_text(self.robocap.vio_config, profile)
 
+    def dataset_config_text(self, dataset_name: str, profile: str = "reference") -> str:
+        """The VIO config one dataset's segments run with: RoboCap's and ARKitScenes' from their own sections, every
+        other dataset's from its ``[[dataset]]`` (:meth:`vio_config_text`)."""
+        if dataset_name == "robocap":
+            return self.robocap_config_text(profile)
+        if dataset_name == ARKITSCENES_DATASET:
+            return self._config_text(self.arkitscenes.vio_config, profile)
+        return self.vio_config_text(dataset_name, profile)
+
     def _config_text(self, relative: str | Path, profile: str) -> str:
         path: Path = self.package_root / relative
         return profiled_config_text(path, profile, path.parent / "profiles")
@@ -112,6 +137,13 @@ CATALOG_URL_ENV: str = "SLAM_RS_CATALOG_URL"
 ``slam.toml`` names the default (a server on this host); a machine that reads another server, e.g.
 ``rerun+http://dgx-spark:9988``, sets this instead of editing the checked-in file.
 """
+
+
+def segment_dataset(segment_id: str) -> str:
+    """The catalog dataset of a segment: ``dataforge-<prefix>``, the name ``dataforge-register`` gives it; RoboCap's
+    ``robocap`` is the shared catalog's own, read through slam.toml's ``[robocap]`` section."""
+    prefix: str = segment_id.split("__", 1)[0]
+    return prefix if prefix == "robocap" else f"dataforge-{prefix}"
 
 
 def load_slam_config(path: Path = SLAM_CONFIG_PATH) -> SlamConfig:

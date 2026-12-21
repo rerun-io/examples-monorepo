@@ -1,0 +1,38 @@
+name: RoboCapLive
+# App Transport Security for every iOS app (plain HTTP to LAN hosts and Tailscale *.ts.net): scripts/ios/ats.json.
+include:
+  - ../../../scripts/ios/ats.json
+options:
+  bundleIdPrefix: com.emve
+  deploymentTarget: { iOS: "18.0" }
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  RoboCapLive:
+    type: application
+    platform: iOS
+    templates: [AppTransportSecurity]
+    configFiles: { Debug: Signing.xcconfig, Release: Signing.xcconfig }
+    sources:
+      - path: Sources
+      - path: ../../../scripts/ios/ScreenShape.swift
+      - { path: Resources/viewer, type: folder, buildPhase: resources }
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: RoboCap Live
+        NSLocalNetworkUsageDescription: Connects to the RoboCap cap and its Rerun stream on your local network.
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UIStatusBarHidden: true
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight, UIInterfaceOrientationPortrait]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight, UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown]
+    settings:
+      base:
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_STRICT_CONCURRENCY: minimal

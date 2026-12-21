@@ -14,6 +14,7 @@
 //! preview sender. Entity layout and the record contents are in [`scene`]; the encoder in [`video`]; the layout asset in
 //! [`display`].
 
+pub mod colour_video;
 pub mod display;
 pub mod scene;
 pub mod video;
@@ -27,7 +28,7 @@ pub(crate) mod tests;
 
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -40,15 +41,16 @@ use crate::frame::Luma;
 use crate::frame::{NUM_CAMERAS, Rig, SMALL_SIZE};
 use crate::hands::HandFrameResult;
 use crate::sched::FrameTimings;
+use kornia_staging_sensors::imu::CombinedImuSample;
 use display::{APPLICATION_ID, DisplayAssets, DisplayError};
-use kornia_staging_io::video::H264Encoder;
+use kornia_staging_io::video::ProcessEncoder;
 use kornia_staging_io::video::{EncoderConfig, VideoError};
 use preview::{PreviewQueue, PreviewSender};
 use scene::{DeliveredState, RecordState};
 pub use sink::LoggerSink;
 use video::{EncoderReport, VideoSample};
 use worker::EncoderState;
-use worker::{FrameItem, SaveSlot, VideoSink, Worker};
+use worker::{FrameItem, VideoSink, Worker};
 
 /// Errors of the logger.
 #[derive(Debug, thiserror::Error)]
@@ -76,11 +78,11 @@ pub enum LogError {
 /// How the camera images reach the viewer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoMode {
-    /// H.264 through the encoder child processes (the cap: ~1 Mbit/s per camera).
+    /// 640x360 grey H.264 through subprocess encoders (~1 Mbit/s per camera).
     H264,
-    /// Raw 640x360 luma images (a local viewer; ~7 MB/s per camera at 30 fps).
-    Raw,
-    /// No images.
+    /// 1920x1080 colour H.264 directly from live cameras (`H264Encoder`: MPP DMA-BUF or subprocess).
+    Colour1080p,
+    /// No video.
     Off,
 }
 
@@ -90,17 +92,118 @@ impl FromStr for VideoMode {
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         match text {
             "h264" => Ok(Self::H264),
-            "raw" => Ok(Self::Raw),
+            "colour" | "color" => Ok(Self::Colour1080p),
             "off" => Ok(Self::Off),
             other => Err(LogError::Invalid(format!(
-                "video mode {other:?}: expected h264, raw or off"
+                "video mode {other:?}: expected h264, colour or off"
             ))),
         }
     }
 }
 
+/// Default recording id (`robocap-live-<unix seconds>`).
+pub fn default_recording_id() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("robocap-live-{seconds}")
+}
+
+/// Open the shared save `RecordingStream` (optional `.rrd` `FileSink` respecting `save_min_free_bytes`
+/// plus optional cap-local `GrpcServerSink`). Returns `(stream, save_stopped_low_disk)`.
+///
+/// # Errors
+/// [`LogError`] if the file or gRPC server cannot be opened.
+pub fn open_save_stream(
+    recording_id: &str,
+    save: Option<&std::path::Path>,
+    save_min_free_bytes: u64,
+    grpc_server_port: Option<u16>,
+    send_properties: bool,
+) -> Result<(Option<RecordingStream>, bool), LogError> {
+    let mut sinks: Vec<Box<dyn rerun::sink::LogSink>> = Vec::new();
+    let mut save_stopped = false;
+    if let Some(path) = save {
+        match free_bytes(path) {
+            Some(free) if free < save_min_free_bytes => {
+                eprintln!(
+                    "robocap-live log: not saving {}: {:.1} GB free, below the {:.1} GB floor",
+                    path.display(),
+                    free as f64 / 1e9,
+                    save_min_free_bytes as f64 / 1e9
+                );
+                save_stopped = true;
+            }
+            _ => sinks.push(Box::new(
+                rerun::sink::FileSink::new(path)
+                    .map_err(|e| LogError::Invalid(format!("save {}: {e}", path.display())))?,
+            )),
+        }
+    }
+    if let Some(port) = grpc_server_port {
+        // NewestFirst with a small ring: a viewer that connects mid-run gets the latest data first, and the cap keeps
+        // 16 MiB, not the run (the file has it). The default CORS origins cover the app's page on 127.0.0.1.
+        let server = rerun::ServerOptions {
+            playback_behavior: rerun::PlaybackBehavior::NewestFirst,
+            memory_limit: rerun::MemoryLimit::from_bytes(16 * 1024 * 1024),
+            cors_allowed_origins: Vec::new(),
+        };
+        sinks.push(Box::new(
+            rerun::grpc_server::GrpcServerSink::new("0.0.0.0", port, rerun::IfPortInUse::Fail, server)
+                .map_err(|e| LogError::Invalid(format!("gRPC server :{port}: {e}")))?,
+        ));
+    }
+    if sinks.is_empty() {
+        return Ok((None, save_stopped));
+    }
+    // 100 ms chunks: a live viewer on the gRPC server sees the data within a frame or three.
+    let batcher = rerun::log::ChunkBatcherConfig {
+        flush_tick: Duration::from_millis(100),
+        ..rerun::log::ChunkBatcherConfig::from_env().unwrap_or_default()
+    };
+    let rec = rerun::RecordingStreamBuilder::new(APPLICATION_ID)
+        .recording_id(recording_id.to_owned())
+        .send_properties(send_properties)
+        .batcher_config(batcher)
+        .set_sinks(sinks)?;
+    rec.set_log_time_enabled(false);
+    Ok((Some(rec), save_stopped))
+}
+
+/// The run's time origin, shared by the colour encoders (which see a frame at dequeue, before the frameset exists), the
+/// logger and the magnetometer, so their samples line up on [`scene::TIMELINE`]: the first raw time any of them sees is 0.
+#[derive(Debug)]
+pub struct TimeOrigin(AtomicI64);
+
+impl TimeOrigin {
+    const UNSET: i64 = i64::MIN;
+
+    /// An origin that the first [`Self::relative_ns`] call sets.
+    pub fn first_sample() -> Arc<Self> {
+        Arc::new(Self(AtomicI64::new(Self::UNSET)))
+    }
+
+    /// A fixed origin (a catalog layer keeps its source's times: 0).
+    pub fn fixed(origin_ns: i64) -> Arc<Self> {
+        Arc::new(Self(AtomicI64::new(origin_ns)))
+    }
+
+    /// `raw_t_ns - origin`; the first call makes `raw_t_ns` the origin.
+    pub fn relative_ns(&self, raw_t_ns: i64) -> i64 {
+        let origin = self.0.load(Ordering::Acquire);
+        if origin != Self::UNSET {
+            return raw_t_ns.saturating_sub(origin);
+        }
+        match self.0.compare_exchange(Self::UNSET, raw_t_ns, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => 0,
+            Err(origin) => raw_t_ns.saturating_sub(origin),
+        }
+    }
+}
+
 /// Logger settings.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct LoggerConfig {
     /// The viewer's gRPC proxy URL, e.g. `rerun+http://<viewer>:9876/proxy`; `None` = no preview stream.
     pub viewer: Option<String>,
@@ -114,8 +217,9 @@ pub struct LoggerConfig {
     pub display: Option<PathBuf>,
     /// Recording id; `None` = `robocap-live-<unix seconds>`.
     pub recording_id: Option<String>,
-    /// `video_time` = `t_ns - origin`; `None` = the first frameset's `t_ns` (a live session starts at 0).
-    pub time_origin_ns: Option<i64>,
+    /// `video_time` = `t_ns - origin`; unset = the first frameset's `t_ns` (a live session starts at 0). A live run shares it
+    /// with its colour encoders and the magnetometer.
+    pub time_origin: Arc<TimeOrigin>,
     /// Framesets the worker may lag behind before `log_frameset` drops (or, [`LoggerConfig::lossless`], waits).
     pub input_queue: usize,
     /// `log_frameset` waits for the worker instead of dropping a frameset: an offline catalog layer must hold every frameset,
@@ -136,6 +240,13 @@ pub struct LoggerConfig {
     pub hand_overlays: scene::HandOverlays,
     /// The whole scene, or only the hands for a catalog layer ([`scene::Content`]).
     pub content: scene::Content,
+    /// Also serve the save stream on a cap-local gRPC server at this port (`rerun+http://<cap>:<port>/proxy`), beside the file.
+    pub grpc_server_port: Option<u16>,
+    /// Pre-opened save stream owned by the caller (shared with `ColourEncoders` in [`VideoMode::Colour1080p`]).
+    /// When `None`, [`Logger::new`] opens and owns the save stream from `save` / `grpc_server_port`.
+    pub save_stream: Option<RecordingStream>,
+    /// Magnetometer readings ([`crate::capture::mag::MagDevice::spawn`]), logged on [`scene::MAG_FIELD_PATH`] with each frameset.
+    pub mag: Option<std::sync::mpsc::Receiver<crate::capture::mag::MagSample>>,
 }
 
 impl Default for LoggerConfig {
@@ -148,7 +259,7 @@ impl Default for LoggerConfig {
                 .expect("valid fixed preview geometry"),
             display: None,
             recording_id: None,
-            time_origin_ns: None,
+            time_origin: TimeOrigin::first_sample(),
             input_queue: 4,
             lossless: false,
             preview_queue: 256,
@@ -158,6 +269,9 @@ impl Default for LoggerConfig {
             save_min_free_bytes: 4 * 1024 * 1024 * 1024,
             hand_overlays: scene::HandOverlays::default(),
             content: scene::Content::Full,
+            grpc_server_port: None,
+            save_stream: None,
+            mag: None,
         }
     }
 }
@@ -176,6 +290,9 @@ pub struct FrameLog<'a> {
     pub hands: Option<&'a HandFrameResult>,
     /// Stage timings, logged on `/timings` ([`scene::TIMING_SERIES`]).
     pub timings: &'a FrameTimings,
+    /// IMU samples that arrived since the previous frameset (frames' monotonic clock), logged on [`scene::GYRO_PATH`] and
+    /// [`scene::ACCEL_PATH`].
+    pub imu: &'a [CombinedImuSample],
 }
 
 /// A snapshot of the logger's counters.
@@ -274,13 +391,14 @@ struct Prelude {
     h264: bool,
     display: Option<DisplayAssets>,
     content: scene::Content,
+    space: scene::PaneSpace,
 }
 
 impl Prelude {
     fn send(&self, rec: &RecordingStream) -> Result<(), LogError> {
         scene::log_static_hands(rec, &self.rig)?;
         if self.content == scene::Content::Full {
-            scene::log_static_scene(rec, &self.rig, self.h264)?;
+            scene::log_static_scene(rec, &self.rig, self.h264, self.space)?;
         }
         if let Some(display) = self.display.as_ref() {
             display.send(rec)?;
@@ -336,7 +454,9 @@ pub struct Logger {
     shutdown: Arc<Shutdown>,
     counters: Arc<LogCounters>,
     started: Instant,
-    time_origin_ns: Option<i64>,
+    time_origin: Arc<TimeOrigin>,
+    /// IMU rows of framesets dropped because the worker was behind; they go with the next frameset.
+    imu_carry: Vec<scene::ImuRow>,
     recording_id: String,
     lossless: bool,
 }
@@ -359,56 +479,44 @@ impl Logger {
                 rig.cameras.len()
             )));
         }
-        let recording_id = options.recording_id.clone().unwrap_or_else(|| {
-            let seconds = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            format!("robocap-live-{seconds}")
-        });
+        let recording_id = options.recording_id.clone().unwrap_or_else(default_recording_id);
         let display = options
             .display
             .as_deref()
             .map(DisplayAssets::load)
             .transpose()?;
+        let space = options.content.pane_space(options.video == VideoMode::Colour1080p);
         let prelude = Arc::new(Prelude {
             rig: rig.clone(),
-            h264: options.video == VideoMode::H264,
+            h264: options.video != VideoMode::Off,
             display,
             content: options.content,
+            space,
         });
         let counters = Arc::new(LogCounters::default());
         let started = Instant::now();
         let shutdown = Arc::new(Shutdown::default());
 
-        let save = match &options.save {
-            Some(path) => match free_bytes(path) {
-                Some(free) if free < options.save_min_free_bytes => {
-                    eprintln!(
-                        "robocap-live log: not saving {}: {:.1} GB free, below the {:.1} GB floor",
-                        path.display(),
-                        free as f64 / 1e9,
-                        options.save_min_free_bytes as f64 / 1e9
-                    );
-                    counters.save_stopped.store(true, Ordering::Relaxed);
-                    None
-                }
-                _ => {
-                    // A catalog layer carries no recording properties: registered beside the segment's base layer, its
-                    // RecordingInfo (start time, name) would replace the segment's.
-                    let rec = rerun::RecordingStreamBuilder::new(APPLICATION_ID)
-                        .recording_id(recording_id.clone())
-                        .send_properties(options.content == scene::Content::Full)
-                        .save(path)?;
-                    rec.set_log_time_enabled(false);
-                    prelude.send(&rec)?;
-                    Some(rec)
-                }
-            },
-            None => None,
+        let (save, owns_save) = if let Some(rec) = options.save_stream {
+            prelude.send(&rec)?;
+            (Some(rec), false)
+        } else {
+            let (rec, save_stopped) = open_save_stream(
+                &recording_id,
+                options.save.as_deref(),
+                options.save_min_free_bytes,
+                options.grpc_server_port,
+                options.content == scene::Content::Full,
+            )?;
+            if save_stopped {
+                counters.save_stopped.store(true, Ordering::Relaxed);
+            }
+            if let Some(rec) = &rec {
+                prelude.send(rec)?;
+            }
+            (rec, true)
         };
         let save_path = options.save.clone();
-        let save: SaveSlot = Arc::new(std::sync::Mutex::new(save));
 
         let (preview_queue, preview) = match &options.viewer {
             Some(url) => {
@@ -459,7 +567,7 @@ impl Logger {
                     seq: 0,
                 };
                 *slot = Some(EncoderState {
-                    encoder: H264Encoder::spawn(&options.encoder, move |sample| {
+                    encoder: ProcessEncoder::spawn(&options.encoder, move |sample| {
                         sink.send(VideoSample {
                             camera,
                             t_ns: sample.timestamp_ns,
@@ -477,10 +585,11 @@ impl Logger {
             shutdown: shutdown.clone(),
             finalizer: None,
             video: options.video,
-            video_cameras: options.video_cameras.clone(),
             encoders,
             save,
+            owns_save,
             save_path,
+            serves_live: options.grpc_server_port.is_some(),
             save_min_free_bytes: options.save_min_free_bytes,
             last_disk_check: Instant::now(),
             preview: preview_queue,
@@ -488,9 +597,12 @@ impl Logger {
             state: RecordState::new(rig, options.hand_overlays),
             delivered: DeliveredState::default(),
             content: options.content,
+            pane_space: space,
             notice: None,
             fps_window: Default::default(),
             last_worker_ms: 0.0,
+            mag: options.mag,
+            time_origin: options.time_origin.clone(),
         };
         let worker = std::thread::Builder::new()
             .name("log-worker".into())
@@ -503,7 +615,8 @@ impl Logger {
             shutdown,
             counters,
             started,
-            time_origin_ns: options.time_origin_ns,
+            time_origin: options.time_origin,
+            imu_carry: Vec::new(),
             recording_id,
             lossless: options.lossless,
         })
@@ -521,15 +634,23 @@ impl Logger {
     ///
     /// [`LogError::WorkerGone`] if the worker stopped (its error comes from [`Logger::finish`]).
     pub fn log_frameset(&mut self, frame: &FrameLog<'_>) -> Result<(), LogError> {
-        let origin = *self.time_origin_ns.get_or_insert(frame.t_ns);
+        let relative = |t_ns: i64| self.time_origin.relative_ns(t_ns);
+        let t_ns = relative(frame.t_ns);
+        let mut imu = std::mem::take(&mut self.imu_carry);
+        imu.extend(frame.imu.iter().map(|s| scene::ImuRow {
+            t_ns: relative(s.timestamp_ns),
+            gyro: [s.gyro.x, s.gyro.y, s.gyro.z],
+            accel: [s.accel.x, s.accel.y, s.accel.z],
+        }));
         LogCounters::add(&self.counters.framesets_in, 1);
         let item = FrameItem {
-            t_ns: frame.t_ns - origin,
+            t_ns,
             small: frame.small.map(|image| image.cloned()),
             world_from_rig: frame.world_from_rig.copied(),
             slam_status: frame.slam_status.to_string(),
             hands: frame.hands.cloned(),
             timings: *frame.timings,
+            imu,
             received: Instant::now(),
         };
         let Some(input) = &self.input else {
@@ -540,7 +661,8 @@ impl Logger {
         }
         match input.try_send(item) {
             Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => {
+            Err(TrySendError::Full(item)) => {
+                self.imu_carry = item.imu;
                 LogCounters::add(&self.counters.framesets_dropped, 1);
                 Ok(())
             }

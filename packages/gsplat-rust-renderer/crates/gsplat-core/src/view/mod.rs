@@ -4,7 +4,7 @@ mod encode;
 use crate::kernels::{CHECKS_PER_ITER, Kernels, WG};
 use crate::primitives::dispatch::{CountSlot, DispatchPlan, Dispatches};
 use crate::primitives::{RadixSort, Scan};
-use crate::{Error, FrameStats, Scene, Target};
+use crate::{Error, FrameStats, Scene, output::Destination};
 use encode::Uniforms;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -43,7 +43,7 @@ struct FrameSlot {
     readback: wgpu::Buffer,
     forward: wgpu::BindGroup,
     mapping: MappingGroups,
-    raster: Option<(Target, wgpu::BindGroup)>,
+    raster: Option<(Destination, wgpu::BindGroup)>,
 }
 
 struct PendingFrame {

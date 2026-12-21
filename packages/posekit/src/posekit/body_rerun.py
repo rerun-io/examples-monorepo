@@ -5,13 +5,16 @@ recordings look as they did: ``/world/cam/pinhole/{image,pred/...}`` for 2D, ``/
 and ``/world/depth/*_point_cloud`` for MoGe-2 depth.
 """
 
+from dataclasses import dataclass
 from pathlib import Path
+from weakref import WeakKeyDictionary
 
 import numpy as np
 import rerun as rr
 import rerun.blueprint as rrb
 from jaxtyping import Bool, Float32, Int32, UInt8
 from numpy import ndarray
+from rerun.recording_stream import active_recording_stream
 from simplecv.camera_parameters import Extrinsics, Intrinsics, PinholeParameters
 from simplecv.rerun_log_utils import log_pinhole
 
@@ -41,6 +44,114 @@ MAX_POINT_CLOUD_POINTS: int = 50_000
 MIN_DEPTH_CONFIDENCE: float = 0.5
 """Depth pixels below this MoGe-2 confidence are dropped."""
 KEYPOINT_IDS: list[int] = list(range(MHR_70.num_keypoints))
+
+
+@dataclass(slots=True)
+class PeopleLogger:
+    """Track the previously visible person slots and mask presence for one recording and root path."""
+
+    parent_log_path: Path
+    """Root entity, ``/world`` in the apps."""
+    visible_people: int = 0
+    """Number of person slots visible on the previous ordered frame."""
+    has_segmentation: bool = False
+    """Whether the previous ordered frame logged ``segmentation_ids``."""
+
+    def log(
+        self,
+        people: Sam3dBodyReconstruction,
+        rgb: UInt8[ndarray, "h w 3"] | tuple[int, int],
+        *,
+        masks: Bool[ndarray, "n h w"] | None = None,
+        depth_meters: Float32[ndarray, "h w"] | None = None,
+        depth_confidence: Float32[ndarray, "h w"] | None = None,
+        depth_intrinsics: Float32[ndarray, "3 3"] | None = None,
+    ) -> None:
+        """Log one ordered frame under ``self.parent_log_path`` and clear only entities that disappeared."""
+        frame: UInt8[ndarray, "h w 3"] | None = None if isinstance(rgb, tuple) else rgb
+        frame_hw: tuple[int, int] = rgb if isinstance(rgb, tuple) else (int(rgb.shape[0]), int(rgb.shape[1]))
+        height: int = frame_hw[0]
+        width: int = frame_hw[1]
+        if frame is None and depth_meters is not None:
+            raise ValueError("Depth clouds need the frame for their colours; pass the image, not only its size.")
+        cam_log_path: Path = self.parent_log_path / "cam"
+        pinhole_log_path: Path = cam_log_path / "pinhole"
+        pred_log_path: Path = pinhole_log_path / "pred"
+        mesh_root_path: Path = self.parent_log_path / "pred"
+        # The pinhole uses the model's focal length about the image centre, as its 2D keypoints do.
+        focal: float = float(people.focal_length[0]) if people.num_people else float(np.hypot(height, width))
+        intrinsics = Intrinsics(camera_conventions="RDF", fl_x=focal, fl_y=focal, cx=width / 2.0, cy=height / 2.0, height=height, width=width)
+        extrinsics = Extrinsics(world_R_cam=np.eye(3, dtype=np.float32), world_t_cam=np.zeros(3, dtype=np.float32))
+        log_pinhole(camera=PinholeParameters(intrinsics=intrinsics, extrinsics=extrinsics, name="pinhole"), cam_log_path=cam_log_path)
+        if frame is not None:
+            rr.log(str(pinhole_log_path / "image"), rr.Image(frame, color_model=rr.ColorModel.RGB).compress(jpeg_quality=90))
+        # Rerun 0.45 deprecated recursive clears, so clear only slots that were visible on the prior frame.
+        for index in range(people.num_people, self.visible_people):
+            for path in (f"{pred_log_path}/bbox_{index}", f"{pred_log_path}/uv_{index}", f"{mesh_root_path}/kpts3d_{index}", f"{mesh_root_path}/mesh_{index}"):
+                rr.log(path, rr.Clear(recursive=False))
+        self.visible_people = people.num_people
+
+        boxes: Float32[ndarray, "n 4"] = people.boxes.cpu().numpy()
+        uv: Float32[ndarray, "n 70 2"] = people.keypoints.xy.cpu().numpy()
+        assert people.keypoints.xyz_camera is not None
+        xyz: Float32[ndarray, "n 70 3"] = people.keypoints.xyz_camera.cpu().numpy()
+        vertices: Float32[ndarray, "n v 3"] = people.vertices.cpu().numpy()
+        faces: Int32[ndarray, "f 3"] = people.faces.cpu().numpy().astype(np.int32)
+        segmentation: UInt8[ndarray, "h w"] = np.full((height, width), SEG_CLASS_OFFSET, dtype=np.uint8)
+        people_mask: Bool[ndarray, "h w"] = np.zeros((height, width), dtype=bool)
+        for index in range(people.num_people):
+            color: UInt8[ndarray, "4"] = BOX_PALETTE[index % len(BOX_PALETTE)]
+            rr.log(
+                f"{pred_log_path}/bbox_{index}",
+                rr.Boxes2D(array=boxes[index], array_format=rr.Box2DFormat.XYXY, class_ids=0, colors=color[None], show_labels=True),
+            )
+            rr.log(f"{pred_log_path}/uv_{index}", rr.Points2D(positions=in_image(uv[index], height, width), keypoint_ids=KEYPOINT_IDS, class_ids=0, colors=(0, 255, 0)))
+            if masks is not None:
+                people_mask |= masks[index]
+                segmentation = np.where(masks[index], np.uint8(SEG_CLASS_OFFSET + index + 1), segmentation)
+            rr.log(f"{mesh_root_path}/kpts3d_{index}", rr.Points3D(positions=xyz[index], keypoint_ids=KEYPOINT_IDS, class_ids=0, colors=(0, 255, 0)))
+            rr.log(
+                f"{mesh_root_path}/mesh_{index}",
+                rr.Mesh3D(
+                    vertex_positions=vertices[index],
+                    triangle_indices=faces,
+                    vertex_normals=compute_vertex_normals(vertices[index], faces),
+                    albedo_factor=(float(color[0]) / 255.0, float(color[1]) / 255.0, float(color[2]) / 255.0, 0.35),
+                ),
+            )
+        has_mask: bool = bool(np.any(segmentation != SEG_CLASS_OFFSET))
+        if has_mask:
+            rr.log(f"{pred_log_path}/segmentation_ids", rr.SegmentationImage(segmentation))
+        elif self.has_segmentation:
+            rr.log(f"{pred_log_path}/segmentation_ids", rr.Clear(recursive=False))
+        self.has_segmentation = has_mask
+        if frame is not None and depth_meters is not None and depth_confidence is not None and depth_intrinsics is not None:
+            log_depth_clouds(frame, depth_meters, depth_confidence, depth_intrinsics, people_mask, self.parent_log_path / "depth")
+
+
+_RECORDING_LOGGERS: WeakKeyDictionary[rr.RecordingStream, dict[str, PeopleLogger]] = WeakKeyDictionary()
+"""Per-recording logger state for active ``RecordingStream`` contexts, freed when the stream is garbage-collected."""
+_GLOBAL_RECORDING: tuple[str | None, dict[str, PeopleLogger]] = (None, {})
+"""Fallback per-root logger state for the single active global recording (``rr.init``) when no stream context is entered."""
+
+
+def _logger_for(parent_log_path: Path) -> PeopleLogger:
+    global _GLOBAL_RECORDING
+    active: rr.RecordingStream | None = active_recording_stream.get(None)
+    if active is not None:
+        by_root: dict[str, PeopleLogger] = _RECORDING_LOGGERS.setdefault(active, {})
+    else:
+        recording: rr.RecordingStream | None = rr.get_data_recording()
+        rec_id: str | None = None if recording is None else recording.get_recording_id()
+        if _GLOBAL_RECORDING[0] != rec_id:
+            _GLOBAL_RECORDING = (rec_id, {})
+        by_root = _GLOBAL_RECORDING[1]
+    root: str = str(parent_log_path)
+    logger: PeopleLogger | None = by_root.get(root)
+    if logger is None:
+        logger = PeopleLogger(parent_log_path)
+        by_root[root] = logger
+    return logger
 
 
 def compute_vertex_normals(vertices: Float32[ndarray, "v 3"], faces: Int32[ndarray, "f 3"], eps: float = 1e-12) -> Float32[ndarray, "v 3"]:
@@ -86,8 +197,10 @@ def log_people(
     depth_meters: Float32[ndarray, "h w"] | None = None,
     depth_confidence: Float32[ndarray, "h w"] | None = None,
     depth_intrinsics: Float32[ndarray, "3 3"] | None = None,
+    logger: PeopleLogger | None = None,
 ) -> None:
-    """Log one frame: image, boxes, 2D joints, segmentation, 3D joints and meshes, and optional depth clouds.
+    """Log one frame: image, boxes, 2D joints, segmentation, 3D joints and meshes, and optional depth clouds; clear
+    only entities visible on the previous frame under ``parent_log_path`` that this frame lacks.
 
     Args:
         people: The frame's people (every row belongs to this frame).
@@ -98,62 +211,21 @@ def log_people(
         depth_meters: Metric depth of the frame (MoGe-2), for the depth point clouds.
         depth_confidence: Its per-pixel confidence.
         depth_intrinsics: The intrinsics the depth was estimated with.
+        logger: Optional per-recording state owned by the caller; when omitted, falls back to the
+            recording-scoped per-root tracker.
 
     Raises:
         ValueError: If depth is given without the frame, which colours the depth clouds.
     """
-    frame: UInt8[ndarray, "h w 3"] | None = None if isinstance(rgb, tuple) else rgb
-    frame_hw: tuple[int, int] = rgb if isinstance(rgb, tuple) else (int(rgb.shape[0]), int(rgb.shape[1]))
-    height: int = frame_hw[0]
-    width: int = frame_hw[1]
-    if frame is None and depth_meters is not None:
-        raise ValueError("Depth clouds need the frame for their colours; pass the image, not only its size.")
-    cam_log_path: Path = parent_log_path / "cam"
-    pinhole_log_path: Path = cam_log_path / "pinhole"
-    pred_log_path: Path = pinhole_log_path / "pred"
-    mesh_root_path: Path = parent_log_path / "pred"
-    # The pinhole uses the model's focal length about the image centre, as its 2D keypoints do.
-    focal: float = float(people.focal_length[0]) if people.num_people else float(np.hypot(height, width))
-    intrinsics = Intrinsics(camera_conventions="RDF", fl_x=focal, fl_y=focal, cx=width / 2.0, cy=height / 2.0, height=height, width=width)
-    extrinsics = Extrinsics(world_R_cam=np.eye(3, dtype=np.float32), world_t_cam=np.zeros(3, dtype=np.float32))
-    log_pinhole(camera=PinholeParameters(intrinsics=intrinsics, extrinsics=extrinsics, name="pinhole"), cam_log_path=cam_log_path)
-    rr.log(str(pred_log_path), rr.Clear(recursive=True))
-    if frame is not None:
-        rr.log(str(pinhole_log_path / "image"), rr.Image(frame, color_model=rr.ColorModel.RGB).compress(jpeg_quality=90))
-    rr.log(str(mesh_root_path), rr.Clear(recursive=True))
-
-    boxes: Float32[ndarray, "n 4"] = people.boxes.cpu().numpy()
-    uv: Float32[ndarray, "n 70 2"] = people.keypoints.xy.cpu().numpy()
-    assert people.keypoints.xyz_camera is not None
-    xyz: Float32[ndarray, "n 70 3"] = people.keypoints.xyz_camera.cpu().numpy()
-    vertices: Float32[ndarray, "n v 3"] = people.vertices.cpu().numpy()
-    faces: Int32[ndarray, "f 3"] = people.faces.cpu().numpy().astype(np.int32)
-    segmentation: UInt8[ndarray, "h w"] = np.full((height, width), SEG_CLASS_OFFSET, dtype=np.uint8)
-    people_mask: Bool[ndarray, "h w"] = np.zeros((height, width), dtype=bool)
-    for index in range(people.num_people):
-        color: UInt8[ndarray, "4"] = BOX_PALETTE[index % len(BOX_PALETTE)]
-        rr.log(
-            f"{pred_log_path}/bbox_{index}",
-            rr.Boxes2D(array=boxes[index], array_format=rr.Box2DFormat.XYXY, class_ids=0, colors=color[None], show_labels=True),
-        )
-        rr.log(f"{pred_log_path}/uv_{index}", rr.Points2D(positions=in_image(uv[index], height, width), keypoint_ids=KEYPOINT_IDS, class_ids=0, colors=(0, 255, 0)))
-        if masks is not None:
-            people_mask |= masks[index]
-            segmentation = np.where(masks[index], np.uint8(SEG_CLASS_OFFSET + index + 1), segmentation)
-        rr.log(f"{mesh_root_path}/kpts3d_{index}", rr.Points3D(positions=xyz[index], keypoint_ids=KEYPOINT_IDS, class_ids=0, colors=(0, 255, 0)))
-        rr.log(
-            f"{mesh_root_path}/mesh_{index}",
-            rr.Mesh3D(
-                vertex_positions=vertices[index],
-                triangle_indices=faces,
-                vertex_normals=compute_vertex_normals(vertices[index], faces),
-                albedo_factor=(float(color[0]) / 255.0, float(color[1]) / 255.0, float(color[2]) / 255.0, 0.35),
-            ),
-        )
-    if np.any(segmentation != SEG_CLASS_OFFSET):
-        rr.log(f"{pred_log_path}/segmentation_ids", rr.SegmentationImage(segmentation))
-    if frame is not None and depth_meters is not None and depth_confidence is not None and depth_intrinsics is not None:
-        log_depth_clouds(frame, depth_meters, depth_confidence, depth_intrinsics, people_mask, parent_log_path / "depth")
+    active: PeopleLogger = logger if logger is not None else _logger_for(parent_log_path)
+    active.log(
+        people,
+        rgb,
+        masks=masks,
+        depth_meters=depth_meters,
+        depth_confidence=depth_confidence,
+        depth_intrinsics=depth_intrinsics,
+    )
 
 
 def log_depth_clouds(
@@ -171,7 +243,6 @@ def log_depth_clouds(
 
     height: int = int(rgb.shape[0])
     width: int = int(rgb.shape[1])
-    rr.log(str(depth_log_root), rr.Clear(recursive=True))
     depth: Float32[ndarray, "h w"] = np.nan_to_num(depth_meters.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     depth = depth * np.logical_not(depth_edges_mask(depth, threshold=0.01)) * (confidence >= MIN_DEPTH_CONFIDENCE)
     grid_u, grid_v = np.meshgrid(np.arange(width, dtype=np.float32), np.arange(height, dtype=np.float32))
@@ -181,6 +252,7 @@ def log_depth_clouds(
     valid: Bool[ndarray, "h w"] = (depth > 0.0) & np.isfinite(depth)
     for name, keep in (("full_depth", valid), ("background_depth", valid & ~people_mask), ("foreground_depth", valid & people_mask)):
         if not np.any(keep):
+            rr.log(f"{depth_log_root}/{name}_point_cloud", rr.Clear(recursive=False))
             continue
         positions: Float32[ndarray, "p 3"] = points[keep]
         colors: UInt8[ndarray, "p 3"] = rgb[keep]

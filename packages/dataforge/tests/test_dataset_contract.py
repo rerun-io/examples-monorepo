@@ -17,8 +17,8 @@ import pytest
 import rerun.blueprint as rrb
 
 from dataforge import paths
-from dataforge.datasets import dataset_defaults
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig
+from dataforge.datasets.registry import dataset_defaults
 from dataforge.identity import SequenceIdentity
 from dataforge.writing import blueprint_views
 
@@ -116,3 +116,16 @@ def test_a_dataset_without_a_source_listing_says_so(command: str) -> None:
     dataset: DataforgeDataset = dataset_defaults[command].setup()
     with pytest.raises(NotImplementedError, match=type(dataset).__name__):
         dataset.remote_sequences()
+
+
+def test_importing_one_dataset_loads_no_other_dataset() -> None:
+    """The registry lives in ``dataforge.datasets.registry``, so a consumer of one adapter (selfcap-curate imports
+    ``dataforge.datasets.selfcap``) does not import the others and their dependencies (insta360-io, depth-png)."""
+    import subprocess
+    import sys
+
+    probe: str = "import sys, dataforge.datasets.selfcap; print(*(m for m in sys.modules if m.startswith('dataforge.datasets.') or m in ('torch', 'insta360_io', 'depth_png')))"
+    loaded: set[str] = set(subprocess.run([sys.executable, "-c", probe], check=True, capture_output=True, text=True).stdout.split())
+    assert "dataforge.datasets.selfcap" in loaded
+    others: set[str] = {m for m in loaded if m != "dataforge.datasets.base" and not m.startswith("dataforge.datasets.selfcap")}
+    assert not others, f"importing selfcap loaded {sorted(others)}"

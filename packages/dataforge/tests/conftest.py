@@ -1,4 +1,4 @@
-"""What the dataforge test modules share: the GPU-encoder gate, the raw-asset skip (and the Insta360 clip), the raw-root guard check, the projectaria reader oracle, rrd read-back, synthetic frames and archives, a loopback archive, and the published calibration reader.
+"""What the dataforge test modules share: the GPU-encoder gate, the SOMA-X asset gate, the raw-asset skip (and the Insta360 clip), the raw-root guard check, the projectaria reader oracle, rrd read-back, synthetic frames and archives, a loopback archive, and the published calibration reader.
 
 Each piece is here because two or more modules need exactly it: the read-back
 helpers go through the *public* reader (``RrdReader`` → ``ChunkStore`` → a
@@ -36,11 +36,13 @@ import pytest
 import rerun as rr
 import rerun.blueprint as rrb
 import rerun.chunk as rrc
-from jaxtyping import UInt8
+from jaxtyping import Float64, UInt8
 from numpy import ndarray
+from scipy.spatial.transform import Rotation
 from serde import from_dict
 
 if TYPE_CHECKING:
+    from dataforge.basalt import CalibratedCamera
     from dataforge.datasets.show3d_hands import HandFrame
     from dataforge.datasets.show3d_layers import Scene
     from dataforge.datasets.show3d_source import FrameClock, IndexRow
@@ -130,6 +132,41 @@ def nvenc_ffmpeg() -> Path:
     return ffmpeg
 
 
+@pytest.fixture(scope="session")
+def soma_x_assets() -> None:
+    """Skip without simplecv's MANO pickles or the pinned SOMA-X snapshot in the Hugging Face cache: never download in a test
+    (the dataforge-soma-x task fetches them on its first fit)."""
+    import simplecv
+    from huggingface_hub import hf_hub_download, snapshot_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
+    from somafit.tables import TABLES_FILENAME, TABLES_REPO_ID, TABLES_REVISION
+
+    from dataforge import soma_x
+    from dataforge.soma_x_fit import SOMA_X_FILES
+
+    data: Path = Path(simplecv.__file__).resolve().parent / "data"
+    missing: list[str] = [f"simplecv data/MANO_{side}.pkl" for side in ("LEFT", "RIGHT") if not (data / f"MANO_{side}.pkl").is_file()]
+    try:
+        hf_hub_download(TABLES_REPO_ID, filename=TABLES_FILENAME, revision=TABLES_REVISION, local_files_only=True)
+    except LocalEntryNotFoundError:
+        missing.append(f"{TABLES_REPO_ID}@{TABLES_REVISION[:12]} in the Hugging Face cache")
+    try:
+        snapshot_download(soma_x.SOMA_X_REPO_ID, revision=soma_x.SOMA_X_REVISION, allow_patterns=list(SOMA_X_FILES), local_files_only=True)
+    except LocalEntryNotFoundError:
+        missing.append(f"{soma_x.SOMA_X_REPO_ID}@{soma_x.SOMA_X_REVISION[:12]} in the Hugging Face cache")
+    if missing:
+        pytest.skip(f"needs local assets: {', '.join(missing)}")
+
+
+@pytest.fixture(scope="session")
+def gpu_and_assets(soma_x_assets: None) -> None:
+    """``soma_x_assets``, and a CUDA GPU (somafit's kernels and py-soma-x's reference fit run on it)."""
+    import torch
+
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA GPU")
+
+
 def gray_frame(index: int, *, width: int, height: int, noisy: bool = False) -> UInt8[ndarray, "height width"]:
     """A horizontal gradient with a square that moves with ``index``, so no two frames match.
 
@@ -213,7 +250,7 @@ def assert_raw_root_guarded(command: str, source: object, tmp_path: Path, monkey
     from its own test module with a source of the type its ``convert`` accepts;
     the guard runs first, so the source only has to have that type.
     """
-    from dataforge.datasets import dataset_defaults
+    from dataforge.datasets.registry import dataset_defaults
     from dataforge.identity import SequenceIdentity
 
     raw: Path = tmp_path / "raw"
@@ -271,6 +308,15 @@ def assert_readers_match_projectaria(vrs: VrsFile, fixture: str) -> None:
         assert {"count": int(hashes.size), "sha256": digest(hashes)} == sdk_frames, f"{stream_id} decoded frames"
 
 
+def rig_T_cam(camera: CalibratedCamera) -> Float64[ndarray, "4 4"]:
+    """A camera's rig pose as a 4x4, built from the stored xyzw quaternion and translation."""
+    pose = camera.rig_pose
+    matrix: Float64[ndarray, "4 4"] = np.eye(4)
+    matrix[:3, :3] = Rotation.from_quat([pose.qx, pose.qy, pose.qz, pose.qw]).as_matrix()
+    matrix[:3, 3] = [pose.px, pose.py, pose.pz]
+    return matrix
+
+
 def raw_asset(what: str, path: Path) -> Path:
     """Return ``path`` when it is a readable file; otherwise skip, naming ``what`` and the exact file.
 
@@ -283,6 +329,12 @@ def raw_asset(what: str, path: Path) -> Path:
     except OSError as error:
         pytest.skip(f"{what} absent or unreadable: {path} ({type(error).__name__})")
     return path
+
+
+FORM_HOI_PROBE: Path = Path(
+    os.environ.get("FORM_HOI_PROBE_EPISODE", "/mnt/nas/ssd-8tb/scratch/form-hoi-probe/episode/2026-04-07_13-27-49_big_fish_hook_rotate_01")
+)
+"""An extracted FORM-HOI episode (the smallest smoke sequence) for the form-hoi integration tests."""
 
 
 INSV_CLIP: str = "VID_20261116_125200_00_003.insv"
@@ -510,3 +562,46 @@ def content_rules(view: rrb.View) -> list[str]:
         return [contents]
     assert isinstance(contents, list) and all(isinstance(rule, str) for rule in contents), f"{view.name}: contents {contents!r}"
     return [str(rule) for rule in contents]
+
+
+class MemoryNpz(dict[str, object]):
+    """In-memory stand-in for ``numpy.lib.npyio.NpzFile`` so unit tests never write ``.npz`` files."""
+
+    def __enter__(self) -> MemoryNpz:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+
+_SYNTHETIC_NUMPY: dict[Path, object] = {}
+
+
+def register_synthetic_numpy(path: Path, value: object) -> Path:
+    """Create a placeholder file at ``path`` and serve ``value`` from ``np.load`` without writing ``.npy``/``.npz``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"")
+    _SYNTHETIC_NUMPY[path.resolve()] = value
+    return path
+
+
+@pytest.fixture(autouse=True)
+def fresh_hub_listings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Each test lists its own (fake) Hub: ``transports`` keeps a commit's listing for the process."""
+    from dataforge import transports
+
+    real_load = np.load
+
+    def _load(file: object, *args: object, **kwargs: object) -> object:
+        if isinstance(file, (str, os.PathLike)):
+            key: Path = Path(file).resolve()
+            if key in _SYNTHETIC_NUMPY:
+                return _SYNTHETIC_NUMPY[key]
+        return real_load(file, *args, **kwargs)  # pyrefly: ignore[bad-argument-type]
+
+    monkeypatch.setattr(np, "load", _load)
+    _SYNTHETIC_NUMPY.clear()
+    transports._commit_listing.cache_clear()
+    yield
+    _SYNTHETIC_NUMPY.clear()
+    transports._commit_listing.cache_clear()

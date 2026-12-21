@@ -1,0 +1,22 @@
+# Raw file types of harmony4d, read from the test/01_hugging.zip release archive (members of all its sequences) (tools/dev/doc_inventory.py pin).
+*_hugging.zip
+calib/*.txt
+cam*/*.npy
+images/*.jpg
+images/output.mp*
+images/rgb.mp*
+left/*.jpg
+left/*.npy
+poses*d/*.npy
+rgb/*.jpg
+rgb/*.npy
+right/*.jpg
+right/*.npy
+smpl/*.npy
+workplace/aria_from_colmap_transforms.pkl
+workplace/cameras.txt
+workplace/colmap_from_aria_transforms.pkl
+workplace/images.txt
+workplace/points*D.txt
+workplace/project.ini
+workplace/temp.db

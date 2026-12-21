@@ -1,0 +1,13 @@
+# Raw file types of tum-vi, read from one extracted 512x512 16-bit sequence (dataset-room1_512_16); all 20 sequences ship the same file set (tools/dev/doc_inventory.py pin).
+cam*/camera.txt
+cam*/data.csv
+cam*/pcalib.txt
+cam*/times.txt
+cam*/vignette.png
+data/*.png
+dso/camchain.yaml
+dso/gt_imu.csv
+dso/imu.txt
+dso/imu_config.yaml
+imu*/data.csv
+mocap*/data.csv

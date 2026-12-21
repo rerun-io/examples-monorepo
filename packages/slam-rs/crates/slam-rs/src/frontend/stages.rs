@@ -5,7 +5,7 @@ use crate::camera::RigCamera;
 use crate::config::VioConfig;
 use crate::duration_ns;
 use crate::frontend::detect::FrameCornerScan;
-use crate::frontend::input::FrameImages;
+use crate::frontend::input::{DenseFrames, FrameImages, FrameStorage, PackedImages, fill_camera};
 use crate::frontend::parallel::WorkPool;
 use crate::pyramid::{CpuPyramidBuilder, PyramidBuilder, ensure_pyramid_sizes};
 use kornia_staging_imgproc::features::{CellSelect, DetectorScratch};
@@ -63,6 +63,10 @@ pub trait FrameStages {
         timings: &mut FlowTimings,
     ) -> Result<(), FrontendError>;
 
+    fn stereo_ready(&self) -> bool {
+        false
+    }
+
     fn stereo(
         &mut self,
         phase: TrackPhase<'_>,
@@ -78,11 +82,25 @@ pub trait FrameStages {
 }
 
 /// CPU frame storage. The previous pyramid changes only when a frame commits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum PrebuildState {
+    #[default]
+    Empty,
+    Built(i64),
+    Ready(i64),
+}
+
 #[derive(Debug)]
-pub struct CpuStages<T: PatchTracker<Pyramid = PyramidPlanU16>, S: FrameCornerScan = kornia_staging_imgproc::features::CpuCornerScan> {
+pub struct CpuStages<
+    T: PatchTracker<Pyramid = PyramidPlanU16>,
+    S: FrameCornerScan = kornia_staging_imgproc::features::CpuCornerScan,
+> {
     builder: CpuPyramidBuilder,
     previous: Vec<PyramidPlanU16>,
     current: Vec<PyramidPlanU16>,
+    next_pixels: PackedImages,
+    next_dense: DenseFrames,
+    prebuild_state: PrebuildState,
     detector: DetectorScratch<S>,
     tracker: T,
     patches: T::Patches,
@@ -102,10 +120,85 @@ where
             builder,
             previous: Vec::new(),
             current: Vec::new(),
+            next_pixels: PackedImages::default(),
+            next_dense: DenseFrames::default(),
+            prebuild_state: PrebuildState::Empty,
             detector,
             tracker,
             patches,
         })
+    }
+
+    /// After commit, current is the spare pyramid bank. It is safe to rebuild
+    /// while the estimator reads observations from the committed frame.
+    pub(crate) fn prebuild(
+        &mut self,
+        t_ns: i64,
+        views: &[crate::ImageView<'_>],
+        half: bool,
+        owner: Option<&bytes::Bytes>,
+        levels: usize,
+    ) -> Result<(), FrontendError> {
+        use rayon::prelude::*;
+
+        self.next_pixels.fill_shared(views, half, owner);
+        self.next_dense.prepare(views, half, owner);
+        let shift = usize::from(half);
+        ensure_pyramid_sizes(
+            &self.builder,
+            &mut self.current,
+            views.iter().map(|view| kornia_image::ImageSize {
+                width: view.width >> shift,
+                height: view.height >> shift,
+            }),
+            levels,
+        )?;
+        // Already inside the estimator pool. Keep each camera on one worker
+        // through both passes, without a barrier after widening.
+        self.next_dense
+            .images
+            .par_iter_mut()
+            .zip(views)
+            .zip(&mut self.current)
+            .enumerate()
+            .try_for_each(
+                |(camera, ((image, view), plan))| -> Result<(), FrontendError> {
+                    fill_camera(image, view, half)?;
+                    CpuPyramidBuilder::new().build(camera, image, plan)?;
+                    Ok(())
+                },
+            )?;
+        self.prebuild_state = PrebuildState::Built(t_ns);
+        Ok(())
+    }
+
+    pub(crate) fn take_prebuilt(
+        &mut self,
+        t_ns: i64,
+        views: &[crate::ImageView<'_>],
+        half: bool,
+        frames: &mut FrameStorage,
+    ) -> bool {
+        let matched = std::mem::take(&mut self.prebuild_state) == PrebuildState::Built(t_ns)
+            && self.next_pixels.matches_views(views, half);
+        self.next_pixels.clear_shared();
+        if matched {
+            let FrameStorage::Dense(dense) = frames else {
+                unreachable!("CPU stage receives dense frames")
+            };
+            std::mem::swap(dense, &mut self.next_dense);
+            self.next_dense.clear_packed_u8();
+            self.prebuild_state = PrebuildState::Ready(t_ns);
+        } else {
+            self.next_dense.clear_packed_u8();
+        }
+        matched
+    }
+
+    pub(crate) fn discard_lookahead(&mut self) {
+        self.prebuild_state = PrebuildState::Empty;
+        self.next_pixels.clear_shared();
+        self.next_dense.clear_packed_u8();
     }
 }
 
@@ -138,23 +231,25 @@ where
 
     fn prepare(
         &mut self,
-        _t_ns: i64,
+        t_ns: i64,
         images: FrameImages<'_>,
         levels: usize,
         pool: &WorkPool,
         timings: &mut FlowTimings,
     ) -> Result<(), FrontendError> {
         let mark = std::time::Instant::now();
-        let FrameImages::Dense(images) = images else {
-            unreachable!("CPU stage receives dense frames")
-        };
-        ensure_pyramid_sizes(
-            &self.builder,
-            &mut self.current,
-            images.iter().map(kornia_image::Image::size),
-            levels,
-        )?;
-        self.builder.build_frames(images, &mut self.current, pool)?;
+        if std::mem::take(&mut self.prebuild_state) != PrebuildState::Ready(t_ns) {
+            let FrameImages::Dense(images) = images else {
+                unreachable!("CPU stage receives dense frames")
+            };
+            ensure_pyramid_sizes(
+                &self.builder,
+                &mut self.current,
+                images.iter().map(kornia_image::Image::size),
+                levels,
+            )?;
+            self.builder.build_frames(images, &mut self.current, pool)?;
+        }
         timings.pyramid_ns = duration_ns(mark);
         Ok(())
     }
@@ -220,6 +315,7 @@ where
     }
 
     fn discard(&mut self) {
+        self.discard_lookahead();
         self.tracker.discard();
     }
 }

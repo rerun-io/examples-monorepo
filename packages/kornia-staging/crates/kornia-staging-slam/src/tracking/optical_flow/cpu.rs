@@ -1,8 +1,10 @@
 //! Stateful template caches and camera-order submission.
 use super::*;
 use crate::parallel::try_for_each_mut;
-use kornia_staging_imgproc::optical_flow::patch_tracker::limits::check_patch_inputs;
 use kornia_staging_imgproc::optical_flow::patch_tracker::TrackingSteps;
+use kornia_staging_imgproc::optical_flow::{
+    patch_se2::AffineCompact2f, patch_tracker::PatchTrackerPlan,
+};
 use kornia_staging_imgproc::pyramid::{BuildGeneration, PyramidPlanU16};
 use rayon::ThreadPool;
 use std::sync::Arc;
@@ -17,78 +19,39 @@ pub struct CpuPatchTracker<P: Pattern> {
     num_levels: usize,
     steps: TrackingSteps,
     pool: Option<Arc<ThreadPool>>,
-    /// Forward result per input, before the backward check.
-    forward: FlowTransforms,
-    /// Whether the forward track succeeded, per input.
-    forward_valid: Vec<bool>,
+    /// Stateless matching shares camera zero's templates across destinations.
+    matching: Vec<PatchTrackerPlan<P>>,
+    detections: Option<Detections<P>>,
     batch: TrackBatch,
-    /// Temporal source templates and the last backward templates per camera.
-    cameras: Vec<CpuCameraBuffers<P>>,
-    temporal: Vec<CpuBackwardCache<P>>,
-    /// Stereo backward templates for newly detected ids in the same frame.
-    /// Those ids are disjoint from the temporal cache's surviving ids.
-    stereo: Vec<CpuBackwardCache<P>>,
-    offsets: Vec<usize>,
-    batch_result: FlowResult,
+    cameras: Vec<Camera<P>>,
 }
 
 #[derive(Debug)]
-struct CpuBackwardCache<P: Pattern> {
-    patches: PatchSoA<P>,
-    generation: BuildGeneration,
+struct Detections<P: Pattern> {
     ids: Vec<u64>,
-    positions: PointsSoA,
-    valid: Vec<bool>,
+    generation: BuildGeneration,
+    patches: PatchSoA<P>,
 }
 
-impl<P: Pattern> CpuBackwardCache<P> {
-    fn build_backward(
-        &mut self,
-        pyramid: &PyramidPlanU16,
-        input: TrackLane<'_>,
-        forward: &FlowTransforms,
-        forward_valid: &[bool],
-        start: usize,
-    ) -> Result<(), TrackerError> {
-        let count = input.guesses.len();
-        self.positions.resize(count);
-        for index in 0..count {
-            self.positions
-                .set(index, forward.translation(start + index));
-        }
-        self.patches
-            .build(pyramid, &self.positions, Some(forward_valid))?;
-        self.ids.clear();
-        self.ids.extend_from_slice(input.ids);
-        self.generation = pyramid.generation();
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-enum TemplateSource {
-    Built,
-    Temporal(usize),
-    Stereo(usize),
+// Unlike a stateless PatchTrackerPlan, temporal tracking needs the previous
+// reverse templates as forward inputs. Alternate two sets of four-point groups
+// so each job can build and consume its own reverse templates immediately.
+#[derive(Debug)]
+struct Camera<P: Pattern> {
+    ids: Vec<u64>,
+    generation: BuildGeneration,
+    previous: Vec<Group<P>>,
+    current: Vec<Group<P>>,
 }
 
 #[derive(Debug)]
-struct CpuCameraBuffers<P: Pattern> {
-    source: PatchSoA<P>,
-    build: Vec<bool>,
-    sources: Vec<TemplateSource>,
-}
-
-impl<P: Pattern> CpuBackwardCache<P> {
-    fn new(patches: PatchSoA<P>) -> Self {
-        Self {
-            patches,
-            generation: BuildGeneration::NONE,
-            ids: Vec::new(),
-            positions: PointsSoA::default(),
-            valid: Vec::new(),
-        }
-    }
+struct Group<P: Pattern> {
+    patches: PatchSoA<P>,
+    positions: PointsSoA,
+    warps: [AffineCompact2f; 4],
+    valid: [bool; 4],
+    // First candidate in each sorted cache for this four-point job.
+    cursors: [usize; 2],
 }
 
 impl<P: Pattern> CpuPatchTracker<P> {
@@ -119,24 +82,22 @@ impl<P: Pattern> CpuPatchTracker<P> {
             P::SIZE,
         )?;
         let steps = TrackingSteps::new(num_levels, max_iterations, max_recovered_dist2)?;
-        // First, so the smaller buffers below cannot be sized from a capacity the
-        // patch storage would have refused.
-        let mut forward: FlowTransforms = FlowTransforms::with_capacity(capacity);
-        forward.resize(capacity);
         Ok(Self {
             capacity,
             num_levels,
             steps,
             pool,
-            forward,
-            forward_valid: vec![false; capacity],
+            matching: Vec::new(),
+            detections: None,
             batch: TrackBatch::default(),
             cameras: Vec::new(),
-            temporal: Vec::new(),
-            stereo: Vec::new(),
-            offsets: Vec::new(),
-            batch_result: FlowResult::default(),
         })
+    }
+
+    /// For small rotations in monocular tracks where subpixel errors bias scale.
+    pub fn set_precise_warp(&mut self, enabled: bool) {
+        self.matching.clear();
+        self.steps.set_precise_warp(enabled);
     }
 
     /// Workers the tracking passes run on.
@@ -145,11 +106,280 @@ impl<P: Pattern> CpuPatchTracker<P> {
             .as_ref()
             .map_or(1, |pool| pool.current_num_threads())
     }
+
+    fn submit_matching(
+        &mut self,
+        prev: &[PyramidPlanU16],
+        next: &[PyramidPlanU16],
+        inputs: ValidatedPhase<'_>,
+        patches: &mut PatchSoA<P>,
+        slots: &mut [usize],
+    ) -> Result<(), TrackerError> {
+        let first = inputs.lane(0);
+        patches.build(&prev[first.source], first.positions, None)?;
+        while self.matching.len() < inputs.len() {
+            self.matching.push(PatchTrackerPlan::with_steps(
+                self.capacity,
+                self.steps,
+                self.pool.clone(),
+            )?);
+        }
+        for slot in slots {
+            *slot = self.batch.submit_slot(self.capacity).0;
+        }
+        let track =
+            |(camera, (plan, result)): (usize, (&mut PatchTrackerPlan<P>, &mut FlowResult))| {
+                let input = inputs.lane(camera);
+                plan.track(
+                    &prev[input.source],
+                    &next[input.destination],
+                    patches,
+                    input.guesses,
+                    result,
+                )
+            };
+        let plans = &mut self.matching[..inputs.len()];
+        let results = &mut self.batch.slots[..inputs.len()];
+        if let Some(pool) = self.pool.as_deref().filter(|_| inputs.len() > 1) {
+            use rayon::prelude::*;
+            pool.install(|| {
+                plans
+                    .par_iter_mut()
+                    .zip(results)
+                    .enumerate()
+                    .try_for_each(track)
+            })?;
+        } else {
+            plans
+                .iter_mut()
+                .zip(results)
+                .enumerate()
+                .try_for_each(track)?;
+        }
+        // Retain camera zero's detections for the next temporal pass.
+        // Only exchange equal-capacity stores so the caller's capacity
+        // contract survives a batch with externally supplied storage.
+        if patches.capacity() == self.capacity {
+            if self.detections.is_none() {
+                self.detections = Some(Detections {
+                    ids: Vec::new(),
+                    generation: BuildGeneration::NONE,
+                    patches: self.make_patches()?,
+                });
+            }
+            if let Some(cache) = &mut self.detections {
+                std::mem::swap(patches, &mut cache.patches);
+                cache.generation = prev[first.source].generation();
+                cache.ids.clear();
+                cache.ids.extend_from_slice(first.ids);
+            }
+        }
+        Ok(())
+    }
+
+    fn submit_temporal(
+        &mut self,
+        prev: &[PyramidPlanU16],
+        next: &[PyramidPlanU16],
+        inputs: ValidatedPhase<'_>,
+        slots: &mut [usize],
+    ) -> Result<(), TrackerError> {
+        while self.cameras.len() < inputs.len() {
+            self.cameras.push(Camera {
+                ids: Vec::new(),
+                generation: BuildGeneration::NONE,
+                previous: Vec::new(),
+                current: Vec::new(),
+            });
+        }
+        let steps = self.steps;
+        let pool = self.pool.as_deref();
+        let levels = self.num_levels;
+        let detections_cache = self.detections.as_ref();
+        try_for_each_mut(
+            pool,
+            &mut self.cameras[..inputs.len()],
+            |camera, buffers| {
+                let input = inputs.lane(camera);
+                let source = &prev[input.source];
+                let destination = &next[input.destination];
+                let groups = input.ids.len().div_ceil(4);
+                while buffers.current.len() < groups {
+                    buffers.current.push(Group {
+                        patches: PatchSoA::new(4, levels)?,
+                        positions: PointsSoA::with_capacity(4),
+                        warps: [AffineCompact2f::identity(); 4],
+                        valid: [false; 4],
+                        cursors: [0; 2],
+                    });
+                }
+                let reuse = buffers.generation == source.generation();
+                let detections = detections_cache
+                    .filter(|cache| camera == 0 && cache.generation == source.generation());
+                // Merge both sorted id streams before the jobs fan out.
+                // Save only the starting offsets, not references across builds.
+                let previous_ids = if reuse { buffers.ids.as_slice() } else { &[] };
+                let detected_ids = detections.map_or(&[][..], |cache| cache.ids.as_slice());
+                let active = &mut buffers.current[..groups];
+                let mut cursors = [0; 2];
+                for (group, ids) in active.iter_mut().zip(input.ids.chunks(4)) {
+                    group.cursors = cursors;
+                    for (cursor, cache) in cursors.iter_mut().zip([previous_ids, detected_ids]) {
+                        while cache
+                            .get(*cursor)
+                            .is_some_and(|id| *id <= ids[ids.len() - 1])
+                        {
+                            *cursor += 1;
+                        }
+                    }
+                }
+                let ctx = TemporalCameraCtx {
+                    steps,
+                    source,
+                    destination,
+                    input,
+                    previous_ids,
+                    previous_groups: &buffers.previous,
+                    detections,
+                };
+                if pool.is_some() {
+                    // try_for_each_mut already installed the caller's pool.
+                    use rayon::prelude::*;
+                    active
+                        .par_iter_mut()
+                        .enumerate()
+                        .try_for_each(|(index, group)| ctx.track_group(index, group))?;
+                } else {
+                    active
+                        .iter_mut()
+                        .enumerate()
+                        .try_for_each(|(index, group)| ctx.track_group(index, group))?;
+                }
+                buffers.ids.clear();
+                buffers.ids.extend_from_slice(input.ids);
+                buffers.generation = destination.generation();
+                std::mem::swap(&mut buffers.current, &mut buffers.previous);
+                Ok::<(), TrackerError>(())
+            },
+        )?;
+        for (slot, camera) in slots.iter_mut().zip(&self.cameras) {
+            let (pass, result) = self.batch.submit_slot(self.capacity);
+            *slot = pass;
+            result.reset(camera.ids.len());
+            for index in 0..camera.ids.len() {
+                let group = &camera.previous[index / 4];
+                result.set_track(index, group.valid[index % 4], &group.warps[index % 4]);
+            }
+            result.finish();
+        }
+        Ok(())
+    }
+}
+
+struct TemporalCameraCtx<'a, P: Pattern> {
+    steps: TrackingSteps,
+    source: &'a PyramidPlanU16,
+    destination: &'a PyramidPlanU16,
+    input: TrackLane<'a>,
+    previous_ids: &'a [u64],
+    previous_groups: &'a [Group<P>],
+    detections: Option<&'a Detections<P>>,
+}
+
+impl<P: Pattern> TemporalCameraCtx<'_, P> {
+    fn track_group(&self, index: usize, group: &mut Group<P>) -> Result<(), TrackerError> {
+        let count = self.input.ids.len();
+        let start = index * 4;
+        let lanes = (count - start).min(4);
+        let original = self.steps.borrow_target_unchecked(self.source);
+        let target = self.steps.borrow_target_unchecked(self.destination);
+        let detected = self
+            .detections
+            .map_or(&[][..], |cache| cache.ids.as_slice());
+
+        let mut cached = [None; 4];
+        let [mut old, mut new] = group.cursors;
+        for (lane, slot) in cached[..lanes].iter_mut().enumerate() {
+            let point = start + lane;
+            let position = self.input.positions.get(point);
+            let id = &self.input.ids[point];
+            let matches = |patches: &PatchSoA<P>, column: usize| {
+                patches.position(column).map(f32::to_bits) == position.map(f32::to_bits)
+            };
+            while self.previous_ids.get(old).is_some_and(|key| key < id) {
+                old += 1;
+            }
+            if self.previous_ids.get(old) == Some(id) {
+                let prior = &self.previous_groups[old / 4];
+                let column = old % 4;
+                if prior.valid[column] && matches(&prior.patches, column) {
+                    *slot = Some((&prior.patches, column));
+                    continue;
+                }
+            }
+            while detected.get(new).is_some_and(|key| key < id) {
+                new += 1;
+            }
+            if detected.get(new) == Some(id) {
+                *slot = self.detections.and_then(|cache| {
+                    matches(&cache.patches, new).then_some((&cache.patches, new))
+                });
+            }
+        }
+        let missing = cached.map(|entry| entry.is_none());
+        if missing[..lanes].contains(&true) {
+            group.positions.clear();
+            for point in start..start + lanes {
+                group.positions.push(self.input.positions.get(point));
+            }
+            group
+                .patches
+                .build(self.source, &group.positions, Some(&missing))?;
+        }
+        group.positions.clear();
+        for (lane, slot) in cached[..lanes].iter().enumerate() {
+            let (patch, column) = slot.unwrap_or((&group.patches, lane));
+            let (warp, ok) = self.steps.forward_slot_unchecked(
+                patch,
+                column,
+                &target,
+                self.input.guesses.get(start + lane),
+            );
+            group.warps[lane] = AffineCompact2f::from_coefficients(warp);
+            group.valid[lane] = ok;
+            group.positions.push(group.warps[lane].translation);
+        }
+        if group.valid[..lanes].contains(&true) {
+            group
+                .patches
+                .build(self.destination, &group.positions, Some(&group.valid))?;
+            for lane in 0..lanes {
+                if !group.valid[lane] {
+                    continue;
+                }
+                let point = start + lane;
+                group.valid[lane] = self
+                    .steps
+                    .backward_slot_unchecked(
+                        &group.patches,
+                        lane,
+                        &original,
+                        self.input.positions.get(point),
+                        self.input.guesses.translation(point),
+                        (group.warps[lane], group.valid[lane]),
+                    )
+                    .1;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<P: Pattern> PatchTracker for CpuPatchTracker<P> {
     fn set_klt_exit_step_px(&mut self, threshold: Option<f32>) -> Result<(), TrackerError> {
-        self.steps.set_exit_step(threshold)
+        self.steps.set_exit_step(threshold)?;
+        self.matching.clear();
+        Ok(())
     }
 
     fn batch(&self) -> &TrackBatch {
@@ -178,9 +408,12 @@ impl<P: Pattern> PatchTracker for CpuPatchTracker<P> {
 
     fn discard(&mut self) {
         self.batch.submitted = 0;
+        if let Some(cache) = &mut self.detections {
+            cache.ids.clear();
+        }
         // A refused frame may have replaced some backward stores. Rebuild from
         // the committed pyramids on retry instead of reusing uncommitted data.
-        for camera in self.temporal.iter_mut().chain(&mut self.stereo) {
+        for camera in &mut self.cameras {
             camera.ids.clear();
         }
     }
@@ -204,223 +437,13 @@ impl<P: Pattern> PatchTracker for CpuPatchTracker<P> {
             |i| prev.get(i).map(|p| p.levels().len()),
             |i| next.get(i).map(|p| p.levels().len()),
         )?;
-        let temporal = inputs.is_temporal();
         if inputs.is_empty() {
             return Ok(());
         }
-        if !temporal {
-            let first = inputs.lane(0);
-            check_patch_inputs(
-                first.positions.len(),
-                patches.capacity(),
-                None,
-                prev[first.source].levels().len(),
-                patches.num_levels(),
-            )?;
-        }
-        while self.cameras.len() < next.len() {
-            self.cameras.push(CpuCameraBuffers {
-                source: self.make_patches()?,
-                build: Vec::new(),
-                sources: Vec::new(),
-            });
-            self.temporal
-                .push(CpuBackwardCache::new(self.make_patches()?));
-            self.stereo
-                .push(CpuBackwardCache::new(self.make_patches()?));
-        }
-        self.offsets.clear();
-        self.offsets.push(0);
-        let mut total = 0;
-        for input in inputs.iter() {
-            total += input.guesses.len();
-            self.offsets.push(total);
-        }
-        self.forward.resize(total);
-        self.forward_valid.resize(total, false);
-        self.batch_result.reset(total);
-
-        self.prepare_sources(prev, inputs, patches, temporal)?;
-
-        let steps = self.steps;
-        let offsets = &self.offsets;
-        let cameras = &self.cameras;
-        let source = |camera: usize, index: usize| {
-            if temporal {
-                match cameras[camera].sources[index] {
-                    TemplateSource::Built => (&cameras[camera].source, index),
-                    TemplateSource::Temporal(column) => (&self.temporal[camera].patches, column),
-                    TemplateSource::Stereo(column) => (&self.stereo[camera].patches, column),
-                }
-            } else {
-                (&*patches, index)
-            }
-        };
-        // One point range across all cameras. Empty lanes have equal offsets;
-        // partition_point skips them without scheduling empty work.
-        let first_target = steps.borrow_target_unchecked(&next[inputs.lane(0).destination]);
-        self.forward.fill_with(
-            self.pool.as_deref(),
-            total,
-            &mut self.forward_valid[..total],
-            || (0, first_target),
-            |(target_camera, target), slot| {
-                let camera = offsets.partition_point(|&start| start <= slot) - 1;
-                let index = slot - offsets[camera];
-                let input = inputs.lane(camera);
-                if *target_camera != camera {
-                    *target = steps.borrow_target_unchecked(&next[input.destination]);
-                    *target_camera = camera;
-                }
-                let (patches, column) = source(camera, index);
-                steps.forward_slot_unchecked(patches, column, target, input.guesses.get(index))
-            },
-        );
-
-        if temporal {
-            // Forward reads are complete; consume the one-frame stereo cache.
-            for cache in &mut self.stereo {
-                cache.ids.clear();
-            }
-        }
-
-        // Build all backward stores before the backward KLT region starts.
-        let forward = &self.forward;
-        let forward_valid = &self.forward_valid;
-        let caches = if temporal {
-            &mut self.temporal[..inputs.len()]
+        if inputs.is_temporal() {
+            self.submit_temporal(prev, next, inputs, slots)
         } else {
-            &mut self.stereo[1..1 + inputs.len()]
-        };
-        try_for_each_mut(self.pool.as_deref(), caches, |camera, cache| {
-            let input = inputs.lane(camera);
-            let start = offsets[camera];
-            cache.build_backward(
-                &next[input.destination],
-                input,
-                forward,
-                &forward_valid[start..start + input.guesses.len()],
-                start,
-            )
-        })?;
-
-        let first_target = steps.borrow_target_unchecked(&prev[inputs.lane(0).source]);
-        self.batch_result.fill_with(
-            self.pool.as_deref(),
-            || (0, first_target),
-            |(target_camera, target), slot| {
-                let camera = offsets.partition_point(|&start| start <= slot) - 1;
-                let index = slot - offsets[camera];
-                let input = inputs.lane(camera);
-                if *target_camera != camera {
-                    *target = steps.borrow_target_unchecked(&prev[input.source]);
-                    *target_camera = camera;
-                }
-                let backward = if temporal {
-                    &self.temporal[camera].patches
-                } else {
-                    &self.stereo[input.destination].patches
-                };
-                steps.backward_slot_unchecked(
-                    backward,
-                    index,
-                    target,
-                    input.positions.get(index),
-                    input.guesses.translation(index),
-                    (forward.get(slot), forward_valid[slot]),
-                )
-            },
-        );
-        // Publish in camera order, independent of which worker finished first.
-        for (camera, input) in inputs.iter().enumerate() {
-            let (pass, result) = self.batch.submit_slot(self.capacity);
-            slots[camera] = pass;
-            result.reset(input.guesses.len());
-            let cache = if temporal {
-                &mut self.temporal[camera]
-            } else {
-                &mut self.stereo[input.destination]
-            };
-            cache.valid.resize(input.guesses.len(), false);
-            for index in 0..input.guesses.len() {
-                let slot = offsets[camera] + index;
-                let valid = self.batch_result.is_valid(slot);
-                cache.valid[index] = valid;
-                result.set_track(index, valid, &forward.get(slot));
-            }
-            result.finish();
+            self.submit_matching(prev, next, inputs, patches, slots)
         }
-        if !temporal {
-            // Camera zero's detections become next frame's temporal sources.
-            let input = inputs.lane(0);
-            let cache = &mut self.stereo[input.source];
-            std::mem::swap(&mut cache.patches, patches);
-            cache.generation = prev[input.source].generation();
-            cache.ids.clear();
-            cache.ids.extend_from_slice(input.ids);
-            cache.positions.clone_from(input.positions);
-            cache.valid.clear();
-            cache.valid.resize(input.positions.len(), true);
-        }
-        Ok(())
-    }
-}
-
-impl<P: Pattern> CpuPatchTracker<P> {
-    fn prepare_sources(
-        &mut self,
-        prev: &[PyramidPlanU16],
-        inputs: ValidatedPhase<'_>,
-        patches: &mut PatchSoA<P>,
-        temporal: bool,
-    ) -> Result<(), TrackerError> {
-        // Forward sources: retain surviving columns in their cache stores, and
-        // sample detections with no matching template. The cache key is id,
-        // position bits, and the committed source pyramid's build generation.
-        if temporal {
-            let prepare = |camera: usize, buffers: &mut CpuCameraBuffers<P>| {
-                let input = inputs.lane(camera);
-                let temporal = &self.temporal[input.destination];
-                let stereo = &self.stereo[input.destination];
-                buffers.build.clear();
-                buffers.sources.clear();
-                for (slot, id) in input.ids.iter().enumerate() {
-                    let position = input.positions.get(slot);
-                    let cached = |cache: &CpuBackwardCache<P>| {
-                        if cache.generation != prev[input.source].generation() {
-                            return None;
-                        }
-                        cache.ids.binary_search(id).ok().filter(|&column| {
-                            let old = cache.patches.position(column);
-                            cache.valid[column]
-                                && old[0].to_bits() == position[0].to_bits()
-                                && old[1].to_bits() == position[1].to_bits()
-                        })
-                    };
-                    if let Some(column) = cached(temporal) {
-                        buffers.sources.push(TemplateSource::Temporal(column));
-                        buffers.build.push(false);
-                    } else if let Some(column) = cached(stereo) {
-                        buffers.sources.push(TemplateSource::Stereo(column));
-                        buffers.build.push(false);
-                    } else {
-                        buffers.sources.push(TemplateSource::Built);
-                        buffers.build.push(true);
-                    }
-                }
-                buffers
-                    .source
-                    .build(&prev[input.source], input.positions, Some(&buffers.build))
-            };
-            try_for_each_mut(
-                self.pool.as_deref(),
-                &mut self.cameras[..inputs.len()],
-                prepare,
-            )?;
-        } else {
-            patches.build(&prev[inputs.lane(0).source], inputs.lane(0).positions, None)?;
-        }
-
-        Ok(())
     }
 }

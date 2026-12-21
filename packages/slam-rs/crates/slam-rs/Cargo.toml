@@ -21,12 +21,27 @@ gpu-core = ["dep:kornia-staging-gpu", "dep:cubecl"]
 # `slam-rs-wgpu-test` checks the kernels on the device.
 # Compiler selection and storage alignment belong to kornia-staging-gpu.
 gpu-wgpu = ["gpu-core", "kornia-staging-gpu/wgpu"]
-# Test-only device hooks (a GBA round trip that returns zeros) for the
-# fallback test; `slam-rs-wgpu-test` turns it on, no product build does.
-gpu-test-support = ["gpu-core", "kornia-staging-gpu/test-support"]
+default = ["backend"]
 # The back end beside the window (the persistent keyframe map, DESIGN a1; loop
-# closing, b2), off by default so wasm, iOS and embedded builds stay as they are.
+# closing, b2). On by default, so every consumer maps; one that cannot opts out
+# with `default-features = false` and `VioConfig::with_backend(None)`.
 backend = ["dep:kornia-staging-bow", "dep:kornia-bow", "kornia-staging-3d/ransac"]
+# `catalog::reader`: read any exoego:v2 segment from a Rerun catalog (the 0.46 client), for the CLI, the iPad and the
+# K1. Off by default: it is the only part of the core that does I/O.
+catalog = ["dep:anyhow", "dep:arrow", "dep:exoego-reader", "dep:re_protos", "dep:re_chunk", "dep:re_chunk_index", "dep:re_chunk_store", "dep:re_entity_db", "dep:re_log_encoding", "dep:re_log_msg", "dep:re_log_types", "dep:re_redap_client", "dep:re_sdk_types", "dep:re_tf", "dep:re_uri", "dep:tonic", "dep:tokio", "dep:tokio-stream"]
+# Shared catalog video decoding (streaming + in-memory) over `kornia-staging-io`.
+catalog-decode = ["catalog", "dep:kornia-staging-io"]
+catalog-decode-openh264 = ["catalog-decode", "kornia-staging-io/decoder-openh264"]
+catalog-decode-dav1d = ["catalog-decode", "kornia-staging-io/decoder-dav1d"]
+catalog-decode-rav1d = ["catalog-decode", "kornia-staging-io/decoder-rav1d"]
+catalog-decode-ffmpeg = ["catalog-decode", "kornia-staging-io/decoder-ffmpeg"]
+catalog-decode-videotoolbox = ["catalog-decode", "kornia-staging-io/decoder-videotoolbox"]
+catalog-decode-host = ["catalog-decode-openh264", "catalog-decode-dav1d", "catalog-decode-rav1d", "catalog-decode-ffmpeg", "catalog-decode-videotoolbox"]
+catalog-decode-apple = ["catalog-decode-videotoolbox", "catalog-decode-rav1d"]
+# Synthetic test fixtures (e.g. lying->standing) kept out of the default library API.
+test-fixtures = []
+# Shared Rerun columnar logging helpers (off by default so core stays Rerun-free).
+rerun-log = ["dep:rerun"]
 
 [dependencies]
 kornia-staging-gpu = { workspace = true, optional = true }
@@ -36,6 +51,7 @@ kornia-staging-3d.workspace = true
 kornia-staging-algebra.workspace = true
 kornia-staging-imgproc.workspace = true
 kornia-staging-sensors.workspace = true
+kornia-staging-io = { workspace = true, optional = true }
 kornia-staging-bow = { workspace = true, optional = true }
 kornia-bow = { workspace = true, optional = true }
 cubecl = { workspace = true, optional = true }
@@ -48,8 +64,34 @@ rayon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+# The catalog reader (feature `catalog`); no DataFusion.
+anyhow = { workspace = true, optional = true }
+exoego-reader = { workspace = true, optional = true }
+arrow = { version = "=58.4.1", default-features = false, optional = true }
+re_protos = { workspace = true, optional = true }
+re_chunk = { workspace = true, optional = true }
+re_chunk_store = { version = "0.46", default-features = false, optional = true }
+re_entity_db = { version = "0.46", default-features = false, optional = true }
+re_log_encoding = { workspace = true, features = ["encoder"], optional = true }
+re_log_msg = { version = "0.46", optional = true }
+re_log_types = { workspace = true, optional = true }
+# GetRrdManifest, then FetchChunks by chunk id: the 0.46 viewer's segment path.
+re_chunk_index = { version = "0.46", optional = true }
+re_redap_client = { version = "0.46", optional = true }
+re_sdk_types = { version = "0.46", default-features = false, features = ["glam"], optional = true }
+re_tf = { version = "0.46", default-features = false, optional = true }
+re_uri = { version = "0.46", optional = true }
+# A plain channel for rerun+http origins (see catalog/reader.rs).
+tonic = { version = "=0.14.6", default-features = false, features = ["transport"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
+tokio-stream = { version = "0.1", optional = true }
+rerun = { workspace = true, optional = true, features = ["sdk"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
 
 [dev-dependencies]
+slam-rs = { path = ".", default-features = false, features = ["test-fixtures"] }
 kornia-staging-imgproc = { workspace = true, features = ["test-fixtures"] }
 approx = { workspace = true }
 proptest = { workspace = true }

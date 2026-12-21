@@ -1,7 +1,7 @@
 """Aggregate main-session records into typed turns in file order."""
 
 from bisect import bisect_right
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, replace
 
 from agent_traces.events import AssistantText, Execution, Image, Prompt, Thinking, TimedRecord, ToolCall, ToolResult, TurnBoundary, Usage, UsageSample
 
@@ -72,12 +72,11 @@ class Turn:
         return (self.last_timestamp_ns - self.timestamp_ns) / 1_000_000
 
 
-def aggregate_turns(records: list[TimedRecord]) -> list[Turn]:
-    """Fold events into the turn named by each event's typed identity."""
+def aggregate_assigned_turns(records: list[TimedRecord], timeline: TurnTimeline) -> list[Turn]:
+    """Fold already-assigned events into turns using a precomputed timeline."""
     turns: list[Turn] = []
     by_id: dict[str, Turn] = {}
     seen_messages: dict[str, set[str]] = {}
-    timeline: TurnTimeline = TurnTimeline.from_records(records)
     starts: dict[str, TimedRecord] = {row.turn_id: row for row in timeline.starts}
     for boundary in records:
         if isinstance(boundary.payload, TurnBoundary) and boundary.payload.phase == "start":
@@ -86,7 +85,7 @@ def aggregate_turns(records: list[TimedRecord]) -> list[Turn]:
             turns.append(turn)
             by_id[timed.turn_id] = turn
             seen_messages[timed.turn_id] = set()
-    for timed in timeline.assign(records):
+    for timed in records:
         current: Turn | None = by_id.get(timed.turn_id)
         if current is None:
             continue
@@ -105,10 +104,11 @@ def aggregate_turns(records: list[TimedRecord]) -> list[Turn]:
             case Image():
                 current.n_images += 1
             case UsageSample(usage=usage):
-                totals: dict[str, int | None] = {}
-                for counter in fields(Usage):
-                    previous: int | None = getattr(current.usage, counter.name)
-                    value: int | None = getattr(usage, counter.name)
-                    totals[counter.name] = None if previous is None and value is None else (previous or 0) + (value or 0)
-                current.usage = Usage(**totals)
+                current.usage = current.usage.add(usage)
     return turns
+
+
+def aggregate_turns(records: list[TimedRecord]) -> list[Turn]:
+    """Fold events into the turn named by each event's typed identity."""
+    timeline: TurnTimeline = TurnTimeline.from_records(records)
+    return aggregate_assigned_turns(timeline.assign(records), timeline)

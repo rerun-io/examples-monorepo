@@ -1,0 +1,138 @@
+diff --git a/crates/store/re_log_encoding/src/rrd/rrd_chunk_provider.rs b/crates/store/re_log_encoding/src/rrd/rrd_chunk_provider.rs
+index c506190..e86452d 100644
+--- a/crates/store/re_log_encoding/src/rrd/rrd_chunk_provider.rs
++++ b/crates/store/re_log_encoding/src/rrd/rrd_chunk_provider.rs
+@@ -20,12 +20,19 @@ impl<R: AsyncReadAt> RrdChunkProvider<R> {
+     /// Build a chunk provider from an already-open reader.
+     ///
+     /// The reader's cursor position is irrelevant; chunk reads seek to absolute manifest offsets.
+-    #[expect(clippy::needless_pass_by_value)] // The provider keeps an encoded copy, not `raw_manifest`.
+     pub fn from_reader(
+         reader: R,
+         source: impl Into<String>,
+         raw_manifest: Arc<RawRrdManifest>,
+     ) -> CodecResult<Self> {
++        let mut raw_manifest = Arc::unwrap_or_clone(raw_manifest);
++        raw_manifest.sorbet_schema = intern_schema_fields(&raw_manifest.sorbet_schema);
++        // The manifest's own columns too: the provider keeps that schema decoded.
++        let data_schema = intern_schema_fields(&raw_manifest.data.schema());
++        raw_manifest.data = raw_manifest
++            .data
++            .with_schema(Arc::new(data_schema))
++            .map_err(crate::CodecError::ArrowDeserialization)?;
+         let manifest = Arc::new(RrdManifest::try_new(&raw_manifest)?);
+         Ok(Self {
+             reader,
+@@ -36,6 +43,62 @@ impl<R: AsyncReadAt> RrdChunkProvider<R> {
+     }
+ }
+ 
++/// `schema` with each field replaced by an equal field shared with every other schema interned
++/// so far (same order, same metadata).
++///
++/// A catalog registers thousands of files whose schemas have the same fields, each decoded into
++/// its own allocations; shared, they cost one allocation per distinct field. The table holds weak
++/// references, so a field is freed with the last schema that uses it.
++fn intern_schema_fields(schema: &arrow::datatypes::Schema) -> arrow::datatypes::Schema {
++    use std::hash::{Hash as _, Hasher as _};
++    use std::sync::Weak;
++
++    use arrow::datatypes::Field;
++
++    #[derive(Default)]
++    struct Interned {
++        fields: std::collections::HashMap<u64, Vec<Weak<Field>>>,
++        num_entries: usize,
++        num_entries_after_purge: usize,
++    }
++
++    static INTERNED: std::sync::LazyLock<parking_lot::Mutex<Interned>> =
++        std::sync::LazyLock::new(Default::default);
++
++    let mut interned = INTERNED.lock();
++    let fields: Vec<Arc<Field>> = schema
++        .fields()
++        .iter()
++        .map(|field| {
++            let mut hasher = std::hash::DefaultHasher::new();
++            field.hash(&mut hasher);
++            let entries = interned.fields.entry(hasher.finish()).or_default();
++            if let Some(shared) = entries
++                .iter()
++                .filter_map(Weak::upgrade)
++                .find(|shared| shared == field)
++            {
++                return shared;
++            }
++            entries.push(Arc::downgrade(field));
++            interned.num_entries += 1;
++            Arc::clone(field)
++        })
++        .collect();
++
++    // Drop the entries of freed fields once the table has doubled since the last purge.
++    if interned.num_entries > 2 * interned.num_entries_after_purge.max(1024) {
++        interned.fields.retain(|_, entries| {
++            entries.retain(|entry| entry.strong_count() > 0);
++            !entries.is_empty()
++        });
++        interned.num_entries = interned.fields.values().map(Vec::len).sum();
++        interned.num_entries_after_purge = interned.num_entries;
++    }
++
++    arrow::datatypes::Schema::new_with_metadata(fields, schema.metadata().clone())
++}
++
+ /// A [`RawRrdManifest`] whose data is kept as an LZ4-compressed Arrow IPC record batch.
+ ///
+ /// Decoded, the data of a footer manifest is several times larger than compressed (one column per
+@@ -244,6 +307,49 @@ mod tests {
+         );
+     }
+ 
++    /// Providers of files with equal schemas share their schema's fields (one `Arc<Field>` per
++    /// distinct field), and each keeps its own field order.
++    #[test]
++    fn test_schema_fields_are_shared_between_providers() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("test.rrd");
++        let (store_id, _chunks) = write_test_rrd(&path, 3);
++
++        let provider = || {
++            let footer_file = std::fs::File::open(&path).unwrap();
++            let footer = futures::executor::block_on(crate::read_rrd_footer(&footer_file))
++                .unwrap()
++                .unwrap();
++            let raw = footer.manifests[&store_id].clone();
++            let provider = RrdChunkProvider::from_reader(
++                std::fs::File::open(&path).unwrap(),
++                path.display().to_string(),
++                Arc::new(raw.clone()),
++            )
++            .unwrap();
++            (raw, provider)
++        };
++        let (raw_a, a) = provider();
++        let (_, b) = provider();
++
++        let fields_a = a.manifest().sorbet_schema().fields();
++        let fields_b = b.manifest().sorbet_schema().fields();
++        assert!(!fields_a.is_empty());
++        assert_eq!(
++            a.manifest().sorbet_schema(),
++            &raw_a.sorbet_schema,
++            "same fields, same order"
++        );
++        for (field_a, field_b) in fields_a.iter().zip(fields_b.iter()) {
++            assert!(
++                Arc::ptr_eq(field_a, field_b),
++                "field {} is not shared",
++                field_a.name()
++            );
++        }
++        assert_eq!(a.raw_manifest().unwrap().sorbet_schema, raw_a.sorbet_schema);
++    }
++
+     #[test]
+     fn test_rrd_chunk_provider_round_trip() {
+         let dir = tempfile::tempdir().unwrap();

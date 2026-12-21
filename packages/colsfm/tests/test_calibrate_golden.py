@@ -35,7 +35,7 @@ CAMERAS: Final[tuple[str, ...]] = ("left_front", "right_front", "left", "right")
 
 CAP_A_CATALOG: Final[str] = os.environ.get("COLSFM_CAP_A_CATALOG", "rerun+http://dgx-spark:51235")
 CAP_B_BASE: Final[Path] = Path(
-    os.environ.get("COLSFM_CAP_B_BASE", "/mnt/nas/ssd-8tb/datasets/robocap/rrd-s28-capb-shift1p22ms/base/robocap__fe6fede545c972fa__s00000028.rrd")
+    os.environ.get("COLSFM_CAP_B_BASE", "/mnt/nas/ssd-8tb/datasets/dataforge-raw/robocap/rrd-s28-capb-shift1p22ms/base/robocap__fe6fede545c972fa__s00000028.rrd")
 )
 
 

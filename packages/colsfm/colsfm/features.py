@@ -47,11 +47,36 @@ from pathlib import Path
 from typing import Final, Literal, TypeAlias
 
 import pycolmap
+from jaxtyping import Float16, Float32
+from numpy import ndarray
+from torch import Tensor
 
 from colsfm.database import image_ids_by_name, keypoint_counts
 from colsfm.frame_manifest import FRAME_SOURCE_FILE, FrameSource, is_catalog_input, read_manifest
 from colsfm.inference import InferenceRuntime, ResolvedDevice, frames_device, runtime_device
 from colsfm.keypoint_masks import MaskSource, drop_masked_keypoints, open_mask_source, with_valid_angle_masks
+
+
+@dataclass(frozen=True, slots=True)
+class ImageFeatures:
+    """One image's extracted keypoints, host FP16 descriptors and selection scores."""
+
+    keypoints_xy: Float32[ndarray, "k 2"]
+    """Post-mask pixel coordinates in original image space."""
+    descriptors_fp16: Float16[Tensor, "k 128"]
+    """L2-normalised FP16 descriptors held in host RAM (never pinned to GPU VRAM)."""
+    scores: Float32[ndarray, "k"]
+    """Per-keypoint detection scores used for top-K LightGlue+ selection."""
+
+
+@dataclass(slots=True)
+class ResidentFeatureCache:
+    """Single host-memory feature store shared across extraction, matching (via a bounded GPU LRU) and loop closure."""
+
+    images: dict[int, ImageFeatures] = field(default_factory=dict)
+    """Extracted features keyed by COLMAP `image_id`."""
+    retain_for_loops: bool = True
+    """Keep host features past stage 4 until stage 5 retrieval finishes reading them."""
 
 AlikedVariant: TypeAlias = Literal["ALIKED_N16ROT", "ALIKED_N32"]
 """The two ALIKED graphs COLMAP 4.2 can download and run."""
@@ -253,6 +278,7 @@ def extract_features(
     image_names: Sequence[str],
     options: FeatureOptions = DEFAULT_FEATURE_OPTIONS,
     frames: FrameSource | None = None,
+    feature_cache: ResidentFeatureCache | None = None,
 ) -> ExtractionReport:
     """Run ALIKED over the named images and store keypoints and descriptors.
 
@@ -305,6 +331,7 @@ def extract_features(
                 min_score=RACO_MIN_SCORE,
                 max_num_features=options.max_num_features,
                 native_resolution=options.native_resolution,
+                feature_cache=feature_cache,
                 raco_engine=options.raco_engine,
                 batch_pixels=options.raco_batch_pixels,
                 frames=source,

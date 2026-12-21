@@ -1,0 +1,27 @@
+# Raw file types of epfl, read from the file listing of the Hugging Face mirror at b91f2df8 (all 51 sessions, depth and IMUs included) (tools/dev/doc_inventory.py pin).
+IMUs/* *h*.csv
+IMUs/*-*-* *h*.csv
+IMUs/knife.csv
+IMUs/spatula.csv
+README.md
+annotations/actions_annotations.xlsx
+annotations/activity_annotations.json
+manifests/encode_report.csv
+manifests/encode_report.json
+manifests/sequences.csv
+manifests/upload_payload.txt
+meta_data/camera_matrix.json
+meta_data/holo_data_wpose.csv
+meta_data/timestamps.txt
+pose_*d/pose*d_mano.csv
+pose_*d/pose*d_smpl.csv
+timestamps_depth/Aoutput*.txt
+timestamps_depth/Boutput*.txt
+timestamps_depth/output*.txt
+videos/Aoutput*.mp*
+videos/Boutput*.mp*
+videos/hololens.mp*
+videos/output*.mp*
+videos_depth/Aoutput*.mp*
+videos_depth/Boutput*.mp*
+videos_depth/output*.mp*

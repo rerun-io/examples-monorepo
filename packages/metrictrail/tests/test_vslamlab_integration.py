@@ -9,7 +9,7 @@ from metrictrail.apis.vslamlab_eval import Config, Report, main
 RUN_DIR: Path = Path("/mnt/nas/ssd-8tb/metrictrail/results/upstream/tum/seed1234")
 FRAME_ROOT: Path = Path("/mnt/nas/ssd-8tb/metrictrail/data/TUM/rgb")
 VSLAMLAB_DIR: Path = Path("/tmp/metrictrail-scratch/vslamlab/VSLAM-LAB")
-BENCHMARK: Path = Path("/mnt/nas/ssd-8tb/datasets/VSLAM-LAB-Benchmark")
+BENCHMARK: Path = Config.benchmark_root
 
 pytestmark = pytest.mark.integration
 
@@ -25,7 +25,6 @@ def test_real_desk_run_scores_the_same_under_both_protocols(tmp_path: Path) -> N
         sequences=["rgbd_dataset_freiburg1_desk"],
         naming="upstream",
         frame_root=FRAME_ROOT,
-        benchmark_root=BENCHMARK,
         vslamlab_dir=VSLAMLAB_DIR,
     )
     report: Report = main(config)

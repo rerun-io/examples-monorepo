@@ -14,7 +14,7 @@ from pathlib import Path
 
 @dataclass(frozen=True, slots=True)
 class PatchedCrate:
-    """Pinned archive and its crate-relative patch."""
+    """Pinned archive and its crate-relative patches."""
 
     name: str
     """Crates.io package name."""
@@ -22,8 +22,43 @@ class PatchedCrate:
     """Exact published version."""
     sha256: str
     """Expected archive digest."""
-    patch: str
-    """Patch path relative to the staging package."""
+    patches: tuple[str, ...]
+    """Patch paths relative to the staging package, applied in order."""
+
+
+@dataclass(frozen=True, slots=True)
+class PatchedGitRepo:
+    """Pinned git repository subset and its repo-relative patches."""
+
+    name: str
+    """Repository stem prefix (also matches Cargo's git/db/<name>-* clone)."""
+    url: str
+    """Upstream git URL used when Cargo's git cache lacks the commit."""
+    commit: str
+    """Exact 40-hex commit SHA."""
+    paths: tuple[str, ...]
+    """Top-level paths archived from the commit."""
+    patches: tuple[str, ...]
+    """Patch paths relative to the staging package, applied in order at repo root."""
+
+    @property
+    def stem(self) -> str:
+        """Prepared directory name under target/patch."""
+        return f'{self.name}-{self.commit[:7]}'
+
+
+PATCHED_GIT_REPOS: tuple[PatchedGitRepo, ...] = (
+    PatchedGitRepo(
+        'kornia-rs',
+        'https://github.com/kornia/kornia-rs',
+        '4414701b88d37b5b86cf2a37b94ae87e75225579',
+        ('Cargo.toml', 'Cargo.lock', 'LICENSE', 'README.md', 'crates', 'examples', 'kornia-cpp', 'kornia-py'),
+        (
+            'patches/kornia-imgproc-4414701-orb-describe-u8.patch',
+            'patches/kornia-imgproc-4414701-fast-cells.patch',
+        ),
+    ),
+)
 
 
 PATCHED_CRATES: tuple[PatchedCrate, ...] = (
@@ -31,19 +66,44 @@ PATCHED_CRATES: tuple[PatchedCrate, ...] = (
         'cubecl-common',
         '0.11.0-pre.3',
         '4d40f7451ab096a127c58b03d76b6d30f4fc757ac13d8e2f17ed5bb20ffda4bc',
-        'patches/cubecl-common-0.11.0-pre.3-channel-park.patch',
+        ('patches/cubecl-common-0.11.0-pre.3-channel-park.patch',),
     ),
     PatchedCrate(
         'cubecl-spirv',
         '0.11.0-pre.3',
         'a4763912d17cbdd93c63b7e0d5450ffa1881bbcfbba4576adbb94a23854cccaf',
-        'patches/cubecl-spirv-0.11.0-pre.3-shared-implicit-pointer.patch',
+        (
+            'patches/cubecl-spirv-0.11.0-pre.3-shared-implicit-pointer.patch',
+            # Qualcomm's Adreno compiler rejects compute builtins declared as one Input block.
+            # Backport of tracel-ai/cubecl#1872; drop at >= 0.12.0-pre.1.
+            'patches/cubecl-spirv-0.11.0-pre.3-separate-builtins.patch',
+        ),
     ),
     PatchedCrate(
         'cubecl-wgpu',
         '0.11.0-pre.3',
         '68a70096df8a1a1a327ffcc3327bbc4a9b2ba461c25e0e7863806721f8601664',
-        'patches/cubecl-wgpu-0.11.0-pre.3-poll-on-request.patch',
+        (
+            'patches/cubecl-wgpu-0.11.0-pre.3-poll-on-request.patch',
+            # Vulkan 1.1 drivers (Adreno 740) lack the core 1.2 buffer-device-address entry point.
+            'patches/cubecl-wgpu-0.11.0-pre.3-vk11-bda-khr.patch',
+            # Persist Vulkan VkPipelineCache + SPIR-V cache across restarts to avoid cold shader compile stalls.
+            'patches/cubecl-wgpu-0.11.0-pre.3-pipeline-cache.patch',
+            # Poll targeted submissions for lookahead overlap and unmap staging buffers on dropped read futures.
+            'patches/cubecl-wgpu-0.11.0-pre.3-targeted-poll.patch',
+            # iOS/iPadOS: the Metal (MSL) backend and default graphics API on every Apple OS, not only macOS.
+            'patches/cubecl-wgpu-0.11.0-pre.3-ios-metal.patch',
+            # Persist compiled MSL source across restarts so CubeCL IR->MSL is skipped and Apple's Metal cache hits.
+            'patches/cubecl-wgpu-0.11.0-pre.3-msl-cache.patch',
+            # Fold reading-stream compute dispatches and readback copies into one queue.submit().
+            'patches/cubecl-wgpu-0.11.0-pre.3-read-single-submit.patch',
+            # Coalesce multi-resource readbacks into one shared mapped staging buffer with aligned slices.
+            'patches/cubecl-wgpu-0.11.0-pre.3-coalesced-readback.patch',
+            # Encode uploads onto the active command encoder via wgpu::util::StagingBelt instead of queue.write_buffer.
+            'patches/cubecl-wgpu-0.11.0-pre.3-staging-belt-uploads.patch',
+            # Cache wgpu::BindGroups per stream, invalidated by buffer deallocation epoch.
+            'patches/cubecl-wgpu-0.11.0-pre.3-bind-group-cache.patch',
+        ),
     ),
 )
 
@@ -52,12 +112,13 @@ PATCHED_CRATES: tuple[PatchedCrate, ...] = (
 CHANNEL_SHA256: str = '75e4b83cb12ad4bfa07b2e72c8e7fafdb363c00f98682174f03dafc8f5e849d7'
 
 
-def content_fingerprint(tree: Path, patch: Path) -> str:
-    """Hash the manifest and every old/new file named by the shipped diff."""
+def content_fingerprint(tree: Path, patches: tuple[Path, ...]) -> str:
+    """Hash the manifest and every old/new file named by the shipped diffs."""
     paths: set[str] = {'Cargo.toml'}
-    for line in patch.read_text().splitlines():
-        if line.startswith(('--- a/', '+++ b/')):
-            paths.add(line[6:])
+    for patch in patches:
+        for line in patch.read_text().splitlines():
+            if line.startswith(('--- a/', '+++ b/')):
+                paths.add(line[6:])
     entries: list[str] = []
     for name in sorted(paths):
         path: Path = tree / name
@@ -68,52 +129,122 @@ def content_fingerprint(tree: Path, patch: Path) -> str:
     return ''.join(entries)
 
 
-def prepare(crate: PatchedCrate, package_dir: Path, cargo_home: Path) -> None:
-    """Verify, extract and patch one crate; retain a matching prepared tree."""
+def _prepare_tree(
+    stem: str,
+    package_dir: Path,
+    source_id: str,
+    patch_paths: tuple[str, ...],
+    fetch_archive: object,
+) -> None:
+    """Verify, extract and patch one tree under `target/patch/<stem>`; keep matching trees."""
     package_dir = package_dir.resolve()
-    stem: str = f'{crate.name}-{crate.version}'
     destination: Path = package_dir / 'target/patch' / stem
     # POSIX-only: the repository has Linux and macOS lanes, no Windows lane.
     # Keep this inode beside the destination; never unlink a lock with waiters.
     destination.parent.mkdir(parents=True, exist_ok=True)
     with (destination.parent / f'.{stem}.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        patch: Path = package_dir / crate.patch
+        patches: tuple[Path, ...] = tuple(package_dir / patch for patch in patch_paths)
         # An opaque fingerprint avoids parsing a marker schema: compare exact bytes.
-        fingerprint: str = f'{crate.sha256}\n{hashlib.sha256(patch.read_bytes()).hexdigest()}\n'
+        fingerprint: str = source_id + '\n' + ''.join(
+            f'{hashlib.sha256(patch.read_bytes()).hexdigest()}\n' for patch in patches
+        )
         marker: Path = destination / '.prepared-sha256'
         if marker.is_file():
-            if marker.read_text() == fingerprint + content_fingerprint(destination, patch):
+            if marker.read_text() == fingerprint + content_fingerprint(destination, patches):
                 print(f'{stem}: unchanged')
                 return
             print(f'{stem}: inputs or prepared content mismatch; re-preparing')
-        cached: Path | None = next((cargo_home / 'registry/cache').glob(f'*/{stem}.crate'), None)
-        archive: bytes
-        if cached is not None:
-            archive = cached.read_bytes()
-        else:
-            with urllib.request.urlopen(f'https://static.crates.io/crates/{crate.name}/{stem}.crate', timeout=60) as response:
-                archive = response.read()
-        if hashlib.sha256(archive).hexdigest() != crate.sha256:
-            raise ValueError(f'{stem}: archive SHA256 mismatch')
         with tempfile.TemporaryDirectory(prefix=f'.{stem}-', dir=destination.parent) as temporary:
             staging: Path = Path(temporary)
+            # Do not discover the enclosing worktree: git otherwise skips paths
+            # beneath its ignored target directory while returning success.
+            git_env: dict[str, str] = dict(
+                os.environ, GIT_CEILING_DIRECTORIES=str(staging.parent), GIT_LFS_SKIP_SMUDGE='1'
+            )
+            archive, origin = fetch_archive(staging, git_env)
             with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
                 tar.extractall(staging, filter='data')
             extracted: Path = staging / stem
-            # Do not discover the enclosing worktree: git otherwise skips paths
-            # beneath its ignored target directory while returning success.
+            for patch in patches:
+                subprocess.run(
+                    ['git', 'apply', '-p1', f'--directory={stem}', str(patch)],
+                    cwd=staging,
+                    env=git_env,
+                    check=True,
+                )
+            (extracted / '.prepared-sha256').write_text(fingerprint + content_fingerprint(extracted, patches))
+            if destination.exists():
+                destination.rename(staging / 'previous')
+            extracted.rename(destination)
+        print(f'{stem}: prepared ({origin})')
+
+
+def prepare(crate: PatchedCrate, package_dir: Path, cargo_home: Path) -> None:
+    """Verify, extract and patch one crate; retain a matching prepared tree."""
+    stem: str = f'{crate.name}-{crate.version}'
+
+    def _fetch(_staging: Path, _git_env: dict[str, str]) -> tuple[bytes, str]:
+        cached: Path | None = next((cargo_home / 'registry/cache').glob(f'*/{stem}.crate'), None)
+        if cached is not None:
+            archive: bytes = cached.read_bytes()
+        else:
+            with urllib.request.urlopen(
+                f'https://static.crates.io/crates/{crate.name}/{stem}.crate', timeout=60
+            ) as response:
+                archive = response.read()
+        if hashlib.sha256(archive).hexdigest() != crate.sha256:
+            raise ValueError(f'{stem}: archive SHA256 mismatch')
+        return archive, 'cache' if cached is not None else 'download'
+
+    _prepare_tree(stem, package_dir, crate.sha256, crate.patches, _fetch)
+
+
+def prepare_git_repo(repo: PatchedGitRepo, package_dir: Path, cargo_home: Path) -> None:
+    """Archive, verify and patch one pinned git repository; retain a matching prepared tree."""
+    stem: str = repo.stem
+
+    def _fetch(staging: Path, git_env: dict[str, str]) -> tuple[bytes, str]:
+        cached: Path | None = next(
+            (
+                db
+                for db in sorted((cargo_home / 'git/db').glob(f'{repo.name}-*'))
+                if subprocess.run(
+                    ['git', f'--git-dir={db}', 'cat-file', '-e', f'{repo.commit}^{{commit}}'],
+                    capture_output=True,
+                ).returncode
+                == 0
+            ),
+            None,
+        )
+        if cached is not None:
+            repository: Path = cached
+        else:
+            repository = staging / 'repository.git'
+            subprocess.run(['git', 'init', '-q', '--bare', str(repository)], env=git_env, check=True)
             subprocess.run(
-                ['git', 'apply', '-p1', f'--directory={stem}', str(patch)],
-                cwd=staging,
-                env=dict(os.environ, GIT_CEILING_DIRECTORIES=str(staging.parent)),
+                ['git', f'--git-dir={repository}', 'fetch', '-q', '--depth', '1', repo.url, repo.commit],
+                env=git_env,
                 check=True,
             )
-            (extracted / '.prepared-sha256').write_text(fingerprint + content_fingerprint(extracted, patch))
-            if destination.exists():
-                destination.rename(staging / "previous")
-            extracted.rename(destination)
-        print(f'{stem}: prepared ({"cache" if cached is not None else "download"})')
+            fetched: str = subprocess.run(
+                ['git', f'--git-dir={repository}', 'rev-parse', 'FETCH_HEAD^{commit}'],
+                env=git_env,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            if fetched != repo.commit:
+                raise ValueError(f'{stem}: fetched {fetched}, expected {repo.commit}')
+        archive: bytes = subprocess.run(
+            ['git', f'--git-dir={repository}', 'archive', '--format=tar', f'--prefix={stem}/', repo.commit, '--', *repo.paths],
+            env=git_env,
+            check=True,
+            capture_output=True,
+        ).stdout
+        return archive, 'cache' if cached is not None else 'fetch'
+
+    _prepare_tree(stem, package_dir, repo.commit, repo.patches, _fetch)
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +261,8 @@ def main(config: Config) -> None:
     """Prepare every pinned patch using the configured package and Cargo cache."""
     for crate in PATCHED_CRATES:
         prepare(crate, config.package_dir, config.cargo_home)
+    for repo in PATCHED_GIT_REPOS:
+        prepare_git_repo(repo, config.package_dir, config.cargo_home)
 
 
 if __name__ == "__main__":

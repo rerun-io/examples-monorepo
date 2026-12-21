@@ -18,7 +18,7 @@ from numpy import ndarray
 from pyarrow import ChunkedArray
 
 from simplecv.catalog_video import packet_views
-from simplecv.catalog_video_codec import wrap_mp4
+from simplecv.catalog_video_codec import decode_on_cpu
 from simplecv.rerun_log_utils import (
     log_video,
     mp4_frame_timestamps_ns,
@@ -373,11 +373,9 @@ def test_log_video_stream_roundtrip_pixels_match_source(
     codec: rr.VideoCodec = stream_data[0]
     samples_chunked: ChunkedArray = stream_data[2]
     assert codec == rr.VideoCodec.H264
-    stream_mp4: Path = tmp_path / "stream_remuxed.mp4"
-    # Decoded front to back, so only the first sample's keyframe flag matters.
+    # Decoded front to back from the first sample, a keyframe.
     samples: list[UInt8[ndarray, " n_bytes"]] = packet_views(samples_chunked)
-    stream_mp4.write_bytes(wrap_mp4(samples, [index == 0 for index in range(len(samples))], 30, codec="h264"))
-    stream_frames: list[UInt8[ndarray, "h w 3"]] = _decode_mp4(stream_mp4)
+    stream_frames: list[UInt8[ndarray, "h w 3"]] = [frame.to_ndarray(format="rgb24") for frame in decode_on_cpu(samples, "h264")]
 
     assert len(stream_frames) == _FRAME_COUNT
     for i in (0, _FRAME_COUNT // 2, _FRAME_COUNT - 1):

@@ -1,21 +1,32 @@
-"""CLI orchestration for direct gsplat training and fused publication."""
+"""CLI orchestration for batched Triton gsplat training and Rust SOG v2 publication."""
 
 import json
+import random
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 import gsplat
+import numpy as np
 import torch
 
 from gauss_surf.catalog import DEFAULT_CATALOG_URL, DEFAULT_DATASET_NAME, SegmentReader
-from gauss_surf.contracts import LAYERS, SPLAT_DEPTH_LAYER, SPLAT_LAYER, SPLAT_TRIAGE_LAYER
+from gauss_surf.contracts import (
+    LAYERS,
+    PROMPTDA_LAYER,
+    SPLAT_DEPTH_LAYER,
+    SPLAT_LAYER,
+    SPLAT_TRIAGE_LAYER,
+    ULTRAWIDE_DEPTH_LAYER,
+    ULTRAWIDE_NORMALS_LAYER,
+)
 from gauss_surf.train_gsplat.cache import load_gpu_cache
+from gauss_surf.train_gsplat.core import MetricTrainingConstants, TrainingResult, metric_training_constants
 from gauss_surf.train_gsplat.evaluation import evaluate_holdout
 from gauss_surf.train_gsplat.metadata import MetadataStats, metadata_files_complete, prepare_training_metadata
-from gauss_surf.train_gsplat.publish import PublishStats, publish_in_process
-from gauss_surf.train_gsplat.trainer import ITERATIONS, metric_training_constants, train
+from gauss_surf.train_gsplat.rust_publish import PublishStats, publish_via_rust
+from gauss_surf.train_gsplat.trainer import QualityPreset, TrainConfig, resolve_learning_rates, train
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,29 +46,39 @@ class Config:
     timestamp: str = "run"
     """Unique training run name."""
     splat_output_dir: Path = Path(LAYERS[SPLAT_LAYER]).parent
-    """Destination for the in-process static Gaussian-splat RRD."""
+    """Destination for the static SOG v2 Gaussian-splat RRD."""
     depth_output_dir: Path = Path(LAYERS[SPLAT_DEPTH_LAYER]).parent
-    """Destination for the in-process two-camera depth RRD."""
+    """Destination for the two-camera splat depth RRD."""
     triage_output_dir: Path = Path(LAYERS[SPLAT_TRIAGE_LAYER]).parent
-    """Destination for the in-process normal, RGB, and diagnostic RRD."""
-    publish_batch_size: int = 8
-    """Full-grid products encoded and sent per bounded-memory batch."""
-    encoder_workers: int = 8
-    """CPU worker threads used for PNG and JPEG encoding."""
+    """Destination for the normal, RGB, and diagnostic triage RRD."""
     seed: int = 42
     """Training and camera-sampling seed."""
-    opacity_reset_every: int = 1_000_000_000
-    """Opacity reset interval; 3000 selects the measured Stage 2 path."""
-    fused_training: bool = False
-    """Opt into fused plane gradients for a future quality round; publication is always fused."""
+    quality_preset: QualityPreset = "fast_10x"
+    """Speed-vs-quality operating point (fast_10x, balanced_20s, high_30s, ultra_60s)."""
+    live_splat_bin: Path | None = None
+    """Optional explicit path to the ``live-splat`` executable for Rust SOG v2 publication."""
+    reference_rrds: tuple[Path, ...] = ()
+    """Optional explicit reference RRDs (PromptDA + ultrawide depth/normals); defaults to local canonical layer RRDs."""
+    register_layers: bool = True
+    """Register published splat layers back onto the catalog dataset."""
 
 
 def _run_dir(config: Config) -> Path:
     return config.output_root / f"{config.video_id}-gaussurf" / "gsplat-direct" / config.timestamp
 
 
+def _resolve_reference_rrds(config: Config) -> tuple[Path, ...]:
+    if config.reference_rrds:
+        return config.reference_rrds
+    candidates: list[Path] = [
+        Path(LAYERS[layer].format(video_id=config.video_id))
+        for layer in (PROMPTDA_LAYER, ULTRAWIDE_DEPTH_LAYER, ULTRAWIDE_NORMALS_LAYER)
+    ]
+    return tuple(path for path in candidates if path.is_file())
+
+
 def main(config: Config) -> None:
-    """Run metric-world training, fused evaluation, and direct RRD publication."""
+    """Run batched Triton metric-world training, holdout evaluation, and Rust SOG v2 publication."""
     if not torch.cuda.is_available():
         raise SystemExit("direct gsplat training requires CUDA")
     segment_started_at: float = time.perf_counter()
@@ -74,31 +95,38 @@ def main(config: Config) -> None:
             f"seed_vertices={metadata_stats.seed_vertices}",
             flush=True,
         )
+    random.seed(config.seed)
+    np.random.seed(config.seed)
+    torch.manual_seed(config.seed)
+    torch.cuda.manual_seed_all(config.seed)
     cache = load_gpu_cache(reader, bundle_dir, device)
-    result = train(
+    train_config: TrainConfig = TrainConfig.for_preset(config.quality_preset)
+    constants: MetricTrainingConstants = metric_training_constants(cache.scene_scale)
+    result: TrainingResult = train(
         cache,
         bundle_dir=bundle_dir,
         run_dir=_run_dir(config),
+        config=train_config,
         seed=config.seed,
-        opacity_reset_every=config.opacity_reset_every,
-        fused_training=config.fused_training,
     )
     holdout_metrics: dict[str, float] = evaluate_holdout(result.splats, cache)
-    publish_stats: PublishStats = publish_in_process(
-        result.splats,
-        reader=reader,
-        video_id=config.video_id,
+    publish_stats: PublishStats = publish_via_rust(
+        ply_path=_run_dir(config) / "splat.ply",
         bundle_dir=bundle_dir,
+        video_id=config.video_id,
         splat_output_dir=config.splat_output_dir,
         depth_output_dir=config.depth_output_dir,
         triage_output_dir=config.triage_output_dir,
-        batch_size=config.publish_batch_size,
-        encoder_workers=config.encoder_workers,
+        reference_rrds=_resolve_reference_rrds(config),
+        live_splat_bin=config.live_splat_bin,
+        reader=reader,
+        register_layers=config.register_layers,
     )
     segment_wall_seconds: float = time.perf_counter() - segment_started_at
     summary: dict[str, Any] = {
         "seed": config.seed,
-        "iterations": ITERATIONS,
+        "iterations": train_config.total_steps,
+        "quality_preset": config.quality_preset,
         "dataset_read": config.dataset_name,
         "holdout_sha256": cache.holdout_sha256,
         "holdout_count": len(cache.holdout_indices),
@@ -109,9 +137,8 @@ def main(config: Config) -> None:
             "cuda_runtime": torch.version.cuda,
         },
         "scene_scale_m": cache.scene_scale,
-        "metric_training_constants": asdict(metric_training_constants(cache.scene_scale)),
-        "opacity_reset_every": config.opacity_reset_every,
-        "fused_training": config.fused_training,
+        "metric_training_constants": asdict(constants),
+        "learning_rates": asdict(resolve_learning_rates(constants, train_config)),
         "metrics": holdout_metrics,
         "gaussian_count": result.gaussian_count,
         "exported_gaussian_count": result.exported_gaussian_count,
@@ -120,7 +147,6 @@ def main(config: Config) -> None:
         "segment_command_internal_wall_seconds": segment_wall_seconds,
         "publication": asdict(publish_stats),
         "refinement_steps": result.refinement_steps,
-        "reset_steps": result.reset_steps,
         "strategy_trajectory": [asdict(event) for event in result.strategy_trajectory],
         "final_losses": result.final_losses,
     }

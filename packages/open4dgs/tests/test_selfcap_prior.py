@@ -87,3 +87,15 @@ def test_selfcap_roi_prior_layer_records_the_grid_the_reader_checks(tmp_path: Pa
     check_roi(clip, (NAME,), stored, "selfcap roi layer")  # --stage init --roi and the trainer read it back
     with pytest.raises(ValueError, match="grid"):
         check_roi(_roi_clip(0.3), (NAME,), stored, "another pad")
+    import depth_png
+
+    from open4dgs.prior_layer import prior_entity
+
+    chunks = [chunk for chunk in RrdReader(written[0]).store().stream() if str(chunk.entity_path) == prior_entity(NAME, "depth")]
+    batches = [chunk.to_record_batch() for chunk in chunks]
+    column = "EncodedDepthImage:blob"
+    blobs = [bytes(cell[0]) for b in batches if column in b.schema.names for cell in b.column(column).to_pylist() if cell]
+    assert len(blobs) == 2
+    for blob in blobs:
+        depth_mm = depth_png.decode(blob)
+        assert depth_mm.dtype == np.uint16 and (depth_mm == 2000).all()

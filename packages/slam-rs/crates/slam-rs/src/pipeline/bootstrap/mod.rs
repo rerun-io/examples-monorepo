@@ -1,47 +1,8 @@
-//! The inertial bootstrap driver (`config.vio_bootstrap = "inertial"`).
+//! Inertial bootstrap driver (`config.vio_bootstrap = "inertial"`).
 //!
-//! The stereo start needs landmarks triangulated inside the first frameset
-//! and assumes the rig is at rest. A rig without stereo overlap (a
-//! back-to-back 360 camera, one camera of a stereo pair) that starts moving
-//! has neither. While bootstrapping, [`Vio`] runs the frontend as usual but
-//! hands each frameset's observations to [`InertialBootstrap`] instead of the
-//! estimator:
-//!
-//! 1. The frontend gets a gyro-only rotation prediction: [`Vio`]'s own
-//!    frontend preintegration from an identity state at rest with zero
-//!    biases, of which only the rotation is kept. The KLT has a guess before
-//!    any state exists.
-//! 2. The observations and the IMU (raw, and calibrated once as it arrives)
-//!    are buffered. When the buffer spans the window (2 s), the observations
-//!    become unit bearings ([`prepare_bearings`]) and
-//!    `kornia_staging_slam::init::inertial::solve_inertial_init` runs. A
-//!    rolling-shutter rig's observations arrive already corrected:
-//!    `Vio::finish_track` corrects the estimator's copy before it reaches
-//!    either the bootstrap or the estimator, so the buffer, the bearings and
-//!    the replayed framesets are the same corrected observations.
-//! 3. On a rejection of the first window it grows to 3 s. Each later
-//!    rejection slides the 3 s window by 0.5 s, so the next attempt comes
-//!    0.5 s of framesets later: one solve per 0.5 s, never two on
-//!    consecutive framesets. Every attempt is logged and kept in the
-//!    [`BootstrapReport`].
-//! 4. On acceptance [`Vio`] builds a fresh estimator with
-//!    [`estimator::SqrtKeypointVio::with_initial_state`] at the window's
-//!    first frameset, pushes the buffered IMU, replays the buffered
-//!    framesets through the normal `process_frame` and continues live.
-//!    The replayed framesets publish no pose: the first pose is the
-//!    frameset that completed the accepted window. The driver keeps its
-//!    buffers and its report names no start until the replay has succeeded
-//!    ([`InertialBootstrap::commit`]); a replay error leaves it as the
-//!    attempt left it, so the next frameset solves again.
-//! 5. The buffer holds at most the grown window. A window without
-//!    excitation (the rig at rest) means "not yet" and costs no time; once
-//!    the windows that had excitation span [`BootstrapOptions::timeout_s`]
-//!    without an acceptance, `track` fails with
-//!    [`BootstrapError::NeverAccepted`] on that frameset and every later one.
-//!
-//! Frameset times must be on the IMU clock and refer to the instant the
-//! observations describe (for a rolling-shutter camera: the middle row's
-//! mid-exposure, with the rows already corrected to it upstream).
+//! Buffers observations and calibrated IMU until `solve_inertial_init` accepts a window, then replays the window
+//! into a fresh estimator before publishing poses. Windows without excitation ("at rest") do not count toward
+//! `timeout_s`. Rolling-shutter observations arrive already gyro-corrected from `Vio::finish_track`.
 use super::{Vio, VioError, VioResult, VioStatus};
 use crate::calib::{BasaltCamera, Calibration};
 use crate::camera::SlamCamera;
@@ -101,6 +62,8 @@ pub fn verdict_name(verdict: &InitVerdict) -> &'static str {
             RejectReason::IllConditioned { .. } => "IllConditioned",
             RejectReason::ResidualTooHigh { .. } => "ResidualTooHigh",
             RejectReason::GravityNormInconsistent { .. } => "GravityNormInconsistent",
+            RejectReason::AtRest => "AtRest",
+            RejectReason::BiasInconsistent => "BiasInconsistent",
             RejectReason::NotConverged => "NotConverged",
         },
     }
@@ -208,18 +171,7 @@ pub struct Accepted {
     pub imu: Vec<CombinedImuSample>,
 }
 
-/// Turn a window's framesets into bearing tracks: the observation seam.
-///
-/// Each pixel is unprojected through its camera's model to a unit bearing in
-/// that camera's frame; the frame index is the frameset's position in
-/// `window`. A rolling-shutter camera's pixels are already corrected (rotated
-/// by the gyro over each row's time offset from the frameset time, in
-/// `Vio::finish_track`) when they get here; that is mandatory for the
-/// Insta360: in the solver's Monte Carlo `sensitivity_study`
-/// (`kornia_staging_slam::init::inertial` tests), an uncorrected +-8 ms
-/// readout gave 6-16 % scale error. Before the bootstrap accepts there is no
-/// gyro bias estimate, so that correction uses the raw gyro rate (the static
-/// calibration's bias is not applied either; it is zero for the Insta360 rig).
+/// Unproject a window's framesets into unit bearing tracks (rolling-shutter pixels arrive already corrected).
 pub fn prepare_bearings(
     window: &[Arc<FlowObservations>],
     cameras: &[SlamCamera<f64>],
@@ -267,6 +219,9 @@ pub struct InertialBootstrap {
     /// The last attempt's last frameset.
     last_attempt_t_ns: Option<i64>,
     report: BootstrapReport,
+    gyro_bias_prior: Option<Vector3<f64>>,
+    velocity_sigma_factor: f64,
+    handheld: bool,
 }
 
 fn seconds_to_ns(s: f64) -> i64 {
@@ -303,6 +258,9 @@ impl InertialBootstrap {
             excited_ns: 0,
             last_attempt_t_ns: None,
             report: BootstrapReport::default(),
+            gyro_bias_prior: None,
+            velocity_sigma_factor: 1.,
+            handheld: false,
         })
     }
 
@@ -357,6 +315,21 @@ impl InertialBootstrap {
     }
 
     fn attempt(&mut self) -> Result<(InertialInitOutcome, usize), BootstrapError> {
+        if self.calibration.t_i_c.len() == 1
+            && let Some(last) = self.frames.back()
+            && let Some(motion) = super::recovery::Motion::recent(&self.imu_calibrated, last.t_ns)
+            && let Some(bias) = motion.stationary_bias()
+        {
+            self.gyro_bias_prior = Some(bias);
+            return Ok((
+                InertialInitOutcome {
+                    verdict: InitVerdict::Rejected(RejectReason::AtRest),
+                    quality: Default::default(),
+                    solution: None,
+                },
+                0,
+            ));
+        }
         let window: Vec<Arc<FlowObservations>> = self.frames.iter().cloned().collect();
         let tracks: Vec<FeatureTrack> = prepare_bearings(&window, &self.cameras);
         let frame_times: Vec<i64> = window.iter().map(|f| f.t_ns).collect();
@@ -366,12 +339,35 @@ impl InertialBootstrap {
             tracks: &tracks,
             t_i_c: &self.calibration.t_i_c,
             gravity_magnitude: self.gravity_magnitude,
-            gyro_bias_prior: None,
+            gyro_bias_prior: self.gyro_bias_prior,
         };
-        Ok((
-            solve_inertial_init(&problem, &self.options.solver)?,
-            tracks.len(),
-        ))
+        let mut solver = self.options.solver;
+        if self.handheld {
+            // KLT observations share a template. Counting each frame as an
+            // independent bearing lets one long track overpower the bias priors.
+            solver.bearing_sigma_rad *= (window.len() as f64).sqrt();
+        }
+        let mut outcome = solve_inertial_init(&problem, &solver)?;
+        if self.handheld
+            && let Some(s) = outcome.accepted()
+        {
+            let limits = super::DivergenceLimits::handheld();
+            if s.bias_accel.norm() > limits.max_accel_bias
+                || s.bias_gyro.norm() > limits.max_gyro_bias
+            {
+                outcome.verdict = InitVerdict::Rejected(RejectReason::BiasInconsistent);
+            }
+        }
+        // Rotor vibration can pass both inertial tests without enough translation to triangulate.
+        if self.calibration.t_i_c.len() == 1
+            && self.window_ns < 1_000_000_000
+            && outcome
+                .accepted()
+                .is_some_and(|s| s.positions_body0.last().is_some_and(|p| p.norm() < 0.03))
+        {
+            outcome.verdict = InitVerdict::Rejected(RejectReason::AtRest);
+        }
+        Ok((outcome, tracks.len()))
     }
 
     fn record(&mut self, outcome: &InertialInitOutcome, tracks: usize) {
@@ -414,7 +410,7 @@ impl InertialBootstrap {
         // toward the timeout, each for the framesets since the last attempt.
         if !matches!(
             outcome.verdict,
-            InitVerdict::Rejected(RejectReason::LowExcitation { .. })
+            InitVerdict::Rejected(RejectReason::LowExcitation { .. } | RejectReason::AtRest)
         ) {
             self.excited_ns +=
                 last_t_ns - self.last_attempt_t_ns.unwrap_or(first_t_ns).max(first_t_ns);
@@ -483,7 +479,9 @@ impl InertialBootstrap {
             let velocity_sigma: f64 = outcome
                 .quality
                 .scale_sigma
-                .map_or(f64::INFINITY, |s| s * solution.velocity_world.norm())
+                .map_or(f64::INFINITY, |s| {
+                    self.velocity_sigma_factor * s * solution.velocity_world.norm()
+                })
                 .max(self.options.velocity_sigma_floor);
             let initial = InitialState {
                 t_ns: first,
@@ -555,19 +553,27 @@ impl BootstrapPhase {
         config: &VioConfig,
         calibration: &Calibration<f64>,
     ) -> Result<Self, VioError> {
-        if config.vio_bootstrap != VioBootstrap::Inertial {
+        if calibration.camera_count() != 1 && config.vio_bootstrap != VioBootstrap::Inertial {
             return Ok(Self::Off);
         }
         if config.port_frontend_lag {
             return Err(BootstrapError::FrontendLag.into());
         }
-        // The recording's own magnitude, as the estimator uses.
-        let gravity_magnitude: f64 = calibration.gravity_ms2;
-        Ok(Self::Running(Box::new(InertialBootstrap::new(
+        let mut driver = InertialBootstrap::new(
             calibration.clone(),
-            gravity_magnitude,
-            BootstrapOptions::default(),
-        )?)))
+            calibration.gravity_ms2,
+            BootstrapOptions {
+                window_s: config.vio_bootstrap_window_s,
+                grow_s: config.vio_bootstrap_grow_s,
+                slide_s: config.vio_bootstrap_slide_s,
+                ..Default::default()
+            },
+        )?;
+        if calibration.t_i_c.len() == 1 {
+            driver.velocity_sigma_factor = config.vio_velocity_sigma_factor;
+            driver.handheld = config.vio_handheld;
+        }
+        Ok(Self::Running(Box::new(driver)))
     }
 
     pub(super) fn is_running(&self) -> bool {
@@ -670,7 +676,7 @@ impl<S: Scalar> Vio<S> {
         // far (the driver still holds the window, its report names no start):
         // an error here returns with the pipeline still bootstrapping, and the
         // next frameset solves again.
-        let pool = self.frontend.cpu_pool();
+        let pool = self.estimator_pool.clone();
         let count: usize = accepted.frames.len();
         let mut last: Option<estimator::FrameOutcome<S>> = None;
         for (index, frame) in accepted.frames.into_iter().enumerate() {
@@ -688,6 +694,10 @@ impl<S: Scalar> Vio<S> {
             unreachable!("checked above");
         };
         self.bootstrap = BootstrapPhase::Done(Box::new(driver.commit()));
+        #[cfg(feature = "backend")]
+        {
+            self.bootstrap_unimaged_before_t_ns = Some(t_ns);
+        }
         let outcome = last.unwrap_or(estimator::FrameOutcome::NoVisualFeatures);
         self.accept_outcome(t_ns, outcome)
     }

@@ -548,3 +548,69 @@ def test_capture_column_preserves_duration_nanoseconds() -> None:
     column: rr.TimeColumn = capture_column(stamps)
     assert column.timeline == schema.CAPTURE_TIMELINE
     assert column.as_arrow_array().equals(pa.array([0, 17181303], type=pa.duration("ns")))
+
+
+def test_a_gt_gap_breaks_the_path_and_the_trail(tmp_path: Path) -> None:
+    """Two spans 5 s apart (TUM-VI's ground truth exists only inside the motion-capture room): the whole path is one strip
+    per span, no trail row joins the spans, and the rig track keeps exactly the shipped poses (hiding the rig in a gap
+    empties the 0.44 viewer's 3D views; ``log_gt_path``)."""
+    first: Int64[ndarray, "n"] = np.arange(0, 1_000_000_000, 100_000_000, dtype=np.int64)
+    second: Int64[ndarray, "n"] = first + 6_000_000_000
+    times_ns: Int64[ndarray, "n_poses"] = np.concatenate([first, second])
+    positions_xyz: Float64[ndarray, "n_poses 3"] = np.concatenate([np.zeros((10, 3)), np.full((10, 3), 9.0)])
+    trajectory: GtTrajectory = GtTrajectory(times_ns, positions_xyz, np.tile([0.0, 0.0, 0.0, 1.0], (20, 1)))
+    target: Path = tmp_path / "gt.rrd"
+    with rr.RecordingStream("dataforge", recording_id="gt") as recording:
+        recording.save(target)
+        log_gt_path(recording, 0, trajectory, frame_times_ns=None)
+    store: rrc.ChunkStore = read_back(target)
+
+    trajectory_path: str = schema.trajectory_path(schema.GT_RUN_SOURCE)
+    strips: list[list[list[float]]] = store.reader(index=None, contents=trajectory_path).to_arrow_table().to_pylist()[0][f"{trajectory_path}:LineStrips3D:strips"]
+    assert [{tuple(point) for point in strip} for strip in strips] == [{(0.0, 0.0, 0.0)}, {(9.0, 9.0, 9.0)}]
+    for row in trail_rows(store):
+        assert len({tuple(point) for strip in row for point in strip}) == 1, "no trail row joins the two spans"
+
+    rig: pa.Table = column_rows(store, f"{schema.rig_path(0)}:Transform3D:translation")
+    assert rig.column(0).cast(pa.int64()).to_pylist() == times_ns.tolist()
+
+
+def trail_rows(store: rrc.ChunkStore) -> list[list[list[list[float]]]]:
+    return column_rows(store, f"{schema.trail_path(schema.GT_RUN_SOURCE)}:LineStrips3D:strips").column(1).to_pylist()
+
+
+@pytest.fixture
+def long_gop_bframe_clip(tmp_path: Path) -> Path:
+    """150 frames of H.264 with B-frames and one keyframe, as FORM-HOI ships its colour videos (250-frame GOPs)."""
+    import av
+
+    path: Path = tmp_path / "long_gop.mp4"
+    with av.open(str(path), "w") as container:
+        stream = container.add_stream("libx264", rate=30)
+        stream.width, stream.height, stream.pix_fmt = 256, 256, "yuv420p"
+        stream.options = {"bf": "2", "g": "250", "keyint_min": "250", "sc_threshold": "0"}
+        for index in range(150):
+            frame = av.VideoFrame.from_ndarray(np.full((256, 256, 3), index % 256, dtype=np.uint8), format="rgb24")
+            frame.pts = index
+            container.mux(stream.encode(frame))
+        container.mux(stream.encode(None))
+    return path
+
+
+@pytest.mark.integration
+def test_gop_bounds_the_keyframe_interval_of_a_bframe_reencode(tmp_path: Path, long_gop_bframe_clip: Path) -> None:
+    """Catches a B-frame source re-encoded with its own 250-frame GOP: every seek then decodes up to 250 frames of each
+    view before the viewer shows the new frame (FORM-HOI's four 1536x1152 views showed stale frames)."""
+    from rerun.chunk import RrdReader
+
+    from dataforge.logging_toolkit import read_video_stream
+
+    keyframes: dict[int | None, int] = {}
+    for gop in (None, 30):
+        target: Path = tmp_path / f"gop_{gop}.rrd"
+        with rr.RecordingStream("dataforge", recording_id=f"gop{gop}") as recording:
+            recording.save(target)
+            assert log_video_stream(recording, long_gop_bframe_clip, ENTITY, gop=gop) == 150
+        keyframes[gop] = sum(read_video_stream(RrdReader(target).store(), ENTITY).keyframes)
+    assert keyframes[None] == 1
+    assert keyframes[30] == 5

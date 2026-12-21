@@ -41,8 +41,8 @@ mod triangulation;
 
 pub use snapshot::{SnapshotLandmark, VelBias, WindowSnapshot, WindowState};
 pub use stamp::{
-    ImageSlot, ImageSlots, KeyframeImages, KeyframeStamp, Keypoints, MapStamp, MargStamp,
-    StampLandmark,
+    ImageSlot, ImageSlots, KeyframeImageRef, KeyframeImages, KeyframeStamp, Keypoints, MapStamp,
+    MargStamp, StampLandmark,
 };
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -55,13 +55,13 @@ use crate::calib::Calibration;
 use crate::config::{LinearizationType, VioConfig};
 use crate::duration_ns;
 use crate::frontend::parallel::WorkPool;
+use crate::imu::NoiseModel;
 use crate::imu::{ImuLinData, Popped, gravity, gravity_from_first_accel};
 use crate::lie::{Se3, eigen_maxi};
 use crate::types::{
     AbsOrderMap, FrameId, KeypointId, LandmarkId, MargLinData, POSE_VEL_BIAS_SIZE,
     PoseVelBiasState, PoseVelBiasStateWithLin, TimeCamId,
 };
-use kornia_staging_sensors::imu::ImuNoise;
 
 pub use error::{EstimatorError, WindowRole};
 pub use initial::InitialState;
@@ -121,10 +121,45 @@ impl<S: Scalar> LmDamping<S> {
 }
 
 /// Shared convergence predicate for the window and frame-update schedules.
-/// Both use the same fixed cost and infinity-norm tolerances.
 fn lm_converged<S: Scalar>(f_diff: S, step_norminf: S) -> bool {
     (f_diff > S::zero() && f_diff < S::from_literal(optimize::FUNCTION_TOLERANCE))
         || step_norminf < S::from_literal(optimize::STEP_TOLERANCE)
+}
+
+/// Tangent-space block offsets inside the 15-DoF `PoseVelBiasState` marginalization prior.
+const POS_IDX: usize = 0;
+const ROT_X_IDX: usize = 3;
+const ROT_Y_IDX: usize = 4;
+const ROT_Z_IDX: usize = 5;
+const BG_IDX: usize = 9;
+const BA_IDX: usize = 12;
+
+/// Upper bound on the pre-init accelerometer averaging window (0.2 s), coupled to
+/// `VioConfig::vio_init_min_calm_ms` (`window <= min_calm_ns` whenever a calm span is configured).
+const MAX_CALM_INIT_ACCEL_WINDOW_NS: i64 = 200_000_000;
+/// Residual vibration/settling floor (~0.01 g) combined in quadrature with calibrated white accel
+/// noise when deriving the calm-init roll/pitch tilt prior sigma.
+const CALM_INIT_ACCEL_FLOOR_MS2: f64 = 0.10;
+/// Early unexcited horizon (25 s) over which calibrated `accel_bias_std` random walk is integrated
+/// to bound initial accel-bias uncertainty on state 0 during calm initialization.
+const CALM_INIT_BA_HORIZON_S: f64 = 25.0;
+/// Minimum initial accel-bias sigma floor (`0.01 m/s^2`) so tiny synthetic bias-walk parameters do
+/// not over-constrain real static sensor bias.
+const CALM_INIT_BA_MIN_SIGMA_MS2: f64 = 0.01;
+
+fn raise_prior_diag<S: Scalar>(h: &mut DMatrix<S>, idx: usize, sqrt_w: S) {
+    if h[(idx, idx)] < sqrt_w {
+        h[(idx, idx)] = sqrt_w;
+    }
+}
+
+/// How the estimator's first state comes about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Start {
+    /// From a calm accelerometer average, with the calm-init priors (init gate on).
+    Calm,
+    /// Solved elsewhere (the inertial bootstrap); the calm average is never read.
+    Solved,
 }
 
 /// `SqrtKeypointVioEstimator<Scalar>`.
@@ -136,6 +171,7 @@ pub struct SqrtKeypointVio<S: Scalar> {
     /// snapshot is the window's only view.
     pub(crate) ba: BundleAdjustmentBase<S>,
 
+    seen_landmarks: Vec<bool>,
     /// `prev_frame`, the frameset the last `measure` consumed.
     prev_frame: Option<Arc<FlowObservations>>,
     /// `take_kf`, true at construction so the first frame is a
@@ -187,7 +223,7 @@ pub struct SqrtKeypointVio<S: Scalar> {
     /// The estimator's own preintegration noise ( of the constructor
     /// body). The frontend runs a second, independent preintegrator (D24) and
     /// the two are deliberately not shared.
-    noise: ImuNoise<S>,
+    noise: NoiseModel<S>,
     /// The gyro and accel bias the caller initialised with, re-used for every
     /// new `IntegratedImuMeasurement` before the first state exists.
     initial_bias_gyro: Vector3<S>,
@@ -196,6 +232,13 @@ pub struct SqrtKeypointVio<S: Scalar> {
     /// A first state solved elsewhere (the inertial bootstrap); `None` keeps
     /// the stereo start. See [`Self::with_initial_state`].
     initial_state: Option<InitialState<S>>,
+    /// Pre-init accelerometer averaging span in nanoseconds (`0` disables averaging and uses the
+    /// single boundary sample); derived from `VioConfig` so every rig shares the same policy.
+    calm_init_accel_window_ns: i64,
+    /// Calibrated accelerometer samples popped before the first state, oldest first. A refused
+    /// init attempt keeps them, so the calm average at a frameset is the same whether or not
+    /// earlier framesets were refused.
+    calm_init_accel: VecDeque<(i64, Vector3<S>)>,
 
     /// `imu_data_queue`, unbounded here: Offline mode
     /// never drops a sample and never blocks (D17, D24).
@@ -224,6 +267,7 @@ pub struct SqrtKeypointVio<S: Scalar> {
     /// median MIO10 frame and each pass wanted a fresh `87x87` reduced system, a
     /// damped copy of it and the reduction's subtree partials.
     scratch: OptimizeScratch<S>,
+    marg_scratch: crate::marg::MargScratch<S>,
 
     /// A keyframe's second half, pending (D84). Every entry point that reads or
     /// moves the window finishes it first, so only the timing of that work
@@ -298,21 +342,34 @@ impl<S: Scalar> SqrtKeypointVio<S> {
     ///
     /// Sets the square-root gauge prior on the first state: `sqrt(init_pose_weight)`
     /// on indices 0 to 2 and on index 5 alone, and `sqrt(init_ba_weight)` /
-    /// `sqrt(init_bg_weight)` on 9 to 11 and 12 to 14 (D18). Roll and
-    /// pitch (3 and 4) are left free because gravity observes them. The
-    /// **square root** is what the sqrt branch stores; the Hessian branch
-    ///  stores the weight itself and is unreachable here (D13).
+    /// `sqrt(init_bg_weight)` on 9 to 11 and 12 to 14 (D18). Handheld mono
+    /// instead matches the gyro-first bias order of the state. Roll and
+    /// pitch (3 and 4) are left free because gravity observes them, unless
+    /// the init gate is on: then the first state's gravity comes from the
+    /// averaged calm accelerometer, and roll, pitch and the accel bias get
+    /// priors from the IMU noise model. The **square root** is what the
+    /// sqrt branch stores; the Hessian branch stores the weight itself and
+    /// is unreachable here (D13).
     ///
     /// # Errors
     ///
     /// [`EstimatorError`] when the config asks for a path this port does not
     /// have, when it enables realtime frame dropping, when the window sizes are
-    /// not positive, when the rig has fewer than two cameras, when a camera
+    /// not positive, when the rig has no cameras, when a camera
     /// model has no projection, or when any scalar its own arithmetic divides
     /// by, takes the square root of or compares against is outside its domain:
     /// `NonPositiveScalar`, `NegativeScalar` and `DampingRangeReversed` name
     /// the field and the value.
     pub fn new(calibration: Calibration<S>, config: VioConfig) -> Result<Self, EstimatorError> {
+        Self::with_start(calibration, config, Start::Calm)
+    }
+
+    /// [`Self::new`] for either [`Start`].
+    fn with_start(
+        calibration: Calibration<S>,
+        config: VioConfig,
+        start: Start,
+    ) -> Result<Self, EstimatorError> {
         let g: Vector3<S> = gravity::<S>(calibration.gravity_ms2);
         if config.vio_linearization_type != LinearizationType::AbsQr || !config.vio_sqrt_marg {
             return Err(EstimatorError::UnsupportedPath {
@@ -329,11 +386,9 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                 max_kfs: config.vio_max_kfs,
             });
         }
-        //  and : a hard precondition,
-        // because the epipolar filter needs a second camera.
-        if calibration.t_i_c.len() < 2 {
+        if calibration.t_i_c.is_empty() {
             return Err(EstimatorError::CameraCountMismatch {
-                expected: 2,
+                expected: 1,
                 actual: calibration.t_i_c.len(),
             });
         }
@@ -348,12 +403,21 @@ impl<S: Scalar> SqrtKeypointVio<S> {
 
         validate_scalars(&calibration, &config)?;
 
-        let noise: ImuNoise<S> = crate::imu::noise_from_calibration(&calibration)?;
+        let fixed = crate::imu::noise_from_calibration(&calibration)?;
+        let noise = if config.port_imu_noise_per_step {
+            NoiseModel::per_step(&calibration)
+        } else {
+            NoiseModel::Fixed(fixed)
+        };
         let gyro_bias_sqrt_weight: Vector3<S> = calibration.gyro_bias_std.map(|v| S::one() / v);
         let accel_bias_sqrt_weight: Vector3<S> = calibration.accel_bias_std.map(|v| S::one() / v);
 
         let obs_std_dev: S = S::from_literal(config.vio_obs_std_dev);
         let huber_thresh: S = S::from_literal(config.vio_obs_huber_thresh);
+        let inv_sqrt3: S = S::from_literal(1.0 / 3.0_f64.sqrt());
+        let accel_noise_rms: S = calibration.accel_noise_std.norm() * inv_sqrt3;
+        let accel_bias_rms: S = calibration.accel_bias_std.norm() * inv_sqrt3;
+        let gravity_s: S = S::from_literal(calibration.gravity_ms2.max(1.0));
         let ba: BundleAdjustmentBase<S> =
             BundleAdjustmentBase::new(calibration, obs_std_dev, huber_thresh)?;
 
@@ -366,15 +430,52 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         let pose_weight_sqrt: S = S::from_literal(config.vio_init_pose_weight).sqrt();
         let ba_weight_sqrt: S = S::from_literal(config.vio_init_ba_weight).sqrt();
         let bg_weight_sqrt: S = S::from_literal(config.vio_init_bg_weight).sqrt();
+        // The state stores gyro first. Preserve the historical reverse
+        // weighting outside the handheld profile for stereo replay parity.
+        let (gyro, accel) = if config.vio_handheld && ba.calib.t_i_c.len() == 1 {
+            (bg_weight_sqrt, ba_weight_sqrt)
+        } else {
+            (ba_weight_sqrt, bg_weight_sqrt)
+        };
         for i in 0..3 {
-            marg_data.h[(i, i)] = pose_weight_sqrt;
-            marg_data.h[(9 + i, 9 + i)] = ba_weight_sqrt;
-            marg_data.h[(12 + i, 12 + i)] = bg_weight_sqrt;
+            marg_data.h[(POS_IDX + i, POS_IDX + i)] = pose_weight_sqrt;
+            marg_data.h[(BG_IDX + i, BG_IDX + i)] = gyro;
+            marg_data.h[(BA_IDX + i, BA_IDX + i)] = accel;
         }
-        marg_data.h[(5, 5)] = pose_weight_sqrt;
+        marg_data.h[(ROT_Z_IDX, ROT_Z_IDX)] = pose_weight_sqrt;
+
+        let calm_init_accel_window_ns = if start == Start::Calm && config.init_gate_enabled() {
+            let min_calm_ns = config.init_min_calm_ns();
+            if min_calm_ns > 0 {
+                min_calm_ns.min(MAX_CALM_INIT_ACCEL_WINDOW_NS)
+            } else {
+                MAX_CALM_INIT_ACCEL_WINDOW_NS
+            }
+        } else {
+            0
+        };
+        if calm_init_accel_window_ns > 0 {
+            let win_s: S = S::from_literal((calm_init_accel_window_ns as f64) * 1e-9);
+            let floor_a: S = S::from_literal(CALM_INIT_ACCEL_FLOOR_MS2);
+            let sigma_a: S = (accel_noise_rms / win_s.sqrt()).hypot(floor_a);
+            let sigma_rp: S =
+                (sigma_a / gravity_s).clamp(S::from_literal(0.005), S::from_literal(0.05));
+            let rp_sqrt: S = S::one() / sigma_rp;
+            raise_prior_diag(&mut marg_data.h, ROT_X_IDX, rp_sqrt);
+            raise_prior_diag(&mut marg_data.h, ROT_Y_IDX, rp_sqrt);
+
+            let horizon_sqrt: S = S::from_literal(CALM_INIT_BA_HORIZON_S.sqrt());
+            let min_ba_sigma: S = S::from_literal(CALM_INIT_BA_MIN_SIGMA_MS2);
+            let sigma_ba: S = (accel_bias_rms * horizon_sqrt).max(min_ba_sigma);
+            let ba_sqrt: S = S::one() / sigma_ba;
+            for i in 0..3 {
+                raise_prior_diag(&mut marg_data.h, BA_IDX + i, ba_sqrt);
+            }
+        }
 
         Ok(Self {
             ba,
+            seen_landmarks: Vec::new(),
             prev_frame: None,
             take_kf: true,
             frames_after_kf: 0,
@@ -407,12 +508,15 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             initial_bias_gyro: Vector3::zeros(),
             initial_bias_accel: Vector3::zeros(),
             initial_state: None,
+            calm_init_accel_window_ns,
+            calm_init_accel: VecDeque::new(),
             imu_queue: VecDeque::new(),
             pending: None,
             newest_imu_t_ns: None,
             last_marginalized: Vec::new(),
             frame_scratch: FrameUpdateScratch::default(),
             scratch: OptimizeScratch::default(),
+            marg_scratch: crate::marg::MargScratch::default(),
             deferred: None,
             map_stamps: None,
             missing_stamp_poses: 0,
@@ -503,6 +607,41 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         &self.imu_meas
     }
 
+    /// Record per-frame camera-to-IMU extrinsics (`T_i_c`) for an articulated rig.
+    ///
+    /// Frames without an entry fall back to `calibration.t_i_c`. Marginalization prunes entries
+    /// once a frame leaves the sliding window.
+    pub fn set_frame_extrinsics(
+        &mut self,
+        t_ns: FrameId,
+        t_i_c: &[Se3<S>],
+    ) -> Result<(), EstimatorError> {
+        crate::ba_base::check_frame_extrinsics(self.ba.calib.t_i_c.len(), t_i_c)?;
+        self.ba.insert_frame_extrinsics(t_ns, t_i_c.to_vec());
+        Ok(())
+    }
+
+    pub(crate) fn set_frame_extrinsics_owned(
+        &mut self,
+        t_ns: FrameId,
+        t_i_c: Vec<Se3<S>>,
+    ) -> Result<(), EstimatorError> {
+        crate::ba_base::check_frame_extrinsics(self.ba.calib.t_i_c.len(), &t_i_c)?;
+        self.ba.insert_frame_extrinsics(t_ns, t_i_c);
+        Ok(())
+    }
+
+    /// Number of active per-frame extrinsic entries currently held in the sliding window.
+    pub fn frame_extrinsics_len(&self) -> usize {
+        self.ba.frame_extrinsics_len()
+    }
+
+    /// Effective camera-to-IMU extrinsic (`T_i_c`) for `(frame_id, cam_id)`: per-frame override
+    /// when present, otherwise static `calibration.t_i_c`.
+    pub fn frame_extrinsic(&self, tcid: TimeCamId) -> Result<&Se3<S>, crate::ba_base::BaError> {
+        self.ba.extrinsic(tcid)
+    }
+
     /// Process one frameset synchronously.
     /// Initialize from the first accelerometer sample only when the first
     /// keyframe hosts at least ten stereo landmarks; otherwise consume the
@@ -518,6 +657,21 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         frame: Arc<FlowObservations>,
         pool: Option<&WorkPool>,
     ) -> Result<FrameOutcome<S>, EstimatorError> {
+        match self.optimize_frame(frame, pool)? {
+            FramePhase::Done(outcome) => Ok(outcome),
+            FramePhase::PendingMarg(pending) => self.finish_marginalization(pending, pool),
+        }
+    }
+
+    /// Phase 1 of frame processing: preintegrate IMU, file observations, triangulate if taking
+    /// a synchronous keyframe, solve optimization, and plan marginalization without yet running
+    /// the square-root reduction. Callers that overlap work with marginalization inspect the
+    /// finalized state and schedule on [`PendingMarg`], then call [`Self::finish_marginalization`].
+    pub(crate) fn optimize_frame(
+        &mut self,
+        frame: Arc<FlowObservations>,
+        pool: Option<&WorkPool>,
+    ) -> Result<FramePhase<S>, EstimatorError> {
         let num_cams: usize = self.ba.calib.t_i_c.len();
         if frame.cameras.len() != num_cams {
             return Err(EstimatorError::CameraCountMismatch {
@@ -550,7 +704,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         // by the time a caller gets here through the driver this is the second
         // line, not the first.
         if !self.imu_covers_frame(frame.t_ns) {
-            return Ok(FrameOutcome::NeedMoreImu);
+            return Ok(FramePhase::Done(FrameOutcome::NeedMoreImu));
         }
 
         let predict_started: std::time::Instant = std::time::Instant::now();
@@ -571,12 +725,42 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             // want one either — the coverage test above found a sample
             // strictly past the frameset and `push_imu` keeps the queue
             // ordered, so the skip stops on a sample at or after it.
-            let accel: Vector3<S> = loop {
+            // Average pre-init samples within `calm_init_accel_window_ns` (plus the boundary
+            // sample at or after `frame.t_ns`). When no pre-frame sample falls inside the window
+            // (e.g. startup on frame 0 with 1 sample, or when the init gate is disabled so the
+            // window is 0), this reduces to the single boundary sample.
+            let accel_win_start = if self.calm_init_accel_window_ns > 0 {
+                frame.t_ns.saturating_sub(self.calm_init_accel_window_ns)
+            } else {
+                i64::MAX
+            };
+            let boundary: Vector3<S> = loop {
                 match self.pending {
                     Some((t_ns, _, accel)) if t_ns >= frame.t_ns => break accel,
-                    Some(_) => self.pending = self.pop_calibrated(),
+                    Some((t_ns, _, accel)) => {
+                        if self.calm_init_accel_window_ns > 0 {
+                            self.calm_init_accel.push_back((t_ns, accel));
+                        }
+                        self.pending = self.pop_calibrated();
+                    }
                     None => return Err(EstimatorError::ImuQueueRanDry { t_ns: frame.t_ns }),
                 }
+            };
+            while self
+                .calm_init_accel
+                .front()
+                .is_some_and(|&(t_ns, _)| t_ns < accel_win_start)
+            {
+                self.calm_init_accel.pop_front();
+            }
+            let accel: Vector3<S> = if self.calm_init_accel.is_empty() {
+                boundary
+            } else {
+                let sum: Vector3<S> = self
+                    .calm_init_accel
+                    .iter()
+                    .fold(Vector3::zeros(), |sum, &(_, accel)| sum + accel);
+                (sum + boundary) / S::from_literal((self.calm_init_accel.len() + 1) as f64)
             };
 
             let (initial_pose, vel_w_i_init): (Se3<S>, Vector3<S>) = match self.initial_state {
@@ -597,9 +781,10 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                     // takes the measured acceleration onto +Z.
                     let initial_pose = Se3::new(gravity_from_first_accel(&accel), Vector3::zeros());
                     if self.count_initial_landmarks(&frame, initial_pose)? < MIN_LANDMARK_SUPPORT {
+                        self.ba.prune_frame_extrinsics(frame.t_ns);
                         self.frame_count += 1;
                         self.prev_frame = Some(frame);
-                        return Ok(FrameOutcome::NoVisualFeatures);
+                        return Ok(FramePhase::Done(FrameOutcome::NoVisualFeatures));
                     }
                     (initial_pose, Vector3::zeros())
                 }
@@ -637,6 +822,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             order.push(self.last_state_t_ns, POSE_VEL_BIAS_SIZE)?;
             self.marg_data.order = order;
 
+            self.calm_init_accel.clear();
             self.initialized = true;
         } else if let Some(prev) = self.prev_frame.clone() {
             let (bias_gyro, bias_accel) = match self.ba.frame_states.get(&self.last_state_t_ns) {
@@ -648,33 +834,89 @@ impl<S: Scalar> SqrtKeypointVio<S> {
 
             // the loop `IntegratedImuMeasurement::accumulate_to`
             // owns for both preintegrators.
-            let noise: ImuNoise<S> = self.noise;
+            let noise: NoiseModel<S> = self.noise;
             let pending: Option<Popped<S>> = self.pending.take();
             let (skip_past_ns, until_ns): (i64, i64) = (prev.t_ns, frame.t_ns);
-            self.pending = crate::imu::accumulate_to(
+            self.pending = crate::imu::accumulate(
                 &mut pim,
                 pending,
                 || self.pop_calibrated(),
                 skip_past_ns,
                 until_ns,
-                &noise,
+                Some(noise),
             )?;
             meas = Some(pim);
         }
 
         let integration_ns: u64 = duration_ns(predict_started);
-        let mut stats: FrameStats<S> = self.measure(Arc::clone(&frame), meas, pool)?;
-        stats.timings.predict_ns += integration_ns;
-        if initializing {
+        let pending =
+            self.optimize_observations(frame, meas, pool, initializing, integration_ns)?;
+        Ok(FramePhase::PendingMarg(Box::new(pending)))
+    }
+
+    /// Phase 2 of frame processing: execute any planned marginalization, stamp the keyframe,
+    /// record `prev_frame`, and assemble the frame report.
+    pub(crate) fn finish_marginalization(
+        &mut self,
+        mut pending: Box<PendingMarg<S>>,
+        pool: Option<&WorkPool>,
+    ) -> Result<FrameOutcome<S>, EstimatorError> {
+        let mut marginalization: Option<MarginalizationStats> = None;
+        if let Some(planned) = pending.planned.take() {
+            let marg = self.run_marginalization(planned, pool)?;
+            pending.timings.marginalize_ns = marg.elapsed_ns;
+            marginalization = marg.marginalization;
+        }
+        if pending.took_keyframe && !pending.keyframe_deferred {
+            self.stamp_keyframe(pending.frame.t_ns);
+        }
+        pending.timings.measure_ns = duration_ns(pending.measure_started);
+        pending.timings.predict_ns += pending.integration_ns;
+
+        let stats = FrameStats {
+            t_ns: pending.frame.t_ns,
+            visually_supported: self.ba.lmdb.num_landmarks() >= MIN_LANDMARK_SUPPORT
+                && pending.connected.iter().sum::<usize>() >= MIN_LANDMARK_SUPPORT
+                && self.opt_started
+                && self.state().is_some_and(|state| {
+                    state.t_w_i.translation.iter().all(|v| v.is_finite())
+                        && state
+                            .t_w_i
+                            .rotation
+                            .quaternion()
+                            .coords
+                            .iter()
+                            .all(|v| v.is_finite())
+                }),
+            connected: pending.connected,
+            unconnected: pending.unconnected,
+            took_keyframe: pending.took_keyframe,
+            keyframe_vote: pending.keyframe_vote,
+            frames_after_kf: self.frames_after_kf,
+            num_points_added: pending.num_points_added,
+            kf_ids: self.kf_ids.iter().copied().collect(),
+            ltkfs: self.ltkfs.iter().copied().collect(),
+            num_landmarks: self.ba.lmdb.num_landmarks(),
+            num_observations: self.ba.lmdb.num_observations(),
+            num_lost_landmarks: pending.num_lost_landmarks,
+            opt_started: self.opt_started,
+            lm: pending.lm,
+            termination: pending.termination,
+            marginalization,
+            frame_update: pending.frame_update,
+            timings: pending.timings,
+            keyframe_deferred: pending.keyframe_deferred,
+        };
+        if pending.initializing {
             log::info!(
                 "slam-rs: world started at frameset {} (t_ns={}), landmarks={}",
                 self.frame_count - 1,
-                frame.t_ns,
+                pending.frame.t_ns,
                 stats.num_points_added
             );
         }
-        // and only on success.
-        self.prev_frame = Some(frame);
+        // Only on success.
+        self.prev_frame = Some(pending.frame);
         Ok(FrameOutcome::Measured(Box::new(stats)))
     }
 
@@ -694,21 +936,23 @@ impl<S: Scalar> SqrtKeypointVio<S> {
     /// `measure(opt_flow_meas, meas)`.
     ///
     /// **Contract: `frame.cameras.len() == self.ba.calib.t_i_c.len()`, which is
-    /// at least two.** [`Self::process_frame`] checks the frameset width
+    /// at least one.** [`Self::process_frame`] checks the frameset width
     /// against the rig and [`Self::new`] refuses a rig of fewer than
-    /// two cameras, so camera 0 exists and the per-camera vectors below are
+    /// one camera, so camera 0 exists and the per-camera vectors below are
     /// indexed directly rather than re-validated here.
     ///
     /// # Errors
     ///
     /// [`EstimatorError`] when an observation cannot be filed or when
     /// `optimize_and_marg` refuses.
-    fn measure(
+    fn optimize_observations(
         &mut self,
         frame: Arc<FlowObservations>,
         meas: Option<IntegratedImuMeasurement<S>>,
         pool: Option<&WorkPool>,
-    ) -> Result<FrameStats<S>, EstimatorError> {
+        initializing: bool,
+        integration_ns: u64,
+    ) -> Result<PendingMarg<S>, EstimatorError> {
         let started: std::time::Instant = std::time::Instant::now();
         let num_cams: usize = frame.cameras.len();
         debug_assert_eq!(num_cams, self.ba.calib.t_i_c.len());
@@ -750,30 +994,28 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         self.prev_opt_flow_res
             .insert(frame.t_ns, Arc::clone(&frame));
 
-        // file every observation the window already hosts, and
-        // remember the rest per camera.
+        // Merge each camera’s sorted tracks with the hosted landmarks.
         let mut connected: Vec<usize> = vec![0; num_cams];
         let mut num_points_connected: BTreeMap<FrameId, usize> = BTreeMap::new();
-        let mut unconnected_obs: Vec<BTreeSet<KeypointId>> = vec![BTreeSet::new(); num_cams];
+        self.seen_landmarks.clear();
+        self.seen_landmarks
+            .resize(self.ba.lmdb.num_landmarks(), false);
         for (cam_id, keypoints) in frame.cameras.iter().enumerate() {
-            let tcid_target: TimeCamId = TimeCamId::new(frame.t_ns, cam_id);
-            for (kpt_id, pos) in keypoints {
-                let lm_id: LandmarkId = LandmarkId::from(*kpt_id);
-                match self.ba.lmdb.get_landmark(lm_id) {
-                    Some(landmark) => {
-                        let host: FrameId = landmark.host_kf_id.frame_id;
-                        self.ba
-                            .lmdb
-                            .add_observation(tcid_target, lm_id, cast_pixel::<S>(pos))?;
-                        *num_points_connected.entry(host).or_insert(0) += 1;
-                        connected[cam_id] += 1;
-                    }
-                    None => {
-                        unconnected_obs[cam_id].insert(*kpt_id);
-                    }
-                }
-            }
+            connected[cam_id] = self.ba.lmdb.observe_camera(
+                TimeCamId::new(frame.t_ns, cam_id),
+                keypoints
+                    .iter()
+                    .map(|(&id, pos)| (id.into(), cast_pixel::<S>(pos))),
+                &mut self.seen_landmarks,
+                &mut num_points_connected,
+            );
         }
+        let unconnected = frame
+            .cameras
+            .iter()
+            .zip(&connected)
+            .map(|(cam, count)| cam.len() - count)
+            .collect();
 
         // D21: camera 0 alone votes, rate-limited to one keyframe
         // every `vio_min_frames_after_kf + 1` frames.
@@ -785,7 +1027,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         // `float` field widened to `Scalar`, which in the `f64` instantiation is
         // `0.699999988079071`, not `0.7`.
         let keyframe_started: std::time::Instant = std::time::Instant::now();
-        let total0: usize = connected[0] + unconnected_obs[0].len();
+        let total0: usize = frame.cameras[0].len();
         let ratio: S = S::from_literal(connected[0] as f64) / S::from_literal(total0 as f64);
         let keyframe_vote: bool = ratio
             < S::from_literal(f64::from(self.config.vio_new_kf_keypoints_thresh))
@@ -823,8 +1065,25 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         let keyframe_deferred = deferred_update.is_some();
 
         let took_keyframe: bool = self.take_kf;
+        // Only triangulation needs the ids. Most frames use just the counts.
+        let mut unconnected_obs: Vec<BTreeSet<KeypointId>> = Vec::new();
         let mut num_points_added: usize = 0;
         if self.take_kf {
+            unconnected_obs = frame
+                .cameras
+                .iter()
+                .map(|cam| {
+                    let mut landmarks = self.ba.lmdb.landmarks().iter().peekable();
+                    cam.keys()
+                        .copied()
+                        .filter(|&id| {
+                            let id = LandmarkId::from(id);
+                            while landmarks.next_if(|lm| lm.id < id).is_some() {}
+                            landmarks.peek().is_none_or(|lm| lm.id != id)
+                        })
+                        .collect()
+                })
+                .collect();
             self.take_kf = false;
             self.frames_after_kf = 0;
             self.kf_ids.insert(self.last_state_t_ns);
@@ -842,11 +1101,24 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             0
         };
 
-        let lost_landmarks: BTreeSet<LandmarkId> = self.lost_landmarks(&frame);
+        let lost_landmarks: BTreeSet<LandmarkId> = if took_keyframe {
+            // Triangulation can insert landmarks anywhere in the sorted vector.
+            self.lost_landmarks(&frame)
+        } else if self.config.vio_marg_lost_landmarks {
+            self.ba
+                .lmdb
+                .landmarks()
+                .iter()
+                .zip(&self.seen_landmarks)
+                .filter_map(|(lm, &seen)| (!seen).then_some(lm.id))
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
 
         let num_lost_landmarks = lost_landmarks.len();
-        let unconnected = unconnected_obs.iter().map(BTreeSet::len).collect();
-        let mut tail: MeasureTail<S> = match deferred_update {
+
+        let (lm, termination, timings, frame_update, planned) = match deferred_update {
             Some((lm, termination, mut timings)) => {
                 self.deferred = Some(DeferredKeyframe {
                     frame: Arc::clone(&frame),
@@ -855,27 +1127,32 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                     lost_landmarks,
                 });
                 timings.keyframe_ns = duration_ns(keyframe_started);
-                MeasureTail {
-                    lm,
-                    termination,
-                    timings,
-                    frame_update: FrameUpdateOutcome::Taken,
-                    marginalization: None,
-                }
+                (lm, termination, timings, FrameUpdateOutcome::Taken, None)
             }
             None => {
                 // plus D76's gate: above zero, `port.frame_update_max_iterations`
                 // moves the joint solve to the framesets that took a keyframe and gives
-                // the others the newest state alone. The frame update declines a
-                // frameset it cannot serve, and the joint solve owns the warmup.
+                // all non-keyframes the newest-state update. At zero (default), alternate
+                // the newest-state update on odd non-keyframes (`frames_after_kf % 2 == 1`)
+                // with full joint BA on keyframes and even non-keyframes, so every state in
+                // the 3-state window receives a converged joint BA before marginalization.
                 let optimize_started: std::time::Instant = std::time::Instant::now();
-                let attempt_frame_update: bool = self.config.port_frame_update_max_iterations > 0
-                    && !took_keyframe
-                    && self.opt_started;
-                let updated: Option<FrameUpdateResult<S>> = if attempt_frame_update {
-                    Some(self.frame_update(frame.t_ns)?)
+                let frame_update_iters: Option<i32> = if !took_keyframe && self.opt_started {
+                    if self.config.port_frame_update_max_iterations > 0 {
+                        Some(self.config.port_frame_update_max_iterations)
+                    } else if self.frames_after_kf % 2 == 1 {
+                        Some(5)
+                    } else {
+                        None
+                    }
                 } else {
                     None
+                };
+                let updated: Option<FrameUpdateResult<S>> = match frame_update_iters {
+                    Some(max_iters) => {
+                        Some(self.frame_update_with_max_iterations(frame.t_ns, max_iters)?)
+                    }
+                    None => None,
                 };
                 let frame_update: FrameUpdateOutcome = match &updated {
                     None => FrameUpdateOutcome::NotAttempted,
@@ -889,57 +1166,28 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                 timings.optimize_ns = duration_ns(optimize_started);
                 timings.predict_ns = predict_ns;
                 timings.keyframe_ns = keyframe_ns;
-                let marg: MarginalizationOutcome =
-                    self.marginalize(&num_points_connected, &lost_landmarks)?;
-                timings.marginalize_ns = marg.elapsed_ns;
-                if took_keyframe {
-                    self.stamp_keyframe(frame.t_ns);
-                }
-                MeasureTail {
-                    lm,
-                    termination,
-                    timings,
-                    frame_update,
-                    marginalization: marg.marginalization,
-                }
+                let planned = self.plan_marginalization(&num_points_connected, lost_landmarks)?;
+                (lm, termination, timings, frame_update, planned)
             }
         };
-        tail.timings.measure_ns = duration_ns(started);
 
-        // read off the window the two stages above left behind.
-        Ok(FrameStats {
-            t_ns: frame.t_ns,
-            visually_supported: self.ba.lmdb.num_landmarks() >= MIN_LANDMARK_SUPPORT
-                && connected.iter().sum::<usize>() >= MIN_LANDMARK_SUPPORT
-                && self.opt_started
-                && self.state().is_some_and(|state| {
-                    state.t_w_i.translation.iter().all(|v| v.is_finite())
-                        && state
-                            .t_w_i
-                            .rotation
-                            .quaternion()
-                            .coords
-                            .iter()
-                            .all(|v| v.is_finite())
-                }),
+        Ok(PendingMarg {
+            frame,
+            initializing,
+            integration_ns,
+            measure_started: started,
             connected,
             unconnected,
             took_keyframe,
             keyframe_vote,
-            frames_after_kf: self.frames_after_kf,
-            num_points_added,
-            kf_ids: self.kf_ids.iter().copied().collect(),
-            ltkfs: self.ltkfs.iter().copied().collect(),
-            num_landmarks: self.ba.lmdb.num_landmarks(),
-            num_observations: self.ba.lmdb.num_observations(),
-            num_lost_landmarks,
-            opt_started: self.opt_started,
-            lm: tail.lm,
-            termination: tail.termination,
-            marginalization: tail.marginalization,
-            frame_update: tail.frame_update,
-            timings: tail.timings,
             keyframe_deferred,
+            num_points_added,
+            num_lost_landmarks,
+            lm,
+            termination,
+            timings,
+            frame_update,
+            planned,
         })
     }
 
@@ -953,14 +1201,48 @@ impl<S: Scalar> SqrtKeypointVio<S> {
     }
 }
 
-/// What the two ends of `measure` (a deferred keyframe, or the solve and the
-/// marginalization now) hand its report.
-struct MeasureTail<S: Scalar> {
+/// Output of [`SqrtKeypointVio::optimize_frame`]: either complete (no measurement ran) or ready
+/// for [`SqrtKeypointVio::finish_marginalization`].
+#[must_use]
+pub(crate) enum FramePhase<S: Scalar> {
+    Done(FrameOutcome<S>),
+    PendingMarg(Box<PendingMarg<S>>),
+}
+
+/// State carried between [`SqrtKeypointVio::optimize_frame`] and
+/// [`SqrtKeypointVio::finish_marginalization`].
+#[must_use]
+pub(crate) struct PendingMarg<S: Scalar> {
+    frame: Arc<FlowObservations>,
+    initializing: bool,
+    integration_ns: u64,
+    measure_started: std::time::Instant,
+    connected: Vec<usize>,
+    unconnected: Vec<usize>,
+    took_keyframe: bool,
+    keyframe_vote: bool,
+    keyframe_deferred: bool,
+    num_points_added: usize,
+    num_lost_landmarks: usize,
     lm: Vec<LmIteration<S>>,
     termination: LmTermination,
     timings: StageTimings,
     frame_update: FrameUpdateOutcome,
-    marginalization: Option<MarginalizationStats>,
+    planned: Option<schedule::PlannedMarg>,
+}
+
+impl<S: Scalar> PendingMarg<S> {
+    #[cfg(feature = "gpu-wgpu")]
+    pub(crate) fn prune(
+        &self,
+    ) -> Option<(
+        &crate::marg::MarginalizeSchedule,
+        Option<&BTreeSet<LandmarkId>>,
+    )> {
+        self.planned
+            .as_ref()
+            .map(|p| (&p.schedule, p.excluded.as_ref()))
+    }
 }
 
 /// Keyframes whose pose Jacobians are zeroed in both optimization and marginalization.
@@ -987,3 +1269,22 @@ fn cast_pixel<S: Scalar>(pixel: &Vector2<f32>) -> Vector2<S> {
 
 #[cfg(test)]
 mod tests;
+
+impl<S: Scalar> SqrtKeypointVio<S> {
+    pub(crate) fn rescale(&mut self, scale: S) {
+        let Some(anchor) = self.state().map(|s| s.t_w_i.translation) else {
+            return;
+        };
+        for state in self.ba.frame_states.values_mut() {
+            state.rescale(anchor, scale);
+        }
+        for pose in self.ba.frame_poses.values_mut() {
+            pose.rescale(anchor, scale);
+        }
+        for landmark in self.ba.lmdb.landmarks_mut() {
+            landmark.inv_dist /= scale;
+            landmark.backup();
+        }
+        self.marg_data.rescale(scale);
+    }
+}

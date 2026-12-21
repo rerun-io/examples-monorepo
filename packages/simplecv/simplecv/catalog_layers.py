@@ -20,10 +20,11 @@ property group after the layer.
 import os
 import tempfile
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeAlias
 from urllib.parse import unquote, urlparse
 
 import pyarrow as pa
@@ -37,6 +38,8 @@ LENS_MASK_LAYER: str = "lens_mask"
 """A 360 recording's lens masks: written by posekit's lens mask step, read by SLAM and the face masks."""
 DATASET_RETRY_DELAY_S: float = 1.0
 """Wait before the one retry of ``ensure_dataset`` (another worker may be creating the same dataset)."""
+ChunkMap: TypeAlias = Callable[[rrc.Chunk], Iterable[rrc.Chunk]]
+"""A map every chunk of a layer passes through before ``atomic_recording`` publishes it."""
 
 
 @contextmanager
@@ -64,10 +67,12 @@ def atomic_write(target: Path, *, exclusive: bool = False) -> Iterator[Path]:
         temp_path.chmod(0o644)  # mkstemp temps are 0600; NFS mounts and the catalog server need world-readable files
         if exclusive:
             os.link(temp_path, target)  # unlike os.replace, refuses a target that appeared since entry
+            temp_path.unlink()
         else:
-            os.replace(temp_path, target)
-    finally:
+            os.replace(temp_path, target)  # the temp name is gone: no unlink (on NFS, one round trip less per file)
+    except BaseException:
         temp_path.unlink(missing_ok=True)
+        raise
 
 
 @contextmanager
@@ -79,6 +84,8 @@ def atomic_recording(
     default_blueprint: rrb.Blueprint | None = None,
     send_properties: bool = True,
     optimize: bool = False,
+    exclusive: bool = False,
+    chunks: ChunkMap | None = None,
 ) -> Iterator[rr.RecordingStream]:
     """Yield a recording saved to a temp file that replaces ``target`` on success.
 
@@ -94,23 +101,38 @@ def atomic_recording(
             stacks onto, and its ``RecordingInfo`` would replace the base's when it registers (module docstring).
             Explicit ``send_property`` calls land either way.
         optimize: Compact column batches for object-store publication. Only use on layers whose full payload fits
-            in memory; mesh layers keep their lazy-loading boundaries.
+            in memory; mesh layers keep their lazy-loading boundaries. The recording is first saved to a local temp
+            file (``tempfile``'s directory, ``TMPDIR``), not beside ``target``, so a network target is written once.
+        exclusive: Never replace ``target`` (``atomic_write(exclusive=True)``).
+        chunks: Maps every chunk before publication (GSI's layers add the source's own clocks); the recording then goes
+            through the same local temp file as ``optimize``.
     """
     # The recording stream is the inner context on purpose: it flushes and closes before atomic_write reaches its os.replace.
-    with atomic_write(target) as temp_path:
-        with rr.RecordingStream(application_id=application_id, recording_id=recording_id, send_properties=send_properties) as recording:
-            recording.save(temp_path, default_blueprint=default_blueprint, write_footer=True)
-            yield recording
-        if optimize:
-            # Work on the unpublished artifact; a failed optimization must leave the old target intact.
-            with atomic_write(temp_path) as optimized:
-                store: rrc.ChunkStore = rrc.RrdReader(temp_path).stream().collect(optimize=rrc.OptimizationProfile.OBJECT_STORE)
-                if default_blueprint is None:
-                    store.write_rrd(optimized, application_id=application_id, recording_id=recording_id)
-                else:  # write_rrd carries no blueprint: the optimized file must keep the layout it was given
-                    with rr.RecordingStream(application_id=application_id, recording_id=recording_id, send_properties=False) as rewrite:
-                        rewrite.save(optimized, default_blueprint=default_blueprint, write_footer=True)
-                        rewrite.send_chunks(store)
+    with atomic_write(target, exclusive=exclusive) as temp_path:
+        if not optimize and chunks is None:
+            with rr.RecordingStream(application_id=application_id, recording_id=recording_id, send_properties=send_properties) as recording:
+                recording.save(temp_path, default_blueprint=default_blueprint, write_footer=True)
+                yield recording
+            return
+        # Rerun 0.44 reads chunks back only from a file path (no reader of rrd bytes, no chunk sink), so the unoptimized
+        # recording goes to a local temp file; beside an NFS target it cost a write, a read-back and a second write.
+        with tempfile.TemporaryDirectory(prefix="atomic-recording-") as scratch:
+            unoptimized: Path = Path(scratch) / target.name
+            with rr.RecordingStream(application_id=application_id, recording_id=recording_id, send_properties=send_properties) as recording:
+                recording.save(unoptimized, default_blueprint=default_blueprint, write_footer=True)
+                yield recording
+            stream: rrc.LazyChunkStream = rrc.RrdReader(unoptimized).stream()
+            if chunks is not None:
+                stream = stream.flat_map(chunks)
+            # Without optimize the chunks keep their boundaries (mesh layers stream lazily).
+            published: rrc.ChunkStore | rrc.LazyChunkStream = stream.collect(optimize=rrc.OptimizationProfile.OBJECT_STORE) if optimize else stream
+            # A failed optimization raises before atomic_write publishes: the old target stays intact.
+            if default_blueprint is None:
+                published.write_rrd(temp_path, application_id=application_id, recording_id=recording_id)
+            else:  # write_rrd carries no blueprint: the optimized file must keep the layout it was given
+                with rr.RecordingStream(application_id=application_id, recording_id=recording_id, send_properties=False) as rewrite:
+                    rewrite.save(temp_path, default_blueprint=default_blueprint, write_footer=True)
+                    rewrite.send_chunks(published)
 
 
 def ensure_dataset(client: CatalogClient, name: str) -> DatasetEntry:
@@ -146,10 +168,20 @@ def registered_layer_files(entry: DatasetEntry, segment: str) -> dict[str, Path]
 
     For a stage that reads layer files: the catalog server reads them at the same paths, so they are this host's too.
     """
-    rows: list[dict[str, str]] = (
-        entry.manifest().filter(col("rerun_segment_id") == lit(segment)).select("rerun_layer_name", "rerun_storage_url").to_arrow_table().to_pylist()
+    # Rerun 0.46 made the manifest private; the segment table lists the same layers and URLs as parallel lists.
+    rows: list[dict[str, list[str]]] = (
+        entry.segment_table()
+        .filter(col("rerun_segment_id") == lit(segment))
+        .select("rerun_layer_names", "rerun_storage_urls")
+        .to_arrow_table()
+        .to_pylist()
     )
-    return {row["rerun_layer_name"]: Path(unquote(urlparse(row["rerun_storage_url"]).path)) for row in rows if row["rerun_storage_url"].startswith("file://")}
+    return {
+        layer: Path(unquote(urlparse(url).path))
+        for row in rows
+        for layer, url in zip(row["rerun_layer_names"], row["rerun_storage_urls"], strict=True)
+        if url.startswith("file://")
+    }
 
 
 def register_layer(entry: DatasetEntry, paths: Sequence[Path], layer: str | None, *, replace: bool = True) -> None:

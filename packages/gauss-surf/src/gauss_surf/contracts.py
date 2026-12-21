@@ -2,7 +2,7 @@
 
 from typing import Final, Literal, TypeAlias
 
-from arkitscenes_download.ingest.paths import (
+from arkitscenes_download.paths import (
     CAM_ULTRAWIDE,
     DEPTH_PROMPTDA,
     FRAME_SELECTION_ULTRAWIDE,
@@ -64,7 +64,7 @@ DISTORTION_MODEL_COLUMN: Final[str] = f"/{PINHOLE_ULTRAWIDE}:simplecv.components
 """Generic standard-model label on the native ultrawide pinhole."""
 DISTORTION_COEFFICIENTS_COLUMN: Final[str] = f"/{PINHOLE_ULTRAWIDE}:simplecv.components.DistortionCoefficients"
 """Standard 14-value Brown-Conrady coefficient component."""
-PROMPTDA_DEPTH_BLOB_COLUMN: Final[str] = f"/{DEPTH_PROMPTDA}:EncodedDepthImage:blob"
-"""PromptDA encoded depth blob component."""
+PROMPTDA_DEPTH_SAMPLE_COLUMN: Final[str] = f"/{DEPTH_PROMPTDA}:DepthVideoStream:sample"
+"""PromptDA depth: one 10-bit AV1 sample per frame (scale: the stream's meter); decode the stream in order."""
 
 CameraTag: TypeAlias = Literal["wide", "uw"]

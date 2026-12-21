@@ -16,21 +16,21 @@ def gops_of_60(frames: int = 2498) -> Int64[ndarray, " g"]:
 
 def test_a_sparse_stride_decodes_each_gop_up_to_its_last_wanted_picture() -> None:
     """Stride 10 at GOP 60: the last wanted picture of each GOP is its sample 50, so 51 of every 60 samples are decoded."""
-    from simplecv.catalog_video_decode import decode_runs
+    from simplecv.decode_plan import decode_runs
 
     runs = decode_runs(np.arange(0, 2498, 10, dtype=np.int64), gops_of_60(), max_gops=8)
     assert sum(run.stop - run.start for run in runs) == 41 * 51 + (2490 - 2460 + 1)
 
 
 def test_a_stride_longer_than_a_gop_starts_a_run_at_each_picture_s_keyframe() -> None:
-    from simplecv.catalog_video_decode import decode_runs
+    from simplecv.decode_plan import decode_runs
 
     runs = decode_runs(np.array([5, 130, 250], dtype=np.int64), gops_of_60())
     assert [(run.start, run.stop) for run in runs] == [(0, 6), (120, 131), (240, 251)]
 
 
 def test_adjacent_gops_share_a_run_without_a_cap_and_split_at_one_gop_per_run() -> None:
-    from simplecv.catalog_video_decode import decode_runs
+    from simplecv.decode_plan import decode_runs
 
     keyframes: Int64[ndarray, " g"] = np.array([0, 4, 8, 12], dtype=np.int64)
     wanted: Int64[ndarray, " k"] = np.array([1, 2, 3, 4, 9, 15], dtype=np.int64)
@@ -40,7 +40,7 @@ def test_adjacent_gops_share_a_run_without_a_cap_and_split_at_one_gop_per_run() 
 
 
 def test_the_plan_refuses_unsorted_pictures_and_pictures_before_the_first_keyframe() -> None:
-    from simplecv.catalog_video_decode import decode_runs
+    from simplecv.decode_plan import decode_runs
 
     with pytest.raises(ValueError, match="increasing"):
         decode_runs(np.array([3, 3], dtype=np.int64), gops_of_60())
@@ -57,7 +57,7 @@ def test_the_plan_refuses_unsorted_pictures_and_pictures_before_the_first_keyfra
 def test_runs_decode_exactly_the_samples_from_each_picture_s_keyframe_once(gop_lengths: list[int], picks: list[bool], max_gops: int | None) -> None:
     """Whatever the GOPs and the pictures: runs start on keyframes, do not overlap, hold at most ``max_gops`` GOPs, and
     decode the union of ``keyframe(p) .. p`` over the wanted pictures ``p``, no sample twice."""
-    from simplecv.catalog_video_decode import decode_runs
+    from simplecv.decode_plan import decode_runs
 
     gop_starts = np.cumsum([0, *gop_lengths[:-1]]).astype(np.int64)
     frames = int(sum(gop_lengths))

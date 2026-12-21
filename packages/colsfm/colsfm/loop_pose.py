@@ -218,8 +218,7 @@ class RigPoseConfig:
 BEARING_CACHE_IMAGES: Final[int] = 512
 """Images whose unprojected bearings one estimator keeps resident.
 
-The same number `colsfm.matching_trt.FEATURE_CACHE_IMAGES` uses, and for the same
-reason: a measurement reads a source rig frame, its temporal neighbours and one
+A measurement reads a source rig frame, its temporal neighbours and one
 target rig frame, so a few hundred entries hold every group's working set while a
 whole RoboCap sequence's would be 4528 float64 arrays of tens of thousands of rows."""
 
@@ -517,8 +516,7 @@ class RigPoseEstimator:
     _bearings: OrderedDict[int, Bearings] = field(init=False, repr=False, default_factory=OrderedDict)
     """Memoised unit bearings per image id, most recently used last.
 
-    An LRU of `cache_images`, as `colsfm.matching_trt.FeatureCache` is over
-    keypoints and descriptors: the memo used to be an unbounded dict, so a RoboCap run
+    An LRU of `cache_images`: the memo used to be an unbounded dict, so a RoboCap run
     ended it holding a `[num_keypoints, 3]` float64 array for every one of 4528 images
     at once, for a measurement that only ever reads a few rig frames' worth."""
 

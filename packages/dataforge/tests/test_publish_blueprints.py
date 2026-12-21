@@ -18,11 +18,11 @@ from rerun.catalog import CatalogClient, DatasetEntry, RegisteredBlueprint  # no
 from rerun.chunk import RrdReader  # noqa: E402
 from rerun.server import Server  # noqa: E402
 
-from dataforge import schema  # noqa: E402
+from dataforge import preview, schema  # noqa: E402
 from dataforge.apis import publish_blueprints  # noqa: E402
 from dataforge.datasets.selfcap import SelfcapConfig, SelfcapDataset  # noqa: E402
 from dataforge.logging_toolkit import log_rig_node  # noqa: E402
-from dataforge.writing import TableField, TableFields, blueprint_views, recording_to  # noqa: E402
+from dataforge.writing import blueprint_views, recording_to, view_rules  # noqa: E402
 
 FOUR: str = "selfcap__2025-12-20__25aeb66a__ep001"
 THREE: str = "selfcap__2025-12-21__1dbe8c49__ep002"
@@ -73,55 +73,20 @@ def test_the_soma_mesh_shows_however_many_segments_have_a_soma_layer(server: Ser
     assert soma_mesh_shown(entry)
 
 
-def test_the_table_is_the_preview_card_when_any_segment_has_a_preview_layer(server: Server, layer: Callable[[str, str], str]) -> None:
+def test_the_preview_card_is_the_table_card_moved_under_preview_once_any_segment_has_the_layer(server: Server, layer: Callable[[str, str], str]) -> None:
     entry: DatasetEntry = server.client().create_dataset("selfcap-test")
     entry.register([layer("base", FOUR), layer("base", THREE)], layer_name="base").wait()
-    assert isinstance(SelfcapDataset(SelfcapConfig()).catalog_blueprints(entry)[1], rrb.Blueprint), "no preview to show"
+    assert not preview.has_preview(entry)
     entry.register([layer("preview", FOUR)], layer_name="preview").wait()
-    assert isinstance(SelfcapDataset(SelfcapConfig()).catalog_blueprints(entry)[1], rrb.table.TableBlueprint), "one failed segment must not turn off the cards"
-    entry.register([layer("preview", THREE)], layer_name="preview").wait()
+    assert preview.has_preview(entry), "one failed segment must not turn off the cards"
 
-    table = SelfcapDataset(SelfcapConfig()).catalog_blueprints(entry)[1]
-    assert isinstance(table, rrb.table.TableBlueprint)
-    assert table.default_layout == "cards"
-    assert table.card_layout is not None and table.card_layout.title == "property:RecordingInfo:name"
-    assert table.card_layout.link == "recording link"
-    assert table.table_layout is not None
-    for columns in (table.card_layout.fields, table.table_layout.columns):
-        cell = columns[0].column_type
-        assert columns[0].source == "recording link" and isinstance(cell, rrb.table.PreviewCell)
-        body, videos = cell.views
-        assert (str(body.name), str(body.origin)) == ("Body", "/preview/center")
-        assert (str(videos.name), str(videos.origin)) == ("Exo + ego", "/preview/exo_cam/pinhole")
-        assert isinstance(body.contents, list) and isinstance(videos.contents, list)
-        assert "+ /preview/body/**" in body.contents and "- /world/rig_05/cam_02/pinhole/**" in body.contents and "+ /world/rig_05/cam_02/pinhole" in body.contents
-        assert set(videos.contents) == {"+ /preview/exo_cam/pinhole/**", "+ /preview/body/skeleton/**", "+ /preview/body/soma_xlo/**"}
-        assert [(column.source, column.name) for column in columns[1:4]] == [
-            ("property:calib:session", "Capture / session"),
-            ("property:calib:exo_cameras", "Phones"),
-            ("property:soma_quality:status", "SOMA quality"),
-        ]
-        assert all(column.visible is False for column in columns[4:])
-        hidden: set[str] = {column.source for column in columns[4:]}
-        assert "property:capture:collector" in hidden, "hidden although this catalog has no such column"
-        assert {"rerun_segment_id", "property:preview:present"} <= hidden, "every column of the table at publish time"
-
-
-def test_the_preview_table_is_built_from_the_table_fields() -> None:
-    class Renamed(SelfcapDataset):
-        def table_fields(self) -> TableFields:
-            return TableFields(cards=(TableField("a", "A"),), table=(TableField("b", "B"),), hidden=("c",), sort_by="b")
-
-    table = Renamed(SelfcapConfig()).preview_table_blueprint(["a", "b", "rerun_segment_id"])
-    assert table.card_layout is not None and table.table_layout is not None
-    assert [(column.source, column.name, column.visible) for column in table.card_layout.fields[1:]] == [
-        ("a", "A", None), ("b", None, False), ("rerun_segment_id", None, False), ("c", None, False),
-    ]
-    assert [(column.source, column.name, column.visible) for column in table.table_layout.columns[1:]] == [
-        ("b", "B", None), ("a", None, False), ("rerun_segment_id", None, False), ("c", None, False),
-    ]
-    assert table.sort_by == rrb.table.SortBy("b", direction="Ascending")
-    assert Renamed(SelfcapConfig()).preview_table_blueprint(["a"]).sort_by is None, "the table has no such column yet"
+    card: rrb.Blueprint = SelfcapDataset(SelfcapConfig()).catalog_blueprints(entry)[1]
+    scene, pane = blueprint_views(preview.preview_card(card))
+    source_scene = blueprint_views(SelfcapDataset(SelfcapConfig()).catalog_blueprints(entry)[1])[0]  # preview_card edits its card in place
+    assert str(scene.origin) == preview.preview_path(str(source_scene.origin)) and str(pane.origin) == preview.PINHOLE
+    assert all(rule.lstrip("+- ").startswith("/preview/") for view in (scene, pane) for rule in view_rules(view))
+    assert f"+ {preview.VIDEO}" in view_rules(pane)
+    assert set(scene.visualizer_overrides) == {preview.preview_path(str(path)) for path in source_scene.visualizer_overrides}
 
 
 def table_entities(rbl: Path) -> dict[tuple[str, str], object]:
@@ -159,6 +124,7 @@ def test_the_main_registers_both_defaults_and_a_rerun_retires_only_its_own_older
     assert all(path.is_file() and path.parent == (output_root / "blueprints").resolve() for path in first)
     logged = table_entities(first[1])
     assert logged[("/table", "timeline")] == ["preview_time"]
+    assert logged[("/table", "start_point")] == [0.0], "a preview card loops from the start of its window"
     assert logged[("/table", "sort_by")] == [{"column": "property:calib:session", "direction": 1}]
     field_order = logged[("/table/layouts/cards", "field_order")]
     assert isinstance(field_order, list)
@@ -173,9 +139,9 @@ def test_the_main_registers_both_defaults_and_a_rerun_retires_only_its_own_older
     assert sorted((output_root / "blueprints").iterdir()) == sorted(second), "the older files are gone"
     assert sorted(tmp_path.glob("*/*.rrd")) == layers, "retiring deletes no layer"
     assert sorted(read_back.segment_ids()) == sorted((FOUR, THREE))
-    assert [(blueprint.name, blueprint.kind) for blueprint in read_back.blueprints()] == [("selfcap-test", "recording"), ("selfcap-test table", "table")]
-    assert read_back.default_blueprint() == read_back.get_blueprint_by_name("selfcap-test")
-    assert read_back.default_segment_table_blueprint() == read_back.get_blueprint_by_name("selfcap-test table")
+    assert [(blueprint.name, blueprint.kind) for blueprint in read_back.blueprints()] == [("default", "recording"), ("table", "table")]
+    assert read_back.default_blueprint() == read_back.get_blueprint_by_name("default")
+    assert read_back.default_segment_table_blueprint() == read_back.get_blueprint_by_name("table")
 
 
 def test_the_main_publishes_the_current_table_before_the_preview_layer_exists(tmp_path: Path, server: Server, layer: Callable[[str, str], str]) -> None:
@@ -197,6 +163,13 @@ def test_the_dataset_is_a_subcommand_like_dataforge_register() -> None:
     assert (config.catalog_url, config.catalog_name, config.output_root) == ("rerun+http://127.0.0.1:1", "selfcap-test", Path("/tmp/output"))
     with pytest.raises(SystemExit):
         tyro.cli(publish_blueprints.Config, args=args[:-1], console_outputs=False)
+
+
+def test_the_main_refuses_a_selection_before_it_touches_the_catalog(tmp_path: Path) -> None:
+    # The layouts describe the whole catalog dataset, so a selection would be silently ignored; port 1 has no catalog.
+    config = publish_blueprints.Config(SelfcapConfig(sequences=("ep001",)), "rerun+http://127.0.0.1:1", "selfcap-test", tmp_path)
+    with pytest.raises(ValueError, match="publishes the layouts of the whole dataset"):
+        publish_blueprints.main(config)
 
 
 def test_the_main_registers_the_device_assets_too(tmp_path: Path, server: Server) -> None:
@@ -317,3 +290,24 @@ def test_the_insta360_face_panes_play_the_viewing_faces_only_when_every_segment_
     entry.register([layer(CUBE_VIEW_LAYER, THREE)], layer_name=CUBE_VIEW_LAYER).wait()
     assert face_videos(entry) == {schema.video_view_path(RIG, cam) for cam in FACE_CAMS}
 
+
+
+def test_an_extra_layout_is_registered_by_name_and_never_becomes_the_default(
+    tmp_path: Path, server: Server, layer: Callable[[str, str], str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(SelfcapDataset, "extra_blueprints", lambda self: [("with soma", self.default_blueprint())])
+    entry: DatasetEntry = server.client().create_dataset("selfcap-test")
+    entry.register([layer("base", FOUR)], layer_name="base").wait()
+    output_root: Path = tmp_path / "output"
+    config = publish_blueprints.Config(dataset=SelfcapConfig(), catalog_url=server.url(), catalog_name="selfcap-test", output_root=output_root)
+    publish_blueprints.main(config)
+    publish_blueprints.main(config)
+    read_back: DatasetEntry = CatalogClient(server.url()).get_dataset("selfcap-test")
+    assert sorted((blueprint.name, blueprint.kind) for blueprint in read_back.blueprints()) == [
+        ("default", "recording"),
+        ("table", "table"),
+        ("with soma", "recording"),
+    ]
+    assert read_back.default_blueprint() == read_back.get_blueprint_by_name("default")
+    extra: Path = registered_blueprint(read_back, read_back.get_blueprint_by_name("with soma"))
+    assert extra.is_file() and len(list((output_root / "blueprints").iterdir())) == 3, "only the latest run's files remain"

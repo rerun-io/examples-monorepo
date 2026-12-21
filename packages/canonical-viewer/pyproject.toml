@@ -36,7 +36,11 @@ min_confidence = 80
 # pytest-beartype: beartype checks canonical_viewer only while pytest runs (AGENTS.md, Beartype).
 beartype_packages = ["canonical_viewer"]
 # A package imported before pytest-beartype's hook (e.g. by tests/conftest.py) would go unchecked: fail instead.
-filterwarnings = ["error::pytest_beartype.roar.PytestBeartypeOptionPackagesWarning"]
+filterwarnings = [
+    "error::pytest_beartype.roar.PytestBeartypeOptionPackagesWarning",
+    # The repository writes type aliases as typing.TypeAlias (python-conventions), which beartype calls deprecated.
+    "ignore::beartype.roar.BeartypeDecorHintPep613DeprecationWarning",
+]
 testpaths = ["tests"]
 markers = [
     "integration: needs a GPU, a downloaded asset/model, the catalog server, a device, or network (run: pixi run -e canonical-viewer-dev tests-integration)",

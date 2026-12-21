@@ -8,8 +8,7 @@ from pathlib import Path
 import orjson
 from serde import SerdeError, from_dict, serde
 from serde.json import to_json
-
-from posekit.models.calibration_rrd import CalibrationRecording, CalibrationScalar, range_tables, read_calibration_rrd, write_calibration_rrd
+from trtkit.calibration_rrd import CalibrationRecording, CalibrationScalar, range_tables, read_calibration_rrd, write_calibration_rrd
 
 FAST_POSE_INPUT_HW: tuple[int, int] = (768, 576)
 """Crop height and width the fast export runs at and its calibration was measured on."""
@@ -18,7 +17,7 @@ FAST_POSE_HEATMAP_HW: tuple[int, int] = (192, 144)
 FAST_POSE_CALIBRATION_MODEL: str = "sapiens2-0.4b-nvfp4-768"
 """Model name and recording id of the committed ranges."""
 CALIBRATION_PATH: Path = Path(__file__).with_name("fast_pose_768.rrd")
-"""The committed ranges (layout: ``posekit.models.calibration_rrd``)."""
+"""The committed ranges (layout: ``trtkit.calibration_rrd``)."""
 
 
 @serde(deny_unknown_fields=True)

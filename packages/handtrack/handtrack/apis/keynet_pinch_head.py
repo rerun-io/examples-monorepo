@@ -10,6 +10,7 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 
+import rerun as rr
 import torch
 from jaxtyping import Bool, Float32
 from serde import serde
@@ -77,9 +78,11 @@ def labelled_crops(segments: dict[str, list[str]], count: int, augment: KeyNetAu
     inputs: list[Tensor] = []
     contacts: list[Tensor] = []
     share: int = math.ceil(count / len(segments))
+    client = rr.catalog.CatalogClient(config.catalog_url)
     for index, (name, names) in enumerate(segments.items()):
         have: int = 0
-        cuts = stream_cuts(name, index, names, catalog_url=config.catalog_url, device=device, augments=[augment], seed=config.seed, fetch_block_size=64, chunk=16, pinch=True)
+        cuts = stream_cuts(name, index, names, dataset=client.get_dataset(name), device=device, augments=[augment], seed=config.seed, fetch_block_size=64, chunk=16,
+                           pinch=True)
         for samples, _, _ in cuts(config.seed):
             contact: Float32[Tensor, "n"] = samples.pinch_contact_mm
             keep: Bool[Tensor, "n"] = (samples.kind == int(CropKind.POSITIVE)) & torch.isfinite(contact) & ((contact < CONTACT_CLOSED_MM) | (contact > CONTACT_OPEN_MM))
@@ -117,7 +120,8 @@ def main(config: Config) -> None:
     device: torch.device = torch.device(config.device)
     held: DetectorHoldout = from_json(DetectorHoldout, config.holdout.read_text())
     model: KeyNetF = keynet_from_state(read_state(config.weights)[0]).to(device).eval()
-    train_segments: dict[str, list[str]] = {name: training_segments(name, held, config.catalog_url) for name in config.datasets}
+    client = rr.catalog.CatalogClient(config.catalog_url)
+    train_segments: dict[str, list[str]] = {name: training_segments(client.get_dataset(name), name, held) for name in config.datasets}
     val_segments: dict[str, list[str]] = {name: eval_segments(name, held.segments, config.catalog_url) for name in config.datasets}
     train_crops, train_inputs, train_contact = labelled_crops(train_segments, config.train_crops, KeyNetAugment(negative_margin=0.25), config, device)
     val_crops, val_inputs, val_contact = labelled_crops(val_segments, config.val_crops, evaluation_augment(KeyNetAugment(negative_margin=0.25)), config, device)

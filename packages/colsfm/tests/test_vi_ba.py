@@ -1,0 +1,218 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pycolmap as c
+import pytest
+from serde.json import to_json
+from test_imu import BA, BG, G, motion  # pyrefly: ignore[missing-import]
+
+from colsfm.reconstruction import RigReference, camera_sensor_id, vehicle_sensor_id
+from colsfm.run_config import PipelineOptions
+from colsfm.vi_ba import refine_visual_inertial
+
+
+@pytest.mark.parametrize(
+    ("model", "count", "camera_reference"),
+    [
+        ("PINHOLE", 1, False),
+        ("PINHOLE", 1, True),
+        ("OPENCV_FISHEYE", 2, False),
+        ("OPENCV_FISHEYE", 2, True),
+    ],
+)
+def test_joint_solve(camera_reference: bool, model: str, count: int) -> None:
+    track, truth = motion()
+    rng = np.random.default_rng(32)
+    rec = c.Reconstruction()
+    rig = c.Rig(rig_id=1)
+    cameras = [c.Camera.create_from_model_name(k, model, 350, 640, 480) for k in range(1, count + 1)]
+    mounts = [c.Rigid3d(c.Rotation3d(np.array([0.0, 0.0, 0.0, 1.0])), np.array([0.12 * k, 0.02, 0.0])) for k in range(1, count + 1)]
+    ref = RigReference(1, mounts[0]) if camera_reference else RigReference(None, c.Rigid3d())
+    rig.add_ref_sensor(camera_sensor_id(1) if camera_reference else vehicle_sensor_id())
+    for cam, mount in zip(cameras, mounts, strict=True):
+        rec.add_camera(cam)
+        if cam.camera_id != ref.camera_params_id:
+            rig.add_sensor(camera_sensor_id(cam.camera_id), mount.inverse() * ref.vehicle_T_reference)
+    rec.add_rig(rig)
+    xyz = rng.uniform([-1, -0.6, 4], [1, 0.6, 6], (50, 3))
+    tracks = [c.Track() for _ in xyz]
+    for i, pose in truth.items():
+        frame = c.Frame(frame_id=i, rig_id=1, rig_from_world=(pose * ref.vehicle_T_reference).inverse())
+        images = []
+        for cam, mount in zip(cameras, mounts, strict=True):
+            k = i * count + cam.camera_id
+            frame.add_data_id(c.data_t(camera_sensor_id(cam.camera_id), k))
+            uv = cam.img_from_cam((pose * mount).inverse() * xyz)
+            assert uv is not None
+            images.append(c.Image(name=str(k), camera_id=cam.camera_id, image_id=k, keypoints=uv + rng.normal(0, 0.15, uv.shape)))
+            for j, point in enumerate(tracks):
+                point.add_element(k, j)
+        if i:
+            assert frame.rig_from_world is not None
+            frame.rig_from_world.translation += rng.normal(0, 0.025, 3)
+        rec.add_frame(frame)
+        rec.register_frame(i)
+        for image in images:
+            image.frame_id = i
+            rec.add_image(image)
+    for point, obs in zip(xyz, tracks, strict=True):
+        rec.add_point3D(point, obs)
+
+    def ate() -> float:
+        poses = ref.world_T_vehicle_by_frame_id(rec)
+        return float(np.sqrt(np.mean([np.linalg.norm(poses[i].translation - p.translation) ** 2 for i, p in truth.items()])))
+
+    before = ate()
+    stamps = {i: i * 200_000_000 for i in truth}
+    before_sensors = {
+        (rig_id, sensor): (pose.rotation.quat.copy(), pose.translation.copy())
+        for rig_id, rig in rec.rigs.items()
+        for sensor, pose in rig.non_ref_sensors.items()
+        if pose is not None
+    }
+    limited = refine_visual_inertial(c.Reconstruction(rec), ref, track, stamps, depth_threshold=300.0, max_num_iterations=1)
+    assert limited and limited.termination == "NO_CONVERGENCE"
+    assert limited.iterations == 1
+    report = refine_visual_inertial(rec, ref, track, stamps, depth_threshold=300.0)
+    assert report and report.termination == "CONVERGENCE" and report.iterations > 0
+    for (rig_id, sensor), (quat, trans) in before_sensors.items():
+        after_pose = rec.rig(rig_id).sensor_from_rig(sensor)
+        assert after_pose is not None
+        np.testing.assert_array_equal(after_pose.rotation.quat, quat)
+        np.testing.assert_array_equal(after_pose.translation, trans)
+    assert ate() < min(0.02, before * 0.5)
+    np.testing.assert_allclose(report.gravity, G / 9.81, atol=0.003)
+    np.testing.assert_allclose(report.gyro_bias, BG, atol=0.001)
+    np.testing.assert_allclose(report.accel_bias, BA, atol=0.022)
+
+
+def test_vi_ba_solver_options_selects_sparse_schur_above_1000_frames() -> None:
+    """VI-BA explicitly uses SPARSE_SCHUR + TRADITIONAL_DOGLEG even past COLMAP's 1,000-image iterative fallback."""
+    import pyceres
+
+    from colsfm.vi_ba import vi_ba_solver_options
+
+    cfg = c.BundleAdjustmentConfig()
+    for image_id in range(1, 1051):
+        cfg.add_image(image_id)
+    ba = c.BundleAdjustmentOptions()
+    problem = pyceres.Problem()
+    default_solver = pyceres.SolverOptions(ba.ceres.create_solver_options(cfg, problem))
+    assert default_solver.linear_solver_type == pyceres.LinearSolverType.ITERATIVE_SCHUR
+
+    solver = vi_ba_solver_options(ba, cfg, problem, num_threads=8, max_num_iterations=60)
+    assert solver.linear_solver_type == pyceres.LinearSolverType.SPARSE_SCHUR
+    assert solver.sparse_linear_algebra_library_type == pyceres.SparseLinearAlgebraLibraryType.SUITE_SPARSE
+    assert solver.trust_region_strategy_type == pyceres.TrustRegionStrategyType.DOGLEG
+    assert solver.dogleg_type == pyceres.DoglegType.TRADITIONAL_DOGLEG
+    assert not solver.update_state_every_iteration
+
+
+def test_pyceres_abi_matches_pycolmap_bundle_adjuster() -> None:
+    """Catch pybind11 ABI mismatches between pyceres and pycolmap before VI-BA runs."""
+    import pyceres
+
+    rec = c.synthesize_dataset(c.SyntheticDatasetOptions())
+    cfg = c.BundleAdjustmentConfig()
+    for image_id in rec.reg_image_ids():
+        cfg.add_image(image_id)
+    ba = c.BundleAdjustmentOptions()
+    problem = c.create_default_ceres_bundle_adjuster(ba, cfg, rec).problem
+    assert isinstance(problem, pyceres.Problem)
+    solver = pyceres.SolverOptions(ba.ceres.create_solver_options(cfg, problem))
+    assert isinstance(solver, pyceres.SolverOptions)
+
+
+def test_legacy_options_bytes() -> None:
+    options = PipelineOptions(input_dir=Path("in"), output_dir=Path("out"))
+    assert options.imu == "auto"
+    assert options.matching_backend == "hybrid"
+    assert '"imu"' in to_json(options) and '"vi_ba"' not in to_json(options)
+
+
+@pytest.mark.parametrize("disabled", [True, False])
+def test_visual_only_runs_resolve_no_track(capsys: pytest.CaptureFixture[str], tmp_path: Path, disabled: bool) -> None:
+    """`off` never opens the frame source; `auto` on a non-catalog input says why it stays visual."""
+    from dataclasses import replace
+
+    from colsfm.run_config import resolve_imu
+
+    if disabled:
+        (tmp_path / "frame_source.json").write_text("must never be opened")
+    assert resolve_imu(replace(PipelineOptions(input_dir=tmp_path, output_dir=tmp_path / "out"), imu="off" if disabled else "auto")) is None
+    expected = "off: disabled (--options.imu off)" if disabled else "off (auto): not a catalog input"
+    assert f"[colsfm] IMU {expected}" in capsys.readouterr().out.splitlines()
+
+
+@pytest.mark.parametrize(
+    ("missing", "reason"),
+    [
+        ("samples", "no IMU samples"),
+        ("transform", "no rig_T_imu"),
+        ("noise", "no noise model (ImuCalibration)"),
+        ("shift", "no time shift (ImuTimeShift)"),
+        ("nothing", ""),
+        ("legacy", ""),
+    ],
+)
+def test_imu_track_decision(missing: str, reason: str) -> None:
+    """`auto` needs every static record; `on` falls back to the default noise model; statics are read before samples."""
+    import pyarrow as pa
+
+    from colsfm.imu import DEFAULT_NOISE, IMU, ImuTrack, imu_track
+
+    vectors = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+    samples = pa.table({"video_time": [0, 1], f"{IMU}/gyro:Scalars:scalars": vectors, f"{IMU}/accel:Scalars:scalars": vectors})
+    if missing == "samples":
+        samples = pa.table({})
+    columns: dict[str, pa.Array] = {}
+    if missing != "transform":
+        columns[f"{IMU}:Transform3D:translation"] = pa.array([[[0.0, 0.0, 0.0]]])
+    for name in ("gyro_noise_density", "accel_noise_density", "gyro_bias_random_walk", "accel_bias_random_walk"):
+        if missing != "noise" or name != "gyro_bias_random_walk":
+            columns[f"{IMU}:simplecv.ImuCalibration:{name}"] = pa.array([[0.01]])
+    if missing == "legacy":
+        columns[f"{IMU}:applied_time_shift_ns"] = pa.array([[-12]])
+    elif missing != "shift":
+        columns[f"{IMU}:simplecv.ImuTimeShift:applied_ns"] = pa.array([[0]])
+    statics = pa.table(columns)
+    reads: list[int] = []
+
+    def read_samples() -> pa.Table:
+        reads.append(1)
+        return samples
+
+    auto = imu_track(statics, read_samples)
+    if not reason:
+        assert isinstance(auto, ImuTrack)
+        assert auto.description == f"2 samples, rig_T_imu, ImuCalibration, applied_ns={-12 if missing == 'legacy' else 0}"
+        return
+    assert auto == reason
+    assert reads == ([1] if missing == "samples" else [])
+    forced = imu_track(statics, read_samples, require_full_metadata=False)
+    if missing in ("samples", "transform"):
+        assert forced == reason
+    else:
+        assert isinstance(forced, ImuTrack)
+        if missing == "noise":
+            assert forced.noise == DEFAULT_NOISE
+            assert forced.description == "2 samples, rig_T_imu, default noise model, applied_ns=0"
+
+
+def test_resolve_run_rejects_imu_on_before_creating_workspace(tmp_path: Path) -> None:
+    """`--options.imu on` fails inside `resolve_run`, before any workspace or visual stage starts."""
+    from colsfm.run_config import resolve_run
+
+    output_dir = tmp_path / "never_created"
+    options = PipelineOptions(
+        input_dir=tmp_path,
+        output_dir=output_dir,
+        features_backend="pycolmap",
+        matching_backend="pycolmap",
+        imu="on",
+    )
+    with pytest.raises(ValueError, match="unavailable: not a catalog input"):
+        resolve_run(options)
+    assert not output_dir.exists()

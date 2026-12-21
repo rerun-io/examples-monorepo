@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from conftest import column_rows, raw_asset, read_back, read_chunks, recording_properties, static_values
+from conftest import column_rows, content_rules, raw_asset, read_back, read_chunks, recording_properties, serve, static_values
 from harmony4d_synthetic import FRAMES, write_sequence
 from hub_fake import HubStore
 
@@ -49,6 +49,14 @@ def test_discover_finds_every_sequence_in_the_zips_and_selects_by_archive_or_seq
         Harmony4dConfig(root=root, sequences=("train/09_karate",)).setup().discover()
 
 
+def test_the_selection_the_verbs_read_keeps_the_archive_prefix_rule(tmp_path: Path) -> None:
+    # An archive key is no sequence key, recording id or part: the generic rule would refuse it, so the dataset keeps its own.
+    root = tmp_path / "raw"
+    write_release(root, tmp_path)
+    dataset = Harmony4dConfig(root=root, sequences=("test/01_hugging",)).setup()
+    assert [identity.sequence_key for identity, _ in dataset.select(dataset.discover())] == ["test/01_hugging/002_hugging", "test/01_hugging/003_hugging"]
+
+
 def harmony_hub(monkeypatch: pytest.MonkeyPatch) -> HubStore:
     store = HubStore({SOURCE_REPO: SOURCE_REVISION, BODY_MODELS_REPO: BODY_MODELS_REVISION})
     for path in ("test/01_hugging.zip", "train/02_grappling.zip", "README.md"):
@@ -65,6 +73,13 @@ def test_gopro_panes_are_cameras_every_take_ships() -> None:
     assert all(1 <= rig <= 20 for rig in harmony4d.EXO_PANES)
 
 
+def test_the_card_shows_skeletons_and_the_layout_keeps_the_meshes() -> None:
+    """Pablo, 2026-12-01: skeletons only in the card, meshes later (they made the preview layer 28.9 MB)."""
+    meshes: set[str] = {f"- {schema.person_body_path(person, 'mesh')}/**" for person in range(2)}
+    assert meshes <= set(content_rules(harmony4d.scene_view(card=True)))
+    assert not meshes & set(content_rules(harmony4d.scene_view()))
+
+
 def test_remote_sequences_are_the_release_zips(monkeypatch: pytest.MonkeyPatch) -> None:
     harmony_hub(monkeypatch)
     listed = Harmony4dConfig(root=Path("/nonexistent")).setup().remote_sequences()
@@ -77,16 +92,134 @@ def test_remote_sequences_are_the_release_zips(monkeypatch: pytest.MonkeyPatch) 
 
 def test_download_fetches_the_selected_zip_and_the_smpl_model_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     hub = harmony_hub(monkeypatch)
-    dataset = Harmony4dConfig(root=tmp_path / "raw", sequences=("test/01_hugging",)).setup()
-    dataset.download()
-    assert (tmp_path / "raw/test/01_hugging.zip").read_bytes() == b"bytes of test/01_hugging.zip"
-    assert not (tmp_path / "raw/train").exists()
-    assert (tmp_path / "raw/body_models/smpl/SMPL_NEUTRAL.pkl").read_bytes() == b"smpl"
-    fetched = [call for call in hub.calls if call.kind == "fetch"]
-    dataset.download()
-    assert [call for call in hub.calls if call.kind == "fetch"] == fetched  # complete files are not fetched again
+    zips: dict[str, bytes] = {f"/{path}": data for (repo, path), data in hub.files.items() if repo == SOURCE_REPO and path.endswith(".zip")}
+    with serve(zips) as cdn:
+        # The zips come as ranges from the CDN the Hub redirects to; the listing and the SMPL model stay on the fake Hub.
+        monkeypatch.setattr(transports, "hf_cdn_url", lambda _session, _repo, _revision, path: (f"{cdn.base_url}/{path}", len(zips[f"/{path}"])))
+        dataset = Harmony4dConfig(root=tmp_path / "raw", sequences=("test/01_hugging",)).setup()
+        dataset.download()
+        assert (tmp_path / "raw/test/01_hugging.zip").read_bytes() == b"bytes of test/01_hugging.zip"
+        assert not (tmp_path / "raw/train").exists()
+        assert (tmp_path / "raw/body_models/smpl/SMPL_NEUTRAL.pkl").read_bytes() == b"smpl"
+        gets = [request for request in cdn.served if request.method == "GET"]
+        assert {request.path for request in gets} == {"/test/01_hugging.zip"}
+        fetched = [call for call in hub.calls if call.kind == "fetch"]
+        dataset.download()
+        assert [request for request in cdn.served if request.method == "GET"] == gets  # complete files are not fetched again
+        assert [call for call in hub.calls if call.kind == "fetch"] == fetched
     with pytest.raises(ValueError, match="no archive"):
         Harmony4dConfig(root=tmp_path / "raw", sequences=("test/99_nothing",)).setup().download()
+
+
+def test_split_batches_keeps_small_aria_groups_together_and_splits_exo_contiguously(tmp_path: Path) -> None:
+    from dataforge.datasets.harmony4d_layers import _split_batches
+    from dataforge.video_encoding import ClipInput
+
+    def make_clips(n: int) -> list[ClipInput]:
+        return [ClipInput([], tmp_path / f"c{i:02d}.mp4", 1) for i in range(n)]
+
+    # 1-4 clip Aria RGB/SLAM groups stay in one batched session instead of spawning 1-clip sessions.
+    for count in (1, 2, 4):
+        batches = _split_batches(make_clips(count))
+        assert len(batches) == 1 and len(batches[0]) == count
+
+    # 20-camera exo rig splits into two contiguous halves for sequential zip reads.
+    exo_batches = _split_batches(make_clips(20))
+    assert [[c.output.name for c in batch] for batch in exo_batches] == [
+        [f"c{i:02d}.mp4" for i in range(10)],
+        [f"c{i:02d}.mp4" for i in range(10, 20)],
+    ]
+
+
+def test_hf_jobs_sign_lazily_and_resigns_on_403(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import hashlib
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    payload = b"0123456789abcdef" * 4
+    digest = hashlib.sha256(payload).hexdigest()
+    files = [
+        transports.HfFileInfo(path="done.zip", size_bytes=len(payload), lfs_sha256=digest, blob_id="0" * 40),
+        transports.HfFileInfo(path="expiring.zip", size_bytes=len(payload), lfs_sha256=digest, blob_id="0" * 40),
+    ]
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "done.zip").write_bytes(payload)  # already complete on disk: must never call hf_cdn_url
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if "token=expired" in self.path:
+                self.send_response(403)
+                self.end_headers()
+                return
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes 0-{len(payload) - 1}/{len(payload)}")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        calls: list[str] = []
+
+        def fake_cdn_url(_session: object, _repo: str, _revision: str, path: str) -> tuple[str, int]:
+            calls.append(path)
+            token = "expired" if len(calls) == 1 else "fresh"
+            return f"http://127.0.0.1:{port}/{path}?token={token}", len(payload)
+
+        monkeypatch.setattr(transports, "hf_cdn_url", fake_cdn_url)
+        report = transports.FetchReport()
+        results = list(
+            transports.iter_verified_many(
+                transports.hf_jobs(SOURCE_REPO, files, local_dir=raw, revision=SOURCE_REVISION), workers=2, report=report, largest_first=False, config=transports.HEDGED
+            )
+        )
+        assert [r.job.dest.name for r in results] == ["done.zip", "expiring.zip"]
+        assert [r.fetched for r in results] == [False, True]
+        assert calls == ["expiring.zip", "expiring.zip"]  # never called for done.zip; re-signed once on 403
+        assert (raw / "expiring.zip").read_bytes() == payload
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_hf_jobs_keep_order_when_first_head_is_slow(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A slow lazy HEAD on file 0 must not let sibling workers pop file 1 and enqueue its ranges ahead of file 0."""
+    import hashlib
+    import time
+
+    payload = b"0123456789abcdef" * 4
+    digest = hashlib.sha256(payload).hexdigest()
+    files = [
+        transports.HfFileInfo(path="slow_first.zip", size_bytes=len(payload), lfs_sha256=digest, blob_id="0" * 40),
+        transports.HfFileInfo(path="fast_second.zip", size_bytes=len(payload), lfs_sha256=digest, blob_id="0" * 40),
+    ]
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    with serve({"/slow_first.zip": payload, "/fast_second.zip": payload}) as cdn:
+        resolved: list[str] = []
+
+        def fake_cdn_url(_session: object, _repo: str, _revision: str, path: str) -> tuple[str, int]:
+            if path == "slow_first.zip":
+                time.sleep(0.08)
+            resolved.append(path)
+            return f"{cdn.base_url}/{path}", len(payload)
+
+        monkeypatch.setattr(transports, "hf_cdn_url", fake_cdn_url)
+        report = transports.FetchReport()
+        results = list(
+            transports.iter_verified_many(
+                transports.hf_jobs(SOURCE_REPO, files, local_dir=raw, revision=SOURCE_REVISION), workers=4, report=report, largest_first=False, config=transports.HEDGED
+            )
+        )
+        assert len(results) == 2
+        assert resolved == ["slow_first.zip", "fast_second.zip"]
 
 
 @pytest.mark.integration

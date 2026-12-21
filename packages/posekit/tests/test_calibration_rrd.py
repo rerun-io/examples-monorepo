@@ -1,12 +1,12 @@
-"""Calibration records survive the static .rrd layout of posekit.models.calibration_rrd value for value."""
+"""Calibration records survive the static .rrd layout of trtkit.calibration_rrd value for value."""
 
 import hashlib
 from pathlib import Path
 
 import pytest
 from serde.json import to_json
+from trtkit.calibration_rrd import CalibrationRecording, range_tables, read_calibration_rrd, write_calibration_rrd
 
-from posekit.models.calibration_rrd import CalibrationRecording, range_tables, read_calibration_rrd, write_calibration_rrd
 from posekit.models.egohand_quantization import load_calibration, write_calibration
 from posekit.models.sam3d_body_quantization import load_body_calibration, write_body_calibration
 

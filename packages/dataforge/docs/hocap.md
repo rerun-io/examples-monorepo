@@ -1,5 +1,10 @@
 # HO-Cap
 
+![HO-Cap: eight RealSense cameras and the HoloLens around a table, with MANO hands and the object meshes in 3D](media/datasets/hocap.webp)
+
+*`hocap__subject_1__20231025_165502` at 12 s: the 3D world with the nine camera frustums, the right hand's MANO mesh and
+the object meshes (top left); the HoloLens view (top right); the eight RealSense views (bottom).*
+
 ## Source
 
 Original archive mirror: `pablovela5620/hocap-original` at
@@ -12,7 +17,8 @@ Capture properties retain `source_revision`, per-camera
 
 No login and no URL file: the mirror is public. `download` fetches the archives
 at the pinned commit into `HocapConfig.root` (default `paths.raw_root() / "hocap"`;
-`DATAFORGE_RAW_ROOT` or `--root` override it). It never extracts or deletes anything.
+`DATAFORGE_RAW_ROOT` or `--root` override it). It never extracts or deletes anything; `convert` deletes a subject archive after its last selected sequence and the
+shared archives after the selection's last (`--keep-raw` keeps them).
 
 ```bash
 # every sequence: 4 shared archives (1.65 GB) + 9 subject archives, 109 GB in total
@@ -67,29 +73,35 @@ registration. No raw file is modified or removed.
 
 ## Raw inventory
 
-Paths below are zip members, not extracted inputs.
+Paths are zip members, after the zip's name.
 
-| Shipped file or stream | Rate / clock | Layer | Entity or not ingested: reason |
-| --- | --- | --- | --- |
-| `subject_N.zip: subject_N/seq/meta.yaml` | static | base | Capture/episode properties: subject, object IDs, task integer, sides, counts; selects extrinsics and cameras |
-| `subject_N.zip: .../<serial>/color_*.jpg` (8 RealSense, 640×480) | inferred 30 Hz | base | `/world/rig_00..07/cam_00/pinhole/video`, serial-sorted |
-| `subject_N.zip: .../hololens_kv5h72/color_*.jpg` (1280×720) | same index | base | `/world/rig_08/cam_00/pinhole/video` |
-| `subject_N.zip: .../<serial>/depth_*.png` | same index | — | Not ingested: depth deferred; source uint16 mm, zero invalid, color-registered |
-| `calibration.zip: calibration/intrinsics/<serial>.yaml: color` | static | base | Color pinholes, source resolution; distortion not applied because shipped pixels match the undistorted pinhole |
-| Intrinsics `coeffs`, `depth`, `depth2color` | static | — | Not ingested: distortion would worsen label fit; depth calibration deferred with depth |
-| `calibration.zip: calibration/extrinsics/<meta.extrinsics>` | static | base | `inv(tag_1) @ master_T_cam` on each RealSense camera; tag_0 unused |
-| `calibration.zip: calibration/mano/subject_N.yaml` | static | hand_pose | Betas at `/world/gt/hands/<side>/mano`, shared by both hands |
-| `poses.zip: .../poses_pv.npy` | same index | base | `/world/rig_08` temporal world-from-PV transform; repeated rows retained; invalid rows NaN, no carry-forward |
-| `poses.zip: .../poses_m.npy` | same index | hand_pose | `/world/gt/hands/<side>/mano`: global orientation, 45 PCA coefficients, translation; −1 sentinel rows become NaN |
-| Same `poses_m` plus betas and local MANO assets | same index | hand_mesh | `/world/gt/hands/<side>/mesh`, metres; absent sides omitted, invalid frame vertices empty |
-| `poses.zip: .../poses_o.npy` | same index | object_pose | `/world/gt/objects/<id>` transforms and `/confidence`; xyzw + metres, metadata slot order |
-| `labels.zip: .../<serial>/label_*.npz: hand_joints_3d` | same index | hand_pose | `/world/gt/coco133_xyz`; camera-to-world transform from an available camera per index |
-| Same label: `hand_joints_2d` | same index | hand_pose | Eight `<pinhole>/coco133_uv` entities; no HoloLens 2D labels are invented |
-| Same label: `cam_K`, `obj_poses` | same index | — | Not ingested separately: redundant copies of calibration and object poses, in camera frame |
-| Same label: `seg_mask` | same index | — | Not ingested: segmentation deferred |
-| Same label: `obj_class_inds`, `obj_class_names` | same index | — | Not ingested: segmentation visibility class lists deferred with masks; object identities come from metadata |
-| `models.zip: models/<id>/textured_mesh.obj` + `.mtl` + `textured_mesh_0.png` | static | object_mesh | `/world/gt/objects/<id>/mesh`: Asset3D GLB built in memory from OBJ/MTL/PNG through the shared writer; confidence Scalars on the mesh entity |
-| Same model: `cleaned_mesh_10000.obj`, `cleaned_mesh_2000.obj` | static | — | Not ingested: alternative untextured geometry; full textured mesh selected |
+| | Shipped file or stream | Rate | Layer | Archetype | Logged as, or why not |
+| --- | --- | --- | --- | --- | --- |
+| ✅ | `subject_<N>.zip: <seq>/meta.yaml` | static | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | Capture and episode properties: subject, object IDs, task integer, sides, counts; selects extrinsics and cameras |
+| ✅ | `subject_<N>.zip: <seq>/<serial>/color_*.jpg`, 8 RealSense, 640×480 | 30 Hz, inferred | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` (AV1) | `/world/rig_00..07/cam_00/pinhole/video`, serial-sorted |
+| ✅ | `subject_<N>.zip: <seq>/hololens_kv5h72/color_*.jpg`, 1280×720 | 30 Hz, same index | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` (AV1) | `/world/rig_08/cam_00/pinhole/video` |
+| ✅ | `subject_<N>.zip: <seq>/<serial>/depth_*.png` | 30 Hz, same index | depth | <img src="media/icons/view_2d.svg" width="14" alt="2D"> <img src="media/icons/view_3d.svg" width="14" alt="3D"> `DepthVideoStream` (custom) | `<pinhole>/depth`: 10-bit AV1 NVENC qp 16, 1.955 mm codes up to the 2 m clip, coloured in 3D by that camera's video |
+| ✅ | `calibration.zip: intrinsics/<serial>.yaml: color`, also `hololens_kv5h72.yaml` | static | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `PinholeWithDistortion` (custom) · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | Colour pinholes and source resolution on each `cam_00/pinhole`; the shipped pixels match the undistorted pinhole |
+| ❌ | Intrinsics `coeffs`, `depth`, `depth2color` | static | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`PinholeWithDistortion`* (custom) · <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Transform3D`* | Distortion would worsen the label fit; the depth PNGs are already registered to the colour camera, so `depth` and `depth2color` describe the raw sensor and nothing reads them |
+| ⚠️ | `calibration.zip: extrinsics/extrinsics_<date>.yaml` | static | base | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | `inv(tag_1) @ master_T_cam` on each RealSense camera; `tag_0` not used |
+| ✅ | `calibration.zip: mano/subject_<N>.yaml` | static | hand_pose | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | Betas at `/world/gt/hands/<side>/mano`, shared by both hands |
+| ✅ | `poses.zip: <seq>/poses_pv.npy` | 30 Hz, same index | base | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | `/world/rig_08` world-from-PV; repeated rows kept; invalid rows NaN, no carry-forward |
+| ✅ | `poses.zip: <seq>/poses_m.npy` | 30 Hz, same index | hand_pose | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `/world/gt/hands/<side>/mano`: global orientation, 45 PCA coefficients, translation; −1 sentinel rows become NaN |
+| ✅ | `poses_m.npy` + betas + local MANO assets | 30 Hz, same index | hand_mesh | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Mesh3D` | `/world/gt/hands/<side>/mesh`, metres; absent sides omitted, invalid frames empty |
+| ✅ | `poses.zip: <seq>/poses_o.npy` | 30 Hz, same index | object_pose | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | `/world/gt/objects/<id>` and its `/confidence`; xyzw + metres, metadata slot order |
+| ✅ | `labels.zip: <seq>/<serial>/label_*.npz: hand_joints_3d` | 30 Hz, same index | hand_pose | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Points3DWithConfidence` (custom) | `/world/gt/coco133_xyz`; camera-to-world transform from an available camera per index |
+| ✅ | Same label: `hand_joints_2d` | 30 Hz, same index | hand_pose | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Points2DWithConfidence` (custom) | `<pinhole>/coco133_uv` on the 8 RealSense cameras; no HoloLens 2D labels are invented |
+| ❌ | Same label: `cam_K`, `obj_poses` | 30 Hz, same index | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`Pinhole`* · <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Transform3D`* | Copies of the calibration and the object poses, in camera frame |
+| ✅ | Same label: `seg_mask` | 30 Hz, same index | masks | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `EncodedSegmentationImage` (custom) | `<pinhole>/segmentation` at 640×480 as lossless 8-bit greyscale PNGs (renderings of the fitted meshes: no smaller exact mask exists), dataset-wide class ids |
+| ⚠️ | Same label: `obj_class_inds`, `obj_class_names` | 30 Hz, same index | masks | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `AnnotationContext` | One dataset-wide context on each segmentation entity instead: models.zip's 64 objects sorted, then the hands; each label's names check its mask |
+| ✅ | `models.zip: <id>/textured_mesh.obj`, `textured_mesh.mtl`, `textured_mesh_0.png` | static | object_mesh | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Asset3D` (GLB) · <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | `/world/gt/objects/<id>/mesh`: GLB built in memory from OBJ, MTL and PNG; confidence on the mesh entity |
+| ❌ | `models.zip: <id>/cleaned_mesh_{10000,2000}.obj` | static | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Asset3D`* | Untextured copies; the textured mesh is used |
+
+Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is the viewer view that shows the archetype;
+*italics* name the archetype a ❌ row would use. "(custom)" marks a simplecv archetype; all others are built into Rerun.
+
+**Archetype check:** the MANO betas and pose (`poses_m.npy`, `mano/subject_<N>.yaml`) are untyped `AnyValues`. They need
+a typed archetype with named fields. Every other row uses a matching typed archetype.
 
 ## Clocks
 
@@ -106,7 +118,7 @@ not define the clock.
 
 ## Layers and entities
 
-Layers are `base`, `hand_pose`, `hand_mesh`, `object_pose`, `object_mesh`.
+Layers are `base`, `hand_pose`, `hand_mesh`, `object_pose`, `object_mesh`, `depth`, `masks`.
 They share `hocap__<subject>__<sequence>` recording IDs. Annotation layers suppress
 automatic recording properties. Base owns the root COCO AnnotationContext and
 right-handed Z-up world coordinates. Eight world-anchored exo rigs have one
@@ -120,6 +132,61 @@ remain enabled. There is no CPU fallback. Full image-index and pose counts must
 match metadata before the optional test-only `frame_limit` selects a prefix.
 Limited outputs go under `<output_root>/preview-first<N>/`, separate from full
 recordings. Archives and member indexes are opened once per dataset instance.
+
+**Depth** (`depth` layer): each RealSense camera's shipped depth PNGs (uint16 mm, 0 = none, at most 2000)
+become `DepthVideoStream` at `<pinhole>/depth`: codes `round(mm / 1.955)` in the luma of 10-bit AV1 NVENC
+(constant QP 16, GOP 10, no B-frames, one sample per frame), `meter = 511.5`, and `color_reference` naming
+`<pinhole>/video`, so rerun-canonical colours the 3D cloud with that camera's frame. qp 16 stores about 11 % of
+the PNG bytes (about 60 MB per sequence) with a median error under one code. Two cameras at a time decode all
+their PNGs on 4 threads each before taking an NVENC slot, so a slot is held only while the encoder runs. (Reserving every
+slot, so each depth encode ran alone on the GPU, was slower: each encode first waited for the colour encodes to drain.) The
+samples go in chunks of 20 whole GOPs (200 frames, about 2 MB, the size of the colour video's chunks), so a seek fetches
+one chunk and never a second one for its keyframe. Only rerun-canonical draws the archetype; the stock viewer skips the layer.
+The descriptors are repeated in `simplecv/depth_video.py` (source of truth: `packages/depth-video-viewer`).
+
+**Masks** (`masks` layer): each label file's `seg_mask` becomes a lossless 8-bit greyscale PNG
+`EncodedSegmentationImage` (`EncodedSegmentationImage:blob` + `EncodedSegmentationImage:media_type = "image/png"`)
+at `<pinhole>/segmentation`, drawn over the video in `rerun-canonical` (the stock viewer skips the custom
+archetype). Mask values are fixed slots: 1–4 the sequence's objects in `meta.yaml` order, 5 the right hand,
+6 the left hand, 0 background. Each slot maps to class `1 + index` in the dataset-wide list (`models.zip`'s
+objects sorted, then `RIGHT_HAND`, `LEFT_HAND`), and background to 255, transparent. Each segmentation entity
+carries these classes itself (a static `AnnotationContext`), so the layer draws over any base; the hands take
+dataforge's side colours (`hands.HAND_ALBEDO`), the same as their meshes. Every mask is checked against its
+label's `obj_class_names`; a value outside the slots or a class the label does not list fails the sequence.
+A missing label file is a missing row, and a non-recursive `Clear` on the first such frame after a mask, so
+the previous mask does not stay over it. Masks are sent in 64-frame `send_columns` batches
+(`CLASS_ID_BATCH_FRAMES = 64`).
+
+**Upgrading existing deployments**: the layer name stays `masks`, so a normal rerun skips existing `masks`
+files and already-registered catalog layers. Rebuild all seven layers for a sequence locally (preserving
+raw archives) and replace all available layers for that sequence on a private catalog:
+
+```sh
+dataforge-convert --force --keep-raw hocap --sequences subject_5/20231027_112303
+dataforge-register --catalog-url "$PRIVATE_CATALOG_URL" --replace hocap --sequences subject_5/20231027_112303
+```
+
+On the shared server, use the gated swap in place of registration, pointing `--files` at the newly written
+version while keeping the layer name `masks`:
+
+```sh
+dataforge-swap-layer --catalog-url "$CATALOG_URL" --catalog-name dataforge-hocap --layer masks --files "$NEW_MASK_RRD"
+```
+
+After replacement, verify the registered `masks` layer holds `EncodedSegmentationImage:blob` rather than
+legacy `SegmentationImage:buffer`.
+
+The hand meshes log their triangle list once, statically, and a Clear on frames without a hand (`meshes.log_mesh_topology`
+and `log_mesh_frames`); with the triangle list on one row per chunk, the 0.44 viewer warned
+`num_positions % 3 == 0` when it met a chunk's vertices before its triangles.
+
+The camera threads of `base`, `depth` and `masks` read through `archives.ParallelZipReader` (a `MemberReader` that
+reads with `os.pread`): `ZipFile.read` moves one shared file position under a lock, so threads reading one `ZipFile`
+take turns.
+
+The default blueprint is `exoego_blueprint` with `more_strips`: the 3D world (tabs: the labelled scene, and the
+depth clouds without the videos) and the HoloLens on top, and the eight RealSense cameras in one row below, in
+three tabs: colour with 2D labels, depth, and segmentation.
 
 2D is measured only: eight RealSense `<pinhole>/coco133_uv` tracks from the shipped
 `hand_joints_2d`. HO-Cap has no `projections` layer and no HoloLens 2D.
@@ -174,7 +241,7 @@ The 5 mm band applies to left `hand_mesh` only; shipped keypoints are unaffected
 
 ## Parity with simplecv
 
-Measured 2026-09-25 on pablo-dl-server. simplecv ran `tools/batch_raw_to_rrd.py hocap` from `main`
+Measured 2026-09-25. simplecv ran `tools/batch_raw_to_rrd.py hocap` from `main`
 @ 34ee7f4c in its prod env. Its input was the two sequences extracted from local zip copies into its
 flat layout: color, labels, poses, meta; no depth, which it reads only with `--log-depths`. dataforge
 ran `dataforge-convert hocap` @ 027b71b5 in its prod env on the same zips. simplecv row i is matched
@@ -204,12 +271,15 @@ The audit's 230-of-741 truncation does not occur on the original release: every 
 `num_frames` frames. dataforge writes all 741 rows of `subject_1/20231025_170650` (sample below).
 
 Pixel evidence (dataforge sample files, headless 0.38.1 viewer, default blueprint, all five layers):
-[subject_1/20231025_170650 f270](https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/hocap-sample-s1-170650-f270-default-blueprint.png)
-([3D zoom](https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/hocap-sample-s1-170650-f270-3d-zoom.png)),
-[subject_8/20231024_180111 f392](https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/hocap-sample-s8-180111-f392-default-blueprint.png)
-([exo zoom](https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/hocap-sample-s8-180111-f392-exo-zoom.png)).
+`subject_1/20231025_170650` frame 270 (and a 3D zoom), `subject_8/20231024_180111` frame 392 (and an exo zoom).
 
 ## Timing
+
+**Whole dataset** (64 sequences, 40.5 min of capture; RTX 5090, 32 threads, raw on local NVMe), 2026-12-06:
+`dataforge-convert --processes 7` per subject archive, the next archive downloading meanwhile: 10.4 min of conversion
+(11.4 min wall), against 17.2 min with three threads in one process (`--jobs 3`), where the GIL capped the Python work.
+`dataforge-register`: under a minute. `dataforge-preview` (NVDEC decode): 47 s for the 64 previews;
+in `dataforge` (CPU decode) 2:48.
 
 Read `<output_root>/timing/convert.jsonl` with `dataforge.timing.load_records(path, ConvertRecord)`
 and registration times with `load_records(path, RegisterRecord)`. Stages are `fetch` (zip
@@ -220,7 +290,7 @@ selected frames / `FRAME_RATE`.
 Earlier runs of this branch measured 30.6 and 27.0 s per capture-minute with one encode at a time
 (`1+c3f603cb2209`). Three parallel encodes (the review fixes) brought the rate down to the figures below.
 
-**Baseline vs dataforge**, 2026-09-25, pablo-dl-server (RTX 5090 NVENC), prod envs, one process per
+**Baseline vs dataforge**, 2026-09-25, RTX 5090 NVENC, prod envs, one process per
 sequence, inputs on local NVMe. simplecv time = its batch timer ("Total time taken"). That covers the
 JPEG→h264_nvenc preprocessing of all nine cameras (the first run on the extracted tree, so every
 `output.mp4` was encoded) and the conversion. dataforge time = `convert.jsonl` `total_s`, all five
@@ -262,4 +332,5 @@ Full-corpus conversion waits for Pablo's approval.
   the official v1.2 pkl before sign-off.
 - HoloLens calibration is rounded and source poses jitter; source misalignment of
   tens of pixels is not corrected.
-- Depth, depth calibration and segmentation masks are not ingested (see the raw inventory).
+- The raw depth sensor's calibration (`depth`, `depth2color`) is not ingested: the shipped depth is already registered
+  to the colour camera, so nothing reads it (see the raw inventory).

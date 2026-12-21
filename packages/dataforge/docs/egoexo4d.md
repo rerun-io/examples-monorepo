@@ -1,5 +1,10 @@
 # Ego-Exo4D with Ego-Exo4D-HM
 
+![Ego-Exo4D: the SMPL-H body among the GoPros, the Aria cameras and the GoPro views](media/datasets/egoexo4d.webp)
+
+*`egoexo4d__cmu_bike02_4` at mid-sequence: the SMPL-H body and the GoPro frustums in 3D (left); the Aria RGB, SLAM and
+eye cameras (right); the GoPros with the projected body (bottom; GoPro 5 has no frame at this time).*
+
 ## Source
 
 - Takes: Ego-Exo4D v2 (https://ego-exo4d-data.org), the public S3 release `s3://ego4d-consortium-sharing/egoexo-public/v2`
@@ -21,13 +26,25 @@
 
 ## Get the raw data
 
+### Access
+
+Manual; the keys arrive about two days after the request and expire 14 days after issue.
+
+1. Open <https://ego4ddataset.com>, sign the Ego-Exo4D agreement and request access.
+2. Wait for the email with an AWS access key id and secret key.
+3. Store them as AWS profile `egoexo4d`: `aws configure --profile egoexo4d` (region `us-east-1`); they live in
+   `~/.aws/credentials` on that machine only.
+4. Check: `aws s3 ls --profile egoexo4d s3://ego4d-consortium-sharing/egoexo-public/v2/metadata/` lists files.
+5. Renew after 14 days: request access again (step 1).
+
+
 Store the keys as AWS profile `egoexo4d` with `aws configure --profile egoexo4d` (machine-local `~/.aws/credentials`; or pass
 `--aws-profile`), then:
 
 ```bash
 pixi run -e dataforge dataforge-download egoexo4d --sequences cmu_bike02_4   # models, takes.json/captures.json, one fit
 pixi run -e dataforge dataforge-download egoexo4d                            # every fit (~48.5 GB)
-pixi run -e dataforge dataforge-download --list-remote egoexo4d              # JSON lines: take, bytes, take files
+pixi run -e dataforge dataforge-download --list-remote egoexo4d              # JSON lines: take, bytes, take files (after a download: reads takes.json)
 pixi run -e dataforge dataforge-convert egoexo4d --sequences cmu_bike02_4
 ```
 
@@ -39,30 +56,43 @@ pixi run -e dataforge dataforge-convert egoexo4d --sequences cmu_bike02_4
   manifest), and the capture's `timesync.csv` (`captures`). A take without a localized GoPro is refused before its videos.
   `prefetch` fetches the next take while one converts. A file lands under `<root>/.dataforge-staging` and is renamed into place
   only at the manifest's size.
-- Right after base is written the take files are deleted (`--keep-raw` keeps them). The fits, models, metadata and base's
+- Once the take converts cleanly its take files are deleted (`raw_files`; `--keep-raw` keeps them). The fits, models, metadata and base's
   sidecars stay, so the derived layers rebuild without the release; `timesync.csv` stays because other takes of the capture share it.
 - Default raw root `$DATAFORGE_RAW_ROOT/egoexo4d`; `--model-root` moves the body models.
 
 ## Raw inventory
 
-| Shipped file or stream | Rate / clock | Layer | Entity or not ingested: reason |
-| --- | --- | --- | --- |
-| `takes/<t>/frame_aligned_videos/camNN.mp4` (`gpNN` at UPenn; the capture's non-ego cameras, quality-1 GoPros) | 30 Hz frame-aligned | base | `/world/rig_NN/cam_00/pinhole/video`, 1080p AV1 |
-| same, GoPros with `quality != 1` | — | — | not ingested: Ego-Exo4D could not localize them (no pose) |
-| `aria01_214-1.mp4` (RGB) | 30 Hz | base | `/world/rig_00/cam_00/pinhole/video` |
-| `aria01_1201-1.mp4`, `aria01_1201-2.mp4` (SLAM) | 30 Hz | base | `/world/rig_00/cam_01`, `cam_02`; about one take in seven (IIITH, NUS, Uniandes, UPenn) ships them 640x480, the upright image resized to the readout's shape: base stores them 480x640 again (`stored_width/height`) |
-| `aria01_211-1.mp4` (both eye cameras in one frame) | 10 Hz images in a 30 Hz video: two frames of three are black padding | base | `/world/rig_00/cam_03/pinhole/video`, the real images only, at their own times; black where an image belongs means the eye camera started late, stopped early or dropped samples (seen: 1 to 8 in a row), and the viewer holds the last image; an image off the one-in-three phase refuses the take, and so does a take with no image at all (a preview that ends before the first image logs the camera without video); video only: no single calibration describes the paired image |
-| `trajectory/gopro_calibs.csv` | static | base | GoPro `world_T_cam` and KB4 lens |
-| `trajectory/closed_loop_trajectory.csv` | ~1 kHz device clock | base | `/world/rig_00` `world_T_device` at each frame, interpolated inside ≤ 2 ms brackets by the shared MPS reader (`aria.read_trajectory`), else NaN |
-| other `trajectory/` files, semidense points, eye gaze, audio, full VRS, annotations | — | — | not ingested: outside this port (the ego_pose GT layer was declined) |
-| `<aria>_noimagestreams.vrs` tag `calib_json` | static | base | Aria camera calibrations (FISHEYE624), quarter-turned to the MP4 orientation |
-| `captures/<c>/timesync.csv` `<aria>_214-1_capture_timestamp_ns` | per frame | all | `video_time` |
-| HM `trans`, `root_orient`, `pose_body`, `hand_pose`, `betas_per_frame` | 30 Hz | body_pose | `/world/gt/body/smplh`, raw, every frame |
-| HM `valid` | 30 Hz | body_pose | `/world/gt/body/smplh/valid` |
-| HM `joints3d` (OpenPose 25 + 2×21 hands) | 30 Hz | body_pose | `/world/gt/coco133_xyz` |
-| HM `chunk_ranges` | — | — | read: shape changes at chunk borders, checked to tile the take |
-| HM `latent_pose` (VPoser) | — | — | not ingested: `pose_body` is its decoded form |
-| HM `cam_R`, `cam_t`, `intrins`, `cam_dist`, `joints2d` | — | — | not ingested: SLAHMR's undistorted pinhole views (balance 0.8), not the shipped videos |
+Release paths are as the official `egoexo` CLI writes them under the raw root; HM paths are files of the HM dataset, then the npz
+keys after the file name.
+
+| | Shipped file or stream | Rate | Layer | Archetype | Logged as, or why not |
+| --- | --- | --- | --- | --- | --- |
+| ✅ | `takes/<take>/frame_aligned_videos/cam<NN>.mp4` (`gp<NN>` at UPenn; the capture's non-ego cameras, quality-1 GoPros) | 30 Hz frame-aligned | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` | `/world/rig_NN/cam_00/pinhole/video`, 1080p AV1 |
+| ❌ | Same, GoPros with `quality != 1` | 30 Hz | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`VideoStream`* | Ego-Exo4D could not localize them (no pose) |
+| ✅ | `frame_aligned_videos/<aria>_214-1.mp4` (RGB) | 30 Hz | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` | `/world/rig_00/cam_00/pinhole/video` |
+| ✅ | `frame_aligned_videos/<aria>_1201-1.mp4`, `frame_aligned_videos/<aria>_1201-2.mp4` (SLAM) | 30 Hz | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` | `/world/rig_00/cam_01`, `cam_02`; about one take in seven (IIITH, NUS, Uniandes, UPenn) ships them 640x480, the upright image resized to the readout's shape: base stores them 480x640 again (`stored_width/height`) |
+| ✅ | `frame_aligned_videos/<aria>_211-1.mp4` (both eye cameras in one frame) | 10 Hz images in a 30 Hz video: two frames of three are black padding | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` | `/world/rig_00/cam_03/pinhole/video`, the real images only, at their own times; black where an image belongs means the eye camera started late, stopped early or dropped samples (seen: 1 to 8 in a row), and the viewer holds the last image; an image off the one-in-three phase refuses the take, and so does a take with no image at all (a preview that ends before the first image logs the camera without video); video only: no single calibration describes the paired image |
+| ✅ | `takes/<take>/trajectory/gopro_calibs.csv` | static | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `PinholeWithDistortion` (custom) · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | GoPro `world_T_cam` and KB4 lens on `/world/rig_NN/cam_00` |
+| ✅ | `takes/<take>/trajectory/closed_loop_trajectory.csv` | ~1 kHz device clock | base | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | `/world/rig_00` `world_T_device` at each frame, interpolated inside ≤ 2 ms brackets by the shared MPS reader (`aria.read_trajectory`), else NaN |
+| ❌ | Other `trajectory/` files, semidense points, eye gaze, audio, the full VRS, annotations and the other release parts | — | — | — | Outside this port (the ego_pose GT layer was declined) |
+| ✅ | `<aria>_noimagestreams.vrs` tag `calib_json` | static | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `PinholeWithDistortion` (custom) | Aria camera calibrations (FISHEYE624, thin-prism omitted), quarter-turned to the MP4 orientation, on `/world/rig_00/cam_00..02` |
+| ✅ | `captures/<capture>/timesync.csv` `<aria>_214-1_capture_timestamp_ns` | per frame | all | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `video_time` (timeline) | The `video_time` index of every layer; a missing stamp repeats the last one (`clock_filled_frames`) |
+| ✅ | `metadata`: `takes.json`, `captures.json` | static | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `property:episode:{take_uid,activity,task,university,capture}`; the take's video list and capture name |
+| ✅ | `hm/<take>/points_triangulated_world_results_merged.npz: {trans,root_orient,pose_body,hand_pose,betas_per_frame}.npy` | 30 Hz | body_pose | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `/world/gt/body/smplh`, raw, every frame |
+| ✅ | Same npz: `valid.npy` | 30 Hz | body_pose | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | `/world/gt/body/smplh/valid` |
+| ✅ | Same npz: `joints3d.npy` (OpenPose 25 + 2×21 hands) | 30 Hz | body_pose | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Points3DWithConfidence` (custom) | `/world/gt/coco133_xyz`; confidence 1.0, invalid frames NaN with confidence 0 |
+| ✅ | HM parameters + SMPL-H male | 10 Hz, plus every frame where `valid` changes | body_mesh | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Mesh3D` | `/world/gt/body/mesh`; invalid frames are empty rows |
+| ✅ | `coco133_xyz` through each GoPro's KB4 lens and each Aria camera's FISHEYE624 | 30 Hz | projections | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Points2DWithConfidence` (custom) | `<pinhole>/coco133_uv_projected`; no measured 2D |
+| ❌ | Same npz: `chunk_ranges.npy` | — | — | — | Read, not logged: shape changes at chunk borders, checked to tile the take |
+| ❌ | Same npz: `latent_pose.npy` (VPoser) | 30 Hz | — | — | `pose_body` is its decoded form |
+| ❌ | Same npz: `cam_R.npy`, `cam_t.npy`, `intrins.npy`, `cam_dist.npy`, `joints2d.npy` | — | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`Points2D`* | SLAHMR's undistorted pinhole views (balance 0.8), not the shipped videos |
+| ❌ | HM `README.md` | static | — | — | The dataset card; the pinned revision is in the `/world/gt/body/smplh` `source` |
+
+Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is the viewer view that shows the archetype;
+*italics* name the archetype a ❌ row would use. "(custom)" marks a simplecv archetype; all others are built into Rerun.
+
+**Archetype check:** the SMPL-H parameters (`trans`, `root_orient`, `pose_body`, `hand_pose`, `betas_per_frame`) are untyped
+`AnyValues`; they need a typed body-model archetype with named fields. Every other row uses a matching typed archetype.
 
 ## Clocks
 

@@ -23,7 +23,7 @@ import importlib.machinery
 import importlib.util
 import os
 import socket
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
@@ -37,7 +37,7 @@ from numpy import ndarray
 # Package imports (fixture_types imports slam_rs) stay inside the fixtures: pytest-beartype instruments slam_rs only
 # if this file has not imported it.
 if TYPE_CHECKING:
-    from fixture_types import CameraFactory, FrontendFactory, Mp4Factory, PipelineFactory, RigFactory, Rows, RowsReader, TextureFactory
+    from fixture_types import CameraFactory, FrontendFactory, PipelineFactory, RigFactory, Rows, RowsReader, TextureFactory, VideoFactory
 
     from slam_rs import _core
     from slam_rs.catalog_feed import CameraCalib, ImuCalib
@@ -101,6 +101,31 @@ def live_catalog(settings: SlamConfig) -> None:
             pass
     except OSError as error:
         pytest.skip(f"catalog server {settings.catalog_url} is not reachable ({error}); start it with `pixi run -e slam-rs slam-rs-catalog-up`")
+
+
+@pytest.fixture
+def require_catalog_segment(live_catalog: None, settings: SlamConfig) -> Callable[[str, str], None]:
+    """Skip, naming the asset, when the reachable catalog lacks the dataset or the segment a test reads."""
+    from rerun.catalog import CatalogClient
+
+    client = CatalogClient(settings.catalog_url)
+
+    def require(dataset_name: str, segment_id: str) -> None:
+        if dataset_name not in {dataset.name for dataset in client.datasets()}:
+            pytest.skip(f"catalog {settings.catalog_url} has no '{dataset_name}' dataset (segment {segment_id}); register it with dataforge-register")
+        if segment_id not in client.get_dataset(dataset_name).segment_ids():
+            pytest.skip(f"catalog dataset '{dataset_name}' on {settings.catalog_url} has no segment {segment_id}")
+
+    return require
+
+
+@pytest.fixture(scope="session")
+def smoke_dataset(benchmarks: Benchmarks) -> str:
+    """The catalog dataset of the MSD index smoke segment on the shared catalog: its benchmarks.toml dataset at dataforge's
+    small tier, the only tier :51235 registers (it keeps every segment whole)."""
+    from slam_rs.reference import SMOKE_SEGMENTS
+
+    return f"{benchmarks.by_id(SMOKE_SEGMENTS[1]).dataset_name}-small"
 
 
 @pytest.fixture(scope="session")
@@ -251,36 +276,22 @@ def texture() -> TextureFactory:
 
 
 @pytest.fixture(scope="session")
-def synthetic_mp4() -> Mp4Factory:
-    """One RGB picture, encoded ``frames`` times into an in-memory yuv420p H.264 MP4 (even sides only)."""
-    from io import BytesIO
+def synthetic_video() -> VideoFactory:
+    """One RGB picture, encoded ``frames`` times into lossless yuv420p H.264 access units, the first a keyframe (even sides only)."""
+    from fractions import Fraction
 
     import av
-    from av.container import OutputContainer
-    from av.video.stream import VideoStream
 
-    def build(picture: UInt8[ndarray, "h w 3"], frames: int) -> bytes:
-        buffer: BytesIO = BytesIO()
-        container: OutputContainer
-        with av.open(buffer, mode="w", format="mp4") as container:
-            stream: VideoStream = container.add_stream("libx264", rate=30)
-            stream.width, stream.height, stream.pix_fmt = picture.shape[1], picture.shape[0], "yuv420p"
-            stream.options = {"crf": "0"}
-            for _ in range(frames):
-                for packet in stream.encode(av.VideoFrame.from_ndarray(picture, format="rgb24")):
-                    container.mux(packet)
-            for packet in stream.encode():
-                container.mux(packet)
-        return buffer.getvalue()
+    def build(picture: UInt8[ndarray, "h w 3"], frames: int) -> list[bytes]:
+        codec = av.CodecContext.create("libx264", "w")
+        codec.width, codec.height, codec.pix_fmt = picture.shape[1], picture.shape[0], "yuv420p"
+        codec.time_base = Fraction(1, 30)
+        codec.options = {"crf": "0", "bf": "0"}
+        samples: list[bytes] = []
+        for index in range(frames):
+            frame = av.VideoFrame.from_ndarray(picture, format="rgb24")
+            frame.pts = index
+            samples += [bytes(packet) for packet in codec.encode(frame)]
+        return samples + [bytes(packet) for packet in codec.encode(None)]
 
     return build
-
-
-@pytest.fixture(scope="session")
-def robocap_imu() -> ImuCalib:
-    """Cap A's factory noise model, used only as a test expectation."""
-    from slam_rs.catalog_feed import ImuCalib
-
-    return ImuCalib(frequency_hz=200.0, gyro_noise_std=0.0007300442812547, accel_noise_std=0.005955224218014,
-                    gyro_bias_std=3.445397083168e-05, accel_bias_std=0.0001963150489218, cam_time_offset_ns=14_902_432,
-                    gravity_ms2=None, imu_T_body=np.eye(4, dtype=np.float64))

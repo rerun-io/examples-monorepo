@@ -192,6 +192,41 @@ impl Renderer {
     ) -> Result<(), Error> {
         camera.validate()?;
         options.validate()?;
-        view.encode(encoder, queue, &self.kernels, camera, options, target)
+        view.encode(
+            encoder,
+            queue,
+            &self.kernels,
+            camera,
+            options,
+            crate::output::Destination::Standard(target),
+        )
+    }
+
+    /// Pinhole tangent-plane intersections for static metric splats. Each pixel
+    /// stores two words: mm | nx << 16 | ny << 24, then nz | RGB << 8 (R first).
+    /// Invalid depth is zero. RDF normals face away, with zero at code 128.
+    pub fn render_planes(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &mut ViewState,
+        camera: &Camera,
+        background: glam::Vec3,
+        output: wgpu::Buffer,
+    ) -> Result<(), Error> {
+        camera.validate()?;
+        let options = RenderOptions {
+            background,
+            ..Default::default()
+        };
+        options.validate()?;
+        view.encode(
+            encoder,
+            queue,
+            &self.kernels,
+            camera,
+            &options,
+            crate::output::Destination::Planes(output),
+        )
     }
 }

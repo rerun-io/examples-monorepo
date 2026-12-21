@@ -5,18 +5,28 @@
 /// Capacity shared by the built-in sampling patterns.
 pub(crate) const MAX_PATTERN_SIZE: usize = 52;
 
-mod sealed {
-    pub trait Sealed {}
+pub(super) mod sealed {
+    pub trait Sealed {
+        /// Linear index of each tap inside the 10×10 unit-spaced half-integer template grid,
+        /// present only for patterns that lie on that grid (`Pattern51`).
+        const TEMPLATE_GRID: Option<[usize; super::MAX_PATTERN_SIZE]> = None;
+    }
 }
 
 /// Built-in compile-time sampling pattern, with finite offsets in sampling order.
-/// The trait is sealed to keep the fixed-size patch buffers valid.
+/// The trait is sealed and every built-in pattern has exactly `MAX_PATTERN_SIZE` (52) taps.
 pub trait Pattern: sealed::Sealed + Copy + Clone + Send + Sync + 'static {
     /// Number of sampling taps.
     const SIZE: usize;
     /// Tap offsets in sampling order.
     const OFFSETS: &'static [[f32; 2]];
 }
+
+const _: () = {
+    assert!(Pattern51::SIZE == MAX_PATTERN_SIZE);
+    assert!(Pattern52::SIZE == MAX_PATTERN_SIZE);
+    assert!(MAX_PATTERN_SIZE.is_multiple_of(4));
+};
 
 /// Invalid patch centre.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -121,7 +131,20 @@ pub struct Pattern51;
 /// `0.5 * Pattern52::pattern2`.
 const PATTERN51_RAW: [[f32; 2]; 52] = scaled_pattern52(0.5);
 
-impl sealed::Sealed for Pattern51 {}
+const PATTERN51_TEMPLATE_GRID: [usize; MAX_PATTERN_SIZE] = {
+    let mut indices = [0usize; MAX_PATTERN_SIZE];
+    let mut i = 0;
+    while i < MAX_PATTERN_SIZE {
+        let [x, y] = PATTERN51_RAW[i];
+        indices[i] = (y + 4.5) as usize * 10 + (x + 4.5) as usize;
+        i += 1;
+    }
+    indices
+};
+
+impl sealed::Sealed for Pattern51 {
+    const TEMPLATE_GRID: Option<[usize; MAX_PATTERN_SIZE]> = Some(PATTERN51_TEMPLATE_GRID);
+}
 
 impl Pattern for Pattern51 {
     const SIZE: usize = 52;

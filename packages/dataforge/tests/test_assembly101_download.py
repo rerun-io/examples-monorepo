@@ -112,9 +112,19 @@ def test_discover_skips_pruned_sequences_and_register_surface_survives(tmp_path:
 def test_unknown_sequence_and_nas_root_are_refused(tmp_path: Path, hub: HubStore) -> None:
     with pytest.raises(ValueError, match=r"assembly101: unknown sequence\(s\)"):
         local_config(tmp_path, ("seq-z",)).setup().download()
-    with pytest.raises(ValueError, match="never the NAS"):
+    with pytest.raises(ValueError, match="never an HDD share"):
         Assembly101Config(root=Path("/mnt/nas/datasets/assembly101")).setup().download()
     assert hub.fetched == []
+
+
+def test_a_root_on_the_nas_ssd_tier_downloads(tmp_path: Path, hub: HubStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Raw downloads go straight to the NAS SSD tier (2026-11-30); only the HDD shares stay refused."""
+    from dataforge import paths
+
+    monkeypatch.setattr(paths, "NAS_ROOT", tmp_path)
+    monkeypatch.setattr(paths, "NAS_RAW_ROOTS", (tmp_path / "hdd",))
+    local_config(tmp_path, ("seq-a",)).setup().download()
+    assert hub.fetched
 
 
 def test_gated_annotations_warn_and_the_rest_lands(tmp_path: Path, hub: HubStore, capsys: pytest.CaptureFixture[str]) -> None:

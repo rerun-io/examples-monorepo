@@ -8,7 +8,7 @@ With base the dataset publishes one sidecar, ``take.npz``, so the derived layers
 the device pose at each, and the camera record (GoPro rows, Aria calibration document) as JSON.
 """
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -23,9 +23,8 @@ from serde import serde
 from serde.json import to_json
 from simplecv.camera_parameters import Fisheye62Parameters, Fisheye624Parameters
 from simplecv.sensors.camera import fisheye624
-from simplecv.sensors.camera.fisheye62 import project_fisheye62
 
-from dataforge import aria, hands, schema, writing
+from dataforge import aria, hands, projections, schema, writing
 from dataforge.datasets.egoexo4d_body import HmFit, fit_keypoints
 from dataforge.datasets.egoexo4d_source import FPS, KB4, GoproCalib, Take, frame_peaks, sample_frames, stored_size
 from dataforge.identity import SequenceIdentity
@@ -306,24 +305,39 @@ def write_projections(recording: rr.RecordingStream, fit: HmFit, frames: FrameSi
     """The fit's COCO-133 keypoints through every calibrated camera's full lens model (KB4 GoPros, FISHEYE624 Aria)."""
     positions: Float32[ndarray, "t 133 3"] = fit_keypoints(fit, rows)
     world_T_device: Float64[ndarray, "t 4 4"] = frames.world_T_device[rows]
-
-    def pixels() -> Iterator[tuple[str, Float32[ndarray, "t 133 2"]]]:
-        flat: Float64[ndarray, "p 3"] = positions.reshape(-1, 3).astype(np.float64)
-        for rig, calib in enumerate(cameras.gopros, start=1):  # each GoPro's KB4 lens at its stored size
-            camera: Fisheye62Parameters = calib.camera(*stored_size(calib))
-            cam_T_world: Float64[ndarray, "4 4"] = camera.extrinsics.cam_T_world
-            yield schema.coco133_uv_projected_path(rig, 0), project_fisheye62(flat @ cam_T_world[:3, :3].T + cam_T_world[:3, 3], camera).reshape(-1, 133, 2).astype(np.float32)
-        device: aria.DeviceCalibration = aria.DeviceCalibration.from_json(cameras.aria_calib_json, SIDECAR)
-        for cam, stream in enumerate(ARIA_STREAMS):
-            if stream.calibrated:  # in the stored (rotated) orientation
-                calibration: Fisheye624Parameters = logged_calibration(device.camera(stream.name), *cameras.aria_sizes[stream.name])
-                yield schema.coco133_uv_projected_path(EGO_RIG, cam), aria.project_frames(calibration, world_T_device, positions)
-
-    hands.log_projections_property(recording, camera_model=f"{KB4} (GoPros), {FISHEYE624} (Aria)", calibration_source="gopro_calibs.csv; Aria factory calib_json")
-    hands.log_projections(
+    targets: list[tuple[str, projections.ProjectionCamera]] = []
+    for rig, calib in enumerate(cameras.gopros, start=1):  # each GoPro's KB4 lens at its stored size
+        camera: Fisheye62Parameters = calib.camera(*stored_size(calib))
+        targets.append(
+            (
+                schema.coco133_uv_projected_path(rig, 0),
+                projections.ProjectionCamera(
+                    pose=projections.StaticPose(cam_T_world=camera.extrinsics.cam_T_world),
+                    lens=projections.Fisheye62Lens(camera),
+                ),
+            )
+        )
+    device: aria.DeviceCalibration = aria.DeviceCalibration.from_json(cameras.aria_calib_json, SIDECAR)
+    for cam, stream in enumerate(ARIA_STREAMS):
+        if stream.calibrated:  # in the stored (rotated) orientation
+            calibration: Fisheye624Parameters = logged_calibration(device.camera(stream.name), *cameras.aria_sizes[stream.name])
+            targets.append(
+                (
+                    schema.coco133_uv_projected_path(EGO_RIG, cam),
+                    projections.ProjectionCamera(
+                        pose=projections.MovingPose(world_T_cam=world_T_device @ calibration.rig_T_cam.matrix()),
+                        lens=projections.Fisheye624Lens(calibration),
+                    ),
+                )
+            )
+    hands.log_projections_property(
+        recording, camera_model=f"{KB4} (GoPros), {FISHEYE624} (Aria)", calibration_source="gopro_calibs.csv; Aria factory calib_json"
+    )
+    projections.write_projections_layer(
         recording,
-        pixels(),
+        targets,
+        positions,
         times_ns=frames.times_ns[rows],
         frame_indices=rows,
-        confidence=np.isfinite(positions).all(axis=-1).astype(np.float32),
+        confidence=None,
     )

@@ -8,8 +8,8 @@
 //! threads (each closes its device; IIO attributes are restored in reverse order). In zero-copy mode a camera closes when its
 //! thread has ended and the last frame over its buffers has dropped (after the trigger has stopped, so no new frames arrive).
 //!
-//! IMU timestamps are shifted by [`LiveConfig::imu_time_offset_ns`] (default: DataForge's -14.9 ms) onto the camera clock, the
-//! same alignment the catalog (and so the replay dumps) use; the clock guard checks the raw kernel stamps.
+//! IMU timestamps are shifted by [`LiveConfig::imu_time_offset_ns`] (default: from the cap's calibration, [`slam_rs::robocap::imu_time_offset_ns`])
+//! onto the camera clock, the same alignment the catalog (and so the replay dumps) use; the clock guard checks the raw kernel stamps.
 //!
 //! Event order: combined IMU samples go out as soon as they exist; a frameset goes out once every camera's frame for that
 //! trigger instant has arrived (frames within 3 ms) and the IMU has reached its time (or after [`LiveConfig::imu_catchup`]),
@@ -31,7 +31,7 @@ use crate::capture::device::{
 use crate::capture::iio::MotionKind;
 use crate::capture::imu::{ClockCheck, ClockGuard, MAX_ACCEL_GAP_NS};
 use crate::capture::{
-    ACCEL_SCALE, CAMERA_DEVICES, CaptureError, DATAFORGE_IMU_TIME_OFFSET_NS, DEFAULT_RIG_PATH,
+    ACCEL_SCALE, CAMERA_DEVICES, CaptureError, DEFAULT_RIG_PATH,
     GYRO_SCALE, IMU0_ACCEL_IIO, IMU0_GYRO_IIO, ROBOT_JSON, vendor_turned_180,
 };
 use crate::frame::{NUM_CAMERAS, Rig};
@@ -46,11 +46,16 @@ use kornia_staging_sensors::{
 };
 use kornia_staging_sensors::imu::{GapPolicy, ImuCombiner, ImuCombinerConfig};
 
+/// Optional callback receiving each camera's raw V4L2 plane 0 (1920x1080 NV12 colour) at dequeue time.
+pub type Nv12Observer = Arc<dyn Fn(usize, i64, &[u8], std::os::fd::BorrowedFd<'_>) + Send + Sync>;
+
 /// Settings of the live source.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct LiveConfig {
     /// Opt-in nonblocking per-dequeue and matcher diagnostics (`--frame-csv`).
     pub diagnostic: Option<crate::diagnostic::DiagnosticSink>,
+    /// Each camera's raw 1920x1080 NV12 frame (and its DMA-BUF fd) at dequeue, for the colour encoders.
+    pub nv12_observer: Option<Nv12Observer>,
     /// The cap's `rig.json` (the hands need it; SLAM uses the cap's embedded calibration). Its `device` must be this cap's.
     pub rig_path: PathBuf,
     /// The IMU clock guard.
@@ -65,10 +70,9 @@ pub struct LiveConfig {
     pub max_frames_in_flight: u64,
     /// Print the capture counters this often.
     pub report_every: Duration,
-    /// Added to every IIO timestamp after the clock guard: puts the IMU on the camera clock the calibration expects. The default
-    /// is DataForge's RoboCap alignment (`CAMERA_TO_IMU_OFFSET_NS`, Basalt's `kCameraToImuOffsetNs`, the median of Cap A's
-    /// factory Kalibr `timeshift_cam_imu`): the catalog, and so the s66 dump, stores IMU at raw time - 14.9 ms.
-    pub imu_time_offset_ns: i64,
+    /// Added to every IIO timestamp after the clock guard: puts the IMU on the camera clock the calibration expects. `None`
+    /// takes the identified cap's ([`slam_rs::robocap::imu_time_offset_ns`] of its calibration), the shift DataForge applies to the IMU the catalog stores.
+    pub imu_time_offset_ns: Option<i64>,
     /// How frames leave the capture buffers. Zero-copy by default: on Cap A the mapping is cached memory, so readers lose nothing
     /// and the camera threads skip a 2 MB memcpy per frame.
     pub capture: CaptureMode,
@@ -78,6 +82,7 @@ impl Default for LiveConfig {
     fn default() -> Self {
         Self {
             diagnostic: None,
+            nv12_observer: None,
             rig_path: PathBuf::from(DEFAULT_RIG_PATH),
             clock_guard: ClockGuard::default(),
             match_tolerance_ns: 3_000_000,
@@ -85,7 +90,7 @@ impl Default for LiveConfig {
             imu_catchup: Duration::from_millis(40),
             max_frames_in_flight: 24,
             report_every: Duration::from_secs(5),
-            imu_time_offset_ns: DATAFORGE_IMU_TIME_OFFSET_NS,
+            imu_time_offset_ns: None,
             capture: CaptureMode::ZeroCopy,
         }
     }
@@ -130,6 +135,8 @@ pub struct LiveSource {
     health: CaptureHealth,
     deferred: VecDeque<CaptureEvent>,
     options: LiveConfig,
+    /// [`LiveConfig::imu_time_offset_ns`], resolved for this cap.
+    imu_time_offset_ns: i64,
     rx: mpsc::Receiver<CaptureEvent>,
     matcher: FramesetMatcher,
     combiner: ImuCombiner,
@@ -164,6 +171,18 @@ impl LiveSource {
     /// or a device refuses; whatever was opened is closed and restored again.
     pub fn open(options: LiveConfig, stop: Arc<AtomicBool>) -> Result<Self, SourceError> {
         let cap = require_cap().map_err(device_error)?;
+        let imu_time_offset_ns = match options.imu_time_offset_ns {
+            Some(offset) => offset,
+            None => {
+                let document = cap.slam_calibration().ok_or_else(|| {
+                    SourceError::Device(format!("no factory calibration for {}", cap.device()))
+                })?;
+                let calibration = slam_rs::calib::Calibration::<f64>::from_json_str(document)
+                    .map_err(device_error)?;
+                slam_rs::robocap::imu_time_offset_ns(&calibration)
+            }
+        };
+        eprintln!("robocap-live: live IMU time offset {imu_time_offset_ns} ns");
         require_vendor_recorder_stopped().map_err(device_error)?;
         let rig = Rig::load(&options.rig_path)?;
         if rig.device != cap.device() {
@@ -222,6 +241,7 @@ impl LiveSource {
             })
             .map_err(device_error)?,
             options,
+            imu_time_offset_ns,
             rx,
             combiner: ImuCombiner::new(ImuCombinerConfig {
                 max_accel_gap_ns: MAX_ACCEL_GAP_NS,
@@ -267,6 +287,16 @@ impl LiveSource {
                 device.observe_rejected(move |meta, held| {
                     sink.frame(camera, meta, Storage::Rejected, held, None, false)
                 });
+            }
+            if let Some(observer) = source.options.nv12_observer.clone() {
+                let draining = source.shared.clone();
+                device
+                    .observe_plane0_dmabuf(move |meta, plane0, dmabuf_fd| {
+                        if !draining.draining.load(Ordering::Acquire) {
+                            observer(camera, meta.timestamp_ns, plane0, dmabuf_fd);
+                        }
+                    })
+                    .map_err(device_error)?;
             }
             let (tx, shared, stop) = (tx.clone(), source.shared.clone(), source.local_stop.clone());
             let max_in_flight = source.options.max_frames_in_flight;
@@ -495,7 +525,7 @@ impl FrameSource for LiveSource {
                 Ok(CaptureEvent::Scans { kind, scale, scans }) => {
                     for scan in scans {
                         let xyz = scan.raw.map(|v| f64::from(v) * scale);
-                        let t_ns = scan.timestamp_ns + self.options.imu_time_offset_ns;
+                        let t_ns = scan.timestamp_ns + self.imu_time_offset_ns;
                         match kind {
                             MotionKind::Gyro => self.combiner.push_gyro(t_ns, xyz.into()),
                             MotionKind::Accel => self.combiner.push_accel(t_ns, xyz.into()),

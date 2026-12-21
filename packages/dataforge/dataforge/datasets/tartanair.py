@@ -1,8 +1,8 @@
 """TartanAir V2: one trajectory, three camera sets on the same motion, with exact ground truth and a noise-free IMU.
 
-``download`` range-reads the chosen trajectories' members out of the environment-wide zips on Hugging Face (one zip per
-camera and one for the IMU, ``<Env>/Data_<easy|hard>/<archive>.zip``, each holding every trajectory) through
-``dataforge.transports.hf_zip``; ``convert`` writes,
+``download`` fetches the chosen trajectories' members out of the environment-wide zips on Hugging Face (one zip per
+camera and one for the IMU, ``<Env>/Data_<easy|hard>/<archive>.zip``, each holding every trajectory) as parallel byte
+ranges (``dataforge.hub_zip``), for the IMU and the cameras of ``--camera-set`` only; ``convert`` writes,
 per trajectory, one recording for the ``--camera-set`` it is given, so the same motion runs with each camera model:
 
 * ``pinhole``: ``lcam_front`` + ``rcam_front``, 640x640, f = 320 px, 0.25 m baseline (``brown_conrady``, all zero).
@@ -34,28 +34,28 @@ at each end and only frames with a remaining IMU sample at or before them and on
 from __future__ import annotations
 
 import math
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import ClassVar, Literal, TypeAlias
-from zipfile import ZipInfo
+from typing import ClassVar, Literal, Self, TypeAlias
 
-import httpx
 import numpy as np
 import rerun as rr
 import rerun.blueprint as rrb
 from huggingface_hub import HfFileSystem
-from huggingface_hub.errors import HfHubHTTPError
 from jaxtyping import Float64, Int64
 from numpy import ndarray
 from scipy.spatial.transform import Rotation
-from simplecv.imu_calibration import ImuCalibration
+from simplecv.imu_calibration import Gravity, ImuCalibration, ImuTimeShift
 from simplecv.rerun_custom_types import CameraDistortion, PinholeWithDistortion
 
 from dataforge import blueprints, paths, schema, writing
-from dataforge.datasets.base import DataforgeDataset, FrameLimitedConfig
+from dataforge.datasets.base import DataforgeDataset, FrameLimitedConfig, RemoteSequence
+from dataforge.hub_zip import extract_hub_members
 from dataforge.identity import SequenceIdentity
 from dataforge.logging_toolkit import GtTrajectory, ImuChannel, log_camera_source, log_gt_path, log_imu, log_rig_node, log_video_stream
-from dataforge.transports import FetchReport, extract_zip_members, hf_zip, transfer_error
+from dataforge.transports import FetchReport, hf_list_files, hf_zip
 from dataforge.video_encoding import FrameSource, encode_frames_to_mp4, work_dir
 from dataforge.world_up import WORLD_UP_VIEW_COORDINATES
 
@@ -64,7 +64,7 @@ HF_REPO: str = "theairlabcmu/tartanair2"
 HF_REVISION: str = "0d2d145e973832742a2aaa04b7d2ebffc8d82817"
 """The ``theairlabcmu/tartanair2`` revision COLMAP's TartanAir V2 benchmark pins."""
 CameraSet: TypeAlias = Literal["pinhole", "fisheye", "equirect"]
-"""``--camera-set``: which cameras one recording carries; also the catalog dataset (``tartanair-<set>``)."""
+"""``--camera-set``: which cameras one recording carries; also the catalog dataset (``dataforge-tartanair-<set>``)."""
 RIG: int = 0
 """One rig per trajectory."""
 FRAME_PERIOD_NS: int = 100_000_000
@@ -91,6 +91,10 @@ DEFAULT_TRAJECTORIES: tuple[str, ...] = (
     "OldTownFall/hard/P001",
 )
 """The subset: two ArchViz smoke trajectories, a 15 s ArchViz one for VIO start-up, two long outdoor ones."""
+
+
+CHASE: blueprints.ChaseEye = blueprints.ChaseEye("+z", 8.0)
+"""The chase eye of both blueprints: 8 m behind a drone's trail."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,7 +242,7 @@ class TartanAirConfig(FrameLimitedConfig):
     _target: type = field(default_factory=lambda: TartanAirDataset)
     """Dataset class instantiated by ``setup()``."""
     camera_set: CameraSet = "fisheye"
-    """Cameras the recordings carry; also the catalog dataset (``tartanair-<set>``)."""
+    """Cameras the recordings carry; also the catalog dataset (``dataforge-tartanair-<set>``)."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "tartanair-v2")
     """Raw tree, ``<root>/<Env>/Data_<difficulty>/P0NN/``, as the zips name their members."""
     trajectories: tuple[str, ...] = DEFAULT_TRAJECTORIES
@@ -246,14 +250,50 @@ class TartanAirConfig(FrameLimitedConfig):
 
     @property
     def name(self) -> str:
-        """Catalog dataset and identity ``dataset`` part: one per camera set, since one dataset holds one layout."""
+        """Identity ``dataset`` part, and the catalog dataset after the ``dataforge-`` prefix: one per camera set, since one dataset holds one layout."""
         return f"{self.command}-{self.camera_set}"
+
+    @property
+    def smoke_segments(self) -> tuple[str, ...]:
+        """The same two trajectories for every camera set: two of the smallest indoor ones from different environments."""
+        return (
+            "ArchVizTinyHouseDay_hard_P000",  # the default environment's smallest (0.42 GB of the six archives), the old smoke trajectory
+            "ArchVizTinyHouseNight_hard_P001",  # the smallest of the release (0.33 GB): night lighting
+        )
+
+    def with_sequences(self, sequences: tuple[str, ...]) -> Self:
+        """Narrowed to ``sequences`` (``<Env>_<difficulty>_P0NN`` sequence keys), and ``trajectories`` to the same ones, so
+        ``download`` fetches them and ``discover`` finds them."""
+        return replace(self, sequences=sequences, trajectories=tuple("/".join(key.rsplit("_", 2)) for key in sequences))
+
+
+def log_imu_metadata(recording: rr.RecordingStream) -> None:
+    """The synthetic IMU's placeholder noise model, its zero time shift, and the gravity it was generated with."""
+    recording.log(
+        schema.imu_path(RIG, 0),
+        ImuCalibration(
+            gyro_noise_density=1.0e-4,
+            accel_noise_density=1.0e-3,
+            gyro_bias_random_walk=1.0e-5,
+            accel_bias_random_walk=1.0e-4,
+            rate_hz=1e9 / IMU_PERIOD_NS,
+            source="synthetic placeholder: TartanAir's IMU is noise-free (spline of the GT poses); small values keep an estimator from over-trusting it",
+        ),
+        ImuTimeShift(applied_ns=0, source="none applied: frames and IMU are on one synthetic clock"),
+        static=True,
+    )
+    recording.log(schema.WORLD, Gravity(magnitude_ms2=GRAVITY_MS2, source="TartanAir synthesised its IMU with this g"), static=True)
 
 
 class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
-    """Range-extracts TartanAir V2 trajectories and converts them into base and gt layers for one camera set."""
+    """Range-extracts TartanAir V2 trajectories and converts them into base, gt and sensor_metadata layers for one camera set."""
 
-    layers: tuple[str, ...] = (paths.BASE_LAYER, paths.GT_LAYER)
+    layers: tuple[str, ...] = (paths.BASE_LAYER, paths.GT_LAYER, paths.SENSOR_METADATA_LAYER)
+
+    final_per_raw = 0.05
+    """One camera set's layers per byte of the archives ``download`` reads for that set (``imu`` and its cameras): fisheye
+    0.051 (93 MB from 1.84 GB, the three smoke trajectories, 2026-12-07); the earlier 0.018 fisheye / 0.009 pinhole per byte of
+    all six archives scale to about 0.046 / 0.05 with each set's share of them."""
 
     def __init__(self, config: TartanAirConfig) -> None:
         super().__init__(config)
@@ -265,24 +305,62 @@ class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
         return self.config.root / environment / f"Data_{difficulty}" / number
 
     def download(self) -> None:
-        """Fetch every camera of every set, the IMU and the pose files of each trajectory; complete members are skipped."""
-        archives: tuple[str, ...] = ("imu", *(f"image_{camera.name}" for cameras in CAMERA_SETS.values() for camera in cameras))
-        filesystem: HfFileSystem = HfFileSystem()
+        """Fetch this camera set's images, the IMU and the pose file of each trajectory; complete members are skipped.
+
+        ``pose_lcam_front.txt`` ships in every left camera's zip, so every set's first zip carries it.
+        """
         report: FetchReport = FetchReport()
+        prefixes: defaultdict[str, list[str]] = defaultdict(list)  # "<Env>/Data_<difficulty>" -> its trajectories' member prefixes
         for trajectory in self.config.trajectories:
             prefix: str = f"{self.trajectory_dir(trajectory).relative_to(self.config.root).as_posix()}/"
-            for archive in archives:
-                zip_path: str = f"{prefix.rsplit('/', 2)[0]}/{archive}.zip"
-                try:
-                    with hf_zip(filesystem, HF_REPO, HF_REVISION, zip_path) as zip_file:
-                        members: list[ZipInfo] = [info for info in zip_file.infolist() if info.filename.startswith(prefix) and not info.is_dir()]
-                        if not members:
-                            raise FileNotFoundError(f"{zip_path} at {HF_REVISION} holds no member under {prefix}")
-                        extract_zip_members(zip_file, members, self.config.root, report)
-                except (HfHubHTTPError, httpx.HTTPError) as error:
-                    raise transfer_error(f"{HF_REPO}@{HF_REVISION[:8]}/{zip_path}", error) from None
-                print(f"{trajectory} {archive}: {len(members)} members")
+            prefixes[prefix.rsplit("/", 2)[0]].append(prefix)
+        for folder, chosen in prefixes.items():  # one read of each zip for every trajectory it holds
+            extract_hub_members(HF_REPO, HF_REVISION, [f"{folder}/{archive}.zip" for archive in self.archives()], chosen, self.config.root, report)
         print(f"tartanair: {report.summary()}")
+
+    def archives(self) -> tuple[str, ...]:
+        """The zips ``download`` reads: ``imu`` and this set's ``image_<camera>``."""
+        return ("imu", *(f"image_{camera.name}" for camera in self.cameras))
+
+    def remote_sequences(self) -> list[RemoteSequence]:
+        """Every trajectory of the release (``<Env>_<difficulty>_P0NN``, grouped by environment), from one Hub listing and the
+        central directory of each environment-difficulty's ``imu.zip``; nothing is extracted.
+
+        ``size_bytes`` is an estimate: a trajectory's share of the archives ``download`` reads (``imu`` and this camera set's
+        images) is its share of the uncompressed IMU bytes, which grow with its frame count. ``files`` is empty: the
+        trajectory's members are extracted from archives every trajectory of the environment shares.
+        """
+        archives: set[str] = set(self.archives())
+        zips: dict[str, int] = defaultdict(int)  # "<Env>/Data_<difficulty>" -> bytes of the archives download reads
+        for file in hf_list_files(HF_REPO, HF_REVISION):
+            folder, _, name = file.path.rpartition("/")
+            if name.removesuffix(".zip") in archives:
+                zips[folder] += file.size_bytes
+        filesystem: HfFileSystem = HfFileSystem()
+
+        def imu_bytes(folder: str) -> dict[str, int]:
+            """Uncompressed IMU bytes per trajectory (``<Env>/Data_<difficulty>/P0NN``) in ``<folder>/imu.zip``."""
+            shares: dict[str, int] = defaultdict(int)
+            with hf_zip(filesystem, HF_REPO, HF_REVISION, f"{folder}/imu.zip") as zip_file:
+                for info in zip_file.infolist():
+                    shares["/".join(info.filename.split("/")[:3])] += info.file_size
+            return shares
+
+        with ThreadPoolExecutor(16) as pool:
+            shares: list[dict[str, int]] = list(pool.map(imu_bytes, sorted(zips)))
+        rows: list[RemoteSequence] = []
+        for folder, trajectories in zip(sorted(zips), shares, strict=True):
+            total: int = sum(trajectories.values())
+            for trajectory, size in sorted(trajectories.items()):
+                environment, difficulty, number = trajectory.split("/")
+                key: str = f"{environment}_{difficulty.removeprefix('Data_')}_{number}"
+                rows.append(RemoteSequence(key, round(zips[folder] * size / total), (), group=environment))
+        return rows
+
+    def raw_files(self, identity: SequenceIdentity, source: TrajectorySource) -> tuple[Path, ...]:
+        """Every file under the trajectory's folder: the Hub serves it again, and download skips the members on disk. Without
+        it a tier kept all its raw (the small tier of tartanair-fisheye is ~2 TB of zips for 100 GB of layers)."""
+        return tuple(path for path in source.directory.rglob("*") if path.is_file())
 
     def discover(self) -> list[tuple[SequenceIdentity, TrajectorySource]]:
         """Every configured trajectory whose poses, IMU and this set's cameras are on disk."""
@@ -295,7 +373,7 @@ class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
         return found
 
     def convert(self, identity: SequenceIdentity, source: TrajectorySource, *, force: bool) -> Path:
-        """Write the pending base and gt layers of one trajectory, after reading and checking its clocks."""
+        """Write the pending base, gt and sensor_metadata layers of one trajectory, after reading and checking its clocks."""
         targets, pending = self.pending_layers(identity, force=force, roots=[self.config.root])
         poses: Float64[ndarray, "n 7"] = np.loadtxt(source.directory / "pose_lcam_front.txt", ndmin=2)
         gyro_ned, accel_ned = read_imu(source.directory / "imu")
@@ -310,6 +388,7 @@ class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
             {
                 paths.BASE_LAYER: lambda recording: self.write_base(recording, identity, source, frames, imu, gyro_ned, accel_ned),
                 paths.GT_LAYER: lambda recording: self.write_gt(recording, gt, frames_ns),
+                paths.SENSOR_METADATA_LAYER: log_imu_metadata,
             },
         )
         return targets[paths.BASE_LAYER]
@@ -324,7 +403,8 @@ class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
         gyro_ned: Float64[ndarray, "n_imu 3"],
         accel_ned: Float64[ndarray, "n_imu 3"],
     ) -> None:
-        """Videos and calibration of this set's cameras, the IMU in the rig frame with its synthetic noise model, the properties."""
+        """Videos and calibration of this set's cameras, the IMU samples in the rig frame, the properties."""
+        rr.log("/", WORLD_UP_VIEW_COORDINATES["+z"], static=True, recording=recording)
         log_rig_node(recording, RIG, reference="imu_00", num_cameras=len(self.cameras), name="tartanair", kind="ego")
         frames_ns: Int64[ndarray, "k"] = frames * FRAME_PERIOD_NS
         with work_dir(f"{identity.recording_id}-") as work:
@@ -359,24 +439,6 @@ class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
         gyro: Float64[ndarray, "m 3"] = imu_in_rig(gyro_ned[imu])
         accel: Float64[ndarray, "m 3"] = imu_in_rig(accel_ned[imu])
         log_imu(recording, RIG, 0, gyro=ImuChannel(imu_ns, gyro), accel=ImuChannel(imu_ns, accel), name="imu")
-        imu_node: str = schema.imu_path(RIG, 0)
-        recording.log(
-            imu_node,
-            ImuCalibration(
-                gyro_noise_density=1.0e-4,
-                accel_noise_density=1.0e-3,
-                gyro_bias_random_walk=1.0e-5,
-                accel_bias_random_walk=1.0e-4,
-                rate_hz=1e9 / IMU_PERIOD_NS,
-                source="synthetic placeholder: TartanAir's IMU is noise-free (spline of the GT poses); small values keep an estimator from over-trusting it",
-            ),
-            static=True,
-        )
-        recording.log(
-            imu_node,
-            rr.AnyValues(applied_time_shift_ns=0, time_shift_source="none: frames and IMU are on one synthetic clock", gravity_ms2=GRAVITY_MS2),
-            static=True,
-        )
         self.timer.capture_s = float(frames_ns[-1] - frames_ns[0]) / 1e9
         environment, difficulty, number = source.directory.parts[-3:]
         writing.send_capture_properties(
@@ -395,8 +457,7 @@ class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
         )
 
     def write_gt(self, recording: rr.RecordingStream, gt: GtTrajectory, frames_ns: Int64[ndarray, "k"]) -> None:
-        """world_T_rig at every kept frame (exact, from ``pose_lcam_front.txt``), the path and its trail, the Z-up world."""
-        rr.log("/", WORLD_UP_VIEW_COORDINATES["+z"], static=True, recording=recording)
+        """world_T_rig at every kept frame (exact, from ``pose_lcam_front.txt``), the path and its trail."""
         log_gt_path(recording, RIG, gt, frame_times_ns=frames_ns)
         recording.send_property(
             "gt",
@@ -415,7 +476,7 @@ class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
             [blueprints.camera_view(camera.name, RIG, index, contents=[schema.video_path(RIG, index)]) for index, camera in enumerate(self.cameras)],
             rig=RIG,
             run_source=schema.GT_RUN_SOURCE,
-            eye_controls=blueprints.follow_eye_controls((0.0, 0.0, 1.0), (0.0, -1.0, 0.0)),
+            chase=CHASE,
             plots=blueprints.imu_plots(RIG, 0),
         )
 
@@ -425,6 +486,18 @@ class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
             len(self.cameras),
             rig=RIG,
             run_source=schema.GT_RUN_SOURCE,
-            eye_controls=blueprints.follow_eye_controls((0.0, 0.0, 1.0), (0.0, -1.0, 0.0)),
+            chase=CHASE,
             front_pane=blueprints.camera_view(self.cameras[0].name, RIG, 0, contents=[schema.video_path(RIG, 0)]),
         )
+
+    def table_fields(self) -> writing.TableFields:
+        """Which trajectory, how long and how far, on every card and table row, ordered by environment."""
+        fields: tuple[writing.TableField, ...] = (
+            writing.TableField("property:capture:environment", "environment"),
+            writing.TableField("property:capture:difficulty", "difficulty"),
+            writing.TableField("property:capture:trajectory", "trajectory"),
+            writing.TableField("property:capture:num_frames", "frames"),
+            writing.TableField("property:capture:duration_s", "duration_s"),
+            writing.TableField("property:gt:trajectory_len_m", "gt path m"),
+        )
+        return writing.TableFields(cards=fields, table=fields, sort_by="property:capture:environment")

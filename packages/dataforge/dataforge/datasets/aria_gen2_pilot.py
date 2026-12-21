@@ -98,20 +98,34 @@ class AriaGen2PilotConfig(FrameLimitedConfig):
     """Source selection; ``download`` writes only beneath ``root``, convert output follows DATAFORGE_OUTPUT_ROOT."""
 
     command: ClassVar[str] = "aria_gen2_pilot"
-    """CLI and catalog dataset name."""
+    """CLI name."""
     _target: type = field(default_factory=lambda: AriaGen2PilotDataset)
     """Dataset constructor."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "aria_gen2_pilot")
     """Release root: ``MANIFEST_FILE`` and one directory per sequence (the source may live on the NAS)."""
-    sequences: tuple[str, ...] | None = None
-    """Subset of the 12 release names; None downloads every one and discovers all complete local sources."""
     url_file: Path | None = None
     """``AriaGen2PilotDataset_download_urls*.json`` from projectaria.com: ``download`` fetches with it; discovery and
     convert never need it."""
 
+    @property
+    def smoke_segments(self) -> tuple[str, ...]:
+        """Two of the 12 sequences, 5.1 GB of download (sizes of ``--list-remote``, 2026-12-07)."""
+        return (
+            "cook_0",  # the smallest (2.30 GB); the simplecv parity and timing reference
+            "walk_0",  # walking (2.82 GB): the only activity where the wearer moves through the room, so the trail and the world matter
+        )
+
 
 class AriaGen2PilotDataset(DataforgeDataset[AriaGen2PilotConfig, Path]):
     """One recording identity across sensors, measured hands and derived pixels."""
+
+    trail_rigs: ClassVar[tuple[int, ...]] = (0,)
+    """The glasses: the moving rig(s) whose head trail ``dataforge-trail`` derives."""
+
+    selects_in_discover = True
+    """``discover()`` takes exact sequence keys and fails on one it cannot find."""
+    download_selects = True
+    """``download()`` fetches only the selected sequences."""
 
     layers: tuple[str, ...] = (paths.BASE_LAYER, paths.HAND_POSE_LAYER, paths.PROJECTIONS_LAYER)
 
@@ -122,14 +136,20 @@ class AriaGen2PilotDataset(DataforgeDataset[AriaGen2PilotConfig, Path]):
             raise FileNotFoundError(f"no {MANIFEST_FILE} in {self.config.root}; run `dataforge-download aria_gen2_pilot --url-file <URL file>` first")
         return read_json(path, Manifest)
 
+    final_per_raw: ClassVar[float] = 0.108
+    """Measured 2026-12-07 on all 12 sequences (``/mnt/nas/datasets/dataforge-aria_gen2_pilot-rrd``, written 2026-10-05):
+    3.82 GB of base + hand_pose + projections from 35.3 GB of download."""
+
     def remote_sequences(self) -> list[RemoteSequence]:
-        """Each release sequence with the bytes ``download`` fetches for it and the files it leaves."""
+        """Each release sequence with the bytes ``download`` fetches for it and the files it leaves, grouped by activity
+        (``clean``, ``cook``, ``eat``, ``play``, ``walk``: the name before the take number)."""
         manifest: Manifest = manifest_of(read_url_file(self.config.url_file)) if self.config.url_file is not None else self.manifest()
         return [
             RemoteSequence(
                 key=name,
                 size_bytes=sum(getattr(files, kind).file_size_bytes for kind in FETCHED),
                 files=tuple(f"{name}/{relative}" for relative in FETCHED.values()),
+                group=name.rsplit("_", 1)[0],
             )
             for name, files in manifest.sequences.items()
         ]

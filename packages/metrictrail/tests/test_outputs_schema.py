@@ -171,11 +171,11 @@ def test_a_video_run_frames_the_input_video_and_plays_video_time() -> None:
     frame_dir = frame_view(has_video=False, has_capture=True, background=rr.blueprint.Background(color=(0, 0, 0)))
     assert str(frame_dir.origin) == entities.CAM and frame_dir.contents == [entities.CAM_RGB, entities.CAM_PATCHES]
     playing = time_panel(has_video=True)
-    assert str(playing.timeline) == entities.VIDEO_TIMELINE and str(playing.play_state) == "playing" and str(playing.loop_mode) == "all"
+    assert str(playing.timeline) == entities.VIDEO_TIMELINE and str(playing.loop_mode) == "all"
     assert str(time_panel(has_video=False).timeline) == entities.FRAME_TIMELINE
-    # A live run logs the whole video first; the app moves the cursor to each tracked frame, so the panel waits paused.
+    # A live run logs the whole video first; the app moves the cursor to each tracked frame, so the panel does not loop.
     live = time_panel(has_video=True, live=True)
-    assert str(live.timeline) == entities.VIDEO_TIMELINE and str(live.play_state) == "paused"
+    assert str(live.timeline) == entities.VIDEO_TIMELINE and live.loop_mode is None
 
 
 def test_without_gt_the_world_hangs_in_dpvos_frame_and_the_live_camera_rides_the_final_trajectory(tmp_path: Path) -> None:

@@ -11,8 +11,11 @@ from types import GenericAlias
 from typing import Any, Literal, TypeVar
 from zipfile import ZipFile
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.csv as pacsv
+from jaxtyping import Float64
+from numpy import ndarray
 from serde import SerdeError, from_dict
 from serde.json import from_json
 from serde.yaml import from_yaml
@@ -94,3 +97,54 @@ def read_csv_columns(path: Path, columns: dict[str, pa.DataType]) -> pa.Table:
         if pa.types.is_integer(kind) and table.column(name).null_count:
             raise ValueError(f"{path}: {name} has empty cells")
     return table
+
+
+_FLAT_CSV_READ_OPTS: pacsv.ReadOptions = pacsv.ReadOptions(
+    autogenerate_column_names=True,
+    block_size=64 * 1024 * 1024,
+    use_threads=False,
+)
+
+
+def read_csv_float_matrix(
+    csv_bytes: bytes,
+    *,
+    n_cols: int,
+    expected_rows: int,
+    null_values: list[str] | None = None,
+    allow_nulls: bool = False,
+    context: str = "CSV float matrix",
+) -> Float64[ndarray, "r c"]:
+    """Parse headerless numeric CSV bytes into a contiguous ``Float64[ndarray, "r c"]`` via Arrow C++.
+
+    Always parses as IEEE-754 float64 so downstream float32 casts match Python ``json.loads`` bit-for-bit.
+    """
+    if expected_rows == 0:
+        return np.empty((0, n_cols), dtype=np.float64)
+    if not csv_bytes:
+        raise ValueError(f"{context}: expected {expected_rows} x {n_cols}, got empty buffer")
+    if not csv_bytes.endswith(b"\n"):
+        csv_bytes = csv_bytes + b"\n"
+    conv: pacsv.ConvertOptions = pacsv.ConvertOptions(
+        column_types={f"f{i}": pa.float64() for i in range(n_cols)},
+        null_values=null_values,
+        strings_can_be_null=allow_nulls,
+    )
+    try:
+        table: pa.Table = pacsv.read_csv(pa.py_buffer(csv_bytes), read_options=_FLAT_CSV_READ_OPTS, convert_options=conv)
+    except pa.ArrowInvalid as error:
+        raise ValueError(f"{context}: {error}") from error
+    if table.num_rows != expected_rows or table.num_columns != n_cols:
+        raise ValueError(f"{context}: expected {expected_rows} x {n_cols}, got {table.num_rows} x {table.num_columns}")
+    if table.column(0).num_chunks > 1:
+        table = table.combine_chunks()
+    out: Float64[ndarray, "r c"] = np.empty((expected_rows, n_cols), dtype=np.float64)
+    for col_idx in range(n_cols):
+        arr: pa.Array = table.column(col_idx).chunk(0)
+        if arr.null_count == 0:
+            out[:, col_idx] = np.frombuffer(arr.buffers()[1], dtype=np.float64, count=len(arr), offset=arr.offset * 8)
+        elif not allow_nulls:
+            raise ValueError(f"{context}: found null")
+        else:
+            out[:, col_idx] = arr.to_numpy(zero_copy_only=False)
+    return out

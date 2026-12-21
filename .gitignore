@@ -103,6 +103,7 @@ packages/monoprior/data/
 packages/metrictrail/data/
 packages/colsfm/data/
 packages/fdanyone-rerun/data/
+packages/viewnext-rerun/data/
 packages/simplecv/data/
 packages/mvs/data/
 packages/gauss-surf/data/
@@ -195,3 +196,6 @@ packages/pipelines/data/
 packages/selfcap-curate/data/
 
 packages/selfcap-soma/data/
+
+packages/live-splat/data/
+packages/k1-stereo/data/

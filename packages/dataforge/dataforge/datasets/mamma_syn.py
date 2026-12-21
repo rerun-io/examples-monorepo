@@ -25,8 +25,8 @@ from numpy import ndarray
 
 from dataforge import blueprints, hands, paths, schema, transports, writing
 from dataforge.clocks import frame_times
-from dataforge.datasets.base import DataforgeDataset
-from dataforge.datasets.mamma import MammaConfig, layout, scene_view, select_sequences
+from dataforge.datasets.base import DataforgeDataset, RemoteSequence
+from dataforge.datasets.mamma import MammaConfig, layout, refuse_selection_without_fetch_into, scene_view, select_sequences
 from dataforge.datasets.mamma_body import PosedPerson, SmplxBody, fetch_models
 from dataforge.datasets.mamma_layers import (
     MASK_DOWNSCALE,
@@ -38,7 +38,6 @@ from dataforge.datasets.mamma_layers import (
     decode_gray,
     log_cameras,
     log_person_masks,
-    palette_png,
     row_lists,
     stored_pixels,
     stored_size,
@@ -48,7 +47,7 @@ from dataforge.datasets.mamma_layers import (
     write_visibility,
 )
 from dataforge.datasets.mamma_source import VERTICES, PersonFit, SmplxModel
-from dataforge.datasets.mamma_syn_download import MAMMASYN_REPO, MAMMASYN_REVISION, fetch_proof, verify_syn
+from dataforge.datasets.mamma_syn_download import MAMMASYN_REPO, MAMMASYN_REVISION, family_files, fetch_proof, verify_syn
 from dataforge.datasets.mamma_syn_source import (
     BEDLAM_DATASET,
     BEDLAM_NUMBERING_FPS,
@@ -90,6 +89,7 @@ from dataforge.logging_toolkit import (
     log_video_stream,
     time_column,
 )
+from dataforge.masks import palette_png
 from dataforge.records import read_json
 from dataforge.timing import SequenceTimer
 from dataforge.transports import HfFileInfo
@@ -503,7 +503,10 @@ def write_contacts(recording: rr.RecordingStream, people: list[PersonFit], posed
 
 def syn_download(config: MammaConfig, family: SynFamily, selected: Callable[[], list[tuple[Path, list[str]]]]) -> None:
     """Fetch the SMPL-X models and verify the family's shards in place against the pinned Hub listing; with ``fetch_into``,
-    fetch the shards holding the chosen sequences (``selected``: each one's directory and shard names) and compare them."""
+    fetch the shards holding the chosen sequences (``selected``: each one's directory and shard names) and compare them.
+
+    ``selected`` reads the dataset's discovery, which fails on a key it cannot find, before the first proof fetch."""
+    refuse_selection_without_fetch_into(config)
     fetched: int = fetch_models(config.model_root)
     listing: list[HfFileInfo] = transports.hf_list_files(MAMMASYN_REPO, MAMMASYN_REVISION)
     files, problems = verify_syn(config.root, family, listing)
@@ -524,6 +527,11 @@ def syn_download(config: MammaConfig, family: SynFamily, selected: Callable[[], 
 
 class MammaSynDataset(DataforgeDataset[MammaConfig, SynSequence]):
     """Convert one MammaSyn sequence at a time from the shards in place."""
+
+    selects_in_discover = True
+    """``discover()`` takes exact sequence keys (``select_sequences``)."""
+    download_selects = True
+    """``download()`` takes a selection only with ``--fetch-into`` (it refuses one without) and checks every key first."""
 
     layers = SYN_LAYERS
 
@@ -548,6 +556,46 @@ class MammaSynDataset(DataforgeDataset[MammaConfig, SynSequence]):
         root: Path = parent / str(os.getpid())
         root.mkdir(exist_ok=True)
         return root
+
+    def raw_files(self, identity: SequenceIdentity, source: SynSequence) -> tuple[Path, ...]:
+        """The sequence's shards and its metadata.json, as the Hub ships them."""
+        return (*source.shards, source.metadata)
+
+    final_per_raw = 0.0104
+    """The full renders run (2,112 sequences, ``docs/mamma-syn.md`` Timing): 5.68 TB of shards became 58.8 GB of rrds (97x)."""
+
+    def listed_sequences(self) -> dict[str, list[HfFileInfo]]:
+        """Every render sequence of the pinned Hub listing (``<dataset>/<sequence>``: its shards and ``metadata.json``), by key.
+        A directory without ``metadata.json`` or under 1 MB of shards (the release's three broken ones, which discovery skips)
+        is left out."""
+        directories: dict[str, list[HfFileInfo]] = defaultdict(list)
+        for info in family_files(transports.hf_list_files(MAMMASYN_REPO, MAMMASYN_REVISION), "syn"):
+            directories[info.path.rsplit("/", 1)[0].split("/", 1)[1]].append(info)
+        return {
+            key: files
+            for key, files in sorted(directories.items())
+            if any(info.path.endswith("/metadata.json") for info in files) and sum(info.size_bytes for info in files if info.path.endswith(".tar")) > 1_000_000
+        }
+
+    def remote_sequences(self) -> list[RemoteSequence]:
+        """Every listed render sequence (``listed_sequences``), grouped by dataset directory (motion source, rig spread, render batch)."""
+        return [
+            RemoteSequence(key, sum(info.size_bytes for info in files), tuple(f"{SYN_DIR}/{info.path}" for info in files), group=key.split("/")[0])
+            for key, files in self.listed_sequences().items()
+        ]
+
+    def remote_files(self) -> transports.RemoteFiles:
+        """One row per selected render sequence: its shards and ``metadata.json`` from the gated Hub repo (the local token signs
+        them); the SMPL-X models come first."""
+        listed: dict[str, list[HfFileInfo]] = self.listed_sequences()
+        unknown: list[str] = [key for key in self.config.sequences or () if key not in listed]
+        if unknown:
+            raise ValueError(f"mamma-syn: {unknown} are not render sequences of the pinned Hub listing")
+        fetch_models(self.config.model_root)
+        rows: dict[str, list[HfFileInfo]] = listed if self.config.sequences is None else {key: listed[key] for key in self.config.sequences}
+        return transports.RemoteFiles(
+            {key: transports.hf_jobs(MAMMASYN_REPO, files, local_dir=self.config.root / SYN_DIR, revision=MAMMASYN_REVISION) for key, files in rows.items()}
+        )
 
     def download(self) -> None:
         syn_download(self.config, "syn", lambda: [(sequence.directory, [shard.name for shard in sequence.shards]) for _, sequence in self.discover()])
@@ -757,7 +805,7 @@ def frame_pixels(K: Float64[ndarray, "t 3 3"], points: Float32[ndarray, "t n 3"]
 
 def write_bedlam_projections(recording: rr.RecordingStream, labels: BedlamLabels, posed: list[PosedPerson], clock: Clock) -> None:
     """Every person's camera-frame keypoints through the camera's K at each frame."""
-    recording.send_property(paths.PROJECTIONS_LAYER, rr.AnyValues(derived_from="coco133_xyz", camera_model="pinhole", calibration_source="each frame's label cam_int"))
+    hands.log_projections_property(recording, camera_model="pinhole", calibration_source="each frame's label cam_int")
     for pose in posed:
         hands.log_keypoints2d(
             recording,
@@ -777,6 +825,11 @@ def bedlam_visibility(read: CameraRead[BedlamView], labels: BedlamLabels, posed:
 
 class MammaBedlamDataset(DataforgeDataset[MammaConfig, BedlamClip]):
     """Convert one BEDLAM clip at a time from the shards in place, in its camera frame."""
+
+    selects_in_discover = True
+    """``discover()`` takes exact sequence keys (``select_sequences``)."""
+    download_selects = True
+    """``download()`` takes a selection only with ``--fetch-into`` (it refuses one without) and checks every key first."""
 
     layers = SYN_LAYERS
 
@@ -862,7 +915,7 @@ class MammaBedlamDataset(DataforgeDataset[MammaConfig, BedlamClip]):
     def default_blueprint(self) -> rrb.Blueprint:
         """The scene beside the camera: closeup clips are portrait, and a pane under the scene showed them ~102x180 px."""
         pane: rrb.Spatial2DView = blueprints.camera_view("Camera", 1, 0)
-        return rrb.Blueprint(rrb.Horizontal(scene_view(1), pane), rrb.TimePanel(timeline=schema.TIMELINE, state="collapsed"), collapse_panels=True)
+        return rrb.Blueprint(rrb.Horizontal(scene_view(1), pane), blueprints.time_panel(), collapse_panels=True)
 
     def table_blueprint(self) -> rrb.Blueprint:
         return blueprints.exoego_table_blueprint(scene_view(1, card=True), blueprints.camera_view("Camera", 1, 0))

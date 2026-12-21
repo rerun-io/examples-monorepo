@@ -14,6 +14,7 @@ from colsfm.config import (
     CusfmConfig,
     KeyframeSelectionConfig,
     PoseGraphConfig,
+    PriorOverlapConfig,
     read_config_directory,
     read_config_message,
 )
@@ -184,7 +185,12 @@ def test_the_insta360_cube_profile_is_its_base_with_looser_loop_gates_and_the_pr
         base.pose_graph, connected_keyframe_num=2, good_loop_threshold=40.0, loop_edge_translation_threshold_meters=3.0,
         loop_edge_rotation_threshold_degrees=180.0, loop_max_prior_translation_m=1.5, loop_max_prior_rotation_deg=10.0,
     )
-    assert cube == replace(base, profile="insta360-cube", pose_graph=pose_graph)
+    assert cube.pose_graph.prior_overlap is not None
+    assert cube.pose_graph.prior_overlap.pairs_per_image == 4
+    assert cube.vision_mapping.max_merge_pixel_error == pytest.approx(5.0)
+    pose_graph = replace(pose_graph, prior_overlap=PriorOverlapConfig(pairs_per_image=4))
+    mapping = replace(base.vision_mapping, max_merge_pixel_error=5.0)
+    assert cube == replace(base, profile="insta360-cube", pose_graph=pose_graph, vision_mapping=mapping)
     assert sorted(path.name for path in (configs / "insta360-cube").iterdir()) == ["colsfm.toml", "pose_graph_config.pb.txt"]
 
 

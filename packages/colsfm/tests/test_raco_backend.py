@@ -1,4 +1,4 @@
-"""The `raco` feature and matching backends: batched RaCo-ALIKED and LightGlue+.
+"""The `raco` feature backend: batched RaCo-ALIKED.
 
 **Two halves, gated differently.** The first half is pure contracts — the
 normalisation round trip between extractor and matcher, the size grid, the
@@ -40,39 +40,12 @@ from colsfm.database import ImagePair, KeypointsXY, create_database, read_descri
 from colsfm.features import BLOB_MAX_KEYPOINTS, ExtractionReport, FeatureOptions, RacoEngineChoice, extract_features
 from colsfm.frames_meta import FRAMES_META_NAME, CameraParams, FramesMeta, KeyframeMeta, read_frames_meta
 from colsfm.matching import MatchingOptions, MatchReport, match_pairs
-from colsfm.pairs import select_pairs
-from colsfm.pipeline import run_pipeline
-from colsfm.run_config import PipelineOptions
-from colsfm.run_report import PipelineSummary
 
 pytest.importorskip("tensorrt", reason="the raco backend needs the tensorrt package")
 pytest.importorskip("cuda.bindings.runtime", reason="the raco backend allocates through cuda-python")
 
 BLOB_DESCRIPTOR_DIM: int = 128
 """RaCo-ALIKED's descriptor width, and LightGlue+'s `desc0`/`desc1` binding width."""
-
-MIN_MEDIAN_INLIERS: int = 250
-"""Lower band on the median verified matches per pair; the blob's Galileo median is 430."""
-
-MAX_MEDIAN_INLIERS: int = 650
-"""Upper band on the same, i.e. SSC's target plus its 30 % tolerance."""
-
-SMOKE_MIN_INTER_FRAME_DISTANCE_M: float = 0.5
-"""`feature_extractor_main`'s own default gates, 0.5 m with `SMOKE_MIN_INTER_FRAME_ROTATION_DEGREES`; keep 34 of Galileo's 226 keyframes.
-
-The same subset `tests/colsfm/test_pipeline.py` and the TensorRT smoke run on."""
-
-SMOKE_MIN_INTER_FRAME_ROTATION_DEGREES: float = 5.0
-"""Stated, not inherited: colsfm's own default is 15 deg (`DEFAULT_MIN_INTER_FRAME_ROTATION_DEGREES`), which keeps 14 keyframes."""
-
-SMOKE_MIN_REGISTERED_IMAGES: int = 30
-"""Of the 34 selected keyframes, at least this many must end up registered."""
-
-SMOKE_MIN_MEAN_MATCHES: int = 40
-"""Lower band on the mean verified matches per pair over the 34-frame selection."""
-
-SMOKE_MAX_MEAN_MATCHES: int = 650
-"""Upper band on the same: SSC's target plus its tolerance."""
 
 FP16_EDGE_TOLERANCE_PX: float = 1.0
 """How far outside the image an FP16 engine's edge keypoint may land.
@@ -93,9 +66,8 @@ def _raco_models_available() -> bool:
     import torch
 
     from colsfm.features_raco import RACO_DYNAMIC_ONNX_PATH, RACO_ONNX_PATH
-    from colsfm.model_assets import RACO_LIGHTGLUE_ONNX_PATH
 
-    if not RACO_ONNX_PATH.is_file() or not RACO_DYNAMIC_ONNX_PATH.is_file() or not RACO_LIGHTGLUE_ONNX_PATH.is_file():
+    if not RACO_ONNX_PATH.is_file() or not RACO_DYNAMIC_ONNX_PATH.is_file():
         return False
     return torch.cuda.is_available()
 
@@ -120,7 +92,7 @@ def test_the_matcher_frame_is_the_exact_inverse_of_the_extractor_mapping() -> No
     costs matches — so it is asserted directly rather than through match counts.
     """
     from colsfm.features_native import normalized_to_pixels
-    from colsfm.matching_trt import normalize_keypoints_raco
+    from colsfm.matching_raco_batched import normalize_keypoints_raco
 
     generator: np.random.Generator = np.random.default_rng(0)
     normalized_xy: Float32[ndarray, "num_keypoints 2"] = generator.uniform(-1.0, 1.0, size=(512, 2)).astype(np.float32)
@@ -128,22 +100,6 @@ def test_the_matcher_frame_is_the_exact_inverse_of_the_extractor_mapping() -> No
     recovered: Float32[ndarray, "1 num_keypoints 2"] = normalize_keypoints_raco(pixels_xy, 1920, 1200)
     assert recovered.shape == (1, 512, 2)
     assert np.allclose(recovered[0], normalized_xy, atol=1e-6)
-
-
-def test_the_blob_normalisation_would_not_have_been_the_inverse() -> None:
-    """The two graphs really do want different frames, so the split is not cosmetic.
-
-    Guards the reason `KeypointNormalizer` exists: on a 1920x1200 image the blob's
-    normalisation agrees with RaCo's in x and disagrees in y by `H / W`. If a
-    refactor ever collapsed the two, this is what would fail.
-    """
-    from colsfm.matching_trt import normalize_keypoints, normalize_keypoints_raco
-
-    keypoints_xy: KeypointsXY = np.asarray([[0.0, 0.0], [1919.0, 1199.0], [960.0, 600.0]], dtype=np.float32)
-    blob: Float32[ndarray, "1 3 2"] = normalize_keypoints(keypoints_xy, 1920, 1200)
-    raco: Float32[ndarray, "1 3 2"] = normalize_keypoints_raco(keypoints_xy, 1920, 1200)
-    assert np.allclose(blob[0, :, 0], raco[0, :, 0], atol=2e-3)
-    assert not np.allclose(blob[0, :, 1], raco[0, :, 1], atol=1e-2)
 
 
 def test_the_batch_size_is_checked_against_the_graphs_profile(tmp_path: Path, galileo_input: FramesMeta) -> None:
@@ -266,8 +222,8 @@ def test_a_full_size_raco_context_fits_the_memory_budget(choice: RacoEngineChoic
 @pytest.fixture(scope="module")
 def raco_stereo_frame(
     galileo_input: FramesMeta, galileo_input_dir: Path, tmp_path_factory: pytest.TempPathFactory
-) -> tuple[Path, list[ImagePair], ExtractionReport, MatchReport]:
-    """Extract and match one Galileo rig frame through both RaCo backends.
+) -> tuple[Path, ExtractionReport]:
+    """Extract one Galileo rig frame with RaCo.
 
     Args:
         galileo_input: The 226-keyframe Galileo input collection.
@@ -287,14 +243,12 @@ def raco_stereo_frame(
         [keyframe.image_name for keyframe in subset.keyframes],
         FeatureOptions(backend="raco"),
     )
-    pairs: list[ImagePair] = select_pairs(subset, connected_keyframe_num=1)
-    matching: MatchReport = match_pairs(database_path, pairs, MatchingOptions(backend="raco"))
-    return database_path, pairs, extraction, matching
+    return database_path, extraction
 
 
 @requires_raco_models
 def test_the_batched_graph_stores_2048_keypoints_per_image(
-    raco_stereo_frame: tuple[Path, list[ImagePair], ExtractionReport, MatchReport],
+    raco_stereo_frame: tuple[Path, ExtractionReport],
 ) -> None:
     """RaCo's top-k head is fixed at 2048 and the batching does not lose the tail.
 
@@ -302,7 +256,7 @@ def test_the_batched_graph_stores_2048_keypoints_per_image(
     every image holding the first image's points; the count is the cheap half of
     that check and `test_the_keypoints_land_inside_the_original_image` the rest.
     """
-    _database_path, _pairs, extraction, _matching = raco_stereo_frame
+    _database_path, extraction = raco_stereo_frame
     counts: list[int] = list(extraction.keypoint_counts.values())
     assert counts
     assert all(count == BLOB_MAX_KEYPOINTS for count in counts), counts
@@ -312,11 +266,11 @@ def test_the_batched_graph_stores_2048_keypoints_per_image(
 
 @requires_raco_models
 def test_the_keypoints_land_inside_the_original_image(
-    raco_stereo_frame: tuple[Path, list[ImagePair], ExtractionReport, MatchReport],
+    raco_stereo_frame: tuple[Path, ExtractionReport],
     galileo_input: FramesMeta,
 ) -> None:
     """The stretch to 1920x1200 is undone against each camera's own size."""
-    database_path, _pairs, extraction, _matching = raco_stereo_frame
+    database_path, extraction = raco_stereo_frame
     keyframe_by_id: dict[int, KeyframeMeta] = galileo_input.keyframe_by_id()
     for image_id in extraction.keypoint_counts:
         keypoints_xy: KeypointsXY = read_keypoints(database_path, image_id)
@@ -330,10 +284,10 @@ def test_the_keypoints_land_inside_the_original_image(
 
 @requires_raco_models
 def test_the_descriptors_round_trip_as_l2_normalised_floats(
-    raco_stereo_frame: tuple[Path, list[ImagePair], ExtractionReport, MatchReport],
+    raco_stereo_frame: tuple[Path, ExtractionReport],
 ) -> None:
     """RaCo's descriptors are 128 L2-normalised float32 columns, unchanged by the database."""
-    database_path, _pairs, extraction, _matching = raco_stereo_frame
+    database_path, extraction = raco_stereo_frame
     descriptors = read_descriptors_from_database(database_path, list(extraction.keypoint_counts))
     assert set(descriptors) == set(extraction.keypoint_counts)
     for image_id, block in descriptors.items():
@@ -341,58 +295,6 @@ def test_the_descriptors_round_trip_as_l2_normalised_floats(
         assert block.shape == (extraction.keypoint_counts[image_id], BLOB_DESCRIPTOR_DIM)
         norms = np.linalg.norm(block, axis=1)
         assert np.allclose(norms, 1.0, atol=1e-2), f"image {image_id}: norms {norms.min()}-{norms.max()}"
-
-
-@requires_raco_models
-def test_lightglue_plus_matches_in_the_blobs_band(
-    raco_stereo_frame: tuple[Path, list[ImagePair], ExtractionReport, MatchReport],
-) -> None:
-    """Median verified matches land near the blob's 430, on a different extractor.
-
-    This is the near-parity claim: RaCo-ALIKED plus LightGlue+ is not the blob's
-    ALIKED plus the blob's LightGlue, so the number is allowed to move — but if
-    the descriptors, the normalised frame or the score gate were wrong it would
-    not move, it would collapse.
-    """
-    _database_path, pairs, _extraction, matching = raco_stereo_frame
-    assert set(matching.pair_stats) == set(pairs)
-    assert matching.device == "cuda"
-    assert matching.empty_pairs == 0
-    assert MIN_MEDIAN_INLIERS <= matching.median_inliers <= MAX_MEDIAN_INLIERS
-    assert matching.median_retention >= 0.9
-
-
-@requires_raco_models
-def test_the_whole_pipeline_runs_on_the_raco_backend(galileo_input_dir: Path, tmp_path_factory: pytest.TempPathFactory) -> None:
-    """The 34-frame Galileo selection registers and matches in the same band as the others.
-
-    Deliberately the same assertions and the same bands as
-    `test_tensorrt_backends.test_the_whole_pipeline_runs_on_either_backend`, so
-    the three backends are compared rather than each graded on its own curve.
-    """
-    options: PipelineOptions = PipelineOptions(
-        input_dir=galileo_input_dir,
-        output_dir=tmp_path_factory.mktemp("galileo_raco"),
-        min_inter_frame_distance=SMOKE_MIN_INTER_FRAME_DISTANCE_M,
-        min_inter_frame_rotation_degrees=SMOKE_MIN_INTER_FRAME_ROTATION_DEGREES,
-        features_backend="raco",
-        matching_backend="raco",
-        # The backend is what this module measures; the rest of the default
-        # configuration is not, so the mapper stays on Ceres with the rig fixed
-        # (`tests/test_pipeline.py` ENGINE_FREE_RUN).
-        ba_backend="ceres",
-        optimize_extrinsics=False,
-    )
-    summary: PipelineSummary = run_pipeline(options)
-    mean_matches: float = summary.mapping.num_observations / max(summary.num_pairs, 1)
-    print(
-        f"[colsfm] raco end to end | registered {summary.mapping.num_registered_images} "
-        f"| points {summary.mapping.num_points3D} | {mean_matches:.0f} observations per pair "
-        f"| {summary.mapping.mean_reprojection_error_px:.3f} px"
-    )
-    assert summary.mapping.num_registered_images >= SMOKE_MIN_REGISTERED_IMAGES
-    assert summary.mapping.num_points3D > 0
-    assert SMOKE_MIN_MEAN_MATCHES <= mean_matches <= SMOKE_MAX_MEAN_MATCHES
 
 
 def _cropped_galileo_meta(galileo_input: FramesMeta, galileo_input_dir: Path, image_root: Path, *, height: int, width: int) -> FramesMeta:
@@ -544,7 +446,7 @@ def test_kitti_survives_running_at_its_own_1226x370(tmp_path: Path) -> None:
             inference_runtime="tensorrt",
         )
         assert list(counts.values()) == [BLOB_MAX_KEYPOINTS] * KITTI_FRAME_COUNT
-        matching: MatchReport = match_pairs(database_path, pairs, MatchingOptions(backend="raco"))
+        matching: MatchReport = match_pairs(database_path, pairs, MatchingOptions(backend="flexglue", image_dir=KITTI_INPUT_DIR))
         assert matching.empty_pairs == 0
         medians[native_resolution] = matching.median_inliers
     assert min(medians.values()) >= MIN_KITTI_MEDIAN_INLIERS, medians

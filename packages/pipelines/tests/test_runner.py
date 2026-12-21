@@ -37,7 +37,7 @@ def _serve(base: Path, layers: dict[str, Path]) -> Iterator[str]:
     from simplecv.catalog_layers import ensure_dataset, register_layer
 
     with rr.server.Server() as server:
-        entry = ensure_dataset(server.client(), "insta360")
+        entry = ensure_dataset(server.client(), "dataforge-insta360")
         register_layer(entry, [base], None)
         for layer, path in layers.items():
             register_layer(entry, [path], layer)
@@ -74,7 +74,7 @@ def _records(url: str) -> dict[str, object]:
     from rerun.catalog import CatalogClient
     from simplecv.run_record import read_run_record
 
-    entry = CatalogClient(url).get_dataset(name="insta360")
+    entry = CatalogClient(url).get_dataset(name="dataforge-insta360")
     found: dict[str, object] = {}
     for layer in LAYERS:
         try:
@@ -136,16 +136,16 @@ def test_each_step_is_checked_on_the_dataset_and_segment_it_publishes_to(tmp_pat
     from pipelines.step import Step, Task
 
     client = CatalogClient(catalog.url)
-    ensure_dataset(client, "runs")
+    ensure_dataset(client, "dataforge-runs")
     out: Path = tmp_path / "layers"
     steps = (
-        Step("masks", "lens_mask", "insta360", SEGMENT, (Task("posekit", "posekit-lens-masks",
+        Step("masks", "lens_mask", "dataforge-insta360", SEGMENT, (Task("posekit", "posekit-lens-masks",
              ("--segment", SEGMENT, "--catalog-url", catalog.url, "--output-dir", str(out / "lens_mask"))),)),
-        Step("train", "slam_rs", "runs", "runs__r1", (Task("slam-rs-cuda", "slam-rs-catalog-layer",
+        Step("train", "slam_rs", "dataforge-runs", "runs__r1", (Task("slam-rs-cuda", "slam-rs-catalog-layer",
              ("--segment", "runs__r1", "--catalog", catalog.url, "--output-dir", str(out / "slam_rs"))),)),
     )
     assert run_flow(steps, _launch(tmp_path), client=client, logs=tmp_path / "logs") == 0
-    assert read_run_record(client.get_dataset(name="runs"), "runs__r1", "slam_rs").command.endswith("--segment runs__r1 --catalog " + catalog.url + " --output-dir " + str(out / "slam_rs"))
+    assert read_run_record(client.get_dataset(name="dataforge-runs"), "runs__r1", "slam_rs").command.endswith("--segment runs__r1 --catalog " + catalog.url + " --output-dir " + str(out / "slam_rs"))
 
 
 def test_a_step_runs_its_tasks_in_order_and_only_the_last_publishes(tmp_path: Path, catalog: Catalog, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -159,7 +159,7 @@ def test_a_step_runs_its_tasks_in_order_and_only_the_last_publishes(tmp_path: Pa
     out: Path = tmp_path / "layers"
     scratch = Task("posekit", "fake-scratch", ("--write", str(tmp_path / "scratch.txt")))
     publish = Task("posekit", "posekit-lens-masks", ("--segment", SEGMENT, "--catalog-url", catalog.url, "--output-dir", str(out / "lens_mask")))
-    steps = (Step("views", "lens_mask", "insta360", SEGMENT, (scratch, publish)),)
+    steps = (Step("views", "lens_mask", "dataforge-insta360", SEGMENT, (scratch, publish)),)
     assert run_flow(steps, _launch(tmp_path), client=CatalogClient(catalog.url), logs=tmp_path / "logs") == 0
     assert (tmp_path / "scratch.txt").exists() and _records(catalog.url)["lens_mask"] is not None
     assert sorted(path.name for path in (tmp_path / "logs").iterdir()) == ["00-views-0.log", "00-views-1.log"]

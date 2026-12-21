@@ -1,0 +1,233 @@
+diff --git a/src/compute/server.rs b/src/compute/server.rs
+index 54d54c2..ed1334a 100644
+--- a/src/compute/server.rs
++++ b/src/compute/server.rs
+@@ -590,6 +590,7 @@ impl<C: WgpuCompiler> ComputeServer for WgpuServer<C> {
+         // pinned by a live graph goes too (entries are recreated on their next
+         // miss).
+         stream.info_cache.clear_unpinned();
++        stream.clear_bind_groups();
+         stream.mem_manage.memory_cleanup(true);
+     }
+ 
+diff --git a/src/compute/storage.rs b/src/compute/storage.rs
+index a2212bf..323ae3f 100644
+--- a/src/compute/storage.rs
++++ b/src/compute/storage.rs
+@@ -3,8 +3,16 @@ use cubecl_environment::backtrace::BackTrace;
+ use cubecl_environment::collections::HashMap;
+ use cubecl_runtime::storage::{ComputeStorage, StorageHandle, StorageId, StorageUtilization};
+ use std::num::NonZeroU64;
++use std::sync::atomic::{AtomicU64, Ordering};
+ use wgpu::BufferUsages;
+ 
++static NEXT_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
++static BUFFER_DEALLOC_EPOCH: AtomicU64 = AtomicU64::new(0);
++
++pub(crate) fn buffer_dealloc_epoch() -> u64 {
++    BUFFER_DEALLOC_EPOCH.load(Ordering::Relaxed)
++}
++
+ /// Minimum buffer size in bytes. The WebGPU spec requires buffer sizes > 0, and shaders
+ /// declare typed arrays (e.g. `array<vec4<f32>>`) that impose a minimum binding size.
+ /// 32 bytes covers the largest possible binding type (`vec4<f64>`).
+@@ -29,6 +37,8 @@ impl core::fmt::Debug for WgpuStorage {
+ /// The memory resource that can be allocated for wgpu.
+ #[derive(new, Debug, Clone)]
+ pub struct WgpuResource {
++    /// Monotonic identifier unique to the underlying `wgpu::Buffer` allocation.
++    pub buffer_id: u64,
+     /// The wgpu buffer.
+     pub buffer: wgpu::Buffer,
+     /// The buffer device address, if supported
+@@ -46,6 +56,8 @@ pub struct WgpuResource {
+ /// The memory that can be allocated for wgpu.
+ #[derive(new, Debug)]
+ pub struct WgpuMemory {
++    /// Monotonic identifier unique to this `wgpu::Buffer` allocation.
++    pub buffer_id: u64,
+     /// The wgpu buffer.
+     pub buffer: wgpu::Buffer,
+     /// The buffer device address, if supported
+@@ -110,6 +122,7 @@ impl ComputeStorage for WgpuStorage {
+                 backtrace: BackTrace::capture(),
+             })?;
+         Ok(WgpuResource::new(
++            memory.buffer_id,
+             memory.buffer.clone(),
+             memory.address,
+             handle.offset(),
+@@ -142,7 +155,13 @@ impl ComputeStorage for WgpuStorage {
+ 
+     #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip(self)))]
+     fn dealloc(&mut self, id: StorageId) {
+-        self.memory.remove(&id);
++        if self.memory.remove(&id).is_some()
++            && self
++                .buffer_usages
++                .intersects(BufferUsages::STORAGE | BufferUsages::UNIFORM)
++        {
++            BUFFER_DEALLOC_EPOCH.fetch_add(1, Ordering::Relaxed);
++        }
+     }
+ 
+     fn flush(&mut self) {
+@@ -153,6 +172,7 @@ impl ComputeStorage for WgpuStorage {
+ impl WgpuStorage {
+     #[cfg(feature = "spirv")]
+     fn create_buffer(&self, desc: &wgpu::BufferDescriptor<'_>) -> Result<WgpuMemory, IoError> {
++        let buffer_id = NEXT_BUFFER_ID.fetch_add(1, Ordering::Relaxed);
+         if self.vk_storage {
+             // wgpu currently doesn't expose this, even though it's used internally for acceleration
+             // structures. While we could use the acceleration structure input flag, that would
+@@ -160,14 +180,15 @@ impl WgpuStorage {
+             // the native buffer into wgpu using `from_raw_managed`.
+             // This actually skips some of the buffer batching stuff we don't really want in `gpu_allocator`.
+             let (buffer, addr) = crate::backend::vulkan::create_storage_buffer(&self.device, desc)?;
+-            Ok(WgpuMemory::new(buffer, NonZeroU64::new(addr)))
++            Ok(WgpuMemory::new(buffer_id, buffer, NonZeroU64::new(addr)))
+         } else {
+-            Ok(WgpuMemory::new(self.device.create_buffer(desc), None))
++            Ok(WgpuMemory::new(buffer_id, self.device.create_buffer(desc), None))
+         }
+     }
+ 
+     #[cfg(not(feature = "spirv"))]
+     fn create_buffer(&self, desc: &wgpu::BufferDescriptor<'_>) -> Result<WgpuMemory, IoError> {
+-        Ok(WgpuMemory::new(self.device.create_buffer(desc), None))
++        let buffer_id = NEXT_BUFFER_ID.fetch_add(1, Ordering::Relaxed);
++        Ok(WgpuMemory::new(buffer_id, self.device.create_buffer(desc), None))
+     }
+ }
+diff --git a/src/compute/stream.rs b/src/compute/stream.rs
+index 15cda45..b29170f 100644
+--- a/src/compute/stream.rs
++++ b/src/compute/stream.rs
+@@ -2,6 +2,7 @@ use super::{
+     graph::{GraphRecording, ReplayDispatch, ReplayTask, WgpuGraph},
+     mem_manager::WgpuMemManager,
+     poll::WgpuPoll,
++    storage::buffer_dealloc_epoch,
+     timings::{QueryProfiler, TimestampQuerySetBudget},
+ };
+ use crate::{
+@@ -19,7 +20,7 @@ use cubecl_common::{
+ use cubecl_core::{
+     CubeCount, MemoryConfiguration,
+     server::{IoError, ProfileError, ProfilingToken, ServerError, StreamErrorMode},
+-    zspace::Shape,
++    zspace::{Shape, SmallVec},
+ };
+ use cubecl_environment::backtrace::BackTrace;
+ use cubecl_environment::future::{self, DynFut};
+@@ -51,6 +52,9 @@ enum Timings {
+     System(TimestampProfiler),
+ }
+ 
++type BindGroupKey = (usize, SmallVec<[(u64, u64, u64); 8]>);
++
++const BIND_GROUP_CACHE_LIMIT: usize = 2048;
+ const STAGING_BELT_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+ /// Align every slice inside a coalesced readback buffer so typed casts (`f32`, `u64`, etc.) stay aligned.
+ const READ_SLICE_ALIGN: u64 = 32;
+@@ -78,6 +82,10 @@ pub struct WgpuStream {
+     /// When set by single-stream `WgpuServer::read`, suppress the scheduler's flush so
+     /// `read_resources` appends its staging copies to the same encoder and submits once.
+     pub(crate) defer_scheduler_flush: bool,
++    /// Cached `wgpu::BindGroup`s keyed by `(pipeline_ptr, [(buffer_id, offset, size), ...])`.
++    /// Invalidated whenever any `WgpuStorage` allocation is deallocated so freed buffers are never pinned.
++    bind_group_cache: hashbrown::HashMap<BindGroupKey, wgpu::BindGroup>,
++    bind_group_epoch: u64,
+     /// Cross-stream input bindings for tasks recorded but not yet submitted.
+     /// Kept alive here until the next `flush` ties their release to the submission's completion.
+     /// See [`ScheduleTask::Execute::pins`](crate::schedule::ScheduleTask).
+@@ -171,6 +179,8 @@ impl WgpuStream {
+             pending_write_count: 0,
+             pending_write_bytes: 0,
+             defer_scheduler_flush: false,
++            bind_group_cache: hashbrown::HashMap::new(),
++            bind_group_epoch: buffer_dealloc_epoch(),
+             shared_bindings: SharedMemoryBindings::default(),
+             // Tighter entry cap than the default policy: the uniforms pool is
+             // bucketed exclusive pages with a 32 KiB minimum, so every cached
+@@ -874,14 +884,43 @@ impl WgpuStream {
+             return;
+         }
+ 
+-        let entries = resources
+-            .iter()
+-            .enumerate()
+-            .map(|(i, r)| wgpu::BindGroupEntry {
+-                binding: i as u32,
+-                resource: r.as_wgpu_bind_resource(),
+-            })
+-            .collect::<Vec<_>>();
++        let bind_group = if !resources.is_empty() {
++            let epoch = buffer_dealloc_epoch();
++            if epoch != self.bind_group_epoch || self.bind_group_cache.len() >= BIND_GROUP_CACHE_LIMIT {
++                self.bind_group_cache.clear();
++                self.bind_group_epoch = epoch;
++            }
++            let key: BindGroupKey = (
++                Arc::as_ptr(&pipeline) as usize,
++                resources
++                    .iter()
++                    .map(|r| (r.buffer_id, r.offset, r.size))
++                    .collect(),
++            );
++            Some(
++                self.bind_group_cache
++                    .entry(key)
++                    .or_insert_with(|| {
++                        let entries = resources
++                            .iter()
++                            .enumerate()
++                            .map(|(i, r)| wgpu::BindGroupEntry {
++                                binding: i as u32,
++                                resource: r.as_wgpu_bind_resource(),
++                            })
++                            .collect::<SmallVec<[_; 8]>>();
++                        let group_layout = pipeline.get_bind_group_layout(0);
++                        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
++                            label: None,
++                            layout: &group_layout,
++                            entries: &entries,
++                        })
++                    })
++                    .clone(),
++            )
++        } else {
++            None
++        };
+ 
+         let pass = Self::current_pass(
+             &mut self.compute_pass,
+@@ -894,15 +933,8 @@ impl WgpuStream {
+ 
+         pass.set_pipeline(&pipeline);
+ 
+-        if !resources.is_empty() {
+-            let group_layout = pipeline.get_bind_group_layout(0);
+-            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+-                label: None,
+-                layout: &group_layout,
+-                entries: &entries,
+-            });
+-
+-            pass.set_bind_group(0, &bind_group, &[]);
++        if let Some(bind_group) = &bind_group {
++            pass.set_bind_group(0, bind_group, &[]);
+         }
+ 
+         if let Some(addresses) = addresses {
+@@ -933,6 +965,10 @@ impl WgpuStream {
+         self.flush_if_needed();
+     }
+ 
++    pub(crate) fn clear_bind_groups(&mut self) {
++        self.bind_group_cache.clear();
++    }
++
+     pub(crate) fn flush_errors_queue(&mut self) -> Vec<ServerError> {
+         let errors = core::mem::take(&mut self.errors);
+ 
