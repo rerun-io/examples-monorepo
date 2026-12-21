@@ -69,7 +69,7 @@ class MultiviewGeometryResult:
     """Binary confidence masks after robust filtering (0 or 255)."""
 
 
-def _depth_mask(mv_pred: MultiviewPred, *, keep_top_percent: int | float) -> UInt8[ndarray, "H W"]:
+def depth_keep_mask(mv_pred: MultiviewPred, *, keep_top_percent: int | float) -> UInt8[ndarray, "H W"]:
     """Binary mask (0 or 255) of the pixels to keep: the top confidence percentile within the backend's valid pixels.
 
     Without a confidence map no percentile is taken: every valid pixel is kept.
@@ -110,7 +110,7 @@ def run_multiview_geometry(
     )
 
     depth_confidences: list[UInt8[ndarray, "H W"]] = [
-        _depth_mask(mv_pred, keep_top_percent=config.keep_top_percent) for mv_pred in mv_pred_list
+        depth_keep_mask(mv_pred, keep_top_percent=config.keep_top_percent) for mv_pred in mv_pred_list
     ]
 
     return MultiviewGeometryResult(
