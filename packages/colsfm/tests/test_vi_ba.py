@@ -14,23 +14,23 @@ from colsfm.vi_ba import refine_visual_inertial
 
 
 @pytest.mark.parametrize(
-    ("model", "count", "camera_reference"),
+    ("model", "count", "camera_reference", "shared"),
     [
-        ("PINHOLE", 1, False),
-        ("PINHOLE", 1, True),
-        ("PINHOLE", 2, True),
-        ("OPENCV_FISHEYE", 2, False),
-        ("OPENCV_FISHEYE", 2, True),
+        ("PINHOLE", 1, False, False),
+        ("PINHOLE", 1, True, False),
+        ("PINHOLE", 2, True, True),
+        ("OPENCV_FISHEYE", 2, False, False),
+        ("OPENCV_FISHEYE", 2, True, False),
     ],
 )
-def test_joint_solve(camera_reference: bool, model: str, count: int) -> None:
+def test_joint_solve(camera_reference: bool, model: str, count: int, shared: bool) -> None:
+    """``shared`` mounts both cameras at one centre and refines the rig: their rotations move, their translations do not."""
     track, truth = motion()
     rng = np.random.default_rng(32)
     rec = c.Reconstruction()
     rig = c.Rig(rig_id=1)
     cameras = [c.Camera.create_from_model_name(k, model, 350, 640, 480) for k in range(1, count + 1)]
     mounts = [c.Rigid3d(c.Rotation3d(np.array([0.0, 0.0, 0.0, 1.0])), np.array([0.12 * k, 0.02, 0.0])) for k in range(1, count + 1)]
-    shared = count == 2 and model == "PINHOLE"
     if shared:
         mounts[1] = mounts[0]
     ref = RigReference(1, mounts[0]) if camera_reference else RigReference(None, c.Rigid3d())

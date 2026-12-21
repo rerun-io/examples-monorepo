@@ -165,8 +165,8 @@ def build_rig_scene(num_frames: int = NUM_FRAMES, truth: dict[int, pycolmap.Rigi
 
     Args:
         num_frames: Rig instants along the trajectory.
-        lens_offset_m: Distance from the face centre to each lens along the vehicle X axis.
         truth: The extrinsics that generate the observations; `_truth_extrinsics` when None.
+        lens_offset_m: Distance from the face centre to each lens along the vehicle X axis.
 
     Returns:
         The populated `RigScene`.
