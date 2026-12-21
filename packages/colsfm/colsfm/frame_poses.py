@@ -33,7 +33,7 @@ from scipy.spatial.transform import Rotation, Slerp
 
 from colsfm.frames_meta import FramesMeta, KeyframeMeta, RigFrame
 from colsfm.geometry import interpolate_poses, rigid3d_from_matrix
-from colsfm.rigid_fit import DEGENERATE_VARIANCE, robust_similarity
+from colsfm.rigid_fit import similarity_scale
 
 
 def _matrix(pose: pycolmap.Rigid3d) -> Float64[ndarray, "4 4"]:
@@ -51,7 +51,7 @@ def reanchor(
 ) -> Float64[ndarray, "m 4 4"]:
     """The prior at ``query_t`` re-anchored on the optimised poses at ``anchor_t`` (module docstring, RootSLAM's rule).
 
-    The prior is first scaled to the anchors (the similarity fit's scale over the anchors, 1 with a single anchor), so a
+    The prior is first scaled to the anchors (`colsfm.rigid_fit.similarity_scale`, 1.0 with a single anchor), so a
     map at another scale than its prior keeps the prior's steps in proportion. Each anchor's world-frame correction
     ``opt * prior^-1`` is then applied to the prior at the query, and the two corrected
     poses of the anchors around it are blended (translation linearly, rotation by slerp) at the query's place between
@@ -72,17 +72,7 @@ def reanchor(
     # A rigid correction carries the prior's steps between anchors at the prior's own scale. Bundle adjustment of a
     # rig without a baseline (the cube faces share one centre) leaves the map's scale free, so first bring the prior
     # to the anchors' scale; otherwise every re-anchored step is off by the scale ratio.
-    scale: float = 1.0
-    if len(anchor_t) >= 3:
-        fit, _ = robust_similarity(prior_at_anchors[:, :3, 3], world_T_anchor[:, :3, 3])
-        scale = fit.scale
-    elif len(anchor_t) == 2:
-        chord: float = float(np.linalg.norm(prior_at_anchors[1, :3, 3] - prior_at_anchors[0, :3, 3]))
-        # Two points have variance chord² / 4. Their distance fixes scale even though roll is ambiguous.
-        if chord > 2.0 * np.sqrt(DEGENERATE_VARIANCE):
-            ratio: float = float(np.linalg.norm(world_T_anchor[1, :3, 3] - world_T_anchor[0, :3, 3])) / chord
-            if np.isfinite(ratio) and ratio > 0.0:
-                scale = ratio
+    scale: float = similarity_scale(prior_at_anchors[:, :3, 3], world_T_anchor[:, :3, 3])
     prior_at_anchors[:, :3, 3] *= scale
     prior[:, :3, 3] *= scale
     corrections: Float64[ndarray, "k 4 4"] = world_T_anchor @ np.linalg.inv(prior_at_anchors)
