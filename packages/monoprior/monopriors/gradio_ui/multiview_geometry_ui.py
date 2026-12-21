@@ -112,7 +112,7 @@ def create_multiview_blueprint(parent_log_path: Path, num_images: int) -> rrb.Co
 
 gr.set_static_paths([str(EXAMPLE_DATA_DIR)])
 
-DEFAULT_PREDICTOR_CONFIG: Final[MultiviewPredictorConfig] = MultiviewPredictorConfig(model_name="g3t", device="cuda")
+DEFAULT_PREDICTOR_CONFIG: Final[MultiviewPredictorConfig] = MultiviewPredictorConfig(model_name="loopmap", device="cuda")
 DEFAULT_GEOMETRY_CONFIG: Final[MultiviewGeometryConfig] = MultiviewGeometryConfig(verbose=True)
 
 
@@ -136,9 +136,9 @@ def _prepare_request(
 
     Args:
         img_files: Uploaded image paths.
-        model_name: Multi-view model backend (``vggt`` or ``g3t``).
-        keep_top_percent: Percentage of highest-confidence pixels retained (1-100).
-            Higher values retain more pixels.
+        model_name: Multi-view model backend (``loopmap``, ``vggt`` or ``g3t``).
+        keep_top_percent: Percentage of highest-confidence pixels retained (1-100), and the share of the
+            point budget. LoopMap has no confidence: it keeps every non-edge pixel and this sets only the budget.
         preprocessing_mode: Image preprocessing strategy ('crop' or 'pad').
         verbose: Whether to log per-camera detail.
     """
@@ -307,6 +307,7 @@ def main() -> gr.Blocks:
                             )
                             keep_top_percent_slider = gr.Slider(
                                 label="Keep Top Percent (confidence and point density)",
+                                info="LoopMap has no confidence: it keeps all non-edge pixels, and this sets only the point density.",
                                 minimum=1.0,
                                 maximum=100.0,
                                 step=1.0,

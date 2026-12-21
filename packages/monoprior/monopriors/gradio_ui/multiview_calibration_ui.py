@@ -53,7 +53,7 @@ EXAMPLE_DATA_DIR: Final[Path] = Path(__file__).resolve().parents[2] / "data" / "
 gr.set_static_paths([str(EXAMPLE_DATA_DIR)])
 
 DEFAULT_CALIBRATOR_CONFIG: Final[MultiViewCalibratorConfig] = MultiViewCalibratorConfig(
-    predictor_config=MultiviewPredictorConfig(model_name="g3t", device="cuda"),
+    predictor_config=MultiviewPredictorConfig(model_name="loopmap", device="cuda"),
     geometry_config=MultiviewGeometryConfig(verbose=True),
     refine_depth_maps=False,
     segment_people=False,
@@ -80,9 +80,9 @@ def _prepare_request(
 
     Args:
         img_files: Uploaded image paths.
-        model_name: Multi-view model backend (``vggt`` or ``g3t``).
-        keep_top_percent: Percentage of highest-confidence pixels retained (1-100).
-            Higher values retain more pixels.
+        model_name: Multi-view model backend (``loopmap``, ``vggt`` or ``g3t``).
+        keep_top_percent: Percentage of highest-confidence pixels retained (1-100), and the share of the
+            point budget. LoopMap has no confidence: it keeps every non-edge pixel and this sets only the budget.
         refine_depth_maps: Whether to run MoGe depth refinement.
         segment_people: Whether to run SAM3 person segmentation.
         preprocessing_mode: Image preprocessing strategy ("crop" or "pad").
@@ -253,6 +253,7 @@ def main() -> gr.Blocks:
                             )
                             keep_top_percent_slider = gr.Slider(
                                 label="Keep Top Percent (confidence and point density)",
+                                info="LoopMap has no confidence: it keeps all non-edge pixels, and this sets only the point density.",
                                 minimum=1.0,
                                 maximum=100.0,
                                 step=1.0,

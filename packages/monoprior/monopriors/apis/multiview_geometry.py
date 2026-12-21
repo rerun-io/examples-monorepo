@@ -66,7 +66,9 @@ class MultiviewGeometryResult:
     mv_pred_list: list[MultiviewPred]
     """Oriented multi-view predictions (poses, depths, confidences, intrinsics)."""
     depth_confidences: list[UInt8[ndarray, "H W"]]
-    """Binary confidence masks after robust filtering (0 or 255)."""
+    """Binary masks (0 or 255) of the pixels kept for geometry (``depth_keep_mask``): the top confidence
+    percentile within the backend's valid pixels, or, for a backend without confidence (LoopMap), every
+    valid pixel."""
 
 
 def depth_keep_mask(mv_pred: MultiviewPred, *, keep_top_percent: int | float) -> UInt8[ndarray, "H W"]:
@@ -93,7 +95,7 @@ def run_multiview_geometry(
     """Run multi-view geometry prediction.
 
     Runs the selected backend on all views jointly, canonicalizes the resulting poses,
-    and computes robust confidence masks.
+    and computes the masks of pixels to keep (``depth_keep_mask``).
 
     Args:
         rgb_list: Ordered RGB frames across cameras.
