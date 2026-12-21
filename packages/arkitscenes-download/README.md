@@ -2,7 +2,7 @@
 
 The ARKitScenes download and ingest moved to dataforge: `dataforge-download arkitscenes`, `dataforge-convert arkitscenes`,
 `dataforge-register arkitscenes` write and register the `base`, `video_wide`, `video_ultrawide`, `depth` and `gt` layers of the catalog dataset
-`dataforge-arkitscenes` (segments `arkitscenes__<video_id>`); see
+`dataforge.full.arkitscenes` (segments `arkitscenes__<video_id>`); see
 [`packages/dataforge/docs/arkitscenes.md`](../dataforge/docs/arkitscenes.md). Its blueprints, including the layouts for
 the layers other packages add ("with CA-1M", "with PromptDA", "with gauss-surf"), are the dataforge dataset's.
 
@@ -52,7 +52,7 @@ Facts that shape consumption:
   rigid Umeyama fit (residual in `property:gt_poses:umeyama_rms_m`) connects them to
   the ARKit `/world` via a static transform on its own node, `/world/gt/laser`, so the ARKit mesh and boxes stay put.
 - **GT-clean sub-dataset:** `pixi run -e arkitscenes-download arkitscenes-download-gt-subdataset`
-  derives `dataforge-arkitscenes-gt-clean` — only captures with laser GT whose largest
+  derives `dataforge.full.arkitscenes-gt-clean` — only captures with laser GT whose largest
   interior gap is ≤ 1 s — by re-registering the same RRD storage and the source's blueprints
   (no copying, ~1 s). The in-memory catalog drops it on server restart; re-run
   after re-registering the source dataset.
