@@ -1,7 +1,7 @@
 """Gradio UI for multi-view geometry prediction.
 
 Provides an interactive web interface for running a multi-view geometry
-predictor (VGGT or G3T) on multiple images to produce oriented camera
+predictor (VGGT, G3T or LoopMap) on multiple images to produce oriented camera
 poses, depth maps, and confidence masks. The left panel holds image inputs,
 a run button, and a config accordion; the right panel streams results into
 an embedded Rerun viewer.
@@ -44,6 +44,7 @@ from monopriors.gradio_ui._multiview_runtime import PREDICTOR_CACHE
 from monopriors.models.multiview.multiview_predictor import (
     IMAGE_PREPROCESSING_MODES,
     MULTIVIEW_MODEL_NAMES,
+    CheckpointUnavailableError,
     MultiviewPredictorConfig,
 )
 
@@ -112,7 +113,7 @@ def create_multiview_blueprint(parent_log_path: Path, num_images: int) -> rrb.Co
 
 gr.set_static_paths([str(EXAMPLE_DATA_DIR)])
 
-DEFAULT_PREDICTOR_CONFIG: Final[MultiviewPredictorConfig] = MultiviewPredictorConfig(model_name="g3t", device="cuda")
+DEFAULT_PREDICTOR_CONFIG: Final[MultiviewPredictorConfig] = MultiviewPredictorConfig(model_name="loopmap", device="cuda")
 DEFAULT_GEOMETRY_CONFIG: Final[MultiviewGeometryConfig] = MultiviewGeometryConfig(verbose=True)
 
 
@@ -136,9 +137,9 @@ def _prepare_request(
 
     Args:
         img_files: Uploaded image paths.
-        model_name: Multi-view model backend (``vggt`` or ``g3t``).
-        keep_top_percent: Percentage of highest-confidence pixels retained (1-100).
-            Higher values retain more pixels.
+        model_name: Multi-view model backend (``loopmap``, ``vggt`` or ``g3t``).
+        keep_top_percent: Percentage of highest-confidence pixels retained (1-100), and the share of the
+            point budget. LoopMap has no confidence: it keeps every non-edge pixel and this sets only the budget.
         preprocessing_mode: Image preprocessing strategy ('crop' or 'pad').
         verbose: Whether to log per-camera detail.
     """
@@ -215,12 +216,16 @@ def multiview_geometry_fn(
         rr.set_time(TIMELINE, duration=0)
 
         # Run the exact backend captured in this request.
-        with PREDICTOR_CACHE.acquire(request.predictor_config) as multiview_predictor:
-            result: MultiviewGeometryResult = run_multiview_geometry(
-                rgb_list=request.rgb_list,
-                multiview_predictor=multiview_predictor,
-                config=request.geometry_config,
-            )
+        try:
+            with PREDICTOR_CACHE.acquire(request.predictor_config) as multiview_predictor:
+                result: MultiviewGeometryResult = run_multiview_geometry(
+                    rgb_list=request.rgb_list,
+                    multiview_predictor=multiview_predictor,
+                    config=request.geometry_config,
+                )
+        except CheckpointUnavailableError as error:
+            # Gradio shows only a gr.Error's message; any other exception becomes a bare "Error" toast.
+            raise gr.Error(str(error)) from error
 
         # Log per-camera results: pinhole + filtered depth (auto-unprojected to 3D by Rerun)
         for mv_pred, depth_conf in zip(result.mv_pred_list, result.depth_confidences, strict=True):
@@ -307,6 +312,7 @@ def main() -> gr.Blocks:
                             )
                             keep_top_percent_slider = gr.Slider(
                                 label="Keep Top Percent (confidence and point density)",
+                                info="LoopMap has no confidence: it keeps all non-edge pixels, and this sets only the point density.",
                                 minimum=1.0,
                                 maximum=100.0,
                                 step=1.0,

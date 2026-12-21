@@ -6,6 +6,7 @@ from typing import Final
 import gradio as gr
 
 from monopriors.models.multiview.multiview_predictor import (
+    MULTIVIEW_MODEL_NAMES,
     ImagePreprocessingMode,
     MultiviewModelName,
     is_image_preprocessing_mode,
@@ -40,7 +41,7 @@ def parse_multiview_model(model_name: str) -> MultiviewModelName:
     """Validate a Gradio string choice as a multi-view model backend."""
     if is_multiview_model_name(model_name):
         return model_name
-    raise gr.Error("Model must be vggt or g3t.")
+    raise gr.Error(f"Model must be one of: {', '.join(MULTIVIEW_MODEL_NAMES)}.")
 
 
 def parse_preprocessing_mode(preprocessing_mode: str) -> ImagePreprocessingMode:
