@@ -351,36 +351,21 @@ def generate_multiview_pred(
         "num_cams C resized_h resized_w -> num_cams resized_h resized_w C",
     )
 
-    # Process each image's data first - remove padding if metadata is available
-    if metadata_list:
-        depth_maps: list[Float32[ndarray, "H W 1"]] = []
-        processed_imgs: list[Float32[ndarray, "H W 3"]] = []
-        depth_confs: list[Float32[ndarray, "H W"]] | None = None if depth_conf_batch is None else []
-        valid_masks: list[Bool[ndarray, "H W"]] | None = None if valid_mask_batch is None else []
+    def per_camera(batch: ndarray) -> list[ndarray]:
+        """Split a per-camera batch into views, without the padding preprocessing added."""
+        if not metadata_list:
+            return list(batch)
+        return [remove_padding_from_prediction(view, metadata) for view, metadata in zip(batch, metadata_list, strict=False)]
 
-        for i in range(len(processed_img_batch)):
-            # Remove padding from depths, world points, processed images, and confidence maps
-            depth_maps.append(remove_padding_from_prediction(depth_map_batch[i], metadata_list[i]))
-            processed_imgs.append(remove_padding_from_prediction(processed_img_batch[i], metadata_list[i]))
-            if depth_confs is not None and depth_conf_batch is not None:
-                depth_confs.append(remove_padding_from_prediction(depth_conf_batch[i], metadata_list[i]))
-            if valid_masks is not None and valid_mask_batch is not None:
-                valid_masks.append(remove_padding_from_prediction(valid_mask_batch[i], metadata_list[i]))
-
-            # Also need to update camera intrinsics to account for removed padding
-            if metadata_list[i]["mode"] == "pad":
-                pad_left: int = metadata_list[i]["padding"]["left"]
-                pad_top: int = metadata_list[i]["padding"]["top"]
-
-                # Adjust principal point to account for removed padding
-                intrinsics[i, 0, 2] -= pad_left
-                intrinsics[i, 1, 2] -= pad_top
-
-    else:
-        depth_maps = list(depth_map_batch)
-        processed_imgs = list(processed_img_batch)
-        depth_confs = None if depth_conf_batch is None else list(depth_conf_batch)
-        valid_masks = None if valid_mask_batch is None else list(valid_mask_batch)
+    depth_maps: list[ndarray] = per_camera(depth_map_batch)
+    processed_imgs: list[ndarray] = per_camera(processed_img_batch)
+    depth_confs: list[ndarray] | None = None if depth_conf_batch is None else per_camera(depth_conf_batch)
+    valid_masks: list[ndarray] | None = None if valid_mask_batch is None else per_camera(valid_mask_batch)
+    for intri, metadata in zip(intrinsics, metadata_list or [], strict=False):
+        # The principal point moves with the padding removed above.
+        if metadata["mode"] == "pad":
+            intri[0, 2] -= metadata["padding"]["left"]
+            intri[1, 2] -= metadata["padding"]["top"]
 
     num_cams = len(rgb_list)
     per_camera_outputs: list[Sized] = [intrinsics, cam_T_world, processed_imgs, depth_maps]

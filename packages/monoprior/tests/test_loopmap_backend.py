@@ -3,9 +3,8 @@
 import numpy as np
 import pytest
 import torch
-from huggingface_hub import try_to_load_from_cache
-
 from conftest import integration, requires_cuda
+from huggingface_hub import try_to_load_from_cache
 
 pytest.importorskip("loopmap", reason="LoopMap is installed only in the monoprior environments")
 
