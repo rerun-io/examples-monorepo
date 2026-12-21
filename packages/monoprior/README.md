@@ -21,7 +21,7 @@ Hosted Demos can be found on huggingface spaces
 ### CLI demos (auto-download example data from HuggingFace)
 ```bash
 pixi run -e monoprior monoprior-relative-depth          # Single-image relative depth
-pixi run -e monoprior monoprior-multiview-depth          # VGGT multi-view depth
+pixi run -e monoprior monoprior-multiview-depth          # LoopMap multi-view depth (default backend)
 pixi run -e monoprior monoprior-multiview-calibration    # Multi-view calibration
 pixi run -e monoprior monoprior-video-depth              # Video depth estimation
 pixi run -e monoprior monoprior-polycam-inference        # Polycam dataset inference
@@ -44,17 +44,18 @@ pixi task list -e monoprior
 ## Features
 
 ### Multi-view Depth Estimation
-Use VGGT model for multi-view consistent depth estimation and camera pose recovery:
+Use a multi-view model (LoopMap by default) for multi-view consistent depth estimation and camera pose recovery:
 
 ```bash
 pixi run -e monoprior monoprior-multiview-depth
 ```
 
-The multi-view tools and apps take `--predictor-config.model-name {vggt,g3t,loopmap}`. LoopMap
-([facebookresearch/loopmap](https://github.com/facebookresearch/loopmap)) runs 4 aggregator passes by default
+The multi-view tools and both Gradio apps default to LoopMap
+([facebookresearch/loopmap](https://github.com/facebookresearch/loopmap)), which runs 4 aggregator passes
 (`--predictor-config.loopmap.loops`, `--predictor-config.loopmap.adaptive-stopping`). Its weights
-(`facebook/loopmap`) are gated: request access on Hugging Face first. Code and weights are under the FAIR
-Noncommercial Research License.
+(`facebook/loopmap`) are gated: request access on Hugging Face and run `hf auth login` first. Without access,
+pick another backend with `--predictor-config.model-name vggt` (or `g3t`, which predicts gravity). Code and
+weights are under the FAIR Noncommercial Research License.
 
 ## Removed Models
 
