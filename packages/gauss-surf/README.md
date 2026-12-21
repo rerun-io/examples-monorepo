@@ -28,10 +28,10 @@ pixi run -e gauss-surf gauss-surf-register-segment --video-id arkitscenes__48018
 
 # 2. Generate the PromptDA depth layer for the segment (once per segment)
 pixi run -e prompt-da-stream prompt-da-arkitscenes-register --video-id arkitscenes__48018538 \
-  --catalog-url rerun+http://127.0.0.1:51236 --dataset-name dataforge-arkitscenes
+  --catalog-url rerun+http://127.0.0.1:51236 --dataset-name dataforge.full.arkitscenes
 
 # 3. Run the whole pipeline: frame selection -> MoGe normals -> ultrawide signals -> training
-pixi run gauss-surf-segment-pipeline arkitscenes__48018538 dataforge-arkitscenes my-first-run
+pixi run gauss-surf-segment-pipeline arkitscenes__48018538 dataforge.full.arkitscenes my-first-run
 
 # 4. Open the viewer on the result
 rerun "rerun+http://127.0.0.1:51236/dataset/<dataset-id>?segment_id=arkitscenes__48018538"
@@ -51,7 +51,7 @@ to avoid replacing files that a catalog already serves.
 ```bash
 flock -x /tmp/gpu-5090.lock pixi run -e gauss-surf --frozen python packages/gauss-surf/tools/apps/prep_segment.py \
   --video-id arkitscenes__48018538 --catalog-url rerun+http://127.0.0.1:51236 \
-  --dataset-name dataforge-arkitscenes --output-dir /tmp/gauss-prep
+  --dataset-name dataforge.full.arkitscenes --output-dir /tmp/gauss-prep
 ```
 
 `gauss_surf.apis.prep_segment.main(config)` returns a mapping from layer
@@ -73,7 +73,7 @@ CORPUS="$DATAFORGE_OUTPUT_ROOT"   # the dataforge arkitscenes output root (layer
 # 1. Queue: one segment id per line (e.g. every landscape gt-clean segment)
 pixi run -e prompt-da-stream python -c "
 from rerun.catalog import CatalogClient; import pyarrow as pa
-t = pa.Table.from_batches(CatalogClient('$CATALOG').get_dataset('dataforge-arkitscenes-gt-clean').segment_table().collect())
+t = pa.Table.from_batches(CatalogClient('$CATALOG').get_dataset('dataforge.full.arkitscenes-gt-clean').segment_table().collect())
 print('\n'.join(sorted(str(r['rerun_segment_id']) for r in t.to_pylist()
       if int(r['property:capture:orientation_quarter_turns_ccw'][0]) == 0)))" > queue.txt
 

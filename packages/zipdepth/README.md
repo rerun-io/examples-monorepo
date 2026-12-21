@@ -20,7 +20,7 @@ Layout:
 ## Catalog training lane (`zipdepth-catalog`)
 
 `zipdepth-train-catalog` fine-tunes on PromptDA pseudo-labels streamed from the Rerun catalog
-(`dataforge-arkitscenes`, the dataforge `arkitscenes` dataset). Two loaders exist, selected with `--dataloader`:
+(`dataforge.full.arkitscenes`, the dataforge `arkitscenes` dataset). Two loaders exist, selected with `--dataloader`:
 
 - `current` (default) — `zipdepth/catalog/dataset.py`: one projected datafusion query per segment
   (`filter_segments` + `filter_contents` before `reader`, `fill_latest_at` for the sparse prompt/confidence
