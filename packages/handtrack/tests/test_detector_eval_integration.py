@@ -42,12 +42,12 @@ def test_two_names_for_one_model_score_the_same_frames_identically(tmp_path: Pat
     holdout = json.loads(HOLDOUT.read_text())
     one_episode = tmp_path / "holdout.json"
     one_episode.write_text(json.dumps({"note": holdout["note"], "segments": {"gsi-six-view": holdout["segments"]["gsi-six-view"][:1]}}))
-    report = main(DetectorEvalConfig(names=("a", "b"), weights=(DEPLOYED, DEPLOYED), out_dir=tmp_path, datasets=("gsi-six-view", "dataforge-umetrack"),
+    report = main(DetectorEvalConfig(names=("a", "b"), weights=(DEPLOYED, DEPLOYED), out_dir=tmp_path, datasets=("gsi-six-view", "dataforge.full.umetrack"),
                                      holdout=one_episode, base_segments=1, misses_per_dataset=4))
     for result in report.datasets.values():
         assert result.images > 0 and len(result.segments) == 1
         assert result.models["a"] == result.models["b"]
         assert result.models["a"].both.present == result.models["a"].left.present + result.models["a"].right.present
-    umetrack = report.datasets["dataforge-umetrack"].models["a"].both
+    umetrack = report.datasets["dataforge.full.umetrack"].models["a"].both
     assert umetrack.recall is not None and umetrack.recall > 0.5
     assert (tmp_path / "detector_eval.json").exists() and (tmp_path / "misses.rrd").stat().st_size > 0

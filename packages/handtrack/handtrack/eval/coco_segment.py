@@ -38,7 +38,7 @@ from handtrack.labels.circles import enclosing_circles
 from handtrack.labels.validity import HandLabel, classify_visibility
 from handtrack.pipeline import SegmentData
 
-CocoDatasetName: TypeAlias = Literal["dataforge-gsi-robocap"]
+CocoDatasetName: TypeAlias = Literal["dataforge.full.gsi-robocap"]
 COCO_DATASETS: tuple[str, ...] = get_args(CocoDatasetName)
 
 

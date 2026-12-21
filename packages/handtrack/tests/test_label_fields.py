@@ -74,9 +74,9 @@ def test_a_table_without_any_mesh_reads_as_meshless_at_the_topology_size() -> No
 def test_keynet_windows_scale_with_the_tracker_step() -> None:
     from handtrack.data.label_fields import keynet_window, window_reach
 
-    assert keynet_window("dataforge-umetrack") == keynet_window("gsi-six-view") == (-20, -2, -1, 0)
-    assert keynet_window("dataforge-show3d") == (-40, -4, -2, 0)  # SHOW3D runs at 60 Hz: a 30 Hz tracker step is 2 frames
-    assert (window_reach("dataforge-umetrack"), window_reach("dataforge-show3d"), window_reach("gsi-six-view")) == (20, 40, 20)
+    assert keynet_window("dataforge.full.umetrack") == keynet_window("gsi-six-view") == (-20, -2, -1, 0)
+    assert keynet_window("dataforge.full.show3d") == (-40, -4, -2, 0)  # SHOW3D runs at 60 Hz: a 30 Hz tracker step is 2 frames
+    assert (window_reach("dataforge.full.umetrack"), window_reach("dataforge.full.show3d"), window_reach("gsi-six-view")) == (20, 40, 20)
 
 
 def _show3d_sample(frame: int, rows: dict[int, float | None]) -> dict:
@@ -114,7 +114,7 @@ def test_show3d_priors_read_the_frames_two_four_and_forty_back_from_the_fetched_
     columns = hand_columns(SHOW3D_LAYOUT)
 
     def truth(rows: dict[int, float | None], frame: int = 100):
-        return hand_model_sample_truth("dataforge-show3d", columns, statics, [frame], [_show3d_sample(frame, rows)])
+        return hand_model_sample_truth("dataforge.full.show3d", columns, statics, [frame], [_show3d_sample(frame, rows)])
 
     # The wrist moves 1 mm per frame: extrapolating from frames 98 and 96 lands on frame 100 exactly; the stale prior is frame 60.
     moving = {at: 0.001 * at - 0.1 for at in (60, 96, 98, 100)}

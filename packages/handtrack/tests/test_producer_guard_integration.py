@@ -19,7 +19,7 @@ pytest.importorskip("rerun.experimental.dataloader", reason="needs the rerun dat
 
 from handtrack.data.catalog import CATALOG_URL  # noqa: E402
 
-DATASET: str = "dataforge-gen-humanego-subset"
+DATASET: str = "dataforge.full.gen-humanego-subset"
 SEGMENT: str = "gen-humanego__0019a3c2ae424ba3bd89441c89f0acdb"
 PASS_LIMIT_S: float = 600.0
 """A pass over one segment takes seconds; a producer still running after this has passed the guard and would loop forever."""

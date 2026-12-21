@@ -277,7 +277,7 @@ def test_machinery_failures_stay_fatal() -> None:
 
     with _stream(segments, decode) as stream:
         stream.start_epoch(0)
-        with pytest.raises(RuntimeError, match=r"a catalog producer failed \(dataforge-umetrack good-segment\)"):
+        with pytest.raises(RuntimeError, match=r"a catalog producer failed \(dataforge.full.umetrack good-segment\)"):
             stream.next_detnet_batch()
     assert is_fatal(torch.OutOfMemoryError("x")) and is_fatal(RuntimeError("Invalid data")) and is_fatal(ValueError("bad labels"))
 

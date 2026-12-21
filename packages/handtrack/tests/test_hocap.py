@@ -70,7 +70,7 @@ def test_the_keynet_holdout_cuts_every_camera_of_every_segment() -> None:
 def _hocap_columns() -> LabelColumns:
     from handtrack.data.rerun_source import DATASET_SPECS
 
-    cameras = DATASET_SPECS["dataforge-hocap"][0]
+    cameras = DATASET_SPECS["dataforge.full.hocap"][0]
     return LabelColumns(uv=tuple(f"{c}/pinhole/coco133_uv:Points2D:positions" for c in cameras),
                         uv_weight=tuple(f"{c}/pinhole/coco133_uv:simplecv.KeypointConfidence2D:confidences" for c in cameras), confidence=None, score=None,
                         mano=("/world/gt/hands/left/mano:translation", "/world/gt/hands/right/mano:translation"), xyz=None, xyz_weight=None,
@@ -80,7 +80,7 @@ def _hocap_columns() -> LabelColumns:
 def test_hocap_row_labels_keep_an_unfitted_hand_partial_and_drop_a_camera_without_keypoints() -> None:
     from handtrack.data.rerun_source import coco133_row_labels, source_spec
 
-    spec = source_spec("dataforge-hocap", 0)
+    spec = source_spec("dataforge.full.hocap", 0)
     columns = _hocap_columns()
     uv, confidence = _image(None, (300.0, 200.0))
     empty = np.zeros(0, dtype=np.float32)

@@ -30,14 +30,14 @@ from handtrack.data.rerun_source import DATASET_SPECS, frame_clock
 from handtrack.data.stream import KeyNetAugment, KeyNetSamples, evaluation_augment, sample_count, select_samples
 from handtrack.train.source import KeyNetValidation
 
-HOLDOUT_DATASETS: tuple[str, ...] = ("dataforge-umetrack", "dataforge-show3d", "dataforge-hot3d-quest3", "gsi-six-view", "dataforge-gen-humanego-subset")
+HOLDOUT_DATASETS: tuple[str, ...] = ("dataforge.full.umetrack", "dataforge.full.show3d", "dataforge.full.hot3d-quest3", "gsi-six-view", "dataforge.full.gen-humanego-subset")
 VARIANTS: tuple[str, ...] = ("deployed", "rotated")
 EVAL_SEGMENTS: dict[str, tuple[str, ...]] = {**HOLDOUT_SEGMENTS, HOCAP: HOCAP_HOLDOUT_SEGMENTS, GSI_ROBOCAP: GSI_HOLDOUT_SEGMENTS,
-                                             "dataforge-gen-humanego": HOLDOUT_SEGMENTS["dataforge-gen-humanego-subset"]}
+                                             "dataforge.full.gen-humanego": HOLDOUT_SEGMENTS["dataforge.full.gen-humanego-subset"]}
 EVAL_CUTS: dict[str, tuple[HoldoutCut, ...]] = {**HOLDOUT_CUTS, HOCAP: HOCAP_HOLDOUT_CUTS, GSI_ROBOCAP: GSI_HOLDOUT_CUTS,
-                                                "dataforge-gen-humanego": HOLDOUT_CUTS["dataforge-gen-humanego-subset"]}
-"""The recorded holdout plus the test-only sets ``load_holdout`` can cut. ``dataforge-gen-humanego`` (the whole release, mix-2's
-mesh labels) reuses the recorded cuts of the same 40 held-out episodes of ``dataforge-gen-humanego-subset``."""
+                                                "dataforge.full.gen-humanego": HOLDOUT_CUTS["dataforge.full.gen-humanego-subset"]}
+"""The recorded holdout plus the test-only sets ``load_holdout`` can cut. ``dataforge.full.gen-humanego`` (the whole release, mix-2's
+mesh labels) reuses the recorded cuts of the same 40 held-out episodes of ``dataforge.full.gen-humanego-subset``."""
 
 
 def eval_segments(name: str, held_out: dict[str, list[str]], catalog_url: str) -> list[str]:
@@ -47,7 +47,7 @@ def eval_segments(name: str, held_out: dict[str, list[str]], catalog_url: str) -
     if name in held_out:
         return sorted(held_out[name])
     dataset = rr.catalog.CatalogClient(catalog_url).get_dataset(name)
-    split = "test" if name == "dataforge-hot3d-quest3" else "val"
+    split = "test" if name == "dataforge.full.hot3d-quest3" else "val"
     return [info.segment_id for info in select_split(list_segments(dataset, name), split)]
 
 

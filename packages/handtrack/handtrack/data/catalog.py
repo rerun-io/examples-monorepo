@@ -29,15 +29,15 @@ from handtrack.labels.keypoint_input import hand_scale
 CATALOG_URL: str = "rerun+http://127.0.0.1:51235"
 TIMELINE: str = "video_time"
 
-DatasetName: TypeAlias = Literal["dataforge-umetrack", "dataforge-show3d", "dataforge-hot3d-quest3"]
+DatasetName: TypeAlias = Literal["dataforge.full.umetrack", "dataforge.full.show3d", "dataforge.full.hot3d-quest3"]
 Domain: TypeAlias = Literal["real", "synthetic", "show3d", "hot3d"]
 SplitName: TypeAlias = Literal["train", "val", "test"]
 """Our splits: ``val`` is the held-out training users (UmeTrack) or subjects (SHOW3D); HOT3D is only ``test``."""
 RigRotation: TypeAlias = Literal["quaternion", "mat3x3"]
 
-UMETRACK: DatasetName = "dataforge-umetrack"
-SHOW3D: DatasetName = "dataforge-show3d"
-HOT3D_QUEST3: DatasetName = "dataforge-hot3d-quest3"
+UMETRACK: DatasetName = "dataforge.full.umetrack"
+SHOW3D: DatasetName = "dataforge.full.show3d"
+HOT3D_QUEST3: DatasetName = "dataforge.full.hot3d-quest3"
 
 UMETRACK_VALIDATION_USERS: tuple[str, ...] = ("user_10", "user_28", "user_46")
 """Held out of UmeTrack ``training`` for validation: positions 7, 22 and 37 of the 44 sorted training users (evenly spread).
@@ -112,11 +112,13 @@ also needs HOT3D's own ``qa_pass`` for that camera and frame."""
 
 
 def is_show3d(dataset: str) -> bool:
-    return dataset.startswith("dataforge-show3d")
+    """Any tier of SHOW3D: the name after ``dataforge.<tier>.``."""
+    return dataset.split(".")[-1].startswith("show3d")
 
 
 def is_hot3d(dataset: str) -> bool:
-    return dataset.startswith("dataforge-hot3d")
+    """Any tier of HOT3D (Aria or Quest 3): the name after ``dataforge.<tier>.``."""
+    return dataset.split(".")[-1].startswith("hot3d")
 
 
 def layout_for(dataset: str) -> DatasetLayout:

@@ -18,7 +18,7 @@ class HoldoutCut(NamedTuple):
 
 
 HOLDOUT_SEGMENTS: dict[str, tuple[str, ...]] = {
-    "dataforge-umetrack": (
+    "dataforge.full.umetrack": (
         "umetrack__real__separate_hand__training__user_28__recording_21", "umetrack__real__separate_hand__training__user_46__recording_08",
         "umetrack__real__separate_hand__training__user_46__recording_14", "umetrack__synthetic__separate_hand__training__user_46__recording_14",
         "umetrack__real__hand_hand__training__user_10__recording_11", "umetrack__synthetic__separate_hand__training__user_28__recording_07",
@@ -44,7 +44,7 @@ HOLDOUT_SEGMENTS: dict[str, tuple[str, ...]] = {
         "umetrack__synthetic__separate_hand__training__user_46__recording_08", "umetrack__synthetic__separate_hand__training__user_28__recording_19",
         "umetrack__real__separate_hand__training__user_28__recording_11",
     ),
-    "dataforge-show3d": (
+    "dataforge.full.show3d": (
         "show3d__XYZ109__vase_inspecting_1f82", "show3d__HLU829__none_finger-guns_9307", "show3d__HLU829__none_pinch-and-zoom_7b68",
         "show3d__MMO925__milk_shaking_901b", "show3d__HLU829__keyboard2_plug-unplug-keyboard_6787", "show3d__MMO925__ranch_pouring-out_8d61",
         "show3d__HLU829__none_snap-fingers_ac95", "show3d__XYZ109__vase_pouring-out_16f0", "show3d__MMO925__ranch_pretend-opening_5148",
@@ -63,7 +63,7 @@ HOLDOUT_SEGMENTS: dict[str, tuple[str, ...]] = {
         "show3d__MMO925__milk_scratching-off-price-tags_b525", "show3d__XYZ109__vase_lifting-weighing_8a83", "show3d__XYZ109__mug_pouring-out_7276",
         "show3d__MMO925__ranch_cleaning-the-outside_8a28", "show3d__XYZ109__dumbbell_curls_bfb2",
     ),
-    "dataforge-hot3d-quest3": (
+    "dataforge.full.hot3d-quest3": (
         "hot3d-quest3__P0013_6e5bca50", "hot3d-quest3__P0003_cbee62a7", "hot3d-quest3__P0018_6008a499", "hot3d-quest3__P0018_7ebe203c",
         "hot3d-quest3__P0003_b153ade2", "hot3d-quest3__P0003_0d6af33b", "hot3d-quest3__P0003_85e44cd9", "hot3d-quest3__P0003_86dac9af",
         "hot3d-quest3__P0021_0d5a33a1", "hot3d-quest3__P0002_50a6227b", "hot3d-quest3__P0013_d3e0776d", "hot3d-quest3__P0003_5f939a5a",
@@ -98,7 +98,7 @@ HOLDOUT_SEGMENTS: dict[str, tuple[str, ...]] = {
         "gsi-six-view__ep_v1_3a4af26732bfb1acc06302e1c55427b2", "gsi-six-view__ep_v1_8562f652ae03421c13b80ec84a388db8",
         "gsi-six-view__ep_v1_70ba7ff403e16103a61dde2bbf963908",
     ),
-    "dataforge-gen-humanego-subset": (
+    "dataforge.full.gen-humanego-subset": (
         "gen-humanego__00cc75a41f79423586d2f349a0bbc764", "gen-humanego__0339a5db372a4cfc8833d07a80d0986f",
         "gen-humanego__03baaa047bf54d56b28aa58d135ca889", "gen-humanego__0cc4b7d30c544ca4a2d9bcc4d087028a",
         "gen-humanego__0019a3c2ae424ba3bd89441c89f0acdb", "gen-humanego__1339613b72b7468798692fb65686bc07",
@@ -110,7 +110,7 @@ HOLDOUT_SEGMENTS: dict[str, tuple[str, ...]] = {
     ),
 }
 HOLDOUT_CUTS: dict[str, tuple[HoldoutCut, ...]] = {
-    "dataforge-umetrack": (
+    "dataforge.full.umetrack": (
         HoldoutCut(0, 0, range(432, 440)), HoldoutCut(0, 1, range(432, 440)), HoldoutCut(0, 2, range(432, 440)), HoldoutCut(0, 3, range(432, 440)),
         HoldoutCut(1, 0, range(72, 80)), HoldoutCut(1, 1, range(72, 80)), HoldoutCut(1, 2, range(72, 80)), HoldoutCut(1, 3, range(72, 80)),
         HoldoutCut(2, 0, range(320, 328)), HoldoutCut(2, 1, range(320, 328)), HoldoutCut(2, 2, range(320, 328)), HoldoutCut(2, 3, range(320, 328)),
@@ -184,7 +184,7 @@ HOLDOUT_CUTS: dict[str, tuple[HoldoutCut, ...]] = {
         HoldoutCut(41, 1, range(304, 312)), HoldoutCut(41, 2, range(304, 312)), HoldoutCut(41, 3, range(304, 312)),
         HoldoutCut(23, 0, range(120, 128)), HoldoutCut(23, 1, range(120, 128)), HoldoutCut(23, 2, range(120, 128)),
     ),
-    "dataforge-show3d": (
+    "dataforge.full.show3d": (
         HoldoutCut(0, 0, range(56, 64)), HoldoutCut(0, 1, range(56, 64)), HoldoutCut(1, 0, range(2024, 2032)), HoldoutCut(1, 1, range(2024, 2032)),
         HoldoutCut(2, 0, range(1608, 1616)), HoldoutCut(2, 1, range(1608, 1616)), HoldoutCut(3, 0, range(1632, 1640)),
         HoldoutCut(3, 1, range(1632, 1640)), HoldoutCut(4, 0, range(2648, 2656)), HoldoutCut(4, 1, range(2648, 2656)),
@@ -242,7 +242,7 @@ HOLDOUT_CUTS: dict[str, tuple[HoldoutCut, ...]] = {
         HoldoutCut(26, 1, range(232, 234)), HoldoutCut(22, 0, range(776, 784)), HoldoutCut(22, 1, range(776, 784)),
         HoldoutCut(35, 0, range(1656, 1664)), HoldoutCut(35, 1, range(1656, 1664)),
     ),
-    "dataforge-hot3d-quest3": (
+    "dataforge.full.hot3d-quest3": (
         HoldoutCut(0, 0, range(2632, 2640)), HoldoutCut(0, 1, range(2632, 2640)), HoldoutCut(1, 0, range(2368, 2376)),
         HoldoutCut(1, 1, range(2368, 2376)), HoldoutCut(2, 0, range(336, 344)), HoldoutCut(2, 1, range(336, 344)),
         HoldoutCut(3, 0, range(3152, 3160)), HoldoutCut(3, 1, range(3152, 3160)), HoldoutCut(4, 0, range(168, 176)),
@@ -354,7 +354,7 @@ HOLDOUT_CUTS: dict[str, tuple[HoldoutCut, ...]] = {
         HoldoutCut(34, 3, range(256, 264)), HoldoutCut(34, 4, range(256, 264)), HoldoutCut(34, 5, range(256, 264)),
         HoldoutCut(7, 0, range(176, 184)),
     ),
-    "dataforge-gen-humanego-subset": (
+    "dataforge.full.gen-humanego-subset": (
         HoldoutCut(0, 0, range(1416, 1424)), HoldoutCut(0, 1, range(1416, 1424)), HoldoutCut(0, 2, range(1416, 1424)),
         HoldoutCut(0, 3, range(1416, 1424)), HoldoutCut(0, 4, range(1416, 1424)), HoldoutCut(0, 5, range(1416, 1424)),
         HoldoutCut(1, 0, range(784, 792)), HoldoutCut(1, 1, range(784, 792)), HoldoutCut(1, 2, range(784, 792)), HoldoutCut(1, 3, range(784, 792)),

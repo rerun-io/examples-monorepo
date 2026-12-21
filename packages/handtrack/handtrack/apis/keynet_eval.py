@@ -28,9 +28,9 @@ from handtrack.labels.heatmaps import decode_distance, decode_heatmaps
 from handtrack.models.keynet import KeyNetF, keynet_from_state
 from handtrack.pipeline import read_state
 
-SHORT: dict[str, str] = {"dataforge-umetrack": "UmeTrack", "dataforge-show3d": "SHOW3D", "dataforge-hot3d-quest3": "HOT3D", "gsi-six-view": "GSI",
-                         "dataforge-gen-humanego-subset": "Gen-HumanEgo", "dataforge-hocap": "HO-Cap", "dataforge-gsi-robocap": "GSI RoboCap",
-                         "dataforge-gen-humanego": "Gen-HumanEgo (mesh labels)"}
+SHORT: dict[str, str] = {"dataforge.full.umetrack": "UmeTrack", "dataforge.full.show3d": "SHOW3D", "dataforge.full.hot3d-quest3": "HOT3D", "gsi-six-view": "GSI",
+                         "dataforge.full.gen-humanego-subset": "Gen-HumanEgo", "dataforge.full.hocap": "HO-Cap", "dataforge.full.gsi-robocap": "GSI RoboCap",
+                         "dataforge.full.gen-humanego": "Gen-HumanEgo (mesh labels)"}
 
 
 @serde(deny_unknown_fields=True)
@@ -81,7 +81,7 @@ class Config:
     catalog_url: str = CATALOG_URL
     """The catalog the frozen holdout is cut from (``data.keynet_holdout.load_holdout``)."""
     datasets: tuple[str, ...] = HOLDOUT_DATASETS
-    """Holdout sets to score (``data.keynet_holdout.EVAL_CUTS``); add ``dataforge-hocap`` for the HO-Cap test set."""
+    """Holdout sets to score (``data.keynet_holdout.EVAL_CUTS``); add ``dataforge.full.hocap`` for the HO-Cap test set."""
     device: str = "cuda"
     batch: int = 1024
 
