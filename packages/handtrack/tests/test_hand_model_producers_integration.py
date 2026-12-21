@@ -15,8 +15,8 @@ pytest.importorskip("rerun.experimental.dataloader", reason="needs the rerun dat
 from handtrack.data.catalog import CATALOG_URL  # noqa: E402
 
 SEGMENTS: dict[str, str] = {
-    "dataforge-umetrack": "umetrack__real__hand_hand__training__user_00__recording_01",
-    "dataforge-show3d": "show3d__PCW023__keyboard_inspecting_73f9",
+    "dataforge.full.umetrack": "umetrack__real__hand_hand__training__user_00__recording_01",
+    "dataforge.full.show3d": "show3d__PCW023__keyboard_inspecting_73f9",
 }
 
 

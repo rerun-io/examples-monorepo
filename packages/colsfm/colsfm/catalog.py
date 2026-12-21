@@ -117,7 +117,7 @@ class CatalogInputConfig:
     """Which segment, which cameras, and how densely to sample it."""
 
     dataset: str
-    """Catalog dataset name, e.g. `robocap` or `dataforge-vslam-lab-kitti`."""
+    """Catalog dataset name, e.g. `robocap` or `dataforge.full.vslam-lab-kitti`."""
     segment: str = ""
     """Segment id, e.g. `robocap__f408193e6447b3b0__s00000021`; taken from `rrd` when that is set."""
     catalog_url: str = DEFAULT_CATALOG_URL

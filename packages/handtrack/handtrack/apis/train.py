@@ -48,7 +48,7 @@ class DetectorHoldout:
 @dataclass(frozen=True, slots=True)
 class RerunStreamSettings:
     """Train DetNet or KeyNet from the Rerun 0.44 dataloader: one streaming producer per dataset into per-dataset echo pools."""
-    datasets: tuple[str, ...] = ("dataforge-umetrack", "dataforge-show3d", "gsi-six-view", "dataforge-gen-humanego-subset")
+    datasets: tuple[str, ...] = ("dataforge.full.umetrack", "dataforge.full.show3d", "gsi-six-view", "dataforge.full.gen-humanego-subset")
     """Training datasets; each gets an equal share of every batch."""
     pool_capacity: int = 32_768
     """Images per dataset pool on the device (~20 kB each)."""
@@ -97,7 +97,7 @@ class RerunStreamSettings:
 @dataclass(frozen=True, slots=True)
 class StreamSettings:
     """Stream settings, mapped onto ``handtrack.data.stream.StreamConfig`` by ``build_source``."""
-    datasets: tuple[str, ...] = ('dataforge-umetrack', 'dataforge-show3d')
+    datasets: tuple[str, ...] = ('dataforge.full.umetrack', 'dataforge.full.show3d')
     """Catalog datasets to sample."""
     train_split: str = 'training'
     """Training split name."""

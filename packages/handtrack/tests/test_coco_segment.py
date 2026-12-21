@@ -37,7 +37,7 @@ def _segment_table(urls: list[list[str]], layers: list[list[str]]) -> pa.Table:
 
 def test_coco_segment_infos_carry_the_base_rrd_from_the_same_row() -> None:
     table = _segment_table([["file:///nas/s0.rrd", "file:///nas/s0.hand_mesh.rrd"]], [["base", "hand_mesh"]])
-    (info,) = coco_infos_from_table(table, "dataforge-gsi-robocap", ["s0"])
+    (info,) = coco_infos_from_table(table, "dataforge.full.gsi-robocap", ["s0"])
     assert isinstance(info, CocoSegmentInfo)
     assert (info.base_path, info.num_frames, info.fps) == ("/nas/s0.rrd", 600, 30)
 
@@ -45,7 +45,7 @@ def test_coco_segment_infos_carry_the_base_rrd_from_the_same_row() -> None:
 def test_coco_segment_infos_fail_on_a_missing_segment_or_not_one_local_base_layer() -> None:
     table = _segment_table([["s3://bucket/s0.rrd"], ["file:///a.rrd", "file:///b.rrd"]], [["base"], ["base", "base"]])
     with pytest.raises(ValueError, match=r"not in the dataset: \['nope'\]"):
-        coco_infos_from_table(table, "dataforge-gsi-robocap", ["nope"])
+        coco_infos_from_table(table, "dataforge.full.gsi-robocap", ["nope"])
     for segment in ("s0", "s1"):
         with pytest.raises(ValueError, match=f"{segment}: not exactly one local base layer"):
-            coco_infos_from_table(table, "dataforge-gsi-robocap", [segment])
+            coco_infos_from_table(table, "dataforge.full.gsi-robocap", [segment])

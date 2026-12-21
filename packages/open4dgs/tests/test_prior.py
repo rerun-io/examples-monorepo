@@ -412,7 +412,7 @@ def test_prior_defaults_and_location() -> None:
     assert _train_config(prior="layer").prior_source().compute_missing is False
     assert prior_location(_train_config()) == ("rerun+http://pablo-dl-server:51235", "open4dgs-mamma")
     # A source catalog that is not the local one (the read-only Spark): the local catalog and companion dataset
-    spark = Config(catalog_url="rerun+http://dgx-spark:51235", dataset="dataforge-mamma-markerless-dance", segment_id="seg")
+    spark = Config(catalog_url="rerun+http://dgx-spark:51235", dataset="dataforge.full.mamma-markerless-dance", segment_id="seg")
     assert prior_location(spark) == ("rerun+http://pablo-dl-server:51235", "open4dgs-mamma")
     explicit = Config(prior_catalog_url="rerun+http://elsewhere:1", prior_dataset="d")
     assert prior_location(explicit) == ("rerun+http://elsewhere:1", "d")

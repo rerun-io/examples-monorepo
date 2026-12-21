@@ -25,6 +25,7 @@ from dataforge.schema import (
     video_path,
 )
 from dataforge.selfcap_schema import HeadConvention, oak_rig_of, rdf_head
+from dataforge.tiers import catalog_name
 from jaxtyping import Float64, Int64
 from numpy import ndarray
 from rerun.catalog import DatasetEntry
@@ -36,7 +37,7 @@ from selfcap_curate.links import SpeedSeries, pose_speed
 from selfcap_curate.records import CatalogHands, EpisodeKey, PhoneDetections, SelfcapLayout, TimeSync, read_frozen_sync
 
 CATALOG_URL: str = "rerun+http://127.0.0.1:51235"
-DATASET_NAME: str = "dataforge-selfcap"
+DATASET_NAME: str = catalog_name("selfcap", "full")
 
 
 @dataclass(frozen=True, slots=True)

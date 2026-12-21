@@ -13,7 +13,7 @@ def _no_catalog(url: str) -> None:
     raise _Reached(url)
 
 
-@pytest.mark.parametrize("dataset", ["dataforge-hocap", "dataforge-gen-humanego", "gsi-six-view"])
+@pytest.mark.parametrize("dataset", ["dataforge.full.hocap", "dataforge.full.gen-humanego", "gsi-six-view"])
 def test_every_2d_keypoint_dataset_passes_the_dataset_check(dataset: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(hand_stats_layer, "CatalogClient", _no_catalog)
     with pytest.raises(_Reached):
@@ -23,4 +23,4 @@ def test_every_2d_keypoint_dataset_passes_the_dataset_check(dataset: str, tmp_pa
 
 def test_a_hand_model_dataset_needs_no_layer(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="hand profile"):
-        hand_stats_layer.main(hand_stats_layer.Config("dataforge-umetrack", tmp_path / "layer", register=False))
+        hand_stats_layer.main(hand_stats_layer.Config("dataforge.full.umetrack", tmp_path / "layer", register=False))

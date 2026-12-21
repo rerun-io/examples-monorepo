@@ -7,7 +7,7 @@ torch = pytest.importorskip("torch")
 
 pytestmark = pytest.mark.integration
 
-DATASET: str = "dataforge-mamma-markerless-dance"
+DATASET: str = "dataforge.full.mamma-markerless-dance"
 SEGMENT: str = "mamma-markerless-dance__140725_Breakdancemarkers_Improv_2_03686_1_1_1"
 
 

@@ -1,5 +1,5 @@
 """Write the ``handtrack_v1`` and ``detnet_v1`` layer rrds of a tracker run, a merged standalone rrd per chosen clip,
-and (``--register``) register the layers on the catalog's ``dataforge-umetrack``, the dataforge way.
+and (``--register``) register the layers on the catalog's ``dataforge.full.umetrack``, the dataforge way.
 
 Layer files: ``<layers-root>/<layer>/<segment>.rrd`` (application ``dataforge``, the segment's recording id, no
 recording properties), written atomically; an existing file is kept unless ``--force``. A standalone clip is

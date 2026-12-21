@@ -33,7 +33,7 @@ UMETRACK_SEGMENTS: tuple[str, ...] = ("umetrack__real__hand_hand__training__user
 SHOW3D_SEGMENT: str = "show3d__ERI327__milk_shake_7a09"
 HOT3D_SEGMENT: str = "hot3d-quest3__P0002_c7164ba4"
 HOT3D_CATALOG_URL: str = os.environ.get("HANDTRACK_HOT3D_CATALOG_URL", CATALOG_URL)
-"""HOT3D is not on the shared catalog; point this at a server that registers ``dataforge-hot3d-quest3``."""
+"""HOT3D is not on the shared catalog; point this at a server that registers ``dataforge.full.hot3d-quest3``."""
 
 
 def _dataset(name: str, url: str = CATALOG_URL):

@@ -64,7 +64,7 @@ class ExportDetNetConfig:
     calibration_per_dataset: int = 512
     """Training frames per calibration dataset whose Conv input ranges go into ``detnet_calibration.rrd`` (the INT8 engine's static
     scales, read by posekit's DetNet detector through trtkit); 0 writes no record."""
-    calibration_datasets: tuple[str, ...] = ("dataforge-gsi-robocap", "dataforge-gen-humanego")
+    calibration_datasets: tuple[str, ...] = ("dataforge.full.gsi-robocap", "dataforge.full.gen-humanego")
     """Datasets the calibration frames come from: their training segments, never the holdout."""
     calibration_segments: Path | None = None
     """JSON ``{dataset: [segment ids]}``: calibrate on these training segments (each checked against the holdout) instead of 12 drawn

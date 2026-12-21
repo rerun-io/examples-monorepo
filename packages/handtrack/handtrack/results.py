@@ -59,7 +59,7 @@ class TrackMetadata:
     """ϕ: the subject's size relative to the generic hand model (the profile's for a known hand, the calibrated one otherwise)."""
     timings_s: dict[str, float]
     """Wall-clock seconds per stage."""
-    dataset: str = "dataforge-umetrack"
+    dataset: str = "dataforge.full.umetrack"
     kind: TrackKind = "tracker"
     detector: DetectorSource = "detnet"
     keypoints: KeypointSource = "keynet"

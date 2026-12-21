@@ -2,7 +2,7 @@
 
 Sets: the frozen holdout episodes of the 2D-keypoint datasets (``configs/detector_holdout.json``) and a seeded sample of
 the base datasets' held-out splits (UmeTrack test, real domain; SHOW3D val; HOT3D-Quest3, never trained on). HO-Cap
-(``dataforge-hocap``, ``data.hocap``, never trained on) is an opt-in test set, sampled like a base split from all its segments.
+(``dataforge.full.hocap``, ``data.hocap``, never trained on) is an opt-in test set, sampled like a base split from all its segments.
 Labels and letterboxes are the training stream's (``handtrack.data.rerun_source``), unaugmented. Writes ``detector_eval.json``
 (``DetectorEvalReport``) and ``misses.rrd``: hands the first model misses and its alarms on hand-free frames, with every
 model's boxes.
@@ -28,7 +28,7 @@ from handtrack.eval.boxes import MIN_IOU, NET_SCALE, PRESENCE_THRESHOLD, BoxCoun
 from handtrack.models.detnet import DetNetF
 from handtrack.pipeline import load_weights
 
-BASE_SPLITS: dict[str, SplitName] = {"dataforge-umetrack": "test", "dataforge-show3d": "val", "dataforge-hot3d-quest3": "test"}
+BASE_SPLITS: dict[str, SplitName] = {"dataforge.full.umetrack": "test", "dataforge.full.show3d": "val", "dataforge.full.hot3d-quest3": "test"}
 """Base datasets: the catalog split each one is scored on (none of them is trained on)."""
 
 
@@ -43,7 +43,7 @@ class DetectorEvalConfig:
     """Model-only state_dicts, one per name."""
     out_dir: Path
     """Receives detector_eval.json and misses.rrd."""
-    datasets: tuple[str, ...] = ("gsi-six-view", "dataforge-gen-humanego-subset", "dataforge-umetrack", "dataforge-show3d", "dataforge-hot3d-quest3")
+    datasets: tuple[str, ...] = ("gsi-six-view", "dataforge.full.gen-humanego-subset", "dataforge.full.umetrack", "dataforge.full.show3d", "dataforge.full.hot3d-quest3")
     holdout: Path = Path("configs/detector_holdout.json")
     base_segments: int = 48
     """Seeded sample size of each base dataset's split and of HO-Cap (the holdout datasets use every held-out episode)."""
@@ -97,7 +97,7 @@ def eval_segments(name: str, holdout: DetectorHoldout, catalog_url: str, base_se
     if name not in BASE_SPLITS:
         raise ValueError(f"{name}: neither in the holdout file nor a base dataset ({sorted(BASE_SPLITS)}) nor {HOCAP}")
     infos = select_split(list_segments(rr.catalog.CatalogClient(catalog_url).get_dataset(name), name), BASE_SPLITS[name])
-    ids: list[str] = sorted(info.segment_id for info in infos if name != "dataforge-umetrack" or info.domain == "real")
+    ids: list[str] = sorted(info.segment_id for info in infos if name != "dataforge.full.umetrack" or info.domain == "real")
     return sorted(random.Random(seed).sample(ids, min(base_segments, len(ids))))
 
 

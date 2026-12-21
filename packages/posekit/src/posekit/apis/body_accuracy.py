@@ -120,7 +120,7 @@ class Config:
     """Fast role configuration under evaluation."""
     catalog_url: str = "rerun+http://127.0.0.1:51235"
     """Catalog containing the exact evaluation sources."""
-    dataset: str = "dataforge-selfcap"
+    dataset: str = "dataforge.full.selfcap"
     """Dataset containing the held-out phone videos."""
     repeat_eager: bool = False
     """Repeat eager inference to measure its own full-mode variation on this split."""

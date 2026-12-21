@@ -47,7 +47,7 @@ class Config:
     """Explicit source segment in the catalog."""
     catalog_url: str = "rerun+http://127.0.0.1:51235"
     """Catalog containing the source segment."""
-    dataset: str = "dataforge-selfcap"
+    dataset: str = "dataforge.full.selfcap"
     """Source dataset name."""
     calibration_per_camera: int = 8
     """Frames per phone reserved for activation observation."""

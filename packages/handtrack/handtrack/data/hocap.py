@@ -1,4 +1,4 @@
-"""HO-Cap (``dataforge-hocap``) as a test set of the DetNet and KeyNet evaluations: never trained on, every segment unseen.
+"""HO-Cap (``dataforge.full.hocap``) as a test set of the DetNet and KeyNet evaluations: never trained on, every segment unseen.
 
 Eight fixed RealSense cameras (``/world/rig_00..07/cam_00``, 640x480 AV1, stored upright, posed in the world frame: their rigs carry
 no transform); ``rig_08`` is the moving HoloLens and is not used. Labels are the MANO joints as COCO-133 keypoints, in the world
@@ -20,7 +20,7 @@ from handtrack.geometry.letterbox import Letterbox
 from handtrack.labels.coco2d import Coco2dHands, coco133_hands
 from handtrack.labels.validity import HandLabel
 
-HOCAP: str = "dataforge-hocap"
+HOCAP: str = "dataforge.full.hocap"
 
 HOCAP_HOLDOUT_SEGMENTS: tuple[str, ...] = (
     "hocap__subject_1__20231025_170105", "hocap__subject_2__20231022_202617", "hocap__subject_2__20231023_164242",

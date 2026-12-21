@@ -11,7 +11,7 @@ torch = pytest.importorskip("torch")
 
 pytestmark = pytest.mark.integration
 
-DATASET: str = "dataforge-mamma-markerless-dance"
+DATASET: str = "dataforge.full.mamma-markerless-dance"
 SEGMENT: str = "mamma-markerless-dance__140725_Breakdancemarkers_Improv_2_03686_1_1_1"
 VALID_IOU_MIN: float = 0.99
 """Least intersection-over-union of the two valid masks (measured 1.0000 on both cameras)."""

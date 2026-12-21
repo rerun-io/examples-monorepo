@@ -31,7 +31,7 @@ def test_no_visible_hand_is_explicit() -> None:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("dataset", ["dataforge-umetrack", "dataforge-hot3d-quest3", "gsi-six-view", "dataforge-gen-humanego-subset"])
+@pytest.mark.parametrize("dataset", ["dataforge.full.umetrack", "dataforge.full.hot3d-quest3", "gsi-six-view", "dataforge.full.gen-humanego-subset"])
 def test_catalog_labels_project_back_to_the_source_camera(dataset: str) -> None:
     """SHOW3D is left out: its 2D labels are annotations, not projections of the 3D joints."""
     pytest.importorskip("warp", reason="camera projection needs the posekit-hands Pixi environment")
