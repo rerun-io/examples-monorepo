@@ -65,6 +65,9 @@ REFERENCE_CAMERA_PARAMS_ID: int = 0
 NUM_FRAMES: int = 8
 """Rig instants along the synthetic trajectory."""
 
+LENS_OFFSET_M: float = 0.0166
+"""Distance from the Insta360 X4 Air cube centre to each of its two lenses."""
+
 
 # ======================================================================================
 # a synthetic four-camera rig
@@ -558,12 +561,12 @@ def test_a_rig_whose_cameras_share_one_centre_keeps_them_there(extra_lens: bool)
     """
     centre = np.array([0.10, 0.0, 0.20])
     truth = {camera_params_id: _look_at(centre, yaw_deg) for camera_params_id, yaw_deg in enumerate((0.0, 90.0, 180.0, 270.0))}
-    scene = build_rig_scene(truth=truth, lens_offset_m=0.0166)
+    scene = build_rig_scene(truth=truth, lens_offset_m=LENS_OFFSET_M)
     calibration = dict(truth)
-    calibration[2] = pycolmap.Rigid3d(perturb(truth[2], 0.0, 0.5).rotation, truth[2].translation)
+    calibration[2] = perturb(truth[2], 0.0, 0.5)
     apply_extrinsics(scene.reconstruction, scene.rig_reference, calibration)
     if extra_lens:
-        calibration[99] = _look_at(centre + np.array([0.0166, 0.0, 0.0]), 0.0)
+        calibration[99] = _look_at(centre + np.array([LENS_OFFSET_M, 0.0, 0.0]), 0.0)
 
     refined, _ = solve_extrinsics(
         scene.reconstruction,

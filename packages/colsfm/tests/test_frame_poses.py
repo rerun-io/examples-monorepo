@@ -180,6 +180,7 @@ def test_a_frame_between_keyframes_follows_a_map_at_another_scale(synthetic_rig:
 
 
 def test_collapsed_anchors_preserve_motion_between_anchors() -> None:
+    """Three anchors at one point give no scale (1.0): the frame between two keeps the prior's 0.25 m side step."""
     from colsfm.frame_poses import reanchor
 
     times = np.arange(5, dtype=np.int64)
@@ -192,6 +193,7 @@ def test_collapsed_anchors_preserve_motion_between_anchors() -> None:
 
 
 def test_two_anchors_scale_the_turn_between_them() -> None:
+    """Anchors 4 m apart in the prior and 1 m apart in the map: scale 0.25, so the prior's (1, 1, 0) lands at (0.25, 0.25, 0)."""
     from colsfm.frame_poses import reanchor
 
     times = np.arange(3, dtype=np.int64)
@@ -204,6 +206,8 @@ def test_two_anchors_scale_the_turn_between_them() -> None:
 
 
 def test_one_bad_anchor_does_not_change_scale_on_other_turns() -> None:
+    """The map is the prior at 0.1 with one anchor 10 m off: the robust fit drops it, so frame 3 lands at 0.1 x (3, 0.9, 0)
+    and the bad anchor still keeps its own pose."""
     from colsfm.frame_poses import reanchor
 
     times = np.arange(21, dtype=np.int64)
