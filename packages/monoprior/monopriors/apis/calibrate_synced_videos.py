@@ -60,7 +60,7 @@ class CalibConfig:
     """Per-run multi-view preprocessing, centering, and confidence settings."""
     gravity: Literal["ground", "model"] = "ground"
     """How to set the world up-axis. ``ground``: RANSAC the reconstructed floor
-    (pose-independent, recommended). ``model``: trust the selected backend's +Z orientation."""
+    (pose-independent, recommended). ``model``: G3T's predicted gravity; requires ``predictor_config.model_name='g3t'``."""
     ground_dist: float = 0.06
     """RANSAC inlier distance (meters) for the ground-plane fit."""
     stride: int = 24
