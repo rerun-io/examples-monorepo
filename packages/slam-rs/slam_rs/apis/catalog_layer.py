@@ -36,7 +36,7 @@ class Config:
     """Catalog URL; defaults to slam.toml."""
     dataset: str | None = None
     """Catalog dataset that holds the segment, for a catalog that names it differently from slam.toml (e.g.
-    ``dataforge-euroc-small``); None takes ``dataforge-<segment prefix>``. The VIO config still follows the prefix."""
+    ``dataforge.small.euroc``); None takes ``dataforge.full.<segment prefix>``. The VIO config still follows the prefix."""
     profile: Literal["fast", "reference"] = "fast"
     """Estimator configuration profile."""
     backend: BackendRequest = "auto"

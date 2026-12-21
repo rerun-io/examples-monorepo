@@ -72,7 +72,7 @@ class Config:
     """Catalog URL override; defaults to slam.toml. Exclusive with local recording files."""
     dataset: str | None = None
     """Catalog dataset that holds the segment, for a catalog that names it differently from slam.toml (e.g.
-    ``dataforge-euroc-small``); None takes ``dataforge-<segment prefix>``. The VIO config still follows the prefix."""
+    ``dataforge.small.euroc``); None takes ``dataforge.full.<segment prefix>``. The VIO config still follows the prefix."""
     max_framesets: int | None = None
     """Stop after this many framesets; None replays the whole segment."""
     frame_stride: int = 1

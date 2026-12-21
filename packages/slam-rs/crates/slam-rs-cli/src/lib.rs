@@ -379,7 +379,7 @@ mod tests {
             "--catalog",
             "rerun+http://localhost:51235",
             "--dataset",
-            "dataforge-msd-g2-small",
+            "dataforge.small.msd-g2",
             "--segment",
             "msd-g2__MGO_others__MGO07_mapping_easy",
             "--cameras",

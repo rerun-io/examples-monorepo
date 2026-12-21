@@ -13,7 +13,7 @@ pixi run -e kornia-staging kornia-staging-patch-deps
 pixi run -e slam-rs bash -c 'cd packages/slam-rs && cargo build --release -p slam-rs-cli --features catalog,gpu-wgpu'
 cd packages/slam-rs
 target/release/slam-rs replay --catalog "$SLAM_RS_CATALOG_URL" \
-  --dataset dataforge-msd-g2 --segment msd-g2__MGO_others__MGO07_mapping_easy --max-framesets 1596 \
+  --dataset dataforge.full.msd-g2 --segment msd-g2__MGO_others__MGO07_mapping_easy --max-framesets 1596 \
   --config configs/msdmg_config.json --out slam_rs.csv --out-vio slam_rs_vio.csv --summary summary.json
 ```
 
@@ -24,7 +24,7 @@ then finds every crate, including aws-lc-rs, which a plain `--offline` build on 
 `--dataset` is the catalog dataset that holds the segment, under whatever name the catalog
 gives it. `--config` is a VIO config JSON: the dataset's file in `configs/` (`slam.toml` maps
 each dataset to one) runs as is. For a profile overlay, write the resolved text, e.g.
-`pixi run -e slam-rs python -c "from slam_rs.config import load_slam_config as c; print(c().vio_config_text('dataforge-msd-g2', 'fast'))" > resolved-config.json`.
+`pixi run -e slam-rs python -c "from slam_rs.config import load_slam_config as c; print(c().vio_config_text('dataforge.full.msd-g2', 'fast'))" > resolved-config.json`.
 A segment that states no IMU noise or IMU time shift needs `--imu-noise` and `--imu-time-shift-ns`;
 `--cameras` picks and orders cameras (default: every video camera), `--downscale` is an integer
 area reduction of frames and intrinsics.
