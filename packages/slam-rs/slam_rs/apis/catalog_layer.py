@@ -19,7 +19,7 @@ from slam_rs.catalog_feed import (
     open_segment,
     resolve_catalog_segments,
 )
-from slam_rs.catalog_layer import POSE_SOURCE, LayerDetail, LayerRun, feed_options, track_layer
+from slam_rs.catalog_layer import POSE_SOURCE, LayerDetail, LayerRun, track_layer
 from slam_rs.config import CATALOG_URL_ENV, SlamConfig, load_slam_config, segment_dataset
 from slam_rs.tracking import SegmentRun
 
@@ -48,7 +48,7 @@ class Config:
     from the same single run; ``poses``: both runs' paths alone."""
     cameras: tuple[str, ...] | None = None
     """Cameras to feed, by ``name`` static or ``cam_NN`` id, in this order (e.g. ``cam_00`` for one camera of a rig, mono
-    with its IMU); None feeds slam.toml's choice for the dataset, else every video camera."""
+    with its IMU); None feeds slam.toml's choice for the dataset, else the base rig's video cameras."""
     mask_entity: str | None = None
     """Segmentation masks, read from a layer of the segment: the name of each camera's mask entity under its ``pinhole``
     (e.g. ``people_mask`` reads ``<camera>/pinhole/people_mask``). The frontend neither detects nor keeps tracks where a
@@ -61,7 +61,7 @@ def main(config: Config) -> None:
         raise ValueError("segment ID must not contain path separators")
     settings: SlamConfig = load_slam_config()
     dataset_name: str = segment_dataset(config.segment)
-    options: FeedOptions = feed_options(settings, dataset_name, config.cameras)
+    options: FeedOptions = settings.feed_options(dataset_name, config.cameras)
     catalog_url: str = config.catalog or settings.catalog_url
     run_start: RunStart = start_run(dataclasses.replace(config, catalog=catalog_url), source=Path(__file__), environment=(CATALOG_URL_ENV,))
     # One manifest query resolves the dataset handle that open_segment and the final register share.
@@ -76,7 +76,7 @@ def main(config: Config) -> None:
     feed: SegmentFeed
     with open_segment(segment, options=options, decode_device=decode_device, include_ground_truth=False, mask_entity=config.mask_entity) as feed:
         load_s: float = perf_counter() - started
-        config_text: str = settings.dataset_config_text(dataset_name, config.profile)
+        config_text: str = settings.vio_config_text(dataset_name, config.profile)
         calibration: _core.Calibration = _core.Calibration.from_catalog(feed.cameras, feed.imu)
         flow: _core.VioConfig = _core.VioConfig.from_json(config_text)
         # The shared selector decides; only a failed device probe lets auto fall back to the CPU.

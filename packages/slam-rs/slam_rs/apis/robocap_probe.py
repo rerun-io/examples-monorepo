@@ -14,7 +14,6 @@ from simplecv.rerun_log_utils import RerunTyroConfig
 from slam_rs import BackendRequest, _core
 from slam_rs.catalog_feed import (
     CatalogSegment,
-    FeedOptions,
     open_segment,
 )
 from slam_rs.catalog_layer import LayerDetail, LayerRun, track_layer
@@ -73,17 +72,17 @@ def main(config: Config) -> None:
 
     with open_segment(
         CatalogSegment(config.catalog or settings.catalog_url, "robocap", session.segment_id),
-        options=FeedOptions(camera_names=settings.robocap.cameras, downscale=settings.robocap.downscale),
+        options=settings.feed_options("robocap"),
         window_s=config.window_s,
         decode_device=select_decode_device(config.decode_device),
     ) as feed:
         calibration: _core.Calibration = _core.Calibration.from_catalog(feed.cameras, feed.imu)
-        print(f"calibration from the session's catalog statics at downscale {settings.robocap.downscale}: {list(calibration.resolution)}")
+        print(f"calibration from the session's catalog statics at downscale {feed.options.downscale}: {list(calibration.resolution)}")
         first_ns: int = int(feed.frame_t_ns[0])
         last_ns: int = int(feed.frame_t_ns[-1]) if config.seconds <= 0.0 else first_ns + int(config.seconds * 1e9)
         replayed_ns: int = min(int(feed.frame_t_ns[-1]), last_ns) - first_ns
         print(
-            f"{len(feed.cameras)} of the rig's {feed.rig_cameras} cameras {settings.robocap.cameras} at rig positions {feed.camera_positions}, "
+            f"{len(feed.cameras)} of the rig's {feed.rig_cameras} cameras {feed.options.camera_names} at rig positions {feed.camera_positions}, "
             f"{feed.cameras[0].width}x{feed.cameras[0].height}, {len(feed.frame_t_ns)} framesets over "
             f"{(int(feed.frame_t_ns[-1]) - first_ns) / 1e9:.1f} s, replaying the first {replayed_ns / 1e9:.1f} s"
         )

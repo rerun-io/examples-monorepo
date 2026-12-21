@@ -84,3 +84,22 @@ def test_the_robocap_probe_and_bench_track_never_reach_the_gba() -> None:
 
     for module in (robocap_probe, bench_track):
         assert _called_names(module).isdisjoint({"finish_map", "final_trajectory", "drive", "run_segment", "run_robocap"}), module.__name__
+
+
+def test_gate_opens_the_dataset_feed(benchmarks: Benchmarks, settings: SlamConfig, monkeypatch: pytest.MonkeyPatch) -> None:
+    from dataclasses import replace
+
+    from slam_rs import tracking
+    from slam_rs.catalog_feed import DEFAULT_OPTIONS, FeedOptions
+    from slam_rs.config import ARKITSCENES_DATASET
+
+    segment = replace(benchmarks.by_id(EUROC_SEGMENT), dataset_name=ARKITSCENES_DATASET, segment_id="arkitscenes__clip")
+
+    def opened(source: object, *, options: FeedOptions = DEFAULT_OPTIONS, **kwargs: object) -> None:
+        assert options.camera_names == settings.arkitscenes.cameras
+        assert options.imu_noise == settings.arkitscenes.imu_noise
+        raise _Driven
+
+    monkeypatch.setattr(tracking, "open_segment", opened)
+    with pytest.raises(_Driven):
+        tracking.run_segment(settings, segment, backend="cpu")

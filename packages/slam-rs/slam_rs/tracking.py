@@ -17,7 +17,7 @@ from jaxtyping import Float64
 from numpy import ndarray
 
 from slam_rs import BackendRequest, _core
-from slam_rs.catalog_feed import DEFAULT_WINDOW_S, CatalogSegment, FeedOptions, Frameset, SegmentFeed, open_segment
+from slam_rs.catalog_feed import DEFAULT_WINDOW_S, CatalogSegment, Frameset, SegmentFeed, open_segment
 from slam_rs.config import SlamConfig, config_text_sha256
 from slam_rs.gba_log import gba_keyframes
 from slam_rs.reference import ReferenceSegment, RobocapSession, resolved_flow_config
@@ -414,7 +414,7 @@ def run_segment(
     """
     source = source or CatalogSegment(catalog or settings.catalog_url, segment.dataset_name, segment.segment_id)
     feed: SegmentFeed
-    with open_segment(source, decode_device="cpu") as feed:
+    with open_segment(source, options=settings.feed_options(segment.dataset_name), decode_device="cpu") as feed:
         flow: _core.VioConfig
         config_text: str
         flow, config_text = resolved_flow_config(settings, segment, profile=profile)
@@ -459,7 +459,7 @@ def run_robocap(
     feed: SegmentFeed
     with open_segment(
         CatalogSegment(catalog or settings.catalog_url, "robocap", session.segment_id),
-        options=FeedOptions(camera_names=settings.robocap.cameras, downscale=settings.robocap.downscale),
+        options=settings.feed_options("robocap"),
         window_s=window_s,
         decode_device="cpu",
     ) as feed:
