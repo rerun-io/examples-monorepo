@@ -21,6 +21,7 @@ from monopriors.gradio_ui.multiview_calibration_ui import (
 from monopriors.gradio_ui.multiview_geometry_ui import DEFAULT_PREDICTOR_CONFIG, _prepare_request
 from monopriors.models.multiview.multiview_model import MultiviewPred
 from monopriors.models.multiview.multiview_predictor import (
+    LoopMapConfig,
     MultiviewPredictor,
     MultiviewPredictorCache,
     MultiviewPredictorConfig,
@@ -178,6 +179,30 @@ def test_predictor_cache_distinguishes_effective_cuda_compilation() -> None:
         pass
 
     assert created == [eager, compiled]
+
+
+def test_predictor_cache_reloads_loopmap_only_when_its_settings_change() -> None:
+    created: list[MultiviewPredictorConfig] = []
+
+    class FakePredictor(MultiviewPredictor):
+        def __init__(self, config: MultiviewPredictorConfig) -> None:
+            self.config = config
+            created.append(config)
+
+        def close(self) -> None:
+            pass
+
+    cache = MultiviewPredictorCache(factory=FakePredictor)
+    four_loops = MultiviewPredictorConfig(model_name="loopmap", device="cuda")
+    eight_loops = MultiviewPredictorConfig(model_name="loopmap", device="cuda", loopmap=LoopMapConfig(loops=8))
+    vggt = MultiviewPredictorConfig(model_name="vggt", device="cuda")
+    vggt_other_loopmap = MultiviewPredictorConfig(model_name="vggt", device="cuda", loopmap=LoopMapConfig(loops=8))
+
+    for config in (four_loops, four_loops, eight_loops, vggt, vggt_other_loopmap):
+        with cache.acquire(config):
+            pass
+
+    assert created == [four_loops, eight_loops, vggt]
 
 
 def test_predictor_cache_cannot_replace_a_backend_while_a_run_uses_it() -> None:
@@ -378,3 +403,27 @@ def test_confidence_percentage_changes_bounded_calibration_point_count() -> None
 
     assert point_count(80.0) == 120_000
     assert point_count(100.0) == 150_000
+
+
+def test_geometry_keeps_valid_pixels_when_the_backend_has_no_confidence() -> None:
+    edge_free = _prediction()
+    edge_free.confidence_mask = None
+    edge_free.valid_mask = np.array([[True, False], [True, True]])
+    unmasked = _prediction()
+    unmasked.confidence_mask = None
+
+    class FakePredictor(MultiviewPredictor):
+        def __init__(self) -> None:
+            self.config = MultiviewPredictorConfig(model_name="loopmap", device="cpu")
+
+        def __call__(self, rgb_list: list[np.ndarray], **_kwargs: object) -> list[MultiviewPred]:
+            return [edge_free, unmasked]
+
+    result = run_multiview_geometry(
+        rgb_list=[np.zeros((2, 2, 3), dtype=np.uint8)] * 2,
+        multiview_predictor=FakePredictor(),
+        config=MultiviewGeometryConfig(keep_top_percent=10.0),
+    )
+
+    np.testing.assert_array_equal(result.depth_confidences[0], [[255, 0], [255, 255]])
+    np.testing.assert_array_equal(result.depth_confidences[1], [[255, 255], [255, 255]])

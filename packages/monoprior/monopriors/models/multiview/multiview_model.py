@@ -1,4 +1,4 @@
-from collections.abc import Iterator
+from collections.abc import Iterator, Sized
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -34,7 +34,7 @@ def amp_autocast(device_type: Literal["cpu", "cuda"], dtype: torch.dtype) -> Ite
 class PreprocessingMetadata(TypedDict):
     original_size: tuple[int, int]  # (width, height)
     mode: Literal["crop", "pad"]  # Processing mode
-    target_size: int  # Target width (usually 518px)
+    target_size: int  # Target long side (518 px for VGGT/G3T, 512 px for LoopMap)
     padding: dict[Literal["top", "left", "right", "bottom"], int]  # Padding values
     new_size: tuple[int, int]  # (width, height) after resizing
 
@@ -45,12 +45,14 @@ class MultiviewModelPredictions:
 
     depth: Float32[ndarray, "batch num_cams h w 1"]
     """Per-camera depth maps."""
-    depth_conf: Float32[ndarray, "batch num_cams h w"]
-    """Per-pixel depth confidence."""
+    depth_conf: Float32[ndarray, "batch num_cams h w"] | None
+    """Per-pixel depth confidence; None for a backend without a confidence head."""
     intrinsic: Float32[ndarray, "batch num_cams 3 3"]
     """Per-camera pinhole intrinsics."""
     cam_T_world_b34: Float32[ndarray, "batch num_cams 3 4"]
     """World-to-camera extrinsics."""
+    valid_mask: Bool[ndarray, "batch num_cams h w"] | None = None
+    """Pixels the backend vouches for (LoopMap: not a depth edge); None keeps every pixel."""
 
 
 @dataclass
@@ -62,11 +64,12 @@ class PreprocessResults:
 def _preprocess_image(
     rgb: UInt8[ndarray, "H W 3"],
     mode: Literal["crop", "pad"],
+    target_size: int,
+    patch_size: int,
 ) -> tuple[Float32[Tensor, "3 resized_h resized_w"], PreprocessingMetadata]:
     """Resize one RGB image with the model's exact PIL preprocessing."""
     pil_img = Image.fromarray(rgb)
     original_width, original_height = pil_img.size
-    target_size = 518
     metadata = PreprocessingMetadata(
         original_size=(original_width, original_height),
         mode=mode,
@@ -78,10 +81,10 @@ def _preprocess_image(
     if mode == "pad":
         if original_width >= original_height:
             new_width = target_size
-            new_height = round(original_height * (new_width / original_width) / 14) * 14
+            new_height = round(original_height * (new_width / original_width) / patch_size) * patch_size
         else:
             new_height = target_size
-            new_width = round(original_width * (new_height / original_height) / 14) * 14
+            new_width = round(original_width * (new_height / original_height) / patch_size) * patch_size
 
         metadata["new_size"] = (new_width, new_height)
         pad_top = (target_size - new_height) // 2
@@ -100,7 +103,7 @@ def _preprocess_image(
         )
     else:
         new_width = target_size
-        new_height = round(original_height * (new_width / original_width) / 14) * 14
+        new_height = round(original_height * (new_width / original_width) / patch_size) * patch_size
         metadata["new_size"] = (new_width, new_height)
         pil_img = pil_img.resize((new_width, new_height), Image.Resampling.BICUBIC)
         image = TF.ToTensor()(pil_img)
@@ -116,6 +119,8 @@ def _preprocess_image(
 def preprocess_images(
     rgb_list: list[UInt8[ndarray, "H W 3"]],
     mode: Literal["crop", "pad"] = "crop",
+    target_size: int = 518,
+    patch_size: int = 14,
 ) -> PreprocessResults:
     """
     A quick start function to preprocess images for model input.
@@ -123,6 +128,8 @@ def preprocess_images(
     Args:
         rgb_list (list): List of RGB images as numpy arrays
         mode (str): Processing mode, either "crop" or "pad"
+        target_size (int): Long side in pad mode, width in crop mode
+        patch_size (int): The model's patch size; the other side is rounded to a multiple of it
 
     Returns:
         tuple: (
@@ -136,18 +143,18 @@ def preprocess_images(
     Notes:
         - Images with different dimensions will be padded with white (value=1.0)
         - A warning is printed when images have different shapes
-        - The function ensures width=518px while maintaining aspect ratio
-        - Height is adjusted to be divisible by 14 for compatibility with model requirements
+        - The function ensures width=target_size while maintaining aspect ratio
+        - Height is adjusted to be divisible by patch_size for compatibility with model requirements
     """
     # Check for empty list
     if len(rgb_list) == 0:
         raise ValueError("At least 1 image is required")
 
     if len(rgb_list) == 1:
-        processed = [_preprocess_image(rgb_list[0], mode)]
+        processed = [_preprocess_image(rgb_list[0], mode, target_size, patch_size)]
     else:
         with ThreadPoolExecutor(max_workers=min(8, len(rgb_list))) as executor:
-            processed = list(executor.map(lambda rgb: _preprocess_image(rgb, mode), rgb_list))
+            processed = list(executor.map(lambda rgb: _preprocess_image(rgb, mode, target_size, patch_size), rgb_list))
 
     images = [image for image, _ in processed]
     metadata_list = [metadata for _, metadata in processed]
@@ -309,8 +316,11 @@ class MultiviewPred:
     cam_name: str
     rgb_image: UInt8[ndarray, "H W 3"]
     depth_map: Float32[ndarray, "H W"]
-    confidence_mask: Float32[ndarray, "H W"]
+    confidence_mask: Float32[ndarray, "H W"] | None
+    """Per-pixel depth confidence; None for a backend without a confidence head."""
     pinhole_param: PinholeParameters
+    valid_mask: Bool[ndarray, "H W"] | None = None
+    """Pixels the backend vouches for; None keeps every pixel."""
 
 
 def generate_multiview_pred(
@@ -324,7 +334,12 @@ def generate_multiview_pred(
         raise ValueError(f"generate_multiview_pred supports a batch of one scene, got {batch_size}.")
     # Index the single scene; these are views, so the padding fix below writes through as before.
     depth_map_batch: Float32[ndarray, "num_cams resized_h resized_w 1"] = pred_class.depth[0]
-    depth_conf_batch: Float32[ndarray, "num_cams resized_h resized_w"] = pred_class.depth_conf[0]
+    depth_conf_batch: Float32[ndarray, "num_cams resized_h resized_w"] | None = (
+        None if pred_class.depth_conf is None else pred_class.depth_conf[0]
+    )
+    valid_mask_batch: Bool[ndarray, "num_cams resized_h resized_w"] | None = (
+        None if pred_class.valid_mask is None else pred_class.valid_mask[0]
+    )
     intrinsics: Float32[ndarray, "num_cams 3 3"] = pred_class.intrinsic[0]
     cam_T_world: Float32[ndarray, "num_cams 3 4"] = pred_class.cam_T_world_b34[0]
 
@@ -340,13 +355,17 @@ def generate_multiview_pred(
     if metadata_list:
         depth_maps: list[Float32[ndarray, "H W 1"]] = []
         processed_imgs: list[Float32[ndarray, "H W 3"]] = []
-        depth_confs: list[Float32[ndarray, "H W"]] = []
+        depth_confs: list[Float32[ndarray, "H W"]] | None = None if depth_conf_batch is None else []
+        valid_masks: list[Bool[ndarray, "H W"]] | None = None if valid_mask_batch is None else []
 
         for i in range(len(processed_img_batch)):
             # Remove padding from depths, world points, processed images, and confidence maps
             depth_maps.append(remove_padding_from_prediction(depth_map_batch[i], metadata_list[i]))
             processed_imgs.append(remove_padding_from_prediction(processed_img_batch[i], metadata_list[i]))
-            depth_confs.append(remove_padding_from_prediction(depth_conf_batch[i], metadata_list[i]))
+            if depth_confs is not None and depth_conf_batch is not None:
+                depth_confs.append(remove_padding_from_prediction(depth_conf_batch[i], metadata_list[i]))
+            if valid_masks is not None and valid_mask_batch is not None:
+                valid_masks.append(remove_padding_from_prediction(valid_mask_batch[i], metadata_list[i]))
 
             # Also need to update camera intrinsics to account for removed padding
             if metadata_list[i]["mode"] == "pad":
@@ -360,13 +379,13 @@ def generate_multiview_pred(
     else:
         depth_maps = list(depth_map_batch)
         processed_imgs = list(processed_img_batch)
-        depth_confs = list(depth_conf_batch)
+        depth_confs = None if depth_conf_batch is None else list(depth_conf_batch)
+        valid_masks = None if valid_mask_batch is None else list(valid_mask_batch)
 
     num_cams = len(rgb_list)
-    if not all(
-        len(values) == num_cams
-        for values in (intrinsics, cam_T_world, processed_imgs, depth_maps, depth_confs)
-    ):
+    per_camera_outputs: list[Sized] = [intrinsics, cam_T_world, processed_imgs, depth_maps]
+    per_camera_outputs += [values for values in (depth_confs, valid_masks) if values is not None]
+    if not all(len(values) == num_cams for values in per_camera_outputs):
         raise ValueError("Model outputs and RGB inputs must contain the same number of cameras.")
 
     def materialize_prediction(idx: int) -> MultiviewPred:
@@ -375,7 +394,6 @@ def generate_multiview_pred(
         processed_img = processed_imgs[idx]
         original_img = rgb_list[idx]
         depth_map = depth_maps[idx]
-        depth_conf = depth_confs[idx]
         cam_name: str = f"camera_{idx}"
         intri_param = Intrinsics(
             camera_conventions="RDF",
@@ -405,11 +423,17 @@ def generate_multiview_pred(
             interpolation=cv2.INTER_LINEAR,
         )
 
-        # Use INTER_NEAREST for the confidence mask to preserve binary values
-        conf_mask: Float32[ndarray, "orig_h orig_w"] = cv2.resize(
-            depth_conf.astype(np.float32),
-            (original_img.shape[1], original_img.shape[0]),
-            interpolation=cv2.INTER_NEAREST,
+        original_wh: tuple[int, int] = (original_img.shape[1], original_img.shape[0])
+        # INTER_NEAREST keeps confidence and mask values from blending across depth edges.
+        conf_mask: Float32[ndarray, "orig_h orig_w"] | None = (
+            None
+            if depth_confs is None
+            else cv2.resize(depth_confs[idx].astype(np.float32), original_wh, interpolation=cv2.INTER_NEAREST)
+        )
+        valid_mask: Bool[ndarray, "orig_h orig_w"] | None = (
+            None
+            if valid_masks is None
+            else cv2.resize(valid_masks[idx].astype(np.uint8), original_wh, interpolation=cv2.INTER_NEAREST).astype(bool)
         )
         # Use INTER_NEAREST for depth map to preserve discontinuities and avoid floating artifacts
         depth_map: Float32[ndarray, "orig_h orig_w"] = cv2.resize(
@@ -429,6 +453,7 @@ def generate_multiview_pred(
             depth_map=depth_map,
             confidence_mask=conf_mask,
             pinhole_param=pinhole_param,
+            valid_mask=valid_mask,
         )
 
     if num_cams == 1:

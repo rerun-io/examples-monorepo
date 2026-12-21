@@ -5,14 +5,14 @@ from _thread import LockType
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from threading import Lock
 from timeit import default_timer as timer
-from typing import Literal, TypeAlias, TypeGuard, get_args
+from typing import ClassVar, Literal, TypeAlias, TypeGuard, get_args
 
 import numpy as np
 import torch
-from jaxtyping import Float, Float32, UInt8
+from jaxtyping import Bool, Float, Float32, UInt8
 from numpy import ndarray
 from simplecv.camera_orient_utils import auto_orient_and_center_poses, rotation_matrix_between
 from simplecv.ops.conventions import CameraConventions, convert_pose
@@ -31,16 +31,20 @@ from monopriors.models.multiview.multiview_model import (
 from monopriors.third_party.g3t.models.g3t import G3T
 from monopriors.third_party.g3t.utils.pose_enc import pose_encoding_to_extri_intri as decode_g3t_pose_encoding
 
-MultiviewModelName: TypeAlias = Literal["vggt", "g3t"]
+MultiviewModelName: TypeAlias = Literal["vggt", "g3t", "loopmap"]
 CenterMethod: TypeAlias = Literal["poses", "focus", "none"]
 ImagePreprocessingMode: TypeAlias = Literal["crop", "pad"]
 BackendFactory: TypeAlias = Callable[["MultiviewPredictorConfig"], "MultiviewBackend"]
+LoopMapAccelerate: TypeAlias = Literal["auto", "balanced", "sparse", "low_vram", "off"]
+LoopMapMemoryEfficient: TypeAlias = Literal["auto", "on", "offload", "low_vram", "off"]
 
 MULTIVIEW_MODEL_NAMES: tuple[str, ...] = get_args(MultiviewModelName)
 IMAGE_PREPROCESSING_MODES: tuple[str, ...] = get_args(ImagePreprocessingMode)
 
 G3T_REPO_ID: str = "thatbrguy/g3t"
 G3T_CHECKPOINT_REVISION: str = "c55e91a04f1cbbad67359072536351201fd19e8b"
+LOOPMAP_REPO_ID: str = "facebook/loopmap"
+LOOPMAP_CHECKPOINT_REVISION: str = "62fda9617533dc0da792a8ac0062b5fb86dfd051"
 
 
 def is_multiview_model_name(value: str) -> TypeGuard[MultiviewModelName]:
@@ -54,17 +58,37 @@ def is_image_preprocessing_mode(value: str) -> TypeGuard[ImagePreprocessingMode]
 
 
 @dataclass(frozen=True, slots=True)
+class LoopMapConfig:
+    """LoopMap settings; only the ``loopmap`` backend reads them."""
+
+    loops: int = 4
+    """Aggregator passes; with adaptive stopping, the most passes it may run."""
+    adaptive_stopping: bool = False
+    """Stop before ``loops`` once the latent tokens settle (LoopMap's rule, cutoff 0.2)."""
+    accelerate: LoopMapAccelerate = "auto"
+    """LoopMap compute preset: Triton kernels and sparse global attention for long sequences."""
+    memory_efficient: LoopMapMemoryEfficient = "auto"
+    """LoopMap memory preset: chunking, host offload and INT8 trunk weights ("off" keeps FP32 weights)."""
+
+    def __post_init__(self) -> None:
+        if self.loops < 1:
+            raise ValueError(f"loops must be at least 1, got {self.loops}")
+
+
+@dataclass(frozen=True, slots=True)
 class MultiviewPredictorConfig:
     """Construction settings requested for a predictor instance."""
 
     model_name: MultiviewModelName = "vggt"
-    """Model backend: standard VGGT or gravity-aligned G3T."""
+    """Model backend: standard VGGT, gravity-aligned G3T, or looped LoopMap."""
     device: Literal["cuda", "cpu"] = "cuda"
     """Torch execution device."""
     local_files_only: bool = False
     """Require checkpoints to be present in the local Hugging Face cache."""
     g3t_compile: bool = False
     """Compile G3T for fixed-shape CUDA workloads; ignored by VGGT and CPU runs."""
+    loopmap: LoopMapConfig = field(default_factory=LoopMapConfig)
+    """LoopMap settings; ignored by the other backends."""
 
     @property
     def cache_key(self) -> "MultiviewPredictorKey":
@@ -73,6 +97,7 @@ class MultiviewPredictorConfig:
             model_name=self.model_name,
             device=self.device,
             g3t_compile=self.model_name == "g3t" and self.device == "cuda" and self.g3t_compile,
+            loopmap=self.loopmap if self.model_name == "loopmap" else None,
         )
 
 
@@ -83,18 +108,23 @@ class MultiviewPredictorKey:
     model_name: MultiviewModelName
     device: Literal["cuda", "cpu"]
     g3t_compile: bool
+    loopmap: LoopMapConfig | None
 
 
 @dataclass(slots=True)
 class DecodedBackendOutput:
-    """Raw model output and decoded camera tensors from one backend."""
+    """Depth and decoded camera tensors from one backend."""
 
-    raw_predictions: dict[str, Tensor]
-    """Backend output containing the shared depth and confidence fields."""
+    depth: Float32[Tensor, "batch num_cams H W 1"]
+    """Per-camera depth maps."""
+    depth_conf: Float32[Tensor, "batch num_cams H W"] | None
+    """Per-pixel depth confidence; None for a backend without a confidence head."""
     cam_T_world_b34: Float32[Tensor, "batch num_cams 3 4"]
     """Decoded RDF world-to-camera extrinsics."""
     intrinsic_b33: Float32[Tensor, "batch num_cams 3 3"]
     """Decoded per-camera pinhole intrinsics."""
+    valid_mask: Bool[Tensor, "batch num_cams H W"] | None = None
+    """Pixels the backend vouches for; None keeps every pixel."""
 
 
 @dataclass(slots=True)
@@ -103,16 +133,23 @@ class MultiviewBackendPredictions:
 
     depth: Float32[Tensor, "batch num_cams H W 1"]
     """Per-camera depth maps."""
-    depth_conf: Float32[Tensor, "batch num_cams H W"]
-    """Per-pixel depth confidence."""
+    depth_conf: Float32[Tensor, "batch num_cams H W"] | None
+    """Per-pixel depth confidence; None for a backend without a confidence head."""
     intrinsic: Float32[ndarray, "batch num_cams 3 3"]
     """Per-camera pinhole intrinsics."""
     cam_T_world_b34: Float32[ndarray, "batch num_cams 3 4"]
     """World-to-camera extrinsics in Monopriors' canonical +Z-up frame."""
+    valid_mask: Bool[Tensor, "batch num_cams H W"] | None = None
+    """Pixels the backend vouches for; None keeps every pixel."""
 
 
 class MultiviewBackend(ABC):
     """Model adapter that owns checkpoint loading, decoding, and world convention."""
+
+    input_size: ClassVar[int] = 518
+    """Input long side in pad mode, width in crop mode."""
+    patch_size: ClassVar[int] = 14
+    """The image encoder's patch size; both input sides are multiples of it."""
 
     def predict(
         self,
@@ -130,10 +167,11 @@ class MultiviewBackend(ABC):
             center_method=center_method,
         )
         return MultiviewBackendPredictions(
-            depth=decoded.raw_predictions["depth"],
-            depth_conf=decoded.raw_predictions["depth_conf"],
+            depth=decoded.depth,
+            depth_conf=decoded.depth_conf,
             intrinsic=decoded.intrinsic_b33.numpy(force=True).astype(np.float32),
             cam_T_world_b34=_camera_extrinsics_from_world_poses(canonical_world_T_cam_b34),
+            valid_mask=decoded.valid_mask,
         )
 
     @abstractmethod
@@ -216,6 +254,18 @@ def _world_poses_from_camera_extrinsics(
     return convert_pose(world_T_cam_cv, CameraConventions.CV, CameraConventions.GL)
 
 
+def _orient_up_from_cameras(
+    world_T_cam_gl: Float[ndarray, "num_cams 4 4"],
+    *,
+    center_method: CenterMethod,
+) -> Float[ndarray, "num_cams 3 4"]:
+    """Rotate a gravity-free reconstruction so the up direction estimated from its cameras is +Z."""
+    oriented_world_T_cam_b34, _ = auto_orient_and_center_poses(
+        world_T_cam_gl.astype(np.float64), method="up", center_method=center_method
+    )
+    return oriented_world_T_cam_b34
+
+
 def _camera_extrinsics_from_world_poses(
     world_T_cam_gl_b34: Float[ndarray, "num_cams 3 4"],
 ) -> Float32[ndarray, "batch num_cams 3 4"]:
@@ -258,7 +308,8 @@ class VGGTBackend(MultiviewBackend):
         intrinsic_b33: Float32[Tensor, "batch num_cams 3 3"] | None = decoded[1]
         assert intrinsic_b33 is not None
         return DecodedBackendOutput(
-            raw_predictions=raw_predictions,
+            depth=raw_predictions["depth"],
+            depth_conf=raw_predictions["depth_conf"],
             cam_T_world_b34=cam_T_world_b34,
             intrinsic_b33=intrinsic_b33,
         )
@@ -270,10 +321,7 @@ class VGGTBackend(MultiviewBackend):
         center_method: CenterMethod,
     ) -> Float[ndarray, "num_cams 3 4"]:
         """Estimate VGGT's up direction from its camera poses."""
-        oriented_world_T_cam_b34, _ = auto_orient_and_center_poses(
-            world_T_cam_gl.astype(np.float64), method="up", center_method=center_method
-        )
-        return oriented_world_T_cam_b34
+        return _orient_up_from_cameras(world_T_cam_gl, center_method=center_method)
 
     def close(self) -> None:
         self.model.cpu()
@@ -332,7 +380,8 @@ class G3TBackend(MultiviewBackend):
         cam_T_world_b34: Float32[Tensor, "batch num_cams 3 4"] = decoded[0]
         intrinsic_b33: Float32[Tensor, "batch num_cams 3 3"] = decoded[1]
         return DecodedBackendOutput(
-            raw_predictions=raw_predictions,
+            depth=raw_predictions["depth"],
+            depth_conf=raw_predictions["depth_conf"],
             cam_T_world_b34=cam_T_world_b34,
             intrinsic_b33=intrinsic_b33,
         )
@@ -362,9 +411,80 @@ class G3TBackend(MultiviewBackend):
         self.model.cpu()
 
 
+class LoopMapBackend(MultiviewBackend):
+    """LoopMap adapter: a fixed number of aggregator passes by default, up estimated from cameras like VGGT.
+
+    LoopMap has no confidence head (its loader drops the untrained one), so it reports no confidence and
+    masks depth edges instead.
+    """
+
+    input_size: ClassVar[int] = 512
+    patch_size: ClassVar[int] = 16
+
+    def __init__(self, config: MultiviewPredictorConfig) -> None:
+        # Imported here so environments without LoopMap (exo-calib, vistadream) still import this module.
+        from loopmap import LoopMapper
+
+        self.config: LoopMapConfig = config.loopmap
+        self.mapper: LoopMapper = LoopMapper.from_pretrained(
+            LOOPMAP_REPO_ID,
+            revision=LOOPMAP_CHECKPOINT_REVISION,
+            local_files_only=config.local_files_only,
+            device=config.device,
+            accelerate=config.loopmap.accelerate,
+            memory_efficient=config.loopmap.memory_efficient,
+        )
+
+    def _run_and_decode(
+        self,
+        images: Float32[Tensor, "num_cams 3 H W"],
+    ) -> DecodedBackendOutput:
+        from loopmap.utils.edges import non_edge_masks
+
+        # adaptive_stopping=None is LoopMap's default rule with max_steps as its bound; False disables the
+        # rule, so the loop runs exactly max_steps passes.
+        result = self.mapper.loop(
+            images,
+            max_steps=self.config.loops,
+            adaptive_stopping=None if self.config.adaptive_stopping else False,
+        )
+        reconstruction = result.stop_result
+        if reconstruction is None:
+            raise RuntimeError("LoopMap returned no reconstruction for its stop pass.")
+        print(f"LoopMap ran {result.stop_step} of at most {self.config.loops} passes.")
+
+        camera_to_world: Float32[Tensor, "num_cams 4 4"] = reconstruction.camera_to_world
+        intrinsic_b33: Float32[Tensor, "batch num_cams 3 3"] = reconstruction.intrinsics.clone()[None]
+        # LoopMap puts the first pixel centre at (0, 0); our pinholes put it at (0.5, 0.5).
+        intrinsic_b33[..., :2, 2] += 0.5
+        valid_mask: Bool[ndarray, "num_cams H W"] = non_edge_masks(
+            reconstruction.points.numpy(force=True), camera_to_world.numpy(force=True)
+        )
+        return DecodedBackendOutput(
+            depth=reconstruction.depth[None, ..., None],
+            depth_conf=None,
+            cam_T_world_b34=torch.linalg.inv(camera_to_world)[None, :, :3, :],
+            intrinsic_b33=intrinsic_b33,
+            valid_mask=torch.from_numpy(valid_mask)[None],
+        )
+
+    def _canonicalize_world_poses(
+        self,
+        world_T_cam_gl: Float[ndarray, "num_cams 4 4"],
+        *,
+        center_method: CenterMethod,
+    ) -> Float[ndarray, "num_cams 3 4"]:
+        """Estimate LoopMap's up direction from its camera poses; it predicts no gravity."""
+        return _orient_up_from_cameras(world_T_cam_gl, center_method=center_method)
+
+    def close(self) -> None:
+        self.mapper.model.cpu()
+
+
 BACKEND_FACTORIES: dict[MultiviewModelName, BackendFactory] = {
     "vggt": VGGTBackend,
     "g3t": G3TBackend,
+    "loopmap": LoopMapBackend,
 }
 
 
@@ -385,7 +505,12 @@ class MultiviewPredictor:
         preprocessing_mode: ImagePreprocessingMode = "pad",
         center_method: CenterMethod = "none",
     ) -> list[MultiviewPred]:
-        preprocess_results: PreprocessResults = preprocess_images(rgb_list, mode=preprocessing_mode)
+        preprocess_results: PreprocessResults = preprocess_images(
+            rgb_list,
+            mode=preprocessing_mode,
+            target_size=self.backend.input_size,
+            patch_size=self.backend.patch_size,
+        )
         images: Float32[Tensor, "num_cams 3 H W"] = preprocess_results.images.to(self.config.device)
         print("Running inference...")
         backend_predictions: MultiviewBackendPredictions = self.backend.predict(
@@ -394,9 +519,10 @@ class MultiviewPredictor:
         )
         predictions: MultiviewModelPredictions = MultiviewModelPredictions(
             depth=backend_predictions.depth.numpy(force=True),
-            depth_conf=backend_predictions.depth_conf.numpy(force=True),
+            depth_conf=None if backend_predictions.depth_conf is None else backend_predictions.depth_conf.numpy(force=True),
             intrinsic=backend_predictions.intrinsic,
             cam_T_world_b34=backend_predictions.cam_T_world_b34,
+            valid_mask=None if backend_predictions.valid_mask is None else backend_predictions.valid_mask.numpy(force=True),
         )
         return generate_multiview_pred(
             predictions,
