@@ -26,7 +26,7 @@ from simplecv.catalog_video_reader import ChunkedVideoDecoder, open_decoders, se
 from posekit.cameras import CalibratedCamera
 from posekit.predictions import HandSide
 
-GtDataset: TypeAlias = Literal["dataforge-umetrack", "dataforge-hot3d-quest3", "dataforge-show3d", "gsi-six-view", "dataforge-gen-humanego-subset"]
+GtDataset: TypeAlias = Literal["dataforge.full.umetrack", "dataforge.full.hot3d-quest3", "dataforge.full.show3d", "gsi-six-view", "dataforge.full.gen-humanego-subset"]
 """Catalog datasets the evaluation reads."""
 GT_XYZ: str = "/world/gt/coco133_xyz"
 SIDE_SLOTS: dict[HandSide, int] = {"left": 91, "right": 112}
@@ -59,7 +59,7 @@ class HandGtSubset:
 
 EVAL_SUBSETS: tuple[HandGtSubset, ...] = (
     HandGtSubset(
-        "dataforge-umetrack",
+        "dataforge.full.umetrack",
         "/world/rig_00/cam_01",
         "coco133_uv_projected",
         (
@@ -69,13 +69,13 @@ EVAL_SUBSETS: tuple[HandGtSubset, ...] = (
         ),
     ),
     HandGtSubset(
-        "dataforge-hot3d-quest3",
+        "dataforge.full.hot3d-quest3",
         "/world/rig_00/cam_00",
         "coco133_uv_projected",
         ("hot3d-quest3__P0002_1464cbdc", "hot3d-quest3__P0010_d534ad6b", "hot3d-quest3__P0017_1a07e9e7"),
     ),
     HandGtSubset(
-        "dataforge-show3d",
+        "dataforge.full.show3d",
         "/world/rig_01/cam_00",
         "coco133_uv",
         ("show3d__ASC023__aria_inspecting_f5e9", "show3d__LWA828__mustard_cleaning-the-outside_ca2a", "show3d__SLI325__milk_rotate-inspect_798e"),
@@ -91,7 +91,7 @@ EVAL_SUBSETS: tuple[HandGtSubset, ...] = (
         ),
     ),
     HandGtSubset(
-        "dataforge-gen-humanego-subset",
+        "dataforge.full.gen-humanego-subset",
         "/world/rig_00/cam_02",
         "coco133_uv_projected",
         (

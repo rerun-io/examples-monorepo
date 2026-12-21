@@ -53,7 +53,7 @@ def test_missing_body_exits_with_documented_input_limitation(monkeypatch, capsys
 
 def test_protected_dataset_is_rejected_in_local_mode_too(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="protected dataset"):
-        run_segment(Config(catalog_url="test", dataset="dataforge-selfcap", output=tmp_path), SEGMENT)
+        run_segment(Config(catalog_url="test", dataset="dataforge.full.selfcap", output=tmp_path), SEGMENT)
     assert not list(tmp_path.iterdir())
 
 

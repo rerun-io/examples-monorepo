@@ -14,7 +14,7 @@ from selfcap_curate import apis as api_inputs
 from selfcap_curate.apis.align import Config, main
 
 
-@pytest.mark.parametrize("segments", [(), ("dataforge-selfcap",), ("selfcap__2025-12-30__65d00748__ep001", "selfcap__2025-11-24__027d8215__ep002")])
+@pytest.mark.parametrize("segments", [(), ("dataforge.full.selfcap",), ("selfcap__2025-12-30__65d00748__ep001", "selfcap__2025-11-24__027d8215__ep002")])
 def test_align_refuses_empty_invalid_or_mixed_session(segments: tuple[str, ...], tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="session"):
         main(Config(base_dir=tmp_path / "base", output_dir=tmp_path / "out", segment_ids=segments))

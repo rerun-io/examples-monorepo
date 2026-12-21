@@ -87,7 +87,7 @@ def test_episode_identity_selects_in_order_and_names_one_sync_file(tmp_path):
         records.one_session((*keys, records.EpisodeKey.parse("2025-12-30__65d00748__ep001")))
 
 
-@pytest.mark.parametrize("text", ["", "dataforge-selfcap", "../2025-11-24__027d8215__ep002", "2025-11-24__027d8215__ep002__extra"])
+@pytest.mark.parametrize("text", ["", "dataforge.full.selfcap", "../2025-11-24__027d8215__ep002", "2025-11-24__027d8215__ep002__extra"])
 def test_episode_identity_refuses_malformed_keys(text):
     with pytest.raises(ValueError, match="episode key"):
         records.EpisodeKey.parse(text)
