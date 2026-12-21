@@ -1,4 +1,4 @@
-from collections.abc import Iterator, Sized
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 import torch
 from einops import rearrange
-from jaxtyping import Bool, Float32, UInt8
+from jaxtyping import Bool, Float32, Shaped, UInt8
 from numpy import ndarray
 from PIL import Image
 from simplecv.camera_parameters import Extrinsics, Intrinsics, PinholeParameters, rescale_intri
@@ -119,8 +119,9 @@ def _preprocess_image(
 def preprocess_images(
     rgb_list: list[UInt8[ndarray, "H W 3"]],
     mode: Literal["crop", "pad"] = "crop",
-    target_size: int = 518,
-    patch_size: int = 14,
+    *,
+    target_size: int,
+    patch_size: int,
 ) -> PreprocessResults:
     """
     A quick start function to preprocess images for model input.
@@ -128,8 +129,8 @@ def preprocess_images(
     Args:
         rgb_list (list): List of RGB images as numpy arrays
         mode (str): Processing mode, either "crop" or "pad"
-        target_size (int): Long side in pad mode, width in crop mode
-        patch_size (int): The model's patch size; the other side is rounded to a multiple of it
+        target_size (int): Long side in pad mode, width in crop mode (the backend's ``input_size``)
+        patch_size (int): The backend's patch size; the other side is rounded to a multiple of it
 
     Returns:
         tuple: (
@@ -143,8 +144,9 @@ def preprocess_images(
     Notes:
         - Images with different dimensions will be padded with white (value=1.0)
         - A warning is printed when images have different shapes
-        - The function ensures width=target_size while maintaining aspect ratio
-        - Height is adjusted to be divisible by patch_size for compatibility with model requirements
+        - Pad mode scales the long side to target_size and pads to a target_size square; crop mode scales
+          the width to target_size and center-crops a taller image to target_size
+        - The other side is rounded to a multiple of patch_size, as the model requires
     """
     # Check for empty list
     if len(rgb_list) == 0:
@@ -351,26 +353,29 @@ def generate_multiview_pred(
         "num_cams C resized_h resized_w -> num_cams resized_h resized_w C",
     )
 
-    def per_camera(batch: ndarray) -> list[ndarray]:
+    def per_camera(batch: Shaped[ndarray, "num_cams ..."]) -> list[Shaped[ndarray, "..."]]:
         """Split a per-camera batch into views, without the padding preprocessing added."""
         if not metadata_list:
             return list(batch)
-        return [remove_padding_from_prediction(view, metadata) for view, metadata in zip(batch, metadata_list, strict=False)]
+        return [remove_padding_from_prediction(view, metadata) for view, metadata in zip(batch, metadata_list, strict=True)]
 
-    depth_maps: list[ndarray] = per_camera(depth_map_batch)
-    processed_imgs: list[ndarray] = per_camera(processed_img_batch)
-    depth_confs: list[ndarray] | None = None if depth_conf_batch is None else per_camera(depth_conf_batch)
-    valid_masks: list[ndarray] | None = None if valid_mask_batch is None else per_camera(valid_mask_batch)
-    for intri, metadata in zip(intrinsics, metadata_list or [], strict=False):
-        # The principal point moves with the padding removed above.
-        if metadata["mode"] == "pad":
-            intri[0, 2] -= metadata["padding"]["left"]
-            intri[1, 2] -= metadata["padding"]["top"]
+    depth_maps: list[Float32[ndarray, "H W 1"]] = per_camera(depth_map_batch)
+    processed_imgs: list[Float32[ndarray, "H W 3"]] = per_camera(processed_img_batch)
+    depth_confs: list[Float32[ndarray, "H W"]] | None = None if depth_conf_batch is None else per_camera(depth_conf_batch)
+    valid_masks: list[Bool[ndarray, "H W"]] | None = None if valid_mask_batch is None else per_camera(valid_mask_batch)
+    if metadata_list:
+        for intri, metadata in zip(intrinsics, metadata_list, strict=True):
+            # The principal point moves with the padding removed above.
+            if metadata["mode"] == "pad":
+                intri[0, 2] -= metadata["padding"]["left"]
+                intri[1, 2] -= metadata["padding"]["top"]
 
     num_cams = len(rgb_list)
-    per_camera_outputs: list[Sized] = [intrinsics, cam_T_world, processed_imgs, depth_maps]
-    per_camera_outputs += [values for values in (depth_confs, valid_masks) if values is not None]
-    if not all(len(values) == num_cams for values in per_camera_outputs):
+    if not all(
+        len(values) == num_cams
+        for values in (intrinsics, cam_T_world, processed_imgs, depth_maps, depth_confs, valid_masks)
+        if values is not None
+    ):
         raise ValueError("Model outputs and RGB inputs must contain the same number of cameras.")
 
     def materialize_prediction(idx: int) -> MultiviewPred:
