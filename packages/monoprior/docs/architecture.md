@@ -44,15 +44,19 @@ Predict per-pixel surface normal direction. Defined in `monopriors/models/surfac
 Base class: `BaseNormalPredictor`
 Output: `SurfaceNormalPrediction(normal_hw3, confidence_hw1)`
 
-### Multi-view geometry (VGGT / G3T)
+### Multi-view geometry (VGGT / G3T / LoopMap)
 
 Recovers camera poses and dense depth from unposed image collections. The common data model lives in `monopriors/models/multiview/multiview_model.py`; backend loading and pose conventions live in `multiview_predictor.py`.
 
 | Predictor class | Model | Source |
 |---|---|---|
-| `MultiviewPredictor` | VGGT or gravity-aligned G3T | Selected by `MultiviewPredictorConfig.model_name` |
+| `MultiviewPredictor` | VGGT, gravity-aligned G3T, or LoopMap | Selected by `MultiviewPredictorConfig.model_name` |
 
 Output: one `MultiviewPred` per camera containing RGB, depth, confidence, and calibrated intrinsics/extrinsics. Point clouds are materialized separately from these predictions.
+
+Each backend declares its input grid (`input_size`, `patch_size`): VGGT and G3T take 518 px on patch 14, LoopMap 512 px on patch 16.
+
+**LoopMap** ([facebookresearch/loopmap](https://github.com/facebookresearch/loopmap), weights `facebook/loopmap` pinned to a revision, FAIR noncommercial licence, gated) is a post-trained VGGT-Ω that runs its aggregator several times. `MultiviewPredictorConfig.loopmap` sets the pass count (default 4, exactly 4 passes), opt-in adaptive stopping (stops early once the latent tokens settle; `loops` is then the upper bound), and LoopMap's `accelerate` / `memory_efficient` presets. LoopMap has no confidence head: its predictions carry `confidence_mask=None` and a `valid_mask` that drops depth edges, and `run_multiview_geometry` keeps every valid pixel instead of a confidence percentile. Like VGGT it predicts no gravity, so up is estimated from the cameras. On Blackwell GPUs LoopMap's Triton kernels need `TRITON_PTXAS_BLACKWELL_PATH` (set by the monoprior environment); without it LoopMap falls back to slower PyTorch kernels.
 
 ### Depth completion
 
@@ -135,7 +139,7 @@ monopriors/
     metric_depth/                 # Metric depth predictors + factory
     relative_depth/               # Relative depth predictors + factory
     surface_normal/               # Normal predictors + factory
-    multiview/                    # VGGT/G3T multi-view geometry
+    multiview/                    # VGGT/G3T/LoopMap multi-view geometry
     depth_completion/             # PromptDA depth completion
     monoprior/                    # Composite model (depth + normals)
       monoprior_models.py         # MonoPriorModel / DsineAndUnidepth
@@ -213,15 +217,15 @@ RGB image (h, w, 3)
   → log to Rerun (pinhole + image + depth + points)
 ```
 
-### Multi-view (VGGT / G3T)
+### Multi-view (VGGT / G3T / LoopMap)
 
 ```
 Image set [N images]
-  → preprocess (crop/pad to 518px width, divisible by 14)
+  → preprocess (crop/pad to the backend's grid: 518 px / patch 14, LoopMap 512 px / patch 16)
   → selected backend → backend-neutral tensor predictions
       ├── pose_encoding_to_extri_intri → camera poses
       ├── depth maps per view
-      └── confidence masks
+      └── confidence masks (LoopMap: depth-edge masks instead)
   → normalize the backend's world convention to +Z up
   → multidepth_to_points → combined point cloud
   → [optional] MoGe refinement via scale-shift alignment

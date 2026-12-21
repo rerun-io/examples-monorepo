@@ -50,6 +50,12 @@ Use VGGT model for multi-view consistent depth estimation and camera pose recove
 pixi run -e monoprior monoprior-multiview-depth
 ```
 
+The multi-view tools and apps take `--predictor-config.model-name {vggt,g3t,loopmap}`. LoopMap
+([facebookresearch/loopmap](https://github.com/facebookresearch/loopmap)) runs 4 aggregator passes by default
+(`--predictor-config.loopmap.loops`, `--predictor-config.loopmap.adaptive-stopping`). Its weights
+(`facebook/loopmap`) are gated: request access on Hugging Face first. Code and weights are under the FAIR
+Noncommercial Research License.
+
 ## Removed Models
 
 ### Metric3D

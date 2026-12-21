@@ -1,7 +1,7 @@
 """Gradio UI for multi-view geometry prediction.
 
 Provides an interactive web interface for running a multi-view geometry
-predictor (VGGT or G3T) on multiple images to produce oriented camera
+predictor (VGGT, G3T or LoopMap) on multiple images to produce oriented camera
 poses, depth maps, and confidence masks. The left panel holds image inputs,
 a run button, and a config accordion; the right panel streams results into
 an embedded Rerun viewer.
