@@ -412,6 +412,28 @@ def test_kb4_lens_projector_joins_cubemap_faces_and_rejects_folded_rays() -> Non
     assert valid.tolist() == [True, False, False]
 
 
+@pytest.mark.parametrize("scale", [1.0, 1e3])
+def test_a_kb4_lens_that_never_folds_holds_the_front_pole_but_not_the_rear_one(scale: float) -> None:
+    """A lens monotonic up to 180 deg: the optical axis is the principal point; straight behind the lens has no direction
+    in the image, so no pixel, while a ray just off it lands on the rim at ``r = f theta``."""
+    from dataforge.dual_fisheye_cube import Kb4Camera
+
+    lens = Kb4Camera(fx=100.0, fy=100.0, cx=50.0, cy=40.0, k=(0.0, 0.0, 0.0, 0.0))
+    near_rear: Float64[ndarray, "3"] = np.array([np.sin(3.0), 0.0, np.cos(3.0)])
+    pixels, valid = lens.project(scale * np.stack([[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], near_rear]))
+    assert valid.tolist() == [True, False, True]
+    np.testing.assert_allclose(pixels[[0, 2]], [[50.0, 40.0], [350.0, 40.0]], atol=1e-9)
+
+
+def test_a_kb4_lens_holds_no_ray_that_is_not_finite() -> None:
+    from dataforge.dual_fisheye_cube import Kb4Camera
+
+    lens = Kb4Camera(fx=100.0, fy=100.0, cx=50.0, cy=40.0, k=(0.0, 0.0, 0.0, 0.0))
+    rays: Float64[ndarray, "n 3"] = np.array([[np.nan, 0.0, 1.0], [0.0, 0.0, np.nan], [np.inf, 0.0, 1.0], [0.0, 0.0, np.inf], [0.0, 0.0, -np.inf], [0.1, 0.0, 1.0]])
+    _, valid = lens.project(rays)
+    assert valid.tolist() == [False] * 5 + [True]
+
+
 def test_cameras_from_recording_reads_kb4_lenses(tmp_path: Path) -> None:
     """``dual_fisheye_layers.cameras_from_recording`` decodes KB4 dual-fisheye bases into ``Kb4Camera`` projectors."""
     from simplecv.camera_parameters import Extrinsics, Fisheye62Parameters, Intrinsics, KannalaBrandtDistortion

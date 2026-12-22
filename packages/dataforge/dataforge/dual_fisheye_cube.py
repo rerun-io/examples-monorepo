@@ -140,11 +140,14 @@ class Kb4Camera:
     """Radial equidistant distortion coefficients ``(k1, k2, k3, k4)``."""
 
     def project(self, points: Float64[ndarray, "n 3"]) -> tuple[Float64[ndarray, "n 2"], Bool[ndarray, " n"]]:
-        """Project 3D camera-frame rays through the KB4 polynomial; rays past the fold angle or of zero length are invalid."""
+        """Project 3D camera-frame rays through the KB4 polynomial; invalid: rays past the fold angle, of zero length, not
+        finite, or straight behind the lens (``-z``), which map to a circle rather than a pixel."""
         fold_rad: float = kb_fold_angle(self.k, float(np.pi))
-        x: Float64[ndarray, " n"] = points[:, 0]
-        y: Float64[ndarray, " n"] = points[:, 1]
-        z: Float64[ndarray, " n"] = points[:, 2]
+        # A ray that is not finite becomes the zero ray, which is invalid.
+        finite: Float64[ndarray, "n 3"] = np.where(np.isfinite(points).all(axis=1, keepdims=True), points, 0.0)
+        x: Float64[ndarray, " n"] = finite[:, 0]
+        y: Float64[ndarray, " n"] = finite[:, 1]
+        z: Float64[ndarray, " n"] = finite[:, 2]
         r: Float64[ndarray, " n"] = np.hypot(x, y)
         norm: Float64[ndarray, " n"] = np.hypot(r, z)
         theta: Float64[ndarray, " n"] = np.arctan2(r, z)
@@ -154,7 +157,7 @@ class Kb4Camera:
         safe_r: Float64[ndarray, " n"] = np.where(r > 1e-12, r, 1.0)
         scale: Float64[ndarray, " n"] = np.where(r > 1e-12, theta_d / safe_r, 1.0)
         pixels: Float64[ndarray, "n 2"] = np.stack([self.fx * x * scale + self.cx, self.fy * y * scale + self.cy], axis=-1)
-        valid: Bool[ndarray, " n"] = (norm > 1e-12) & (theta <= fold_rad)
+        valid: Bool[ndarray, " n"] = (norm > 1e-12) & (theta <= fold_rad) & ((r > 1e-12) | (z > 0.0))
         return pixels, valid
 
 
