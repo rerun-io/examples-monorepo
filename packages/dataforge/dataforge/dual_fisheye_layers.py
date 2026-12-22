@@ -38,10 +38,6 @@ from dataforge.video_encoding import NVENC_PRESET, nvenc_av1_options, nvenc_slot
 
 CUBE_LAYER: str = "cube"
 """The cubemap: six faces per frameset, ``cam_02 .. cam_07`` (Insta360 writes it only under ``--cube``)."""
-CUBE_STRIDE: int = 1
-"""Default cube frameset stride shared by Insta360 and Hilti: 1 keeps every base frameset at the true camera rate."""
-CUBE_GOP: int = 30
-"""Default cube keyframe interval in framesets: ~1 second at 30 Hz."""
 LENS_BATCH_PIXELS: int = 16 * 1920 * 1920
 """Lens pixels the cube and panorama layers decode, join and encode per step: 16 framesets at 1920, 4 at 3840."""
 

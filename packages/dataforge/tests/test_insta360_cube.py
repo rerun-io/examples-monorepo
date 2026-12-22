@@ -485,22 +485,16 @@ def test_a_kb4_lens_with_terms_the_projector_lacks_is_refused(tmp_path: Path) ->
         cameras_from_recording(base)
 
 
-def test_shared_cube_defaults_match_base_camera_rate_for_insta360_and_hilti() -> None:
-    """Both Insta360 and Hilti cube layers default to stride 1 (every base frame) and 1-second GOP."""
+def test_each_dual_fisheye_dataset_has_its_own_cube_rate() -> None:
+    """Insta360's faces feed SfM, masks and splats that read every one of them, so they stay at 3 Hz (every tenth frameset,
+    a keyframe every ten faces); Hilti's keep the camera's 30 Hz with a keyframe a second."""
     from dataforge.datasets.hilti2026 import Hilti2026Config
     from dataforge.datasets.insta360 import Insta360Config
-    from dataforge.dual_fisheye_layers import CUBE_GOP, CUBE_STRIDE, cube_indices
 
-    assert CUBE_STRIDE == 1
-    assert CUBE_GOP == 30
-    insta = Insta360Config()
-    hilti = Hilti2026Config()
-    assert insta.cube_stride == 1 and insta.cube_gop == 30
-    assert hilti.cube_stride == 1 and hilti.cube_gop == 30
-    stamps = np.arange(10_000_000_000_000, 10_000_000_000_000 + 37 * 33_333_333, 33_333_333, dtype=np.int64)
-    idx = cube_indices(stamps.size, insta.cube_stride, None)
-    assert idx.size == stamps.size
-    np.testing.assert_array_equal(stamps[idx], stamps)
+    insta: Insta360Config = Insta360Config()
+    hilti: Hilti2026Config = Hilti2026Config()
+    assert (insta.cube_stride, insta.cube_gop) == (10, 10)
+    assert (hilti.cube_stride, hilti.cube_gop) == (1, 30)
 
 
 def test_rotated_kb4_dual_fisheye_far_points_agree_across_all_straddling_seams() -> None:

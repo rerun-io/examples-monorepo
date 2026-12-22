@@ -59,9 +59,7 @@ from dataforge.datasets.hilti2026_source import (
 )
 from dataforge.dual_fisheye_cube import FACE_CAMS, FACES, FIRST_FACE_CAM, RIG, MaskJoin
 from dataforge.dual_fisheye_layers import (
-    CUBE_GOP,
     CUBE_LAYER,
-    CUBE_STRIDE,
     FaceRig,
     cube_indices,
     encode_faces,
@@ -250,13 +248,13 @@ class Hilti2026Config(DataforgeDatasetConfig):
     """Local raw tree holding shared calibration, GT, and transient ``.db3`` bags."""
     revision: str = HF_REVISION
     """Pinned full 40-char commit SHA of ``Hilti-Research/hilti-trimble-slam-challenge-2026``."""
-    cube_stride: int = CUBE_STRIDE
+    cube_stride: int = 1
     """Sample every Nth frameset for the derived ``cube`` layer (default 1: every base frame at the true 30 Hz camera rate)."""
     cube_face_size: int | None = None
     """Cube face side ``N`` (multiple of 32); None = ``default_face_size(1472)`` = 608."""
     cube_cq: int = 14
     """AV1 constant quality for cube faces (matching ``insta360`` SfM input quality)."""
-    cube_gop: int = CUBE_GOP
+    cube_gop: int = 30
     """Cube face keyframe interval in framesets (default 30: 1 second at 30 Hz)."""
     cube_device: Literal["cuda", "cpu"] | None = None
     """Device for cube remap and encode; None = ``cuda``."""

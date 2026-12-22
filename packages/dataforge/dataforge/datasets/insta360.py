@@ -34,7 +34,7 @@ same API, and encodes on NVENC when the host has it, else SVT-AV1.
 Cube view layer (``--cube-view``; off by default). ``cube_view`` holds the same six faces at every
 ``cube_view_stride``-th frameset (default every one), AV1 at the viewing quality (``cube_view_cq`` 36, a keyframe every
 ``cube_view_gop`` 30), on ``/world/rig_00/cam_02 .. cam_07/pinhole/video_view`` with the same face poses and pinholes: the
-pictures a viewer plays and a run's per-frame viewing rig references, while ``video`` keeps the analysis faces.
+pictures a viewer plays and a run's per-frame viewing rig references, while ``video`` keeps the sparse analysis faces.
 It is a second pass over the base (9 s for the X5 office clip's 2,498 framesets on an RTX 5090); one pass would need
 twelve encoder sessions at once. The viewing faces end at the last analysis face (a run has no pose after it), so up
 to ``cube_stride - 1`` framesets at the end of a clip, and everything past ``cube_max_framesets``, have none.
@@ -85,9 +85,7 @@ from dataforge.datasets.base import DataforgeDataset, FrameLimitedConfig, Remote
 from dataforge.datasets.insta360_blueprint import PANO_ENTITY, colsfm_view_rig, segment_layout, segment_walk
 from dataforge.dual_fisheye_cube import FACE_CAMS, FIRST_FACE_CAM, RIG
 from dataforge.dual_fisheye_layers import (
-    CUBE_GOP,
     CUBE_LAYER,
-    CUBE_STRIDE,
     LENS_BATCH_PIXELS,
     FaceRig,
     LensCameras,
@@ -150,16 +148,16 @@ class Insta360Config(FrameLimitedConfig):
     """Panorama keyframe interval in frames, about one second."""
     cube: bool = False
     """Also write the cube layer: the six-face cubemap per sampled frameset (RGB remap + AV1 NVENC)."""
-    cube_stride: int = CUBE_STRIDE
-    """The cube layer samples every this-many framesets, from frameset 0 (default 1: every base frame at the true camera rate)."""
+    cube_stride: int = 10
+    """The cube layer samples every this-many framesets, from frameset 0."""
     cube_max_framesets: int | None = None
     """Keep only the first this-many sampled framesets (a sample pack); None keeps all."""
     cube_face_size: int | None = None
     """Face side ``N`` (a multiple of 32); None = ``lens_size * 800 / 1920``."""
     cube_cq: int = 14
     """NVENC constant-quality target of the faces: they feed SfM and splat training, so near visually lossless."""
-    cube_gop: int = CUBE_GOP
-    """Face keyframe interval in sampled framesets (default 30: ~1 s at 30 Hz)."""
+    cube_gop: int = 10
+    """Face keyframe interval in sampled framesets."""
     cube_view: bool = False
     """Also write the cube_view layer: the six faces for viewing, at ``cube_view_stride``, on ``pinhole/video_view``."""
     cube_view_stride: int = 1
