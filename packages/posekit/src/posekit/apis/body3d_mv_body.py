@@ -162,7 +162,7 @@ def main(cfg: Sam3MVBodyDemoConfig) -> None:
                     continue
 
                 frame_rgb: UInt8[ndarray, "h w 3"] = cv2.cvtColor(sample.exo_bgr_list[cam_idx], cv2.COLOR_BGR2RGB)
-                segmentation: CameraSegmentation = segmenter.segment(frame_rgb)
+                segmentation: CameraSegmentation = segmenter.segment(frame_rgb, camera_id=cam_params.name)
                 pinhole_path: Path = parent_log_path / "exo" / cam_params.name / "pinhole"
 
                 # Log 2D outputs for each camera (video is logged as asset, just overlays here)

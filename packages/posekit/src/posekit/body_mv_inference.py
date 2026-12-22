@@ -1,12 +1,13 @@
 """Per-camera inference of the multiview body demo: SAM3 video segmentation of the text prompt, then SAM 3D Body
 on the first detected person of each camera.
 
-One SAM3 video session serves every camera; the body role (posekit ``TopDownBodyPose3d``) returns camera-space
-rows that :func:`to_final_pose_predictions` turns into the upstream per-person records the multiview optimizer reads.
+Each camera owns an independent SAM3 video session so temporal tracking memory never mixes across views; the body role
+(posekit ``TopDownBodyPose3d``) returns camera-space rows that :func:`to_final_pose_predictions` turns into the
+upstream per-person records the multiview optimizer reads.
 """
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 import torch
@@ -128,11 +129,10 @@ def _prepare_segmentation_assets(frame_rgb: UInt8[ndarray, "h w 3"], processed_o
 
 
 class Sam3VideoSegmenter:
-    """SAM3 video model with one text-prompted inference session shared by every camera."""
+    """SAM3 video model maintaining one independent text-prompted inference session per camera."""
 
     def __init__(self, config: Sam3MVBodyModelConfig, prompt: str, device: torch.device, dtype: torch.dtype) -> None:
-        # Load SAM3 video model and processor
-        config_kwargs: dict = {
+        config_kwargs: dict[str, Any] = {
             "score_threshold_detection": config.score_threshold_detection,
         }
         if config.new_det_thresh is not None:
@@ -141,30 +141,43 @@ class Sam3VideoSegmenter:
             config_kwargs["new_det_thresh"] = config.score_threshold_detection
 
         model_cfg = Sam3VideoConfig.from_pretrained(config.checkpoint, **config_kwargs)
+        self.config: Sam3MVBodyModelConfig = config
+        self.prompt: str = prompt
         self.device: torch.device = device
+        self.dtype: torch.dtype = dtype
         self.model = Sam3VideoModel.from_pretrained(config.checkpoint, config=model_cfg).to(device=device, dtype=dtype)  # pyrefly: ignore[missing-argument]  # transformers' decorated .to() stub
         self.processor = Sam3VideoProcessor.from_pretrained(config.checkpoint)
+        self._sessions: dict[str, Any] = {}
 
-        # Initialize a single video inference session for all cameras
-        self.inference_session = self.processor.init_video_session(
-            video=None,
-            inference_device=device,
-            processing_device=config.processing_device,
-            video_storage_device=config.video_storage_device,
-            dtype=dtype,
-        )
-        self.processor.add_text_prompt(inference_session=self.inference_session, text=prompt)
+    def _session_for(self, camera_id: str) -> Any:
+        """Return the camera's video session, creating and prompting it on first use."""
+        if camera_id not in self._sessions:
+            session = self.processor.init_video_session(
+                video=None,
+                inference_device=self.device,
+                processing_device=self.config.processing_device,
+                video_storage_device=self.config.video_storage_device,
+                dtype=self.dtype,
+            )
+            self.processor.add_text_prompt(inference_session=session, text=self.prompt)
+            self._sessions[camera_id] = session
+        return self._sessions[camera_id]
 
-    def segment(self, frame_rgb: UInt8[ndarray, "h w 3"]) -> CameraSegmentation:
-        """Run SAM3 detection and tracking on the next frame of one camera."""
+    def release_session(self, camera_id: str) -> None:
+        """Drop a camera's cached video session to free its stored frame history."""
+        self._sessions.pop(camera_id, None)
+
+    def segment(self, frame_rgb: UInt8[ndarray, "h w 3"], camera_id: str = "default") -> CameraSegmentation:
+        """Run SAM3 detection and tracking on the next frame of ``camera_id``."""
+        session = self._session_for(camera_id)
         inputs = self.processor(images=frame_rgb, device=self.device, return_tensors="pt")  # type: ignore[misc]
         model_outputs = self.model(
-            inference_session=self.inference_session,
+            inference_session=session,
             frame=inputs.pixel_values[0],
             reverse=False,
         )
         processed_outputs = self.processor.postprocess_outputs(
-            self.inference_session,
+            session,
             model_outputs,
             original_sizes=inputs.original_sizes,
         )
