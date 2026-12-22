@@ -26,6 +26,9 @@ PACKAGE_DIR: Path = Path(__file__).resolve().parents[1]
 KITTI_00: Path = Path("/mnt/nas/ssd-8tb/metrictrail/data/KITTI/rgb_raw/00")
 CHECKPOINT: Path = PACKAGE_DIR / "checkpoints" / "dpvo.pth"
 VOCABULARY: Path = PACKAGE_DIR / "ORBvoc.txt"
+KITTI_00_CALIB: str = "718.856 718.856 607.1928 185.2157"
+"""``fx fy cx cy`` of KITTI 00's camera 2. MoGe-2 reads fx 624 from these 3.3:1 frames: the map scale then drifts about 160x
+before the revisit, and the loop's 3D points no longer align."""
 
 
 def test_kitti_00_slice_closes_its_loop(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -55,7 +58,9 @@ def test_kitti_00_slice_closes_its_loop(monkeypatch: pytest.MonkeyPatch, tmp_pat
     torch.manual_seed(1234)
     faulthandler.dump_traceback_later(600, exit=True)  # the deadlock this guards hangs instead of failing (~105 s on a 5090)
     handle = DPVOPipelineHandle()
-    for _ in run_dpvo_pipeline(dpvo_config=DPVOConfig.slam_classic_fast(), network_path=str(CHECKPOINT), imagedir=str(KITTI_00),
+    calib: Path = tmp_path / "calib.txt"
+    calib.write_text(KITTI_00_CALIB)
+    for _ in run_dpvo_pipeline(dpvo_config=DPVOConfig.slam_classic_fast(), network_path=str(CHECKPOINT), imagedir=str(KITTI_00), calib=str(calib),
                                stride=2, max_frames=1330, handle=handle, device=torch.device("cuda")):  # fmt: skip
         pass
     faulthandler.cancel_dump_traceback_later()
