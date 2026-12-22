@@ -87,8 +87,8 @@ class CompressedImageMessage:
     """``header.frame_id``."""
     format: str
     """Codec tag reported by the message, e.g. ``jpeg``."""
-    data: bytes
-    """Encoded image payload bytes."""
+    data: memoryview
+    """Encoded image payload: a view into the message, not a copy."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,7 +124,7 @@ def parse_cdr_compressed_image(data: bytes | memoryview) -> CompressedImageMessa
     offset += 4
     if offset + blob_len != len(view):
         raise ValueError(f"CompressedImage payload length mismatch: expected {offset + blob_len}, got {len(view)}")
-    return CompressedImageMessage(timestamp_ns=timestamp_ns, frame_id=frame_id, format=fmt, data=bytes(view[offset : offset + blob_len]))
+    return CompressedImageMessage(timestamp_ns=timestamp_ns, frame_id=frame_id, format=fmt, data=view[offset:])
 
 
 def parse_cdr_imu(data: bytes | memoryview) -> ImuMessage:
@@ -207,8 +207,8 @@ def pair_bag_frames(bag_path: Path) -> BagFrames:
     )
 
 
-def iter_bag_jpegs(bag_path: Path, row_ids: Int64[ndarray, "n_pairs"]) -> Iterator[bytes]:
-    """Stream raw JPEG bytes for ``row_ids`` in order directly out of ``bag_path``."""
+def iter_bag_jpegs(bag_path: Path, row_ids: Int64[ndarray, "n_pairs"]) -> Iterator[memoryview]:
+    """Stream raw JPEG payloads for ``row_ids`` in order directly out of ``bag_path``."""
     with closing(sqlite3.connect(f"file:{bag_path}?mode=ro", uri=True)) as connection:
         for row_id in row_ids.tolist():
             row: tuple[bytes] | None = connection.execute("SELECT data FROM messages WHERE id = ?", (row_id,)).fetchone()

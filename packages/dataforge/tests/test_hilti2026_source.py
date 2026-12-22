@@ -115,6 +115,33 @@ def test_cdr_parsers_reject_non_little_endian_or_truncated_payload() -> None:
         parse_cdr_imu(make_cdr_imu(1_000, "imu_link", (0.0, 0.0, 0.0), (0.0, 0.0, 9.8))[:-8])
 
 
+def test_the_parsed_image_payload_is_a_view_of_the_message() -> None:
+    """Pairing parses every image of a multi-GB bag for its stamp, so the parser must not copy the JPEG."""
+    from dataforge.datasets.hilti2026_source import parse_cdr_compressed_image
+
+    message: bytes = make_cdr_compressed_image(10_000_123_456_789, "cam0", "jpeg", b"\xff\xd8\xff\xd9")
+    payload = parse_cdr_compressed_image(message).data
+    assert np.shares_memory(np.frombuffer(payload, dtype=np.uint8), np.frombuffer(message, dtype=np.uint8))
+
+
+def test_pairing_refuses_a_frame_that_is_not_jpeg_or_whose_payload_is_cut_short(tmp_path: Path) -> None:
+    from dataforge.datasets.hilti2026_source import pair_bag_frames
+
+    stamp: int = 10_000_000_000_000
+    png: Path = tmp_path / "png.db3"
+    write_synthetic_bag(png, cam0=[(stamp, b"c0")], cam1=[(stamp, b"c1")], imu=[], fmt="png")
+    with pytest.raises(ValueError, match="unsupported format 'png'"):
+        pair_bag_frames(png)
+
+    cut: Path = tmp_path / "cut.db3"
+    write_synthetic_bag(cut, cam0=[(stamp, b"c0_payload")], cam1=[(stamp, b"c1_payload")], imu=[])
+    with sqlite3.connect(cut) as connection:
+        connection.execute("UPDATE messages SET data = ? WHERE topic_id = 3", (make_cdr_compressed_image(stamp, "cam1", "jpeg", b"c1_payload")[:-4],))
+    connection.close()
+    with pytest.raises(ValueError, match="payload length mismatch"):
+        pair_bag_frames(cut)
+
+
 def test_bag_readers_pair_stereo_frames_count_unpaired_and_shift_imu(tmp_path: Path) -> None:
     """Only exact-stamp camera pairs survive; unpaired frames are counted; IMU stamps subtract ``offset_ns``."""
     from dataforge.datasets.hilti2026_source import iter_bag_jpegs, pair_bag_frames, read_bag_imu
