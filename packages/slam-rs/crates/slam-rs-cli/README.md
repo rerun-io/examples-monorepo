@@ -40,9 +40,17 @@ the host has a usable adapter, otherwise the CPU with one warning (the choice is
 fixture. `--config -` reads the resolved config from stdin.
 
 `--guard` defaults to `on`: it runs `InitGate` and `Recovery` to match the live and iOS apps
-(the cross-entry-point parity tests rely on this default). `--guard off` disables both to match
-the Python `slam-rs-replay` and `slam-rs-gate` path for offline benchmarks; the choice is recorded
-under `"guard"` in the summary JSON.
+(the cross-entry-point parity tests rely on this default). `--guard off` runs the bare estimator, as
+the Python `slam-rs-replay` and `slam-rs-gate` do, for offline benchmarks. The summary JSON records the
+choice under `"guard"`.
+
+`off` removes every guard check, so a diverged pose is published. With one camera it also removes the
+shock suppression and the stationary hold.
+
+To get the same numbers as the Python tools, `--guard off` is not enough. Pass the same resolved
+profile (they default to `fast`; the files in `configs/` are `reference`), and compare `--out-vio` with
+the gate, which scores the raw VIO. With `--downscale` above 1 the pixels can differ (see below), so the
+poses can too.
 
 The catalog build uses the Rerun 0.46.1 protocol/chunk crates without
 DataFusion and static OpenH264. AV1 uses dav1d 1.2: `libdav1d.so.6` on Linux, found through the env's library

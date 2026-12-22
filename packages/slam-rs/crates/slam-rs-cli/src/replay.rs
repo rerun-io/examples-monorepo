@@ -434,7 +434,7 @@ mod tests {
     }
 
     #[test]
-    fn replay_summary_records_guard_setting() {
+    fn replay_guard_setting_reaches_the_run_and_the_summary() {
         use crate::GuardArg;
         use slam_rs::BackendRequest;
         use slam_rs::calib::Calibration;
@@ -452,7 +452,9 @@ mod tests {
             .collect();
         let frameset_bytes: usize = res.iter().map(|&(w, h)| w * h).sum();
 
-        for (arg, expected) in [(GuardArg::On, "on"), (GuardArg::Off, "off")] {
+        for (arg, expected, tracked_framesets) in
+            [(GuardArg::On, "on", 0), (GuardArg::Off, "off", 2)]
+        {
             let outputs = outputs(&format!("guard-{expected}"));
             let cfg_path = outputs.summary.parent().unwrap().join("config.json");
             std::fs::write(&cfg_path, CONFIG_JSON).unwrap();
@@ -469,7 +471,8 @@ mod tests {
                     .map(|k| ImuRow {
                         t_ns: 995_000_000 + k * 5_000_000,
                         gyro: [0.0; 3],
-                        accel: [0.0, 0.0, 9.81],
+                        // Far from gravity: the guard's `InitGate` defers every frameset.
+                        accel: [0.0, 0.0, 30.0],
                     })
                     .collect(),
                 pixels: PixelSource::Memory(vec![0u8; 2 * frameset_bytes]),
@@ -490,6 +493,11 @@ mod tests {
             .unwrap();
             let report = summary(&outputs.summary);
             assert_eq!(report["guard"], expected);
+            assert_eq!(
+                report["track_ms_per_frame"].as_array().unwrap().len(),
+                tracked_framesets,
+                "--guard {expected}"
+            );
         }
     }
 }

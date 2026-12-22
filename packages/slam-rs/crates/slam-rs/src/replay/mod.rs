@@ -492,6 +492,7 @@ pub struct ReplayOptions {
     pub threads: usize,
     pub pace_fps: Option<f64>,
     pub drop_late: bool,
+    /// Run under the live tracking guard (`InitGate` + `Recovery`); `false` runs the bare estimator.
     pub guard: bool,
 }
 
