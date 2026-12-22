@@ -4,7 +4,7 @@ The base is ``insta360_io.InsvReader``'s chunk stream (packages/insta360-io; the
 entities, the device profile and the clock) with ``entity_path`` the rig ``/world/rig_00`` and ``timeline_name``
 ``video_time`` (``capture:start_time_ns`` is its zero), apart from the lens videos and cameras: each lens is stored
 re-encoded to AV1 at most 1920 pixels wide (one halving on the X5, an exception to dataforge's ~3 MP cap) and its Mei
-camera scaled to that size (``insta360_lens_video``). ``cam_00`` and ``cam_01`` are lens 0 and lens 1, whichever track
+camera scaled to that size (``dual_fisheye_video``). ``cam_00`` and ``cam_01`` are lens 0 and lens 1, whichever track
 holds them (``stream_id``). This module adds the exoego:v2 tags (rig node, sensor names, camera sources), the IMU noise
 model and the capture properties. A clip without a device profile gets no rig reference and no
 IMU noise model, so slam-rs refuses it. The IMU noise model is a placeholder, marked as such in its ``source``.
@@ -20,7 +20,7 @@ output: nothing reads it as input, slam-rs tracks the two lens cameras of the ba
 matched beyond the feather. The tables come from the base recording's two cameras as written (float32 statics), so a
 later ``--panorama`` run adds the layer beside an existing base without writing the base again.
 
-Cube layer (``--cube``; off by default). ``cube`` holds the six-face cubemap of ``insta360_cube`` for every
+Cube layer (``--cube``; off by default). ``cube`` holds the six-face cubemap of ``dual_fisheye_cube`` for every
 ``cube_stride``-th frameset: ``N x N`` pinholes at ONE centre (the midpoint of the two lens centres), cube axes = camera
 0's, side faces joined at their centre line from the two lens images (no blend). ``/world/rig_00/cam_02 .. cam_07`` =
 ``cube6_front0``, ``cube6_front1``, ``cube6_left``, ``cube6_right``, ``cube6_up``, ``cube6_down``, each with its name on
@@ -63,8 +63,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
-import io
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar, Literal
@@ -73,236 +72,43 @@ import insta360_io
 import numpy as np
 import rerun as rr
 import rerun.blueprint as rrb
-import rerun.chunk as rrc
 import torch
-from jaxtyping import Float64, Int64, UInt8
+from jaxtyping import Int64
 from numpy import ndarray
 from rerun.catalog import DatasetEntry
-from simplecv.camera_parameters import MeiParameters
-from simplecv.catalog_calibration import CatalogCameraCalibration, read_camera_models_from_store
 from simplecv.imu_calibration import ImuCalibration, ImuTimeShift
 from simplecv.ops.gpu_image import area_downscale_uint8
-from torch import Tensor
 
 from dataforge import blueprints, paths, schema, writing
-from dataforge.datasets import insta360_cube as cube
 from dataforge.datasets import insta360_panorama
 from dataforge.datasets.base import DataforgeDataset, FrameLimitedConfig, RemoteSequence
-from dataforge.datasets.insta360_blueprint import FACE_CAMS, FIRST_FACE_CAM, PANO_ENTITY, RIG, colsfm_view_rig, segment_layout, segment_walk
-from dataforge.datasets.insta360_lens_video import LENS_FPS, LENS_MAX_SIZE, BaseLensVideos, lens_pictures, read_base_lens_videos
+from dataforge.datasets.insta360_blueprint import PANO_ENTITY, colsfm_view_rig, segment_layout, segment_walk
+from dataforge.dual_fisheye_cube import FACE_CAMS, FIRST_FACE_CAM, RIG
+from dataforge.dual_fisheye_layers import (
+    CUBE_LAYER,
+    LENS_BATCH_PIXELS,
+    FaceRig,
+    LensCameras,
+    cameras_from_recording,
+    cube_indices,
+    encode_and_log,
+    encode_faces,
+    face_rig,
+    layer_device,
+    log_cube_property,
+    log_face_cameras,
+)
+from dataforge.dual_fisheye_video import LENS_MAX_SIZE, BaseLensVideos, lens_pictures, read_base_lens_videos
 from dataforge.identity import SequenceIdentity
-from dataforge.logging_toolkit import log_camera_source, log_rig_node, log_video_stream
-from dataforge.video_encoding import AV1_CQ, AV1_GOP, NVENC_PRESET, nvenc_av1_options, nvenc_slot, work_dir
+from dataforge.logging_toolkit import log_camera_source, log_rig_node
+from dataforge.video_encoding import AV1_CQ, AV1_GOP
 
 PANORAMA_LAYER: str = "panorama"
 """The derived panorama, written only under ``--panorama``: an AV1 ``VideoStream`` at ``PANO_ENTITY`` on the frame times."""
-CUBE_LAYER: str = "cube"
-"""The cubemap, written only under ``--cube``: six faces per sampled frameset, ``cam_02 .. cam_07``."""
 CUBE_VIEW_LAYER: str = "cube_view"
 """The viewing faces, written only under ``--cube-view``: the same six faces at every frameset, on ``video_view``."""
-LENS_BATCH_PIXELS: int = 16 * 1920 * 1920
-"""Lens pixels the cube and panorama layers decode, join and encode per step: 16 framesets at 1920, 4 at 3840."""
 RUN_SOURCE: str = schema.SLAM_RS_SOURCE
 """The run layer the segment-table card shows: slam-rs tracks these clips."""
-
-
-@dataclass(frozen=True, slots=True)
-class LensCameras:
-    """The two lens cameras of a base recording as written (float32 statics)."""
-
-    cameras: list[insta360_io.MeiCamera]
-    """Lens 0 and lens 1."""
-    lens_from_rig: list[Float64[ndarray, "4 4"]]
-    """``T_lens_imu`` of each lens, as the ``ChildFromParent`` ``Transform3D`` states it."""
-    size: tuple[int, int]
-    """Lens image width and height."""
-
-    @property
-    def lens1_from_lens0(self) -> Float64[ndarray, "3 3"]:
-        """Lens 1's rotation from lens 0."""
-        return self.lens_from_rig[1][:3, :3] @ self.lens_from_rig[0][:3, :3].T
-
-
-def cameras_from_recording(base: Path) -> LensCameras:
-    """A base recording's ``cam_00`` and ``cam_01``, read through simplecv's calibration decoder: each its Mei model
-    (either name, ``simplecv.camera_parameters.MEI_CATALOG_MODELS``) and pose.
-
-    Raises:
-        ValueError: If a camera is not a Mei camera or its statics are missing.
-    """
-    nodes: list[str] = [schema.cam_path(RIG, cam) for cam in range(2)]
-    models: dict[str, CatalogCameraCalibration] = read_camera_models_from_store(rrc.RrdReader(base).store(), nodes, str(base))
-    cameras: list[insta360_io.MeiCamera] = []
-    for node in nodes:
-        # The typed model reads either Mei name: gamma from the Pinhole (mei_v6) or from the coefficients (mei_v6_unified,
-        # whose Pinhole is the viewer's paraxial focal).
-        mei: MeiParameters | None = models[node].mei
-        if mei is None:
-            raise ValueError(f"{base}: {node} has no Mei distortion model, so it is not a Mei camera")
-        cameras.append(insta360_io.MeiCamera(mei.model, mei.gamma_x, mei.gamma_y, mei.cx, mei.cy, mei.sphere_coefficients()))
-    lens_from_rig: list[Float64[ndarray, "4 4"]] = [np.asarray(models[node].pinhole.extrinsics.cam_T_world, dtype=np.float64) for node in nodes]
-    intrinsics = models[nodes[0]].pinhole.intrinsics
-    return LensCameras(cameras=cameras, lens_from_rig=lens_from_rig, size=(int(intrinsics.width), int(intrinsics.height)))
-
-
-@dataclass(frozen=True, slots=True)
-class FaceRig:
-    """What both cube layers join faces from: the base's lens videos and cameras, and the six faces with their tables."""
-
-    source: BaseLensVideos
-    """The base's lens videos."""
-    lenses: LensCameras
-    """The base's lens cameras."""
-    size: int
-    """Face side, pixels."""
-    faces: list[cube.CubeFace]
-    """The six faces, in ``FACE_CAMS`` order."""
-    tables: list[cube.FaceTable]
-    """Each face's lens lookup."""
-
-
-def log_face_cameras(recording: rr.RecordingStream, rig: FaceRig) -> None:
-    """Each face's node (name, an RGB pinhole camera with AV1 video), static pose and ``Pinhole``: what both cube layers
-    log, so either one draws the faces. The encoders' quality is on each layer's recording property (``cube``, ``cube_view``)."""
-    for cam, face in zip(FACE_CAMS, rig.faces, strict=True):
-        node: str = schema.cam_path(RIG, cam)
-        rr.log(node, rr.AnyValues(name=face.name, kind="rgb", camera_model="pinhole", video_codec="av1"), static=True, recording=recording)
-        face_T_rig: Float64[ndarray, "4 4"] = cube.face_from_rig(face, rig.lenses.lens_from_rig)
-        rr.log(
-            node,
-            rr.Transform3D(translation=face_T_rig[:3, 3], mat3x3=face_T_rig[:3, :3], relation=rr.TransformRelation.ChildFromParent),
-            static=True,
-            recording=recording,
-        )
-        rr.log(
-            schema.pinhole_path(RIG, cam),
-            rr.Pinhole(image_from_camera=face.intrinsics, width=rig.size, height=rig.size, camera_xyz=rr.ViewCoordinates.RDF, image_plane_distance=0.05),
-            static=True,
-            recording=recording,
-        )
-
-
-def layer_device(choice: Literal["cuda", "cpu"] | None) -> torch.device:
-    """A layer's device: the configured one, else ``cuda``; the CPU only when configured, never as a fallback.
-
-    Raises:
-        ValueError: If ``cuda`` is the device and NVDEC is unavailable (no torchcodec, or torch sees no CUDA device).
-    """
-    from simplecv.catalog_video_reader import select_decode_device
-
-    return torch.device("cpu") if choice == "cpu" else torch.device(select_decode_device("cuda"))
-
-
-def cube_indices(frames: int, stride: int, limit: int | None) -> Int64[ndarray, " k"]:
-    """Framesets the cube layer samples: ``0, stride, 2 stride, ...``, the first ``limit`` of them.
-
-    Raises:
-        ValueError: If ``stride`` or ``limit`` is not positive.
-    """
-    if stride < 1 or (limit is not None and limit < 1):
-        raise ValueError(f"cube stride {stride} and limit {limit} must be positive")
-    return np.arange(0, frames, stride, dtype=np.int64)[:limit]
-
-
-SVTAV1_PRESET: int = 10
-"""SVT-AV1 preset of the software face encode (0 slowest .. 13 fastest)."""
-
-
-@functools.cache
-def av1_nvenc_encodes() -> bool:
-    """Whether NVENC encodes AV1 on this host: one frame through torchcodec, in an encoder slot (a listed encoder is not
-    enough: a missing driver or an older GPU fails only when the session opens)."""
-    from torchcodec.encoders import Encoder
-
-    encoder = Encoder()
-    stream = encoder.add_video(height=256, width=256, frame_rate=1, device="cpu", codec="av1_nvenc")
-    try:
-        with nvenc_slot(), encoder.open_file_like(io.BytesIO(), format="mp4"):
-            stream.add_frames(torch.zeros((1, 3, 256, 256), dtype=torch.uint8))
-    except RuntimeError:
-        return False
-    return True
-
-
-def av1_codec() -> Literal["av1_nvenc", "libsvtav1"]:
-    """The AV1 encoder of a layer: NVENC where the host's NVENC encodes AV1, else SVT-AV1. A CUDA GPU is not enough:
-    NVENC encodes AV1 from Ada (RTX 40xx) on, so an Ampere card such as the RTX 3060 joins on ``cuda`` and encodes in
-    software (``encode_videos`` then feeds the encoder from host memory)."""
-    return "av1_nvenc" if av1_nvenc_encodes() else "libsvtav1"
-
-
-def encode_videos(
-    batches: Iterable[UInt8[Tensor, "f b 3 h w"]],
-    videos: list[Path],
-    *,
-    width: int,
-    height: int,
-    gop: int,
-    cq: int,
-    device: torch.device,
-    codec: Literal["av1_nvenc", "libsvtav1"],
-) -> int:
-    """Encode batches of ``width`` x ``height`` RGB pictures into one AV1 mp4 per stream (a cube face, the panorama;
-    yuv420p, a keyframe every ``gop``), fed from ``device``.
-
-    ``av1_nvenc``: one NVENC session per stream (preset p4, vbr at ``cq``), every encoder slot reserved before the first
-    encoder opens, so a busy host waits for all of them at once instead of opening some and stalling the rest.
-    ``libsvtav1``: the software encoder at CRF ``cq``, for a host whose NVENC does not encode AV1; pictures on a CUDA
-    ``device`` are copied to host memory for it.
-
-    Returns:
-        Frames each encoder took.
-
-    Raises:
-        ValueError: If ``DATAFORGE_NVENC_SLOTS`` is below the number of streams.
-    """
-    from torchcodec.encoders import Encoder
-
-    settings: dict[str, object] = (
-        {"preset": NVENC_PRESET, "extra_options": nvenc_av1_options(gop=gop, cq=cq)} if codec == "av1_nvenc" else {"preset": SVTAV1_PRESET, "crf": cq, "extra_options": {"g": gop}}
-    )
-    feed: torch.device = device if codec == "av1_nvenc" else torch.device("cpu")
-    fed: int = 0
-    with nvenc_slot(len(videos)) if codec == "av1_nvenc" else contextlib.nullcontext(), contextlib.ExitStack() as opened:
-        video_streams = []
-        for video in videos:
-            encoder = Encoder()
-            video_streams.append(encoder.add_video(height=height, width=width, frame_rate=LENS_FPS, device=feed, codec=codec, **settings))  # pyrefly: ignore[bad-argument-type]
-            opened.enter_context(encoder.open_file(video))
-        for batch in batches:
-            for video_stream, pictures in zip(video_streams, batch, strict=True):
-                video_stream.add_frames(pictures.to(feed))
-            fed += batch.shape[1]
-    return fed
-
-
-def encode_and_log(
-    recording: rr.RecordingStream,
-    batches: Iterable[UInt8[Tensor, "f b 3 h w"]],
-    entities: list[str],
-    times_ns: Int64[ndarray, " n"],
-    *,
-    width: int,
-    height: int,
-    gop: int,
-    cq: int,
-    device: torch.device,
-) -> None:
-    """Encode the streams of ``batches`` (``encode_videos``, the host's AV1 encoder) and log stream ``k`` at
-    ``entities[k]`` as a ``VideoStream`` on ``times_ns``, one picture per stamp.
-
-    Raises:
-        ValueError: If an encoder takes or a stream holds another number of pictures than ``times_ns`` has stamps.
-    """
-    with work_dir("insta360-encode-") as work:
-        videos: list[Path] = [work / f"stream{k}.mp4" for k in range(len(entities))]
-        fed: int = encode_videos(batches, videos, width=width, height=height, gop=gop, cq=cq, device=device, codec=av1_codec())
-        if fed != times_ns.size:
-            raise ValueError(f"the encoders took {fed} pictures for {times_ns.size} stamps ({entities[0]} ...)")
-        for entity, video in zip(entities, videos, strict=True):
-            samples: int = log_video_stream(recording, video, entity, times_ns=times_ns)
-            if samples != times_ns.size:
-                raise ValueError(f"{entity} holds {samples} pictures for {times_ns.size} stamps")
 
 
 @dataclass(frozen=True, slots=True)
@@ -524,7 +330,7 @@ class Insta360Dataset(DataforgeDataset[Insta360Config, ClipSource]):
 
     def write_lens_videos(self, recording: rr.RecordingStream, rig: insta360_io.InsvRig, stored: tuple[int, int]) -> None:
         """Store both lens videos box-filtered to ``stored`` (width, height) and encoded AV1 (``AV1_CQ``, a keyframe every
-        ``AV1_GOP``), on the clip's frame times (``insta360_lens_video``).
+        ``AV1_GOP``), on the clip's frame times (``dual_fisheye_video``).
 
         Lens ``k`` is read through the rig as lens ``k`` (whichever track holds it, its ``stream_id``) and becomes ``cam_0k``.
         On ``lens_device`` ``cuda`` no picture leaves the GPU: NVDEC (``decode_runs``), the box filter, NVENC from device
@@ -592,24 +398,27 @@ class Insta360Dataset(DataforgeDataset[Insta360Config, ClipSource]):
     def write_cube(self, recording: rr.RecordingStream, base: Path) -> None:
         """Join every ``cube_stride``-th frameset's two lens images into the six cube faces (the analysis faces SfM, the
         masks and splat training read) and log each face as AV1 on the frameset's stamp at ``pinhole/video``."""
-        rig: FaceRig = self.face_rig(base)
+        rig: FaceRig = face_rig(base, self.config.cube_face_size)
         indices: Int64[ndarray, " k"] = self.analysis_indices(rig.source.num_frames)
-        recording.send_property(
-            "cube",
-            rr.AnyValues(
-                face_size=rig.size, stride=self.config.cube_stride, framesets=int(indices.size), first_cam=FIRST_FACE_CAM,
-                faces=[face.name for face in rig.faces], cq=self.config.cube_cq, gop=self.config.cube_gop,
-            ),
-        )
+        log_cube_property(recording, rig, indices, stride=self.config.cube_stride, cq=self.config.cube_cq, gop=self.config.cube_gop)
         log_face_cameras(recording, rig)
         with self.timer.stage("cube:faces"):
-            self.encode_faces(recording, rig, indices, [schema.video_path(RIG, cam) for cam in FACE_CAMS], cq=self.config.cube_cq, gop=self.config.cube_gop)
+            encode_faces(
+                recording,
+                rig,
+                indices,
+                [schema.video_path(RIG, cam) for cam in FACE_CAMS],
+                cq=self.config.cube_cq,
+                gop=self.config.cube_gop,
+                device=layer_device(self.config.cube_device),
+                threads=self.config.decode_threads,
+            )
 
     def write_cube_view(self, recording: rr.RecordingStream, base: Path) -> None:
         """The same six faces at every ``cube_view_stride``-th frameset up to the last analysis face, for playback: AV1 at
         ``cube_view_cq`` on ``pinhole/video_view``, beside the analysis faces' ``pinhole/video`` (a second decode of the
         base; one pass would hold twelve encoder sessions, past ``DATAFORGE_NVENC_SLOTS`` and a GeForce driver's limit)."""
-        rig: FaceRig = self.face_rig(base)
+        rig: FaceRig = face_rig(base, self.config.cube_face_size)
         last: int = int(self.analysis_indices(rig.source.num_frames)[-1])
         indices: Int64[ndarray, " k"] = cube_indices(last + 1, self.config.cube_view_stride, None)
         recording.send_property(
@@ -626,41 +435,20 @@ class Insta360Dataset(DataforgeDataset[Insta360Config, ClipSource]):
         log_face_cameras(recording, rig)
         with self.timer.stage("cube_view:faces"):
             entities: list[str] = [schema.video_view_path(RIG, cam) for cam in FACE_CAMS]
-            self.encode_faces(recording, rig, indices, entities, cq=self.config.cube_view_cq, gop=self.config.cube_view_gop)
+            encode_faces(
+                recording,
+                rig,
+                indices,
+                entities,
+                cq=self.config.cube_view_cq,
+                gop=self.config.cube_view_gop,
+                device=layer_device(self.config.cube_device),
+                threads=self.config.decode_threads,
+            )
 
     def analysis_indices(self, frames: int) -> Int64[ndarray, " k"]:
         """The framesets the analysis faces sample (``cube_stride``, ``cube_max_framesets``); the viewing faces end at the last."""
         return cube_indices(frames, self.config.cube_stride, self.config.cube_max_framesets)
-
-    def face_rig(self, base: Path) -> FaceRig:
-        """The base's lens videos and cameras, and the six faces at ``cube_face_size`` with their tables."""
-        lenses: LensCameras = cameras_from_recording(base)
-        size: int = self.config.cube_face_size or cube.default_face_size(lenses.size[0])
-        faces: list[cube.CubeFace] = cube.cube_faces(size)
-        tables: list[cube.FaceTable] = [cube.face_table(face, lenses.cameras, lenses.lens1_from_lens0, lenses.size) for face in faces]
-        return FaceRig(source=read_base_lens_videos(base), lenses=lenses, size=size, faces=faces, tables=tables)
-
-    def encode_faces(self, recording: rr.RecordingStream, rig: FaceRig, indices: Int64[ndarray, " k"], entities: list[str], *, cq: int, gop: int) -> None:
-        """Join the framesets ``indices`` into the six faces and log face ``k`` as AV1 on the frameset's stamp at ``entities[k]``.
-
-        On ``cube_device``: both lenses decoded batch by batch (``decode_runs``), each face one remap of the stacked pair,
-        six encoders fed from the device (``cuda``: no host copy of a picture).
-        """
-        device: torch.device = layer_device(self.config.cube_device)
-        join = cube.CubeJoin(rig.tables, rig.lenses.size, device)
-        batch: int = max(1, LENS_BATCH_PIXELS // (rig.lenses.size[0] * rig.lenses.size[1]))
-        pictures = lens_pictures(rig.source, indices, device, batch=batch, threads=self.config.decode_threads)
-        encode_and_log(
-            recording,
-            (join.faces(lens0, lens1) for lens0, lens1 in pictures),
-            entities,
-            rig.source.times_ns[indices],
-            width=rig.size,
-            height=rig.size,
-            gop=gop,
-            cq=cq,
-            device=device,
-        )
 
     def default_blueprint(self) -> rrb.Blueprint:
         """The base's layout: no panorama pane, since the panorama is an opt-in derived layer."""

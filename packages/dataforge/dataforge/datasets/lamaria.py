@@ -50,10 +50,8 @@ from pathlib import Path
 from typing import ClassVar, Literal, TypeAlias
 
 import numpy as np
-import pyarrow as pa
 import rerun as rr
 import rerun.blueprint as rrb
-import rerun.chunk as rrc
 import serde
 import serde.json
 from jaxtyping import Float64, Int64
@@ -79,6 +77,7 @@ from dataforge.logging_toolkit import (
     log_imu,
     log_rig_node,
     log_video_stream,
+    read_accel,
     read_frame_times,
     require_av1_nvenc,
     resolve_ffmpeg,
@@ -600,32 +599,6 @@ def open_streams(vrs_path: Path) -> SequenceStreams:
     return SequenceStreams(cameras=tuple(cameras), imus=tuple(imus))
 
 
-def read_accel(base_rrd: Path) -> ImuChannel:
-    """Read imu-right's accelerometer back out of a written base-layer rrd.
-
-    The base recording is the canonical raw, and it already holds every sample
-    at ``imu_00/accel``, so the gt layer measures gravity from there rather than
-    from the VRS: a tenth of a second on a 93 MB rrd against refetching a
-    multi-gigabyte file. Only that entity's chunks are decoded.
-
-    Args:
-        base_rrd: The sequence's base-layer rrd.
-
-    Returns:
-        The accelerometer channel in m/s^2, on the device-clock stamps the base
-        layer logged it with.
-    """
-    entity_path: str = schema.accel_path(RIG, 0)
-    store: rrc.ChunkStore = rrc.RrdReader(base_rrd).store().stream().filter(content=entity_path).collect()
-    samples: pa.Table = store.reader(index=schema.TIMELINE).to_arrow_table().sort_by(schema.TIMELINE)
-    return ImuChannel(
-        times_ns=np.asarray(samples.column(schema.TIMELINE).combine_chunks().cast(pa.int64()), dtype=np.int64),
-        values_xyz=np.asarray(
-            samples.column(f"{entity_path}:Scalars:scalars").combine_chunks().flatten(), dtype=np.float64
-        ).reshape(-1, 3),
-    )
-
-
 def camera_views() -> list[rrb.Spatial2DView]:
     """One 2D pane per camera stream, labelled the way the VRS names it."""
     return [blueprints.camera_view(aria.STREAM_LABELS[stream_id], RIG, index) for index, stream_id in enumerate(lamaria_source.CAMERA_STREAM_IDS)]
@@ -1009,7 +982,7 @@ class LamariaDataset(DataforgeDataset[LamariaConfig, LamariaSource]):
 
         world_up: MeasuredUp | None = None
         if trajectory.times_ns.size:
-            world_up = measured_world_up(trajectory.times_ns, trajectory.quaternions_xyzw, read_accel(base_rrd))
+            world_up = measured_world_up(trajectory.times_ns, trajectory.quaternions_xyzw, read_accel(base_rrd, RIG, 0))
             if world_up.axis != WORLD_UP or world_up.fraction < WORLD_UP_MIN_FRACTION_OF_G:
                 print(
                     f"  warning: lamaria declares world up {WORLD_UP} but {source.sequence} measured {world_up.axis} "

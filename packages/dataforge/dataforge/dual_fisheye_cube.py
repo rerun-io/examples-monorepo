@@ -1,4 +1,4 @@
-"""The cubemap of an Insta360 frameset: six ``N x N`` pinhole faces at ONE centre, joined from the two lens images.
+"""The cubemap of a dual-fisheye frameset (Insta360, Hilti 2026): six ``N x N`` pinhole faces at ONE centre, joined from the two lens images.
 
 Cube frame = lens 0's axes (RDF, ``+Z`` = lens 0's optical axis); every face sits at the rig centre, the midpoint of
 the two lens centres. Faces (``fx = fy = N / 2``, principal point ``cx = cy = (N - 1) / 2``, pixel centres at integers):
@@ -21,15 +21,17 @@ gather from the two native-resolution lens masks, nearest as ``cv2.remap`` round
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Protocol, runtime_checkable
 
 import cv2
-import insta360_io
 import numpy as np
 import torch
 import torch.nn.functional as F
 from jaxtyping import Bool, Float32, Float64, Int64, UInt8
 from numpy import ndarray
+from simplecv.sensors.camera.fisheye62 import kb_fold_angle
 from torch import Tensor
 
 ALIGN: int = 32
@@ -49,6 +51,13 @@ FACES: tuple[tuple[str, tuple[tuple[float, float, float], ...]], ...] = (
 )
 """Name and ``R_cube_face`` as matrix rows (its columns are the face's x, y, z in lens-0 axes), in camera order
 ``cam_02 .. cam_07``."""
+
+RIG: int = 0
+"""The one rig of a dual-fisheye recording; its ``cam_00`` and ``cam_01`` are lens 0 and lens 1."""
+FIRST_FACE_CAM: int = 2
+"""Camera index of the first cube face; face ``k`` of ``FACES`` is ``2 + k``."""
+FACE_CAMS: range = range(FIRST_FACE_CAM, FIRST_FACE_CAM + len(FACES))
+"""``cam_02 .. cam_07``: the cube faces."""
 
 
 def default_face_size(lens_size: int) -> int:
@@ -106,6 +115,53 @@ def face_from_rig(face: CubeFace, lens_from_rig: list[Float64[ndarray, "4 4"]]) 
     return pose
 
 
+@runtime_checkable
+class LensProjector(Protocol):
+    """A fisheye lens camera that projects 3D rays in its own frame to lens pixels."""
+
+    def project(self, points: Float64[ndarray, "n 3"]) -> tuple[Float64[ndarray, "n 2"], Bool[ndarray, " n"]]:
+        """Project rays to pixel coordinates and validity flags."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class Kb4Camera:
+    """Kannala-Brandt equidistant fisheye lens projector implementing ``LensProjector``."""
+
+    fx: float
+    """Focal length in x, pixels."""
+    fy: float
+    """Focal length in y, pixels."""
+    cx: float
+    """Principal point x, pixels."""
+    cy: float
+    """Principal point y, pixels."""
+    k: tuple[float, float, float, float]
+    """Radial equidistant distortion coefficients ``(k1, k2, k3, k4)``."""
+
+    def project(self, points: Float64[ndarray, "n 3"]) -> tuple[Float64[ndarray, "n 2"], Bool[ndarray, " n"]]:
+        """Project 3D camera-frame rays through the KB4 polynomial; invalid: rays past the fold angle, of zero length, not
+        finite, or straight behind the lens (``-z``), which map to a circle rather than a pixel."""
+        fold_rad: float = kb_fold_angle(self.k, float(np.pi))
+        # A ray that is not finite becomes the zero ray, which is invalid.
+        finite: Float64[ndarray, "n 3"] = np.where(np.isfinite(points).all(axis=1, keepdims=True), points, 0.0)
+        x: Float64[ndarray, " n"] = finite[:, 0]
+        y: Float64[ndarray, " n"] = finite[:, 1]
+        z: Float64[ndarray, " n"] = finite[:, 2]
+        r: Float64[ndarray, " n"] = np.hypot(x, y)
+        norm: Float64[ndarray, " n"] = np.hypot(r, z)
+        theta: Float64[ndarray, " n"] = np.arctan2(r, z)
+        t2: Float64[ndarray, " n"] = theta * theta
+        k1, k2, k3, k4 = self.k
+        theta_d: Float64[ndarray, " n"] = theta * (1.0 + t2 * (k1 + t2 * (k2 + t2 * (k3 + t2 * k4))))
+        # Relative to the ray's length, so a ray's scale changes nothing; a ray on the axis is the principal point.
+        off_axis: Bool[ndarray, " n"] = r > 1e-12 * norm
+        scale: Float64[ndarray, " n"] = np.where(off_axis, theta_d / np.where(off_axis, r, 1.0), 0.0)
+        pixels: Float64[ndarray, "n 2"] = np.stack([self.fx * x * scale + self.cx, self.fy * y * scale + self.cy], axis=-1)
+        valid: Bool[ndarray, " n"] = (norm > 0.0) & (theta <= fold_rad) & (off_axis | (z > 0.0))
+        return pixels, valid
+
+
 @dataclass(frozen=True, slots=True)
 class FaceTable:
     """Where each pixel of a face reads the lens it is read from."""
@@ -119,7 +175,7 @@ class FaceTable:
 
 
 def project_pair(
-    cameras: list[insta360_io.MeiCamera], lens1_from_lens0: Float64[ndarray, "3 3"], lens_size: tuple[int, int], rays: Float64[ndarray, "n 3"]
+    cameras: Sequence[LensProjector], lens1_from_lens0: Float64[ndarray, "3 3"], lens_size: tuple[int, int], rays: Float64[ndarray, "n 3"]
 ) -> tuple[Float64[ndarray, "2 n 2"], Bool[ndarray, "2 n"]]:
     """Each ray (lens-0 axes) as a pixel of lens 0 and of lens 1, and whether that lens holds it: its model accepts the ray
     and its ``lens_size`` (width, height) image holds the pixel."""
@@ -163,7 +219,7 @@ def stacked_grid(xy: Float32[ndarray, "*shape 2"] | Float64[ndarray, "*shape 2"]
 
 
 def face_table(
-    face: CubeFace, cameras: list[insta360_io.MeiCamera], lens1_from_lens0: Float64[ndarray, "3 3"], lens_size: tuple[int, int]
+    face: CubeFace, cameras: Sequence[LensProjector], lens1_from_lens0: Float64[ndarray, "3 3"], lens_size: tuple[int, int]
 ) -> FaceTable:
     """The table of ``face`` on the two lens cameras, whose images are ``lens_size`` (width, height) (built once per clip).
 

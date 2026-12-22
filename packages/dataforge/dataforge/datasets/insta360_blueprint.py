@@ -47,16 +47,10 @@ from rerun.encodings import EntityPathLike
 from simplecv.rerun_growing_points import GROWING_BLOCK_S
 
 from dataforge import blueprints, schema
-from dataforge.datasets import insta360_cube as cube
+from dataforge.dual_fisheye_cube import FACE_CAMS, FACES, RIG
 
-RIG: int = 0
-"""One rig per clip."""
 PANO_ENTITY: str = f"{schema.rig_path(RIG)}/pano"
 """Where the panorama layer puts its video."""
-FIRST_FACE_CAM: int = 2
-"""Camera index of the first cube face; face ``k`` of ``insta360_cube.FACES`` is ``2 + k``."""
-FACE_CAMS: range = range(FIRST_FACE_CAM, FIRST_FACE_CAM + len(cube.FACES))
-"""``cam_02 .. cam_07``: the cube faces."""
 
 Overrides: TypeAlias = dict[EntityPathLike, blueprints.ViewOverride]
 """A view's per-entity overrides."""
@@ -260,13 +254,13 @@ def colsfm_view_rig(entry: DatasetEntry, view_faces: bool) -> bool:
 def run_pictures() -> list[str]:
     """Content rules that drop the pictures the two runs show in their frusta, and keep the frusta."""
     lens: list[str] = [f"{VIO}/rig/{camera}/pinhole/video" for camera in LENSES]
-    faces: list[str] = [f"{COLSFM}/{rig}/{name}/pinhole/video" for rig in ("rig", "rig_view") for name, _ in cube.FACES]
+    faces: list[str] = [f"{COLSFM}/{rig}/{name}/pinhole/video" for rig in ("rig", "rig_view") for name, _ in FACES]
     return [f"- {picture}/**" for picture in (*lens, *faces)]
 
 
 def face_frusta(rig: str, size_m: float) -> Overrides:
     """The six cube faces of a colsfm rig, in its colour."""
-    return frusta(rig, [f"{name}/pinhole" for name, _ in cube.FACES], COLSFM_COLOR, size_m)
+    return frusta(rig, [f"{name}/pinhole" for name, _ in FACES], COLSFM_COLOR, size_m)
 
 
 def hidden(*entities: str) -> Overrides:
@@ -483,7 +477,7 @@ def colsfm_tab(eye: rrb.EyeControls3D | None, rig: ColsfmRig) -> rrb.Horizontal:
             ),
             row_shares=[5, 4],
         ),
-        rrb.Grid(*(face_pane(cam, name, rig.face_video(RIG, cam)) for cam, (name, _) in zip(FACE_CAMS, cube.FACES, strict=True)), grid_columns=2, name="Cube faces"),
+        rrb.Grid(*(face_pane(cam, name, rig.face_video(RIG, cam)) for cam, (name, _) in zip(FACE_CAMS, FACES, strict=True)), grid_columns=2, name="Cube faces"),
         column_shares=[8, 5],
         name="colsfm",
     )

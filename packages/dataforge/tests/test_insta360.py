@@ -135,7 +135,7 @@ def test_the_clip_converts_into_mei_cameras_on_the_imu_with_their_readout_and_ex
     assert clip.rolling_shutter_ms is not None
     frame_ns: Int64[ndarray, " n"] = video_times(converted.targets[paths.BASE_LAYER], schema.video_path(0, 0))
     assert frame_ns.size == FRAMES
-    from dataforge.datasets.insta360_lens_video import LENS_MAX_SIZE
+    from dataforge.dual_fisheye_video import LENS_MAX_SIZE
 
     width: int = insta360_io.InsvRig(str(converted.clip), 1).resolution[0]
     halvings: int = insta360_io.lens_halvings(width, LENS_MAX_SIZE)
@@ -175,7 +175,7 @@ def test_the_cpu_lens_decoder_decodes_both_lenses_of_an_h264_body(insv_x3_clip: 
     """The X3 records H.264: the PyAV lens decoder (the cpu panorama and cube) follows the clip's codec."""
     import insta360_io
 
-    from dataforge.datasets.insta360_lens_video import rgb_frames
+    from dataforge.dual_fisheye_video import rgb_frames
 
     rig = insta360_io.InsvRig(str(insv_x3_clip), 30)
     width, height = rig.resolution
@@ -192,7 +192,7 @@ def test_the_cube_lens_decoder_reads_an_h264_body_on_nvdec_as_pyav_does(insv_x3_
     import insta360_io
     import torch
 
-    from dataforge.datasets.insta360_lens_video import lens_pictures
+    from dataforge.dual_fisheye_video import lens_pictures
 
     if not torch.cuda.is_available():
         pytest.skip("no CUDA device")
@@ -212,7 +212,7 @@ def test_the_lenses_sit_33_3_mm_apart_along_the_lens_axis_with_the_factory_focal
 
     store: rrc.ChunkStore = read_back(converted.targets[paths.BASE_LAYER])
     centres: list[Float64[ndarray, "3"]] = []
-    from dataforge.datasets.insta360 import cameras_from_recording
+    from dataforge.dual_fisheye_layers import cameras_from_recording
 
     scale: float = 1920.0 / cameras_from_recording(converted.targets[paths.BASE_LAYER]).size[0]  # the factory focal at 1920
     for cam, focal in enumerate((1835.37, 1848.94)):
@@ -251,9 +251,10 @@ def test_the_first_panorama_frame_is_the_flow_seam_join_within_36_db(converted: 
     import torch
 
     from dataforge import paths
-    from dataforge.datasets.insta360 import PANO_ENTITY, cameras_from_recording
-    from dataforge.datasets.insta360_lens_video import lens_pictures, read_base_lens_videos
+    from dataforge.datasets.insta360 import PANO_ENTITY
     from dataforge.datasets.insta360_panorama import SEAM_BAND_DEG, PanoramaJoin, default_panorama_width, panorama_table
+    from dataforge.dual_fisheye_layers import cameras_from_recording
+    from dataforge.dual_fisheye_video import lens_pictures, read_base_lens_videos
 
     # Only the first sample (a keyframe) is decoded: the whole layer at 3840x1920 RGB would hold about 2 GB.
     chunks: list[rrc.Chunk] = [c for c in read_chunks(panorama_rrd) if c.entity_path == PANO_ENTITY and "VideoStream:sample" in c.to_record_batch().schema.names]
@@ -290,8 +291,8 @@ def test_the_x5_base_stores_each_lens_as_1920_av1_of_that_lens(insv_x5_clip: Pat
     import torch
 
     from dataforge import paths
-    from dataforge.datasets.insta360 import cameras_from_recording
-    from dataforge.datasets.insta360_lens_video import lens_pictures, read_base_lens_videos
+    from dataforge.dual_fisheye_layers import cameras_from_recording
+    from dataforge.dual_fisheye_video import lens_pictures, read_base_lens_videos
 
     if not torch.cuda.is_available():
         pytest.skip("no CUDA device")
@@ -328,7 +329,8 @@ def test_the_cube_layer_on_cuda_is_the_cpu_layer_within_the_nvenc_band(insv_clip
     import torch
 
     from dataforge import paths, schema
-    from dataforge.datasets.insta360 import CUBE_LAYER, FACE_CAMS
+    from dataforge.dual_fisheye_cube import FACE_CAMS
+    from dataforge.dual_fisheye_layers import CUBE_LAYER
 
     if not torch.cuda.is_available():
         pytest.skip("no CUDA device")
@@ -350,9 +352,10 @@ def test_the_cube_view_layer_holds_the_six_faces_on_every_base_stamp_beside_the_
     face, the same faces at the same size; with ``cube_max_framesets`` the viewing faces end at the last analysis face too."""
     import torch
 
-    from dataforge import paths, schema
-    from dataforge.datasets import insta360_cube
-    from dataforge.datasets.insta360 import CUBE_LAYER, CUBE_VIEW_LAYER, FACE_CAMS
+    from dataforge import dual_fisheye_cube, paths, schema
+    from dataforge.datasets.insta360 import CUBE_VIEW_LAYER
+    from dataforge.dual_fisheye_cube import FACE_CAMS
+    from dataforge.dual_fisheye_layers import CUBE_LAYER
 
     if not torch.cuda.is_available():
         pytest.skip("no CUDA device")
@@ -360,7 +363,7 @@ def test_the_cube_view_layer_holds_the_six_faces_on_every_base_stamp_beside_the_
         targets: dict[str, Path] = convert_layers(insv_clip, root, cube=True, cube_view=True, cube_max_framesets=limit)
         stamps: Int64[ndarray, " n"] = video_times(targets[paths.BASE_LAYER], schema.video_path(0, 0))
         cube: dict[str, object] = recording_properties(read_back(targets[CUBE_LAYER]), "cube")
-        assert cube["faces"] == [name for name, _ in insta360_cube.FACES], "readers take the face names from the cube property"
+        assert cube["faces"] == [name for name, _ in dual_fisheye_cube.FACES], "readers take the face names from the cube property"
         stride, size = int(cube["stride"]), int(cube["face_size"])  # pyrefly: ignore[bad-argument-type]
         analysis: Int64[ndarray, " k"] = stamps[::stride][:limit]
         shown: Int64[ndarray, " m"] = stamps[stamps <= analysis[-1]]
@@ -380,13 +383,13 @@ def test_the_cube_view_layer_holds_the_six_faces_on_every_base_stamp_beside_the_
 @pytest.mark.integration
 def test_the_cube_layer_without_nvenc_encodes_in_software_on_the_base_stamps(insv_clip: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The no-GPU lane: PyAV decode, OpenCV remap and SVT-AV1, six face videos on every tenth base stamp."""
-    from dataforge import paths, schema
-    from dataforge.datasets import insta360
+    from dataforge import dual_fisheye_layers, paths, schema
+    from dataforge.dual_fisheye_cube import FACE_CAMS
 
-    monkeypatch.setattr(insta360, "av1_nvenc_encodes", lambda: False)
+    monkeypatch.setattr(dual_fisheye_layers, "av1_nvenc_encodes", lambda: False)
     targets: dict[str, Path] = convert_layers(insv_clip, tmp_path, cube=True, cube_device="cpu")
     stamps: Int64[ndarray, " k"] = video_times(targets[paths.BASE_LAYER], schema.video_path(0, 0))[::10]
-    for cam in insta360.FACE_CAMS:
+    for cam in FACE_CAMS:
         entity: str = schema.video_path(0, cam)
-        np.testing.assert_array_equal(video_times(targets[insta360.CUBE_LAYER], entity), stamps)
-        assert decoded_rgb(targets[insta360.CUBE_LAYER], entity).shape == (stamps.size, 800, 800, 3)
+        np.testing.assert_array_equal(video_times(targets[dual_fisheye_layers.CUBE_LAYER], entity), stamps)
+        assert decoded_rgb(targets[dual_fisheye_layers.CUBE_LAYER], entity).shape == (stamps.size, 800, 800, 3)

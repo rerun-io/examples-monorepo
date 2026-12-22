@@ -30,7 +30,7 @@ def rays() -> Float64[ndarray, "n 3"]:
 def test_a_lens_is_halved_until_it_is_at_most_1920_wide() -> None:
     import insta360_io
 
-    from dataforge.datasets.insta360_lens_video import LENS_MAX_SIZE
+    from dataforge.dual_fisheye_video import LENS_MAX_SIZE
 
     assert [insta360_io.lens_halvings(width, LENS_MAX_SIZE) for width in (3840, 2880, 1920, 1440)] == [1, 1, 0, 0]
     assert insta360_io.lens_halvings(3840, None) == 0, "without a stored size the reader keeps the track size"
@@ -76,7 +76,7 @@ def write_lens_videos(path: Path, stamps: list[list[int]], keyframes: list[list[
 def test_the_base_serves_each_lens_s_samples_gops_and_stamps(tmp_path: Path) -> None:
     from simplecv.catalog_video import CatalogVideo
 
-    from dataforge.datasets.insta360_lens_video import read_base_lens_videos
+    from dataforge.dual_fisheye_video import read_base_lens_videos
 
     flags: list[bool] = [True, False, False, True, False]
     base = write_lens_videos(tmp_path / "base.rrd", [[0, 33, 66, 100, 133]] * 2, [flags, flags])
@@ -93,7 +93,7 @@ def test_the_base_serves_each_lens_s_samples_gops_and_stamps(tmp_path: Path) -> 
 
 
 def test_lens_videos_on_different_or_shared_stamps_or_without_a_first_keyframe_are_refused(tmp_path: Path) -> None:
-    from dataforge.datasets.insta360_lens_video import read_base_lens_videos
+    from dataforge.dual_fisheye_video import read_base_lens_videos
 
     shifted = write_lens_videos(tmp_path / "shifted.rrd", [[0, 33], [0, 34]], [[True, False]] * 2)
     with pytest.raises(ValueError, match="same stamps"):

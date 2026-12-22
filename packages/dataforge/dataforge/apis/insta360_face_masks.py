@@ -6,8 +6,8 @@ with a static ``Transform3D`` scale to the lens image; no transform = lens resol
 face's name, ``Pinhole`` and face-from-IMU ``Transform3D``, and the face frame stamps). Writes a layer with
 ``SegmentationImage`` at ``/world/rig_00/cam_NN/pinhole/people_mask`` (NN = 02..07) on every face frame stamp, joined
 from the two lens masks through the faces' tables with nearest-neighbour interpolation: one gather per face from the
-native-resolution masks (``insta360_cube.MaskJoin``, on the GPU when there is one). Every face pixel lies inside the
-lens it is read from (``insta360_cube.face_table`` checks it), so the mask is the people mask alone. A face stamp
+native-resolution masks (``dual_fisheye_cube.MaskJoin``, on the GPU when there is one). Every face pixel lies inside the
+lens it is read from (``dual_fisheye_cube.face_table`` checks it), so the mask is the people mask alone. A face stamp
 without a mask on both lenses is an error.
 """
 
@@ -29,9 +29,10 @@ from rerun.catalog import CatalogClient, DatasetEntry
 from simplecv.catalog_layers import LENS_MASK_LAYER, register_layer, registered_layer_files
 from simplecv.run_record import RunStart, start_run, write_run_record
 
+from dataforge import dual_fisheye_cube as cube
 from dataforge import paths, schema, tiers, writing
-from dataforge.datasets import insta360_cube as cube
-from dataforge.datasets.insta360 import CUBE_LAYER, FACE_CAMS, RIG, LensCameras, cameras_from_recording, layer_device
+from dataforge.dual_fisheye_cube import FACE_CAMS, RIG
+from dataforge.dual_fisheye_layers import CUBE_LAYER, LensCameras, cameras_from_recording, layer_device
 
 
 @dataclass
@@ -45,7 +46,7 @@ class Config:
     output_dir: Path
     """The face mask layer is ``<output_dir>/<segment>.rrd``, visible at the same path to the catalog server."""
     device: Literal["cuda", "cpu"] | None = None
-    """Where the faces are gathered (``insta360_cube.MaskJoin``); default ``cuda`` when torch sees a GPU."""
+    """Where the faces are gathered (``dual_fisheye_cube.MaskJoin``); default ``cuda`` when torch sees a GPU."""
     dataset: str | None = None
     """The catalog dataset holding the segment; None for ``dataforge.full.<prefix>`` (``dataforge.full.insta360``). A tier's
     dataset such as ``dataforge.small.insta360`` has to be named."""

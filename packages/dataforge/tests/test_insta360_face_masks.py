@@ -51,7 +51,7 @@ def write_base(path: Path) -> None:
 
 def write_faces(path: Path) -> None:
     """A cube layer as ``write_cube`` lays it out, with placeholder video samples."""
-    from dataforge.datasets import insta360_cube as cube
+    from dataforge import dual_fisheye_cube as cube
 
     lenses = [lens_from_rig(0), lens_from_rig(1)]
     with rr.RecordingStream("test", recording_id="insta360__clip") as recording:

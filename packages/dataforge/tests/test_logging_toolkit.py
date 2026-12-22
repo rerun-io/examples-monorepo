@@ -40,6 +40,7 @@ from dataforge.logging_toolkit import (
     log_magnetometer,
     log_trail_segments,
     log_video_stream,
+    read_accel,
     time_column,
 )
 
@@ -212,6 +213,21 @@ def test_an_indexed_chunk_of_an_unknown_shape_is_refused_by_entity_and_component
 RIG: int = 0
 MAG: int = 0
 HEADING_LENGTH_M: float = 0.15
+
+
+def test_read_accel_returns_one_imus_accelerometer_as_the_base_layer_logged_it(tmp_path: Path) -> None:
+    """The second IMU's samples only, on their own stamps, not its gyroscope's or the first IMU's."""
+    times_ns: Int64[ndarray, "n_samples"] = 10_000_000_000_000 + np.arange(5, dtype=np.int64) * 1_000_000
+    channels: list[ImuChannel] = [ImuChannel(times_ns=times_ns, values_xyz=np.arange(15, dtype=np.float64).reshape(5, 3) + 100.0 * k) for k in range(4)]
+    target: Path = tmp_path / "base.rrd"
+    with rr.RecordingStream("dataforge", recording_id="imus") as recording:
+        recording.save(target)
+        for imu in range(2):
+            log_imu(recording, RIG, imu, gyro=channels[2 * imu], accel=channels[2 * imu + 1], name=f"imu{imu}")
+
+    accel: ImuChannel = read_accel(target, RIG, 1)
+    np.testing.assert_array_equal(accel.times_ns, times_ns)
+    np.testing.assert_array_equal(accel.values_xyz, channels[3].values_xyz)
 
 
 def synthetic_field(count: int) -> ImuChannel:
