@@ -9,7 +9,7 @@ import pytest
 import rerun as rr
 from simplecv.rerun_custom_types import CameraDistortion, PinholeWithDistortion
 
-from dataforge.datasets.insta360 import LensCameras, cameras_from_recording
+from dataforge.dual_fisheye_layers import LensCameras, cameras_from_recording
 
 GAMMA: tuple[float, float] = (1835.37, 1835.01)
 COEFFICIENTS: list[float] = [2.31494, 1.7453292, 0.94, -1.68, 2.19, 3.86, 0.0, -0.005, 0.0016, -0.0033, 0.004, 0.0083, -0.0013, 0.024, -0.0014]

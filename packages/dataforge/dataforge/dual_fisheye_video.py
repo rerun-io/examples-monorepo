@@ -1,8 +1,8 @@
-"""The Insta360 lens videos as pictures: where their encoded samples come from, and how they are decoded.
+"""The two lens videos of a dual-fisheye rig as pictures: where their encoded samples come from, and how they are decoded.
 
 Two sources serve the same decoders (``LensSamples``): the ``.insv`` clip (``insta360_io.InsvRig``), which the base is
 written from, and the base itself (``BaseLensVideos``), which the cube and panorama layers read beside the calibration
-(``insta360.cameras_from_recording``), so their pixels and camera model come from one place.
+(``dual_fisheye_layers.cameras_from_recording``), so their pixels and camera model come from one place.
 
 The base stores each lens re-encoded to AV1 at most ``LENS_MAX_SIZE`` pixels wide: one halving of the X5's 3840x3840
 lenses. It is an exception to dataforge's ~3 MP cap (``video_encoding.MAX_STORED_PIXELS``, which would halve 3840
@@ -36,7 +36,7 @@ from simplecv.video_io import bind_cuda_device
 from torch import Tensor
 
 from dataforge import schema
-from dataforge.datasets.insta360_blueprint import RIG
+from dataforge.dual_fisheye_cube import RIG
 from dataforge.logging_toolkit import read_video_stream
 
 LENS_MAX_SIZE: int = 1920

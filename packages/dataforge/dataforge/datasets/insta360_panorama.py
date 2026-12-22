@@ -40,7 +40,7 @@ from jaxtyping import Bool, Float32, Float64, Int64, UInt8
 from numpy import ndarray
 from torch import Tensor
 
-from dataforge.datasets.insta360_cube import ALIGN, LensProjector, lens1_row, project_pair, stack_pair, stack_pair_hwc, stacked_grid
+from dataforge.dual_fisheye_cube import ALIGN, LensProjector, lens1_row, project_pair, stack_pair, stack_pair_hwc, stacked_grid
 from dataforge.nvof import OpticalFlow, PerfLevel
 
 SEAM_BAND_DEG: float = 5.0
@@ -94,7 +94,7 @@ def panorama_rays(width: int, rows: range | None = None) -> Float64[ndarray, "h 
 
 @dataclass(frozen=True, slots=True)
 class PanoramaTable:
-    """Where each panorama pixel reads the stacked lens pair (``insta360_cube.stack_pair``)."""
+    """Where each panorama pixel reads the stacked lens pair (``dual_fisheye_cube.stack_pair``)."""
 
     pano_xy: Float32[ndarray, "ph pw 2"]
     """Stacked-pair pixel of each panorama pixel in its own lens (lens 0 where ``z >= 0``): the read outside the band."""

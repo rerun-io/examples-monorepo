@@ -23,8 +23,9 @@ from simplecv.imu_calibration import ImuCalibration
 
 from dataforge import paths, transports
 from dataforge.datasets.asl import AslConfig, AslDataset, AslLayout
-from dataforge.datasets.asl_tumvi_source import ImuNoise, read_camchain, read_imu_noise
+from dataforge.datasets.asl_tumvi_source import read_camchain, read_imu_noise
 from dataforge.datasets.base import RemoteSequence
+from dataforge.kalibr import ImuNoise
 
 
 def sequence_name(directory: Path) -> str:

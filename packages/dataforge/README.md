@@ -544,7 +544,7 @@ DATAFORGE_OUTPUT_ROOT=<rrd> pixi run -e dataforge --frozen dataforge-convert tar
 Local device captures: each `.insv` clip directly in `--root` is one sequence. The base is the chunk stream of
 `insta360_io.InsvReader` (`packages/insta360-io`): the cameras, exposure and IMU as the reader gives them, and each
 lens re-encoded to AV1 at most 1920 pixels wide (one halving of the X5's 3840; an Insta360 exception to the ~3 MP
-cap, `datasets/insta360_lens_video.py`), its camera scaled to that size with `c' = (c + 0.5) s - 0.5`; lens `k` is
+cap, `dataforge/dual_fisheye_video.py`), its camera scaled to that size with `c' = (c + 0.5) s - 0.5`; lens `k` is
 `cam_0k` whichever track holds it (`stream_id`). dataforge adds its exoego tags. The panorama and cube layers read
 their pixels and their cameras from the base. Each lens is a
 camera with its factory model, `mei_v6` (`mei_v3` without a V6 string), posed in the IMU frame through the device

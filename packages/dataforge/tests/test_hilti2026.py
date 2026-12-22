@@ -196,8 +196,8 @@ def test_hilti2026_converts_all_four_layers_without_sidecars(tmp_path: Path, mon
     """Synthetic end-to-end conversion writes base, gt, sensor_metadata, and full-rate cube RRDs on CPU with zero sidecars."""
     import torch
 
-    from dataforge import paths
-    from dataforge.datasets import hilti2026, insta360
+    from dataforge import dual_fisheye_layers, paths
+    from dataforge.datasets import hilti2026
     from dataforge.datasets.hilti2026 import Hilti2026Config
 
     raw = tmp_path / "raw"
@@ -214,12 +214,12 @@ def test_hilti2026_converts_all_four_layers_without_sidecars(tmp_path: Path, mon
                 arr = np.ascontiguousarray(np.rot90(arr, k=-rotate_cw_quarter_turns))
             imgs.append(arr)
         tensor = torch.from_numpy(np.stack(imgs)).permute(0, 3, 1, 2).unsqueeze(0)
-        return insta360.encode_videos([tensor], [output], width=imgs[0].shape[1], height=imgs[0].shape[0], gop=gop, cq=cq, device=torch.device("cpu"), codec="libsvtav1")
+        return dual_fisheye_layers.encode_videos([tensor], [output], width=imgs[0].shape[1], height=imgs[0].shape[0], gop=gop, cq=cq, device=torch.device("cpu"), codec="libsvtav1")
 
     monkeypatch.setattr(hilti2026, "require_av1_nvenc", lambda *_: None)
     monkeypatch.setattr(hilti2026, "resolve_ffmpeg", lambda: Path("ffmpeg"))
     monkeypatch.setattr(hilti2026, "encode_frames_to_mp4", fake_encode)
-    monkeypatch.setattr(insta360, "av1_nvenc_encodes", lambda: False)
+    monkeypatch.setattr(dual_fisheye_layers, "av1_nvenc_encodes", lambda: False)
 
     cfg = Hilti2026Config(root=raw, cube_face_size=32, cube_device="cpu")
     assert cfg.cube_stride == 1
@@ -240,7 +240,8 @@ def test_hilti2026_converts_all_four_layers_without_sidecars(tmp_path: Path, mon
     base_statics = _read_static_columns(targets["base"])
     assert "/world/rig_00/cam_00/pinhole/video:VideoStream:codec" in base_statics
     assert "/world/rig_00/cam_01/pinhole/video:VideoStream:codec" in base_statics
-    assert not any("AssetVideo" in col for col in base_statics)
+    video_archetypes = {col.split(":")[1] for col in base_statics if "/pinhole/video:" in col} - {"rerun.controls.RowId"}
+    assert video_archetypes == {"VideoStream"}, "each lens video is one VideoStream and nothing else"
     assert "/world/rig_00/cam_00/pinhole/static_mask:SegmentationImage:buffer" in base_statics
     assert "/world/rig_00/cam_01/pinhole/static_mask:SegmentationImage:buffer" in base_statics
     assert base_statics["/world/rig_00/cam_00:rolling_shutter_readout_s"][0][0] == pytest.approx(-0.03105122184753418)

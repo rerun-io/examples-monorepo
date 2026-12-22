@@ -21,14 +21,14 @@ from jaxtyping import Float64, Int64, UInt8
 from numpy import ndarray
 from PIL import Image
 from scipy.spatial.transform import Rotation
-from serde import SerdeError, coerce, field, serde
+from serde import SerdeError, coerce, serde
 from serde.yaml import from_yaml
 from simplecv.imu_calibration import ImuCalibration
 from yaml import YAMLError
 
-from dataforge.basalt import CalibratedCamera, Kb4Intrinsics, rig_pose, rotate_camera_cw
-from dataforge.datasets.asl_tumvi_source import ImuNoise, row_major_4x4
+from dataforge.basalt import CalibratedCamera, rotate_camera_cw
 from dataforge.euroc import sanitized
+from dataforge.kalibr import ImuNoise, KalibrCamera, kb4_camera
 from dataforge.logging_toolkit import GtTrajectory, ImuChannel
 
 CDR_LE_ENCAPSULATION: bytes = b"\x00\x01"
@@ -252,21 +252,9 @@ def read_bag_imu(bag_path: Path, *, offset_ns: int = 0) -> tuple[ImuChannel, Imu
 
 @serde(type_check=coerce)
 @dataclass(frozen=True, slots=True)
-class KalibrHiltiCamera:
-    """One camera block of Hilti 2026's ``kalibr_imucam_chain.yaml``."""
+class KalibrHiltiCamera(KalibrCamera):
+    """One camera block of Hilti 2026's ``kalibr_imucam_chain.yaml``: Kalibr's KB4 camera and its clock offset."""
 
-    cam_T_imu: Float64[ndarray, "4 4"] = field(rename="T_cam_imu", deserializer=row_major_4x4)
-    """4x4 camera-from-IMU transform (``T_cam_imu``)."""
-    camera_model: Literal["pinhole"]
-    """Projection model; KB4 ships as ``pinhole`` + ``equidistant``."""
-    distortion_model: Literal["equidistant"]
-    """Kannala-Brandt equidistant radial distortion."""
-    distortion_coeffs: tuple[float, float, float, float]
-    """``(k1, k2, k3, k4)``."""
-    intrinsics: tuple[float, float, float, float]
-    """``(fx, fy, cx, cy)`` in pixels."""
-    resolution: tuple[int, int]
-    """``(width, height)`` in pixels."""
     timeshift_cam_imu: float
     """Seconds: ``t_imu = t_cam + timeshift_cam_imu``."""
 
@@ -315,14 +303,7 @@ class HiltiCamchain:
         """Both cameras as validated ``CalibratedCamera`` records, rotated clockwise by ``rotate_cw_quarter_turns``."""
         out: list[CalibratedCamera] = []
         for idx, cam in enumerate((self.cam0, self.cam1)):
-            fx, fy, cx, cy = cam.intrinsics
-            k1, k2, k3, k4 = cam.distortion_coeffs
-            record: CalibratedCamera = CalibratedCamera(
-                index=idx,
-                rig_pose=rig_pose(np.linalg.inv(cam.cam_T_imu)),
-                resolution=cam.resolution,
-                model=Kb4Intrinsics(fx=fx, fy=fy, cx=cx, cy=cy, k1=k1, k2=k2, k3=k3, k4=k4),
-            )
+            record: CalibratedCamera = kb4_camera(idx, cam)
             if rotate_cw_quarter_turns:
                 record = rotate_camera_cw(record, rotate_cw_quarter_turns)
             out.append(record)
@@ -351,7 +332,7 @@ class _RawImuChain:
     """Continuous-time Kalibr Allan-variance noise model and update rate."""
 
 
-def read_imu_chain(path: Path, *, source: str = "Hilti 2026 camera_calibration/kalibr_imu_chain.yaml (3h Allan variance)") -> ImuCalibration:
+def read_imu_chain(path: Path) -> ImuCalibration:
     """Read Hilti 2026's ``kalibr_imu_chain.yaml`` into ``ImuCalibration``."""
     try:
         noise: ImuNoise = from_yaml(_RawImuChain, strip_opencv_yaml_header(path.read_text())).imu0
@@ -363,7 +344,7 @@ def read_imu_chain(path: Path, *, source: str = "Hilti 2026 camera_calibration/k
         gyro_bias_random_walk=noise.gyroscope_random_walk,
         accel_bias_random_walk=noise.accelerometer_random_walk,
         rate_hz=noise.update_rate,
-        source=source,
+        source="Hilti 2026 camera_calibration/kalibr_imu_chain.yaml (3h Allan variance)",
     )
 
 

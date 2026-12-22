@@ -15,7 +15,7 @@
   capture day (`VID_<YYYYMMDD>_…`). The base is about 0.28 of the clip (X4 Air; 0.14 on the X5). Clips are never deleted.
 - The base is the chunk stream of `insta360_io.InsvReader` (`packages/insta360-io`): the cameras, the exposure and the
   IMU as the reader gives them. dataforge re-encodes each lens to AV1 at most 1920 pixels wide
-  (`datasets/insta360_lens_video.py`) and adds the exoego tags, the IMU noise model and the capture properties.
+  (`dataforge/dual_fisheye_video.py`) and adds the exoego tags, the IMU noise model and the capture properties.
 - What the file does not carry (IMU-to-rig rotation, lever arm, frame-time model, readout, IMU noise) comes from a
   measured device profile in insta360-io's `insta360_profiles.toml`. A clip without a profile converts, but its IMU
   gets no pose and no noise model, and slam-rs refuses the recording.

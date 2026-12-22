@@ -57,7 +57,7 @@ LENS1_FROM_LENS0: Float64[ndarray, "3 3"] = np.diag([-1.0, 1.0, -1.0]) @ np.arra
 
 
 def test_the_default_face_size_is_800_at_1920_and_a_face_size_must_be_a_multiple_of_32() -> None:
-    from dataforge.datasets.insta360_cube import cube_faces, default_face_size
+    from dataforge.dual_fisheye_cube import cube_faces, default_face_size
 
     assert default_face_size(1920) == 800
     assert default_face_size(3840) == 1600
@@ -67,7 +67,7 @@ def test_the_default_face_size_is_800_at_1920_and_a_face_size_must_be_a_multiple
 
 
 def test_the_six_faces_are_proper_rotations_that_look_along_each_cube_axis_once() -> None:
-    from dataforge.datasets.insta360_cube import cube_faces
+    from dataforge.dual_fisheye_cube import cube_faces
 
     faces = cube_faces(FACE)
     assert [face.name for face in faces] == ["cube6_front0", "cube6_front1", "cube6_left", "cube6_right", "cube6_up", "cube6_down"]
@@ -90,7 +90,7 @@ def test_the_six_faces_are_proper_rotations_that_look_along_each_cube_axis_once(
 
 
 def test_the_seam_is_the_centre_line_of_the_four_side_faces() -> None:
-    from dataforge.datasets.insta360_cube import cube_faces, face_table
+    from dataforge.dual_fisheye_cube import cube_faces, face_table
 
     for face in cube_faces(FACE):
         use0 = face_table(face, [camera(), camera()], LENS1_FROM_LENS0, (LENS, LENS)).use_lens0
@@ -112,7 +112,7 @@ def test_the_seam_is_the_centre_line_of_the_four_side_faces() -> None:
 
 
 def test_a_face_pixel_outside_the_lens_it_is_read_from_is_refused() -> None:
-    from dataforge.datasets.insta360_cube import cube_faces, face_table
+    from dataforge.dual_fisheye_cube import cube_faces, face_table
 
     centre: float = (LENS - 1) / 2.0
     narrow = insta360_io.MeiCamera("mei_v6", FOCAL, FOCAL, centre, centre, [XI, np.deg2rad(80.0)] + [0.0] * 13)
@@ -133,7 +133,7 @@ def join_faces(device: str, lens0: UInt8[ndarray, "h w 3"], lens1: UInt8[ndarray
     """``CubeJoin.faces`` of one lens pair on ``device``, back as ``f n n 3``."""
     import torch
 
-    from dataforge.datasets.insta360_cube import CubeJoin, cube_faces, face_table
+    from dataforge.dual_fisheye_cube import CubeJoin, cube_faces, face_table
 
     tables = [face_table(face, [camera(), camera()], LENS1_FROM_LENS0, (LENS, LENS)) for face in cube_faces(FACE)]
     join = CubeJoin(tables, (LENS, LENS), torch.device(device))
@@ -143,7 +143,7 @@ def join_faces(device: str, lens0: UInt8[ndarray, "h w 3"], lens1: UInt8[ndarray
 
 def test_a_scene_at_infinity_joins_into_the_colour_of_each_face_s_own_rays() -> None:
     """Every joined face shows the colour of its own rays."""
-    from dataforge.datasets.insta360_cube import cube_faces
+    from dataforge.dual_fisheye_cube import cube_faces
 
     for face, joined in zip(cube_faces(FACE), join_faces("cpu", *lens_pair()), strict=True):
         expected: Float64[ndarray, "h w 3"] = colour(face.rays() @ face.cube_from_face.T)
@@ -156,7 +156,7 @@ def test_one_remap_of_the_stacked_pair_is_cv2_s_remap_of_the_lens_each_pixel_rea
     """Noise lenses, so every interpolation weight shows: within 1 of ``cv2.remap`` (fixed-point weights) everywhere."""
     import cv2
 
-    from dataforge.datasets.insta360_cube import cube_faces, face_table
+    from dataforge.dual_fisheye_cube import cube_faces, face_table
 
     rng = np.random.default_rng(0)
     lenses = rng.integers(0, 256, size=(2, LENS, LENS, 3), dtype=np.uint8)
@@ -172,7 +172,7 @@ def test_a_mask_face_is_cv2_s_nearest_remap_of_the_lens_mask_upsampled_by_contra
     """Random labels at lens size and at a quarter of it: identical to ``cv2.INTER_NEAREST`` of the contract-v2 upsample."""
     import cv2
 
-    from dataforge.datasets.insta360_cube import MaskJoin, cube_faces, face_table
+    from dataforge.dual_fisheye_cube import MaskJoin, cube_faces, face_table
 
     rng = np.random.default_rng(1)
     masks = rng.integers(0, 4, size=(2, mask_size, mask_size), dtype=np.uint8)
@@ -188,7 +188,7 @@ def test_a_mask_face_is_cv2_s_nearest_remap_of_the_lens_mask_upsampled_by_contra
 def test_the_cuda_mask_join_is_the_host_join() -> None:
     import torch
 
-    from dataforge.datasets.insta360_cube import MaskJoin, cube_faces, face_table
+    from dataforge.dual_fisheye_cube import MaskJoin, cube_faces, face_table
 
     if not torch.cuda.is_available():
         pytest.skip("needs a CUDA GPU")
@@ -204,7 +204,7 @@ def test_the_cuda_join_of_noise_is_cv2_s_remap_within_one_level() -> None:
     import cv2
     import torch
 
-    from dataforge.datasets.insta360_cube import cube_faces, face_table
+    from dataforge.dual_fisheye_cube import cube_faces, face_table
 
     if not torch.cuda.is_available():
         pytest.skip("no CUDA device")
@@ -218,7 +218,7 @@ def test_the_cuda_join_of_noise_is_cv2_s_remap_within_one_level() -> None:
 
 
 def test_every_face_sits_at_the_midpoint_of_the_two_lens_centres() -> None:
-    from dataforge.datasets.insta360_cube import cube_faces, face_from_rig
+    from dataforge.dual_fisheye_cube import cube_faces, face_from_rig
 
     lens_from_rig: list[Float64[ndarray, "4 4"]] = [np.eye(4), np.eye(4)]
     lens_from_rig[0][:3, :3] = np.array([[0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
@@ -235,7 +235,7 @@ def test_every_face_sits_at_the_midpoint_of_the_two_lens_centres() -> None:
 
 def test_a_face_pixel_projected_past_the_lens_image_edge_is_an_error() -> None:
     """The Mei model accepts the ray, but an off-centre sensor ends before it lands: no silent black (or keep) pixels."""
-    from dataforge.datasets.insta360_cube import cube_faces, face_table
+    from dataforge.dual_fisheye_cube import cube_faces, face_table
 
     shifted = insta360_io.MeiCamera("mei_v6", FOCAL, FOCAL, (LENS - 1) / 2.0 + 120.0, (LENS - 1) / 2.0, [XI, HALF_FIELD] + [0.0] * 13)
     with pytest.raises(ValueError, match="outside the lens"):
@@ -259,7 +259,7 @@ def _call(target: Callable[[], object]) -> object:
 
 
 SLOTS_HELD = threading.local()
-"""Encoder slots the current thread holds through ``insta360.nvenc_slot``."""
+"""Encoder slots the current thread holds through ``dual_fisheye_layers.nvenc_slot``."""
 
 
 class FakeEncoder:
@@ -290,8 +290,7 @@ def slot_encoder(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 
     from simplecv import nvenc
 
-    from dataforge import video_encoding
-    from dataforge.datasets import insta360
+    from dataforge import dual_fisheye_layers, video_encoding
 
     @contextlib.contextmanager
     def tracked_slot(count: int = 1) -> Iterator[tuple[int, ...]]:
@@ -303,7 +302,7 @@ def slot_encoder(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
                 SLOTS_HELD.count = 0
 
     monkeypatch.setattr(nvenc, "NVENC_SLOT_DIR", tmp_path / "slots")
-    monkeypatch.setattr(insta360, "nvenc_slot", tracked_slot)
+    monkeypatch.setattr(dual_fisheye_layers, "nvenc_slot", tracked_slot)
     monkeypatch.setattr("torchcodec.encoders.Encoder", FakeEncoder)
 
 
@@ -318,7 +317,7 @@ def face_batches() -> Iterator[Tensor]:
 def test_six_faces_on_two_encoder_slots_fail_fast_instead_of_hanging(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     import torch
 
-    from dataforge.datasets.insta360 import encode_videos
+    from dataforge.dual_fisheye_layers import encode_videos
 
     monkeypatch.setenv("DATAFORGE_NVENC_SLOTS", "2")
     videos: list[Path] = [tmp_path / f"{k}.mp4" for k in range(6)]
@@ -331,7 +330,7 @@ def test_six_faces_on_two_encoder_slots_fail_fast_instead_of_hanging(monkeypatch
 def test_two_concurrent_cube_encodes_share_six_slots_without_deadlock(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     import torch
 
-    from dataforge.datasets.insta360 import encode_videos
+    from dataforge.dual_fisheye_layers import encode_videos
 
     monkeypatch.setenv("DATAFORGE_NVENC_SLOTS", "6")
 
@@ -352,7 +351,7 @@ def test_faces_encode_in_software_av1_with_the_nvenc_contract(tmp_path: Path) ->
     """A host without NVENC: SVT-AV1 writes yuv420p AV1, a keyframe every ``gop``, every frame in order."""
     import torch
 
-    from dataforge.datasets.insta360 import encode_videos
+    from dataforge.dual_fisheye_layers import encode_videos
 
     size: int = 96
     ramp = torch.arange(size, dtype=torch.uint8).expand(size, size)
@@ -373,17 +372,17 @@ def test_faces_encode_in_software_av1_with_the_nvenc_contract(tmp_path: Path) ->
 @pytest.mark.parametrize(("nvenc_encodes_av1", "codec"), [(True, "av1_nvenc"), (False, "libsvtav1")])
 def test_the_face_encoder_is_nvenc_only_where_nvenc_encodes_av1(monkeypatch: pytest.MonkeyPatch, nvenc_encodes_av1: bool, codec: str) -> None:
     """A CUDA GPU is not enough (the RTX 3060's NVENC has no AV1): the encoder follows the host probe alone."""
-    from dataforge.datasets import insta360
+    from dataforge import dual_fisheye_layers
 
-    monkeypatch.setattr(insta360, "av1_nvenc_encodes", lambda: nvenc_encodes_av1)
-    assert insta360.av1_codec() == codec
+    monkeypatch.setattr(dual_fisheye_layers, "av1_nvenc_encodes", lambda: nvenc_encodes_av1)
+    assert dual_fisheye_layers.av1_codec() == codec
 
 
 def test_kb4_lens_projector_joins_cubemap_faces_and_rejects_folded_rays() -> None:
     """A dual-KB4 200-deg fisheye pair joins into all six faces with no seam step and rejects rays past its fold."""
     import torch
 
-    from dataforge.datasets.insta360_cube import CubeJoin, Kb4Camera, cube_faces, face_table
+    from dataforge.dual_fisheye_cube import CubeJoin, Kb4Camera, cube_faces, face_table
 
     # Pure equidistant (k1..k4 = 0) so inverse unprojection is closed form: theta = r / f.
     f: float = 115.0
@@ -414,12 +413,12 @@ def test_kb4_lens_projector_joins_cubemap_faces_and_rejects_folded_rays() -> Non
 
 
 def test_cameras_from_recording_reads_kb4_lenses(tmp_path: Path) -> None:
-    """``insta360.cameras_from_recording`` decodes KB4 dual-fisheye bases into ``Kb4Camera`` projectors."""
+    """``dual_fisheye_layers.cameras_from_recording`` decodes KB4 dual-fisheye bases into ``Kb4Camera`` projectors."""
     from simplecv.camera_parameters import Extrinsics, Fisheye62Parameters, Intrinsics, KannalaBrandtDistortion
 
     from dataforge import writing
-    from dataforge.datasets.insta360 import cameras_from_recording
-    from dataforge.datasets.insta360_cube import Kb4Camera
+    from dataforge.dual_fisheye_cube import Kb4Camera
+    from dataforge.dual_fisheye_layers import cameras_from_recording
     from dataforge.logging_toolkit import log_camera_node
 
     base: Path = tmp_path / "kb4_base.rrd"
@@ -444,10 +443,31 @@ def test_cameras_from_recording_reads_kb4_lenses(tmp_path: Path) -> None:
     np.testing.assert_allclose(lenses.lens1_from_lens0, np.diag([-1.0, 1.0, -1.0]), atol=1e-6)
 
 
+def test_a_kb4_lens_with_terms_the_projector_lacks_is_refused(tmp_path: Path) -> None:
+    """simplecv writes ``[k1 .. k6, p1, p2]``; ``Kb4Camera`` projects k1 .. k4 only, so a non-zero further term is an error."""
+    import rerun as rr
+    from simplecv.rerun_custom_types import CameraDistortion, PinholeWithDistortion
+
+    from dataforge import writing
+    from dataforge.dual_fisheye_layers import cameras_from_recording
+
+    base: Path = tmp_path / "base.rrd"
+    k: list[list[float]] = [[465.0, 0.0, 730.0], [0.0, 465.0, 720.0], [0.0, 0.0, 1.0]]
+    distortion = CameraDistortion("kannala_brandt", np.array([0.025, -0.01, -0.001, 0.0001, 0.002, 0.0, 0.0, 0.0], dtype=np.float32))
+    with writing.atomic_recording(base, recording_id="kb__seg") as rec:
+        for cam in range(2):
+            node: str = f"/world/rig_00/cam_0{cam}"
+            rec.log(node, rr.Transform3D(mat3x3=np.eye(3), translation=[0.0, 0.0, 0.0], relation=rr.TransformRelation.ChildFromParent), static=True)
+            rec.log(f"{node}/pinhole", PinholeWithDistortion(rr.Pinhole(image_from_camera=k, width=1472, height=1440), distortion), static=True)
+    with pytest.raises(ValueError, match="beyond k4"):
+        cameras_from_recording(base)
+
+
 def test_shared_cube_defaults_match_base_camera_rate_for_insta360_and_hilti() -> None:
     """Both Insta360 and Hilti cube layers default to stride 1 (every base frame) and 1-second GOP."""
     from dataforge.datasets.hilti2026 import Hilti2026Config
-    from dataforge.datasets.insta360 import CUBE_GOP, CUBE_STRIDE, Insta360Config, cube_indices
+    from dataforge.datasets.insta360 import Insta360Config
+    from dataforge.dual_fisheye_layers import CUBE_GOP, CUBE_STRIDE, cube_indices
 
     assert CUBE_STRIDE == 1
     assert CUBE_GOP == 30
@@ -466,7 +486,7 @@ def test_rotated_kb4_dual_fisheye_far_points_agree_across_all_straddling_seams()
     from scipy.spatial.transform import Rotation
 
     from dataforge.basalt import CalibratedCamera, Kb4Intrinsics, camera_parameters, rig_pose, rotate_camera_cw
-    from dataforge.datasets.insta360_cube import Kb4Camera, cube_faces, face_from_rig, face_table, project_pair
+    from dataforge.dual_fisheye_cube import Kb4Camera, cube_faces, face_from_rig, face_table, project_pair
 
     resolution: tuple[int, int] = (1472, 1440)
     width, height = resolution

@@ -1,4 +1,4 @@
-"""The cubemap of an Insta360 frameset: six ``N x N`` pinhole faces at ONE centre, joined from the two lens images.
+"""The cubemap of a dual-fisheye frameset (Insta360, Hilti 2026): six ``N x N`` pinhole faces at ONE centre, joined from the two lens images.
 
 Cube frame = lens 0's axes (RDF, ``+Z`` = lens 0's optical axis); every face sits at the rig centre, the midpoint of
 the two lens centres. Faces (``fx = fy = N / 2``, principal point ``cx = cy = (N - 1) / 2``, pixel centres at integers):
@@ -51,6 +51,13 @@ FACES: tuple[tuple[str, tuple[tuple[float, float, float], ...]], ...] = (
 )
 """Name and ``R_cube_face`` as matrix rows (its columns are the face's x, y, z in lens-0 axes), in camera order
 ``cam_02 .. cam_07``."""
+
+RIG: int = 0
+"""The one rig of a dual-fisheye recording; its ``cam_00`` and ``cam_01`` are lens 0 and lens 1."""
+FIRST_FACE_CAM: int = 2
+"""Camera index of the first cube face; face ``k`` of ``FACES`` is ``2 + k``."""
+FACE_CAMS: range = range(FIRST_FACE_CAM, FIRST_FACE_CAM + len(FACES))
+"""``cam_02 .. cam_07``: the cube faces."""
 
 
 def default_face_size(lens_size: int) -> int:

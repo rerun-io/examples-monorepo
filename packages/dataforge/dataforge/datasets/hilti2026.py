@@ -1,6 +1,6 @@
 """Hilti × Trimble SLAM Challenge 2026 (Hilti-Trimble-Oxford Dataset) → base, gt, sensor_metadata, and cube layers.
 
-30 handheld construction-site sequences (81.5 min total) recorded with an Insta360 ONE RS 1-Inch 360 Edition
+30 handheld construction-site sequences (80.7 min total) recorded with an Insta360 ONE RS 1-Inch 360 Edition
 (dual ~200° rolling-shutter fisheye lenses at 1472×1440 @ 30 Hz + 1 kHz MEMS IMU) and dense 30 Hz 6-DoF
 LiDAR-SLAM reference trajectories, distributed under **CC BY-NC-SA 3.0** (internal research/benchmarking only).
 
@@ -19,7 +19,7 @@ raw camera clock (matching GT timestamps 1:1); raw IMU stamps subtract the mean 
 lens masks, time-shifted 1 kHz IMU, capture properties), ``gt`` (``world_T_rig = world_T_cam0 @ cam0_T_imu`` on
 ``/world/rig_00``, path, trail, ``+z`` world up), ``sensor_metadata`` (Allan-variance ``ImuCalibration``,
 ``ImuTimeShift``, ``CameraImuTimeOffset``), and ``cube`` (6-face upright pinhole cubemap ``cam_02..cam_07`` via
-``insta360_cube`` for ``colsfm``).
+``dual_fisheye_cube`` for ``colsfm``).
 """
 
 from __future__ import annotations
@@ -41,8 +41,6 @@ from simplecv.imu_calibration import CameraImuTimeOffset, ImuCalibration, ImuTim
 
 from dataforge import blueprints, paths, schema, transports, writing
 from dataforge.basalt import CalibratedCamera, camera_parameters
-from dataforge.datasets import insta360
-from dataforge.datasets import insta360_cube as cube
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, RemoteSequence
 from dataforge.datasets.hilti2026_source import (
     BagFrames,
@@ -59,8 +57,18 @@ from dataforge.datasets.hilti2026_source import (
     read_static_mask,
     read_tum_gt,
 )
-from dataforge.datasets.insta360_blueprint import FACE_CAMS, FIRST_FACE_CAM
-from dataforge.datasets.insta360_lens_video import BaseLensVideos, lens_pictures, read_base_lens_videos
+from dataforge.dual_fisheye_cube import FACE_CAMS, FACES, FIRST_FACE_CAM, RIG, MaskJoin
+from dataforge.dual_fisheye_layers import (
+    CUBE_GOP,
+    CUBE_LAYER,
+    CUBE_STRIDE,
+    FaceRig,
+    cube_indices,
+    encode_faces,
+    face_rig,
+    layer_device,
+    log_face_cameras,
+)
 from dataforge.euroc import nominal_fps
 from dataforge.identity import SequenceIdentity
 from dataforge.logging_toolkit import (
@@ -89,16 +97,12 @@ GITHUB_RAW_URL: str = f"https://raw.githubusercontent.com/Hilti-Research/hilti-t
 LICENSE: str = "CC BY-NC-SA 3.0"
 """Upstream licence: internal research and benchmarking only; never commercial training."""
 
-RIG: int = 0
-"""Single handheld Insta360 ONE RS 1-Inch rig."""
 IMU: int = 0
 """Integrated 1 kHz IMU; its frame is the rig reference."""
 RIG_REFERENCE: str = "imu_00"
 """Kalibr ``T_cam_imu`` poses both cameras relative to the IMU frame."""
 NUM_LENSES: int = 2
 """Front (``cam0``) and rear (``cam1``) ~200° fisheye lenses."""
-CUBE_LAYER: str = insta360.CUBE_LAYER
-"""Six-face upright cubemap layer (``cam_02..cam_07``), matching ``dataforge-insta360``."""
 ROTATE_CW_QUARTER_TURNS: int = 2
 """Quarter turns clockwise to stand the inverted raw sensor images upright (180°)."""
 IMAGE_ROTATION_CW_DEG: int = 180
@@ -246,13 +250,13 @@ class Hilti2026Config(DataforgeDatasetConfig):
     """Local raw tree holding shared calibration, GT, and transient ``.db3`` bags."""
     revision: str = HF_REVISION
     """Pinned full 40-char commit SHA of ``Hilti-Research/hilti-trimble-slam-challenge-2026``."""
-    cube_stride: int = insta360.CUBE_STRIDE
+    cube_stride: int = CUBE_STRIDE
     """Sample every Nth frameset for the derived ``cube`` layer (default 1: every base frame at the true 30 Hz camera rate)."""
     cube_face_size: int | None = None
     """Cube face side ``N`` (multiple of 32); None = ``default_face_size(1472)`` = 608."""
     cube_cq: int = 14
     """AV1 constant quality for cube faces (matching ``insta360`` SfM input quality)."""
-    cube_gop: int = insta360.CUBE_GOP
+    cube_gop: int = CUBE_GOP
     """Cube face keyframe interval in framesets (default 30: 1 second at 30 Hz)."""
     cube_device: Literal["cuda", "cpu"] | None = None
     """Device for cube remap and encode; None = ``cuda``."""
@@ -583,13 +587,8 @@ class Hilti2026Dataset(DataforgeDataset[Hilti2026Config, Hilti2026Source]):
         masks: tuple[UInt8[ndarray, "h w"], UInt8[ndarray, "h w"]],
     ) -> None:
         """Build the 6-face upright cubemap (``cam_02..cam_07``) from ``base_rrd``'s KB4 lenses and videos."""
-        lenses: insta360.LensCameras = insta360.cameras_from_recording(base_rrd)
-        size: int = self.config.cube_face_size or cube.default_face_size(lenses.size[0])
-        faces: list[cube.CubeFace] = cube.cube_faces(size)
-        tables: list[cube.FaceTable] = [cube.face_table(face, lenses.cameras, lenses.lens1_from_lens0, lenses.size) for face in faces]
-        source: BaseLensVideos = read_base_lens_videos(base_rrd)
-        rig: insta360.FaceRig = insta360.FaceRig(source=source, lenses=lenses, size=size, faces=faces, tables=tables)
-        indices: Int64[ndarray, " k"] = insta360.cube_indices(source.num_frames, self.config.cube_stride, None)
+        rig: FaceRig = face_rig(base_rrd, self.config.cube_face_size)
+        indices: Int64[ndarray, " k"] = cube_indices(rig.source.num_frames, self.config.cube_stride, None)
         recording.send_property(
             CUBE_LAYER,
             rr.AnyValues(
@@ -602,28 +601,24 @@ class Hilti2026Dataset(DataforgeDataset[Hilti2026Config, Hilti2026Source]):
                 gop=self.config.cube_gop,
             ),
         )
-        insta360.log_face_cameras(recording, rig)
-        device: torch.device = insta360.layer_device(self.config.cube_device)
+        log_face_cameras(recording, rig)
+        device: torch.device = layer_device(self.config.cube_device)
         mask_annotation: rr.AnnotationContext = _static_mask_annotation()
-        face_masks: UInt8[ndarray, "f n n"] = cube.MaskJoin(rig.tables, lenses.size, device).faces(masks[0], masks[1])
+        face_masks: UInt8[ndarray, "f n n"] = MaskJoin(rig.tables, rig.lenses.size, device).faces(masks[0], masks[1])
         for cam, face_mask in zip(FACE_CAMS, face_masks, strict=True):
             mask_entity: str = f"{schema.pinhole_path(RIG, cam)}/{STATIC_MASK_NAME}"
             rr.log(mask_entity, mask_annotation, static=True, recording=recording)
             rr.log(mask_entity, rr.SegmentationImage(face_mask), static=True, recording=recording)
-        join = cube.CubeJoin(rig.tables, lenses.size, device)
-        batch: int = max(1, insta360.LENS_BATCH_PIXELS // (lenses.size[0] * lenses.size[1]))
-        pictures = lens_pictures(source, indices, device, batch=batch, threads=self.config.decode_threads)
         with self.timer.stage("cube:faces"):
-            insta360.encode_and_log(
+            encode_faces(
                 recording,
-                (join.faces(lens0, lens1) for lens0, lens1 in pictures),
+                rig,
+                indices,
                 [schema.video_path(RIG, cam) for cam in FACE_CAMS],
-                source.times_ns[indices],
-                width=rig.size,
-                height=rig.size,
-                gop=self.config.cube_gop,
                 cq=self.config.cube_cq,
+                gop=self.config.cube_gop,
                 device=device,
+                threads=self.config.decode_threads,
             )
 
     def default_blueprint(self) -> rrb.Blueprint:
@@ -644,7 +639,7 @@ class Hilti2026Dataset(DataforgeDataset[Hilti2026Config, Hilti2026Source]):
         lens_cams: list[str] = [schema.cam_path(RIG, cam) for cam in range(NUM_LENSES)]
         face_panes: list[rrb.Spatial2DView] = [
             blueprints.camera_view(name.removeprefix("cube6_"), RIG, cam, contents=[schema.video_path(RIG, cam)])
-            for cam, (name, _) in zip(FACE_CAMS, cube.FACES, strict=True)
+            for cam, (name, _) in zip(FACE_CAMS, FACES, strict=True)
         ]
         return [
             (
@@ -664,7 +659,7 @@ class Hilti2026Dataset(DataforgeDataset[Hilti2026Config, Hilti2026Source]):
     def table_blueprint(self) -> rrb.Blueprint:
         """Preview card: 3D GT trail beside upright ``cam0`` video only (no mask tint, no other videos decoded)."""
         return blueprints.table_blueprint(
-            NUM_LENSES + len(cube.FACES),
+            NUM_LENSES + len(FACES),
             rig=RIG,
             run_source=schema.GT_RUN_SOURCE,
             chase=blueprints.ChaseEye(WORLD_UP, CHASE_DISTANCE_M),

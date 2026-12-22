@@ -9,7 +9,7 @@ the rig following it (bottom left), both 180°-rotated Insta360 ONE RS 1-Inch 36
 The Hilti × Trimble SLAM Challenge 2026 handheld visual-inertial benchmark, recorded on an active multi-storey
 construction site with an Insta360 ONE RS 1-Inch 360 rig (two back-to-back ~200° fisheye lenses at 1472×1440 @ 30 Hz
 with 31.05 ms rolling shutter, plus a 1000 Hz IMU) and dense 30 Hz 6-DoF LiDAR-SLAM ground truth across 30 sequences
-(81.5 min total, 132.08 GB raw ROS 2 `.db3` bags). dataforge reads the `.db3` SQLite bags directly via stdlib `sqlite3`
+(80.7 min total, 132.08 GB raw ROS 2 `.db3` bags). dataforge reads the `.db3` SQLite bags directly via stdlib `sqlite3`
 and a minimal CDR parser (`datasets/hilti2026_source.py`, `datasets/hilti2026.py`) with no ROS 2 runtime dependencies.
 
 ## Source
@@ -21,7 +21,7 @@ and a minimal CDR parser (`datasets/hilti2026_source.py`, `datasets/hilti2026.py
   pinned at commit `655df637120786621be8ffb14c4ee367abfee85a` (`config/hilti_openvins/rs_config.yaml`,
   `config/hilti_openvins/mask_cam0.png`, `config/hilti_openvins/mask_cam1.png`, not shipped on Hugging Face).
 - **License:** **CC BY-NC-SA 3.0** (non-commercial; recorded on every segment as `property:capture:license`).
-- Catalog name `dataforge-hilti2026` (tier: `dataforge-hilti2026-small`, `dataforge-hilti2026-smoke`). Each sequence
+- Catalog name `dataforge.<tier>.hilti2026` (`dataforge.small.hilti2026` holds all 30 sequences). Each sequence
   becomes `hilti2026__floor_<N>_<YYYY-MM-DD>_run_<k>`.
 - Capture properties: `sequence`, `floor`, `capture_date`, `run`, `early_release`, `license`, `hf_revision`,
   `github_revision`, `num_frames`, `duration_s`, `unpaired_cam0`, `unpaired_cam1`, `clock_source`, `eucm_cam0`,
@@ -53,7 +53,7 @@ bottom-to-top readout consistently.
 | | Shipped file or stream | Rate | Layer | Archetype | Logged as, or why not |
 | --- | --- | --- | --- | --- | --- |
 | ✅ | `data/floor_<N>/<date>/run_<k>/rosbag/rosbag.db3` (`/cam{0,1}/image_raw/compressed`, 1472×1440 JPEG, inverted 180°) | 30 Hz | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` (AV1) | `/world/rig_00/cam_{00,01}/pinhole/video` rotated 180° CW on NVDEC→CUDA→NVENC. Only paired stereo stamps are logged; any unpaired frames are counted in `property:capture:unpaired_cam{0,1}` |
-| ✅ | `data/floor_<N>/<date>/run_<k>/rosbag/rosbag.db3` (`/imu/data`, gyro rad/s and accel m/s²) | 1000 Hz | base | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | `/world/rig_00/imu_00/gyro` and `/accel`, shifted onto the camera clock by `-mean(timeshift_cam_imu)` (`+6,568,905` ns); identity `rig_T_imu` on `/world/rig_00/imu_00` |
+| ✅ | `data/floor_<N>/<date>/run_<k>/rosbag/rosbag.db3` (`/imu/data_raw`, gyro rad/s and accel m/s²) | 1000 Hz | base | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | `/world/rig_00/imu_00/gyro` and `/accel`, shifted onto the camera clock by `-mean(timeshift_cam_imu)` (`+6,568,905` ns); identity `rig_T_imu` on `/world/rig_00/imu_00` |
 | ✅ | `camera_calibration/kalibr_imucam_chain.yaml`: Kalibr KB4 (`equidistant`) intrinsics, `T_cam_imu`, `timeshift_cam_imu`, and commented EUCM parameters | static | base · sensor_metadata | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `PinholeWithDistortion` (custom) · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `CameraImuTimeOffset` (custom) · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `ImuTimeShift` (custom) · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | Rotated 180° KB4 intrinsics and `rig_T_cam` on `/world/rig_00/cam_{00,01}` (`base`); per-camera `CameraImuTimeOffset` and rig-wide `ImuTimeShift` (`sensor_metadata`); raw commented EUCM parameters on `property:capture:eucm_cam{0,1}` |
 | ✅ | `camera_calibration/kalibr_imu_chain.yaml`: Kalibr IMU noise densities, random walks, and `update_rate` (1000 Hz) | static | sensor_metadata | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `ImuCalibration` (custom) | `/world/rig_00/imu_00` |
 | ✅ | `camera_calibration/rs_config.yaml` (GitHub): `frame_readout_time` (`31.051 ms`, `top_to_bottom`) | static | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | `/world/rig_00/cam_{00,01}:rolling_shutter_readout_s` (`-0.03105122184753418` s after 180° CW image rotation) |
@@ -110,14 +110,14 @@ independently against `imu0` (`cam_overlaps: []`, no cross-lens overlap constrai
   baseline parallax (`p10 = -0.505°`, `right` face far-point `dx > 0`). Substituting `cx = 735.5` on both lenses cuts
   the epipolar error in half (`0.124°`, `p90 = 0.336°`), drops negative parallax to `11.2%` (`p10 = -0.012°`), and
   removes the uniform `+2–4 px` horizontal shift and `±1.2 px` top-to-bottom vertical slope across all four straddling
-  faces. Running `insta360_cube` on unrotated raw frames + raw Kalibr yields the exact 180° mirror, confirming the bias
+  faces. Running `dual_fisheye_cube` on unrotated raw frames + raw Kalibr yields the exact 180° mirror, confirming the bias
   is upstream rather than in the rotation or cube projector.
 - **Cross-dataset seam summary (SIFT across 5 keyframes × 4 straddling faces per segment):**
 
 | Dataset | Segments | Face size | `left` med `dx` / `dy` | `right` med `dx` / `dy` | `up` / `down` med `dx` | Median angular err |
 | --- | --- | --- | --- | --- | --- | --- |
-| `dataforge-hilti2026-small` | 30 | 608 px (`0.189°/px`) | `+7.5 px` (`+1.41°`) / `-0.7 px` (`-0.12°`) | `+2.4 px` (`+0.44°`) / `-0.9 px` (`-0.17°`) | `+2.2 px` / `+2.6 px` | `0.92°` |
-| `dataforge-insta360-small` | 23 | 800 px (`0.143°/px`) | `-1.1 px` (`-0.15°`) / `-0.7 px` (`-0.10°`) | `-0.7 px` (`-0.10°`) / `-0.1 px` (`-0.02°`) | `-0.1 px` / `-0.8 px` | `0.27°` (`0.13°` outdoor) |
+| `dataforge.small.hilti2026` | 30 | 608 px (`0.189°/px`) | `+7.5 px` (`+1.41°`) / `-0.7 px` (`-0.12°`) | `+2.4 px` (`+0.44°`) / `-0.9 px` (`-0.17°`) | `+2.2 px` / `+2.6 px` | `0.92°` |
+| `dataforge.small.insta360` | 23 | 800 px (`0.143°/px`) | `-1.1 px` (`-0.15°`) / `-0.7 px` (`-0.10°`) | `-0.7 px` (`-0.10°`) / `-0.1 px` (`-0.02°`) | `-0.1 px` / `-0.8 px` | `0.27°` (`0.13°` outdoor) |
 
 Close indoor ceilings (~1–1.5 m) combine the 40 mm inter-lens parallax (~8–10 px) with this ~5 px Kalibr `cx` bias;
 when a cable tray or duct crosses the vertical seam at a steep angle (~55°), the ~15 px horizontal offset appears as a
