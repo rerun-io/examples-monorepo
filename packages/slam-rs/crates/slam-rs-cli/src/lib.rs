@@ -52,6 +52,28 @@ impl From<BackendArg> for slam_rs::BackendRequest {
     }
 }
 
+/// Whether `replay` runs under the live tracking guard (`InitGate` + `Recovery`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum GuardArg {
+    /// Guard the run as the live and iOS apps do.
+    On,
+    /// Run the bare estimator as the Python tools do; diverged poses are published.
+    Off,
+}
+
+impl GuardArg {
+    pub(crate) fn enabled(self) -> bool {
+        matches!(self, Self::On)
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+}
+
 // Parsed once per process: boxing the replay arguments would buy nothing.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
@@ -85,6 +107,9 @@ enum Command {
         /// The frontend backend (`--lane` is the old name).
         #[arg(long, alias = "lane", value_enum, default_value = "auto")]
         backend: BackendArg,
+        /// The tracking guard: a calm-IMU start and resets on divergence or visual loss.
+        #[arg(long, value_enum, default_value = "on")]
+        guard: GuardArg,
         /// Skip the global BA at the end: `--out` then holds the raw VIO re-anchored on the map after loops and PGO
         /// only. By default the GBA runs on that map and `--out` is re-anchored on its keyframes.
         #[arg(long)]
@@ -212,6 +237,7 @@ where
             read,
             config,
             backend,
+            guard,
             no_gba,
             threads,
             max_framesets,
@@ -259,6 +285,7 @@ where
                     input,
                     &config,
                     backend.into(),
+                    guard,
                     !no_gba,
                     threads,
                     started.elapsed().as_secs_f64(),
@@ -429,6 +456,20 @@ mod tests {
             panic!("expected Replay command");
         };
         assert_eq!(threads, slam_rs::sched::default_estimator_threads());
+    }
+
+    #[test]
+    fn replay_guard_defaults_to_on_and_parses_off() {
+        let guard = |extra: &[&str]| match parse_replay(extra) {
+            Command::Replay { guard, .. } => guard,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(guard(&[]), super::GuardArg::On);
+        assert_eq!(guard(&["--guard", "on"]), super::GuardArg::On);
+        assert_eq!(guard(&["--guard", "off"]), super::GuardArg::Off);
+        assert!(
+            Cli::try_parse_from(BASE_REPLAY.iter().copied().chain(["--guard", "invalid"])).is_err()
+        );
     }
 
     #[test]

@@ -39,6 +39,18 @@ the host has a usable adapter, otherwise the CPU with one warning (the choice is
 `--backend gpu` force a lane; `gpu` fails if it cannot run. The catalog mode needs no Python or local
 fixture. `--config -` reads the resolved config from stdin.
 
+`--guard on` (the default) matches the live and iOS apps: it delays the start until the IMU is calm, and
+resets the estimator on divergence or, with several cameras, after 0.5 s of visual loss while moving. Poses
+can be missing around both. `--guard off` runs the bare estimator, as the Python tools do; it then publishes
+diverged poses too. With one camera, `off` also removes the shock suppression and the stationary hold. On the
+GPU, `off` also turns on IMU lookahead, so do not compare the speed of `on` and `off` runs as the cost of the
+guard. The summary JSON records the choice under `"guard"`.
+
+To get the same numbers as the Python tools, `--guard off` is not enough. Pass the same resolved
+profile (they default to `fast`; the files in `configs/` are `reference`), and compare `--out-vio` with
+the gate, which scores the raw VIO. With `--downscale` above 1 the pixels can differ (see below), so the
+poses can too.
+
 The catalog build uses the Rerun 0.46.1 protocol/chunk crates without
 DataFusion and static OpenH264. AV1 uses dav1d 1.2: `libdav1d.so.6` on Linux, found through the env's library
 path that the conda toolchain writes into the binary, and `$CONDA_PREFIX/lib/libdav1d.6.dylib` on macOS (run the

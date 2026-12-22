@@ -1,6 +1,6 @@
 //! Timed replay and its trajectory/summary outputs.
 
-use crate::ReplayOutputs;
+use crate::{GuardArg, ReplayOutputs};
 use slam_rs::backend::{BackendCounters, LoopCounts};
 use slam_rs::config::VioConfig;
 use slam_rs::live::Quantiles;
@@ -52,6 +52,7 @@ pub(super) fn replay(
     input: ReplayInput,
     config_path: &Path,
     request: BackendRequest,
+    guard: GuardArg,
     run_gba: bool,
     threads: usize,
     load_s: f64,
@@ -81,6 +82,7 @@ pub(super) fn replay(
             threads,
             pace_fps: pacing.fps,
             drop_late: pacing.drop_late,
+            guard: guard.enabled(),
         },
         None,
         |_| {},
@@ -121,6 +123,7 @@ pub(super) fn replay(
     let report = serde_json::json!({
         "segment_id": run.clip.segment_id,
         "lane": backend.name(),
+        "guard": guard.as_str(),
         "gpu_adapter": (backend == Backend::Gpu).then(slam_rs::gpu_adapter_name).flatten(),
         "gpu_path_frames": timing.gpu_path_frames,
         "threads": threads,
@@ -428,5 +431,73 @@ mod tests {
         let pre = super::backend_json(Some(counters), None);
         assert!(pre.get("without_images").is_none());
         assert!(pre.get("images_stripped").is_none());
+    }
+
+    #[test]
+    fn replay_guard_setting_reaches_the_run_and_the_summary() {
+        use crate::GuardArg;
+        use slam_rs::BackendRequest;
+        use slam_rs::calib::Calibration;
+        use slam_rs::catalog::ImuRow;
+        use slam_rs::replay::{Clip, PixelSource, ReplayInput};
+
+        const CALIB_JSON: &str = include_str!("../../slam-rs/tests/fixtures/msdmi_calib.json");
+        const CONFIG_JSON: &str = include_str!("../../../configs/msdmi_config.json");
+
+        let calib = Calibration::<f64>::from_json_str(CALIB_JSON).unwrap();
+        let res: Vec<(usize, usize)> = calib
+            .resolution
+            .iter()
+            .map(|&[w, h]| (w as usize, h as usize))
+            .collect();
+
+        for (arg, expected, tracked_framesets) in
+            [(GuardArg::On, "on", 0), (GuardArg::Off, "off", 2)]
+        {
+            let outputs = outputs(&format!("guard-{expected}"));
+            let cfg_path = outputs.summary.parent().unwrap().join("config.json");
+            std::fs::write(&cfg_path, CONFIG_JSON).unwrap();
+            let clip = Clip {
+                segment_id: format!("guard-test-{expected}"),
+                num_cameras: res.len(),
+                framesets: 2,
+                frame_t_ns: vec![1_000_000_000, 1_033_333_333],
+                resolution_wh: res.clone(),
+            };
+            let input = ReplayInput {
+                calibration: calib.clone(),
+                imu: (0..10)
+                    .map(|k| ImuRow {
+                        t_ns: 995_000_000 + k * 5_000_000,
+                        gyro: [0.0; 3],
+                        // Far from gravity: the guard's `InitGate` defers every frameset.
+                        accel: [0.0, 0.0, 30.0],
+                    })
+                    .collect(),
+                pixels: PixelSource::Memory(vec![0u8; clip.framesets * clip.frameset_bytes()]),
+                clip,
+                frame_extrinsics: None,
+                video_tracks: Vec::new(),
+            };
+            super::replay(
+                input,
+                &cfg_path,
+                BackendRequest::Cpu,
+                arg,
+                false,
+                1,
+                0.0,
+                super::Pacing::default(),
+                &outputs,
+            )
+            .unwrap();
+            let report = summary(&outputs.summary);
+            assert_eq!(report["guard"], expected);
+            assert_eq!(
+                report["track_ms_per_frame"].as_array().unwrap().len(),
+                tracked_framesets,
+                "--guard {expected}"
+            );
+        }
     }
 }
