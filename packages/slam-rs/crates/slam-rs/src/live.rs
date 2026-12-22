@@ -202,6 +202,7 @@ impl GuardCore {
         )
     }
 
+    /// Pass-through: no resets, and zero thresholds disable the [`InitGate`].
     pub(crate) fn none() -> Self {
         Self::new(Recovery::none(), InitGate::new(0.0, 0.0, 0.0))
     }
@@ -911,12 +912,7 @@ mod tests {
         let mut result = VioResult {
             t_ns: 2_000_000,
             status: VioStatus::Tracking,
-            pose: Some(VioPose {
-                world_from_rig: [f64::NAN, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
-                velocity: [0.0; 3],
-                gyro_bias: [0.0; 3],
-                accel_bias: [0.0; 3],
-            }),
+            pose: step(0, Some(VioStatus::Tracking), f64::NAN, 0.0).pose,
         };
         assert!(guard.inspect::<f32>(&mut result, None).is_none());
         assert!(result.pose.is_some());

@@ -55,9 +55,9 @@ impl From<BackendArg> for slam_rs::BackendRequest {
 /// Whether `replay` runs under the live tracking guard (`InitGate` + `Recovery`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum GuardArg {
-    /// Match live/iOS apps (`InitGate` deferral and divergence/visual-loss recovery resets).
+    /// Guard the run as the live and iOS apps do.
     On,
-    /// Run the estimator without `InitGate` or `Recovery`, as the Python tools do.
+    /// Run the bare estimator as the Python tools do; diverged poses are published.
     Off,
 }
 
@@ -107,8 +107,7 @@ enum Command {
         /// The frontend backend (`--lane` is the old name).
         #[arg(long, alias = "lane", value_enum, default_value = "auto")]
         backend: BackendArg,
-        /// Tracking guard (`InitGate` + `Recovery`): `on` as in the live and iOS apps; `off` for none, as in the
-        /// Python tools. `off` also publishes diverged poses.
+        /// The tracking guard: a calm-IMU start and resets on divergence or visual loss.
         #[arg(long, value_enum, default_value = "on")]
         guard: GuardArg,
         /// Skip the global BA at the end: `--out` then holds the raw VIO re-anchored on the map after loops and PGO

@@ -329,59 +329,32 @@ fn lying_to_standing_initialized_on_floor_recovers_with_1deg_gravity_and_replay_
 
 #[test]
 fn replay_guard_false_neither_defers_startup_nor_resets_on_visual_loss() {
-    // (1) Startup shock: guarded replay defers frames via InitGate (skipping `track_frameset`),
-    // while `guard: false` passes every frameset straight to VIO without deferring.
-    let blank = lying_to_standing_fixture(LyingToStandingMode::BlankFloor);
-    let blank_framesets = blank.input.clip.framesets;
-    let unguarded_blank = run_replay(
-        blank.input,
-        blank.config,
-        ReplayOptions {
-            backend: Backend::Cpu,
-            threads: 2,
-            guard: false,
-            ..ReplayOptions::default()
-        },
-        None,
-        |_| {},
-    )
-    .unwrap();
-    assert_eq!(
-        unguarded_blank.track_ms.len(),
-        blank_framesets,
-        "guard=false must never defer frames at startup"
-    );
-    assert!(unguarded_blank.resets.is_empty());
-
-    // (2) Sustained moving visual loss: guarded replay resets once, while `guard: false` rides
-    // through without resetting or deferring any frameset.
-    let shock = lying_to_standing_fixture(LyingToStandingMode::TexturedFloorWithShock);
-    let shock_framesets = shock.input.clip.framesets;
-    let unguarded_shock = run_replay(
-        shock.input,
-        shock.config,
-        ReplayOptions {
-            backend: Backend::Cpu,
-            threads: 2,
-            guard: false,
-            ..ReplayOptions::default()
-        },
-        None,
-        |_| {},
-    )
-    .unwrap();
-    assert!(
-        unguarded_shock.resets.is_empty(),
-        "guard=false must not reset on sustained visual loss: {:?}",
-        unguarded_shock.resets
-    );
-    assert_eq!(
-        unguarded_shock.track_ms.len(),
-        shock_framesets,
-        "guard=false must not defer any frameset"
-    );
-    assert!(
-        !unguarded_shock.published.is_empty(),
-        "guard=false should still publish tracked poses"
-    );
+    // Guarded, `BlankFloor` defers its first framesets and `TexturedFloorWithShock` resets once (tests above).
+    for mode in [
+        LyingToStandingMode::BlankFloor,
+        LyingToStandingMode::TexturedFloorWithShock,
+    ] {
+        let fixture = lying_to_standing_fixture(mode);
+        let framesets = fixture.input.clip.framesets;
+        let run = run_replay(
+            fixture.input,
+            fixture.config,
+            ReplayOptions {
+                backend: Backend::Cpu,
+                threads: 2,
+                guard: false,
+                ..ReplayOptions::default()
+            },
+            None,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            run.track_ms.len(),
+            framesets,
+            "{mode:?}: deferred a frameset"
+        );
+        assert!(run.resets.is_empty(), "{mode:?}: {:?}", run.resets);
+        assert!(!run.published.is_empty(), "{mode:?}: published no pose");
+    }
 }

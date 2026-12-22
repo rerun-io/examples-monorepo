@@ -39,13 +39,12 @@ the host has a usable adapter, otherwise the CPU with one warning (the choice is
 `--backend gpu` force a lane; `gpu` fails if it cannot run. The catalog mode needs no Python or local
 fixture. `--config -` reads the resolved config from stdin.
 
-`--guard` defaults to `on`: it runs `InitGate` and `Recovery` to match the live and iOS apps
-(the cross-entry-point parity tests rely on this default). `--guard off` runs the bare estimator, as
-the Python `slam-rs-replay` and `slam-rs-gate` do, for offline benchmarks. The summary JSON records the
-choice under `"guard"`.
-
-`off` removes every guard check, so a diverged pose is published. With one camera it also removes the
-shock suppression and the stationary hold.
+`--guard on` (the default) matches the live and iOS apps: it delays the start until the IMU is calm, and
+resets the estimator on divergence or, with several cameras, after 0.5 s of visual loss while moving. Poses
+can be missing around both. `--guard off` runs the bare estimator, as the Python tools do; it then publishes
+diverged poses too. With one camera, `off` also removes the shock suppression and the stationary hold. On the
+GPU, `off` also turns on IMU lookahead, so do not compare the speed of `on` and `off` runs as the cost of the
+guard. The summary JSON records the choice under `"guard"`.
 
 To get the same numbers as the Python tools, `--guard off` is not enough. Pass the same resolved
 profile (they default to `fast`; the files in `configs/` are `reference`), and compare `--out-vio` with

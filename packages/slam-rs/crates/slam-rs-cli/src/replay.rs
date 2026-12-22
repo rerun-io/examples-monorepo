@@ -450,7 +450,6 @@ mod tests {
             .iter()
             .map(|&[w, h]| (w as usize, h as usize))
             .collect();
-        let frameset_bytes: usize = res.iter().map(|&(w, h)| w * h).sum();
 
         for (arg, expected, tracked_framesets) in
             [(GuardArg::On, "on", 0), (GuardArg::Off, "off", 2)]
@@ -458,14 +457,14 @@ mod tests {
             let outputs = outputs(&format!("guard-{expected}"));
             let cfg_path = outputs.summary.parent().unwrap().join("config.json");
             std::fs::write(&cfg_path, CONFIG_JSON).unwrap();
+            let clip = Clip {
+                segment_id: format!("guard-test-{expected}"),
+                num_cameras: res.len(),
+                framesets: 2,
+                frame_t_ns: vec![1_000_000_000, 1_033_333_333],
+                resolution_wh: res.clone(),
+            };
             let input = ReplayInput {
-                clip: Clip {
-                    segment_id: format!("guard-test-{expected}"),
-                    num_cameras: res.len(),
-                    framesets: 2,
-                    frame_t_ns: vec![1_000_000_000, 1_033_333_333],
-                    resolution_wh: res.clone(),
-                },
                 calibration: calib.clone(),
                 imu: (0..10)
                     .map(|k| ImuRow {
@@ -475,7 +474,8 @@ mod tests {
                         accel: [0.0, 0.0, 30.0],
                     })
                     .collect(),
-                pixels: PixelSource::Memory(vec![0u8; 2 * frameset_bytes]),
+                pixels: PixelSource::Memory(vec![0u8; clip.framesets * clip.frameset_bytes()]),
+                clip,
                 frame_extrinsics: None,
                 video_tracks: Vec::new(),
             };
