@@ -19,6 +19,133 @@ import torch.nn as nn
 from jaxtyping import Float32
 from torch import Tensor
 
+MHR70_ANATOMICAL_GROUPS: dict[str, tuple[int, ...]] = {
+    "face": tuple(range(0, 5)),
+    "body": tuple(range(5, 15)),
+    "feet": tuple(range(15, 21)),
+    "hands": tuple(range(21, 63)),
+    "auxiliary": tuple(range(63, 70)),
+}
+"""Five anatomical partitions of MHR-70 (FORM-HOI Sec. 4.1): face (5), major body (10), feet (6), hands (42), auxiliary (7)."""
+
+MHR70_GROUP_ORDER: tuple[str, str, str, str, str] = ("face", "body", "feet", "hands", "auxiliary")
+"""Canonical order matching ``SequenceOptimizerConfig.anatomical_group_weights``."""
+
+
+def mhr70_anatomical_weights(
+    group_weights: tuple[float, float, float, float, float] = (1.0, 1.0, 1.0, 1.0, 1.0),
+    device: torch.device | str = "cpu",
+) -> Float32[Tensor, "70"]:
+    """Compute per-keypoint anatomical weights giving equal aggregate weight to each group.
+
+    Normalized so the mean weight across the 70 keypoints equals 1.0 when all group weights are positive.
+
+    Args:
+        group_weights: Relative aggregate importance for ``(face, body, feet, hands, auxiliary)``.
+        device: Target torch device.
+
+    Returns:
+        Per-keypoint weight vector ``[70]``.
+    """
+    weights: Float32[Tensor, "70"] = torch.zeros(70, dtype=torch.float32, device=device)
+    for name, group_weight in zip(MHR70_GROUP_ORDER, group_weights, strict=True):
+        indices: tuple[int, ...] = MHR70_ANATOMICAL_GROUPS[name]
+        weights[list(indices)] = float(group_weight) / float(len(indices))
+    mean_weight: Tensor = weights.mean()
+    if float(mean_weight.item()) > 0.0:
+        weights = weights / mean_weight
+    return weights
+
+
+def geman_mcclure(residuals: Float32[Tensor, "*batch 2"], sigma_px: float) -> Float32[Tensor, "*batch"]:
+    """Redescending Geman-McClure penalty ``||e||^2 / (||e||^2 + sigma^2)`` (FORM-HOI Eq. 1).
+
+    Args:
+        residuals: 2D pixel residuals ``[*batch, 2]``.
+        sigma_px: Scale parameter in pixels; residuals at ``sigma_px`` evaluate to 0.5.
+
+    Returns:
+        Bounded penalty values in ``[0, 1)`` with shape ``[*batch]``.
+    """
+    sq_norm: Float32[Tensor, "*batch"] = (residuals * residuals).sum(dim=-1)
+    sigma_sq: float = sigma_px * sigma_px
+    return sq_norm / (sq_norm + sigma_sq)
+
+
+class GemanMcClureReprojectionLoss(nn.Module):
+    """Occlusion- and anatomy-weighted Geman-McClure 2D reprojection loss (FORM-HOI Eq. 1)."""
+
+    def __init__(
+        self,
+        sigma_px: float = 15.0,
+        anatomical_weights: Float32[Tensor, "70"] | None = None,
+    ) -> None:
+        super().__init__()
+        self.sigma_px: float = float(sigma_px)
+        self.anatomical_weights: Float32[Tensor, "70"] | None = anatomical_weights
+
+    def forward(
+        self,
+        projected_2d: Float32[Tensor, "n_views n_frames n_kpts 2"],
+        target_2d: Float32[Tensor, "n_views n_frames n_kpts 2"],
+        weights: Float32[Tensor, "n_views n_frames n_kpts"],
+    ) -> Tensor:
+        """Evaluate normalized robust reprojection loss over a sequence chunk.
+
+        Args:
+            projected_2d: Projected model keypoints ``[n_views, n_frames, n_kpts, 2]``.
+            target_2d: Observed 2D keypoints ``[n_views, n_frames, n_kpts, 2]``.
+            weights: Nonnegative per-observation occlusion weights ``w_ctk`` ``[n_views, n_frames, n_kpts]``.
+
+        Returns:
+            Scalar robust reprojection loss.
+        """
+        residuals: Float32[Tensor, "n_views n_frames n_kpts 2"] = projected_2d - target_2d
+        rho: Float32[Tensor, "n_views n_frames n_kpts"] = geman_mcclure(residuals, self.sigma_px)
+        if self.anatomical_weights is not None:
+            alpha: Float32[Tensor, "1 1 n_kpts"] = self.anatomical_weights.to(device=rho.device, dtype=rho.dtype)[None, None, :]
+            weighted: Float32[Tensor, "n_views n_frames n_kpts"] = alpha * weights * rho
+        else:
+            weighted = weights * rho
+        denom: Tensor = weights.sum().clamp(min=1e-8)
+        return weighted.sum() / denom
+
+
+class SequenceTemporalLoss(nn.Module):
+    """First-order temporal velocity penalty on continuous sequence states (FORM-HOI Sec. 4.1)."""
+
+    def forward(self, state: Float32[Tensor, "n_frames state_dim"]) -> Tensor:
+        """Mean squared step difference across consecutive frames.
+
+        Args:
+            state: Concatenated per-frame continuous parameters ``[n_frames, state_dim]``.
+
+        Returns:
+            Scalar velocity penalty (zero for single-frame sequences).
+        """
+        if state.shape[0] < 2:
+            return state.new_zeros(())
+        diff: Float32[Tensor, "n_steps state_dim"] = state[1:] - state[:-1]
+        return (diff * diff).mean()
+
+
+class SequenceAccelerationLoss(nn.Module):
+    """Second-order temporal acceleration penalty suppressing frame-to-frame jitter."""
+
+    def forward(self, state: Float32[Tensor, "n_frames state_dim"]) -> Tensor:
+        """Mean squared second difference across frame triples.
+
+        Args:
+            state: Per-frame parameter or keypoint sequence ``[n_frames, state_dim]``.
+
+        Returns:
+            Scalar acceleration penalty (zero when fewer than 3 frames).
+        """
+        if state.shape[0] < 3:
+            return state.new_zeros(())
+        accel: Float32[Tensor, "n_accel state_dim"] = state[2:] - 2.0 * state[1:-1] + state[:-2]
+        return (accel * accel).mean()
+
 
 class LossWeights(NamedTuple):
     """Weights for multiview optimization loss terms."""
@@ -265,6 +392,13 @@ class MultiviewOptimizationLoss(nn.Module):
 
 
 __all__ = [
+    "MHR70_ANATOMICAL_GROUPS",
+    "MHR70_GROUP_ORDER",
+    "mhr70_anatomical_weights",
+    "geman_mcclure",
+    "GemanMcClureReprojectionLoss",
+    "SequenceTemporalLoss",
+    "SequenceAccelerationLoss",
     "LossWeights",
     "MultiviewLossOutput",
     "MultiviewReprojectionLoss",

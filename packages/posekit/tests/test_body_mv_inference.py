@@ -33,6 +33,7 @@ class _FakeProcessor:
         inference_session.prompts.append(text)
 
     def __call__(self, *, images: np.ndarray, device: torch.device, return_tensors: str) -> SimpleNamespace:
+        assert return_tensors == "pt"
         marker: int = int(images[0, 0, 0])
         pixel_values = torch.full((1, 3, images.shape[0], images.shape[1]), float(marker), device=device)
         return SimpleNamespace(pixel_values=pixel_values, original_sizes=[(images.shape[0], images.shape[1])])
@@ -44,6 +45,7 @@ class _FakeProcessor:
         *,
         original_sizes: list[tuple[int, int]],
     ) -> dict[str, object]:
+        assert model_outputs.get("ok") is True
         h, w = original_sizes[0]
         mask = np.ones((1, h, w), dtype=np.float32)
         box = np.array([[0.0, 0.0, float(w), float(h)]], dtype=np.float32)
@@ -55,6 +57,7 @@ class _FakeModel:
     """Minimal Sam3VideoModel stand-in."""
 
     def __call__(self, *, inference_session: _FakeSession, frame: torch.Tensor, reverse: bool) -> dict[str, object]:
+        assert reverse is False
         inference_session.frames.append(int(frame[0, 0, 0].item()))
         return {"ok": True}
 
