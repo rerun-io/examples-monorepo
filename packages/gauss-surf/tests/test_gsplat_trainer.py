@@ -39,7 +39,7 @@ def test_training_config_defaults_to_fast_10x_and_canonical_layers() -> None:
     """Default CLI config selects the fast_10x preset and canonical catalog layer dirs."""
     config = Config(video_id="segment")
 
-    assert config.dataset_name == "dataforge-arkitscenes"
+    assert config.dataset_name == "dataforge.full.arkitscenes"
     assert config.bundle_dir is None
     assert config.timestamp == "run"
     assert config.quality_preset == "fast_10x"

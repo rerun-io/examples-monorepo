@@ -54,7 +54,8 @@ class LayerRun:
 
 def feed_options(settings: SlamConfig, dataset_name: str, cameras: tuple[str, ...] | None = None, decode_threads: int = 1) -> FeedOptions:
     """How the tools read one dataset's segments: slam.toml's section where the segments leave choices open (RoboCap's
-    four of six cameras; ARKitScenes' camera and IMU model), and ``cameras`` (``--cameras``) over its camera choice.
+    four of six cameras; ARKitScenes' camera and IMU model; a ``[[dataset]]``'s cameras, Insta360's two lenses), and
+    ``cameras`` (``--cameras``) over its camera choice.
 
     Args:
         settings: Runtime settings.
@@ -78,6 +79,8 @@ def feed_options(settings: SlamConfig, dataset_name: str, cameras: tuple[str, ..
             imu_time_shift_ns=arkit.imu_time_shift_ns,
             capture_start_time_ns=arkit.capture_start_time_ns,
         )
+    else:
+        options = dataclasses.replace(options, camera_names=settings.dataset_cameras(dataset_name))
     return options if cameras is None else dataclasses.replace(options, camera_names=cameras)
 
 def track_layer(

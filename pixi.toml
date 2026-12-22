@@ -22,9 +22,9 @@ requires-pixi = ">=0.83"
 preview = ["pixi-build"]
 
 # ─── pypi-options (workspace-level) ─────────────────────────────────────────
-[pypi-options]
-
-[pypi-options.dependency-overrides]
+# Under `workspace`: a plain [pypi-options] table is the default feature's, and the
+# environments set no-default-feature.
+[workspace.pypi-options.dependency-overrides]
 iopath = ">=0.1.10"
 fsspec = ">=2025.3"
 
@@ -411,6 +411,10 @@ monopriors = { path = "packages/monoprior", editable = true }
 sam3 = { path = "packages/sam3", editable = true }
 trtkit = { path = "packages/trtkit", editable = true }
 vggt = { git = "https://github.com/pablovela5620/vggt.git", rev = "5ed6ec88a951f27959f73bc72eb4b6dc7a028b0c" }
+# LoopMap backend (FAIR noncommercial code and gated weights, like VGGT-1B's CC-BY-NC); its opencv-python-headless
+# requirement is met by conda py-opencv through the hash mapping, so no second cv2 is installed.
+# Keep in step with the loopmap pin in [feature.mv-api.pypi-dependencies].
+loopmap = { git = "https://github.com/facebookresearch/loopmap.git", rev = "7f1723b2d8b5a0f3895d989c10513406e456e738" }
 
 [feature.monoprior.activation.env]
 PACKAGE_DIR = "packages/monoprior"
@@ -872,6 +876,8 @@ onnx = "*"
 sam3 = { path = "packages/sam3", editable = true }
 rtmlib = { git = "https://github.com/pablovela5620/rtmlib.git", rev = "98bca2193c39b349034b280803b54c9ee58f7c68" }
 vggt = { git = "https://github.com/pablovela5620/vggt.git", rev = "5ed6ec88a951f27959f73bc72eb4b6dc7a028b0c" }
+# Keep in step with the loopmap pin in [feature.monoprior.pypi-dependencies].
+loopmap = { git = "https://github.com/facebookresearch/loopmap.git", rev = "7f1723b2d8b5a0f3895d989c10513406e456e738" }
 
 [feature.mv-api.activation.env]
 PACKAGE_DIR = "packages/mv-api"
@@ -3412,7 +3418,7 @@ description = "Ingest CA-1M laser GT into the gt_poses and gt_depth layers that 
 [feature.arkitscenes-download.tasks.arkitscenes-download-gt-subdataset]
 cmd = "python tools/apps/make_gt_subdataset.py"
 cwd = "packages/arkitscenes-download"
-description = "Create the GT-clean sub-dataset of dataforge-arkitscenes (laser GT present, bounded interior gaps) on the local catalog"
+description = "Create the GT-clean sub-dataset of dataforge.full.arkitscenes (laser GT present, bounded interior gaps) on the local catalog"
 
 # ═══════════════════════════════════════════════════════════════════════════
 # gauss-surf — GausSurf splat pipeline over ARKitScenes catalog segments
@@ -4555,7 +4561,7 @@ cwd = "packages/colsfm"
 description = "The default pipeline on the RoboCap fisheye segment s00000021 from the Spark catalog, starting from its slam_rs trajectory"
 
 [feature.colsfm.tasks.colsfm-kitti06]
-cmd = "python tools/run.py catalog --source.catalog-url rerun+http://dgx-spark:51235 --source.dataset dataforge-vslam-lab-kitti --source.segment vslam-lab-kitti__06 --source.cameras rgb_0 rgb_1 --source.stereo-pairs rgb_0 rgb_1 --source.trajectory-entity /world/runs/cuvslam/rig --options.config-dir colsfm/resources/configs/kitti --options.min-inter-frame-distance 0.5"
+cmd = "python tools/run.py catalog --source.catalog-url rerun+http://dgx-spark:51235 --source.dataset dataforge.full.vslam-lab-kitti --source.segment vslam-lab-kitti__06 --source.cameras rgb_0 rgb_1 --source.stereo-pairs rgb_0 rgb_1 --source.trajectory-entity /world/runs/cuvslam/rig --options.config-dir colsfm/resources/configs/kitti --options.min-inter-frame-distance 0.5"
 depends-on = ["colsfm-raco-export", "colsfm-download-flexglue", "colsfm-flexglue-fp8"]
 cwd = "packages/colsfm"
 description = "The default pipeline on KITTI 06 from the Spark catalog, starting from the cuvslam layer (the cuVSLAM SLAM trajectory)"

@@ -470,9 +470,9 @@ def test_the_tier_runs_the_gpu_step_then_the_raw_cleanup_and_no_cleanup_after_a_
         tier_api.main(tier_api.Config(catalog_url="rerun+http://127.0.0.1:1", dataset=FormHoiConfig(root=tmp_path / "raw"), keep_raw=keep_raw))
 
     run()
-    assert steps == ["convert", "dataforge-form-hoi-body", "catalog-check dataforge-form-hoi-smoke", "raw cleanup ['form-hoi__a']", "register", "preview", "register"]
+    assert steps == ["convert", "dataforge-form-hoi-body", "catalog-check dataforge.smoke.form-hoi", "raw cleanup ['form-hoi__a']", "register", "preview", "register"]
     run(keep_raw=True)
-    assert steps == ["convert", "dataforge-form-hoi-body", "catalog-check dataforge-form-hoi-smoke", "register", "preview", "register"]
+    assert steps == ["convert", "dataforge-form-hoi-body", "catalog-check dataforge.smoke.form-hoi", "register", "preview", "register"]
     failing[0] = True
     with pytest.raises(subprocess.CalledProcessError):
         run()
@@ -550,7 +550,7 @@ def test_tier_scopes_gpu_and_register_to_converted_tier_selection(tmp_path: Path
     monkeypatch.setattr(tier_api.preview, "main", lambda cfg: seen_prev.append(cfg.dataset.sequences))
 
     tier_api.main(tier_api.Config(tier="smoke", catalog_url="rerun+http://127.0.0.1:1", dataset=FormHoiConfig(root=tmp_path / "raw")))
-    assert seen_catalog == ["dataforge-form-hoi-smoke"]
+    assert seen_catalog == ["dataforge.smoke.form-hoi"]
     assert seen_gpu and seen_gpu[0][-2:] == ["--sequences", "form-hoi__ep_ok"]
     assert seen_reg == [("form-hoi__ep_ok",), ("form-hoi__ep_ok",)]
     assert seen_prev == [("form-hoi__ep_ok",)]

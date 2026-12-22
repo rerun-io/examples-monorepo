@@ -172,7 +172,7 @@ def test_the_shipped_tool_moves_the_base_rig_only_without_ground_truth(
     ``/world/rig_00`` for the ground truth; a RoboCap session (no ``gt``) still has its rig animated by the final run.
     The masks are read from the segment's layers, by the entity name the tool is given."""
     dataset: MagicMock = MagicMock(spec=DatasetEntry)
-    expected: str = "robocap" if segment_id.startswith("robocap__") else "dataforge-msd-g2"
+    expected: str = "robocap" if segment_id.startswith("robocap__") else "dataforge.full.msd-g2"
     resolved: CatalogSegment = CatalogSegment("rerun+http://catalog", expected, segment_id, dataset, ground_truth_uri)
     requested: list[tuple[CatalogSegment, ...]] = []
     feed: SimpleNamespace = SimpleNamespace(
@@ -298,9 +298,9 @@ def test_the_tool_reads_the_named_catalog_dataset(monkeypatch: pytest.MonkeyPatc
     segment_id: str = "euroc__MH_01_easy"
     with pytest.raises(_Resolved):
         catalog_layer_api.main(
-            catalog_layer_api.Config(segment=segment_id, output_dir=tmp_path, catalog="rerun+http://catalog", dataset="dataforge-euroc-small")
+            catalog_layer_api.Config(segment=segment_id, output_dir=tmp_path, catalog="rerun+http://catalog", dataset="dataforge.small.euroc")
         )
-    assert [(source.dataset_name, source.segment_id) for source in requested] == [("dataforge-euroc-small", segment_id)]
+    assert [(source.dataset_name, source.segment_id) for source in requested] == [("dataforge.small.euroc", segment_id)]
 
 
 def test_the_tools_share_one_feed_choice() -> None:
@@ -310,9 +310,22 @@ def test_the_tools_share_one_feed_choice() -> None:
     from slam_rs.config import load_slam_config
 
     settings = load_slam_config()
-    assert feed_options(settings, "dataforge-euroc") == FeedOptions()
+    assert feed_options(settings, "dataforge.full.euroc") == FeedOptions()
     assert feed_options(settings, "robocap") == FeedOptions(camera_names=settings.robocap.cameras, downscale=settings.robocap.downscale)
-    assert feed_options(settings, "dataforge-arkitscenes").imu_noise == settings.arkitscenes.imu_noise
-    assert feed_options(settings, "dataforge-arkitscenes", ("cam_01",), decode_threads=4) == FeedOptions(
+    assert feed_options(settings, "dataforge.full.arkitscenes").imu_noise == settings.arkitscenes.imu_noise
+    assert feed_options(settings, "dataforge.full.arkitscenes", ("cam_01",), decode_threads=4) == FeedOptions(
         camera_names=("cam_01",), downscale=3, decode_threads=4, imu_noise=settings.arkitscenes.imu_noise, imu_time_shift_ns=0, capture_start_time_ns=0
     )
+
+
+def test_an_insta360_segment_feeds_its_two_lenses() -> None:
+    """An Insta360 segment also holds the six cube faces (cam_02-cam_07, at the cube's own rate) once its cube layer is
+    registered; fed every video camera, replay found 9,261 of 10,291 framesets incomplete and stopped
+    (VID_20261207_152048_00_001, 2026-12-19). slam.toml's ``[[dataset]]`` names the two lenses, ``--cameras`` still wins."""
+    from slam_rs.catalog_layer import feed_options
+    from slam_rs.config import load_slam_config
+
+    settings = load_slam_config()
+    assert feed_options(settings, "dataforge.full.insta360").camera_names == ("cam_00", "cam_01")
+    assert feed_options(settings, "dataforge.full.insta360", ("cam_00",)).camera_names == ("cam_00",)
+    assert feed_options(settings, "dataforge.full.euroc").camera_names is None

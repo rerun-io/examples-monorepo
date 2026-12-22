@@ -11,7 +11,7 @@ Aria RGB cameras (right); eight of the GoPros with the projected keypoints and b
   (hugging, grappling, sword, ballroom, karate, MMA) seen by ~20 static GoPros and, in most takes, the two people's Aria
   glasses. Release: Hugging Face `Jyun-Ting/Harmony4D` at `3fedb23f` (2024-11-09), MIT, not gated: 22 zips (7 test, 15 train),
   351.6 GB, one per scene and split, several sequences each. Code: `jyuntins/harmony4d`.
-- Catalog dataset `dataforge-harmony4d`; identity `harmony4d__<split>__<scene>__<sequence>`
+- Catalog dataset `dataforge.<tier>.harmony4d`; identity `harmony4d__<split>__<scene>__<sequence>`
   (`harmony4d__test__01_hugging__002_hugging`).
 - `property:episode:{split,scene,sequence,activity,num_people,people,num_exo_cameras,glasses}`, plus `glasses_left_out` on the
   29 takes whose glasses are not placed (see Glasses below);

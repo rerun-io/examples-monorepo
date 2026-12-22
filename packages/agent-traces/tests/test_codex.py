@@ -99,20 +99,20 @@ def test_legacy_usage_deduplicates_within_each_turn(rollout_builder: RolloutBuil
 
 
 @pytest.mark.parametrize(
-    "native,name,kind,fields",
+    "native,fields",
     [
-        ("CommandExecution", "exec", "shell", {"command": ["bash", "-lc", "echo synthetic"], "aggregated_output": "synthetic", "exit_code": 0}),
-        ("FileChange", "apply_patch", "file_edit", {"changes": {"test.txt": {"type": "add", "unified_diff": "+test"}}}),
-        ("McpToolCall", "mcp/server/tool", "mcp", {"server": "server", "tool": "tool", "arguments": {"a": 1}}),
-        ("WebSearch", "web_search", "web_search", {}),
-        ("Plan", "update_plan", "plan", {}),
-        ("SubAgentActivity", "spawn_agent", "subagent", {"kind": "spawn_agent", "agent_thread_id": "child"}),
-        ("ImageView", "view_image", "image", {"path": "/synthetic/image.png"}),
-        ("Extension", "custom", "other", {"kind": "custom"}),
+        ("CommandExecution", {"command": ["bash", "-lc", "echo synthetic"], "aggregated_output": "synthetic", "exit_code": 0}),
+        ("FileChange", {"changes": {"test.txt": {"type": "add", "unified_diff": "+test"}}}),
+        ("McpToolCall", {"server": "server", "tool": "tool", "arguments": {"a": 1}}),
+        ("WebSearch", {}),
+        ("Plan", {}),
+        ("SubAgentActivity", {"kind": "spawn_agent", "agent_thread_id": "child"}),
+        ("ImageView", {"path": "/synthetic/image.png"}),
+        ("Extension", {"kind": "custom"}),
     ],
 )
 def test_tool_items_share_native_entities(
-    rollout_builder: RolloutBuilder, tmp_path: Path, native: str, name: str, kind: str, fields: dict[str, object]
+    rollout_builder: RolloutBuilder, tmp_path: Path, native: str, fields: dict[str, object]
 ) -> None:
     """Native execution items keep their own identities without fabricating model calls."""
     rollout_builder.meta()
@@ -120,14 +120,11 @@ def test_tool_items_share_native_entities(
     entities: dict[str, pa.Table] = read_entities(write_session_rrd(parse_rollout(rollout_builder.path), tmp_path / "tool.rrd").path)
     expected: dict[str, str] = {"CommandExecution": "command", "FileChange": "file_change", "McpToolCall": "mcp", "WebSearch": "web_search", "Plan": "update_plan", "SubAgentActivity": "subagent", "ImageView": "image_view", "Extension": "extension"}
     assert metadata_values(entities[f"/executions/{expected[native]}"], 'item_id') == [["item"]]
-    assert not any(entity.startswith("/tools/") for entity in entities)
+    assert "/tools" not in entities and not any(entity.startswith("/tools/") for entity in entities)
 
 
-def test_images_from_response_and_local_files(rollout_builder: RolloutBuilder, tmp_path: Path, png_bytes: bytes) -> None:
+def test_images_from_response_and_local_files(rollout_builder: RolloutBuilder, tmp_path: Path, png_bytes: bytes, png_base64: str) -> None:
     """Both image sources are decoded without replaying raw message text."""
-    import base64
-
-
     local: Path = tmp_path / "image.png"
     local.write_bytes(png_bytes)
     rollout_builder.meta()
@@ -140,7 +137,7 @@ def test_images_from_response_and_local_files(rollout_builder: RolloutBuilder, t
         type="message",
         content=[
             {"type": "text", "text": "not a second prompt"},
-            {"type": "input_image", "image_url": "data:image/png;base64," + base64.b64encode(png_bytes).decode()},
+            {"type": "input_image", "image_url": f"data:image/png;base64,{png_base64}"},
         ],
     )
     rollout_builder.add("event_msg", type="user_message", local_images=[str(local), str(tmp_path / "missing.png")])
@@ -347,7 +344,7 @@ def test_tool_elapsed_does_not_use_the_raw_call_output_span(rollout_builder: Rol
     rollout_builder.item("CommandExecution", id="c1", command=["bash", "-lc", "ls"], status="completed", exit_code=0, aggregated_output="ok",
                          )
     entities: dict[str, pa.Table] = read_entities(write_session_rrd(parse_rollout(rollout_builder.path), tmp_path / "elapsed.rrd").path)
-    assert "/elapsed/tools/exec" not in entities
+    assert not any(entity.startswith("/elapsed/tools/") for entity in entities)
 
 
 def test_message_identity_and_late_usage_across_turns(rollout_builder: RolloutBuilder, tmp_path: Path) -> None:
@@ -559,7 +556,7 @@ def test_model_calls_join_only_by_call_id(rollout_builder: RolloutBuilder, tmp_p
     assert metadata_values(executions, 'item_id') == [["model-call"], ["execution"]]
     assert executions["call_id"].to_pylist() == [[], ["model-call"]]
     assert entities["/__properties/session"]["n_tool_calls"].to_pylist() == [[1]]
-    assert not any("elapsed_ms/" in name for name in entities)
+    assert not any(name.startswith("/elapsed/tools/") for name in entities)
 
 
 def test_child_without_native_items_keeps_messages_once(rollout_builder: RolloutBuilder, tmp_path: Path) -> None:
@@ -608,18 +605,58 @@ def test_event_messages_are_a_deduplicated_fallback(rollout_builder: RolloutBuil
     assert entities["/conversation/assistant"]["TextLog:text"].to_pylist() == [["reply"], ["event-only reply"]]
 
 
-def test_totals_use_last_available_snapshot_or_null(rollout_builder: RolloutBuilder, tmp_path: Path) -> None:
-    """Unknown usage is distinct from zero, and response totals take precedence."""
-    rollout_builder.meta()
-    assert parse_rollout(rollout_builder.path).properties["total_input_tokens"] is None
-    rollout_builder.add("event_msg", type="token_count", info={"total_token_usage": {"input_tokens": 15, "output_tokens": 4}})
-    assert parse_rollout(rollout_builder.path).properties["total_input_tokens"] == 15
-    rollout_builder.add("token_usage_record", response_id="response", thread_token_usage={"input_tokens": 25, "output_tokens": 7})
-    rollout_builder.add("event_msg", type="token_count", info={"total_token_usage": {"input_tokens": 99, "output_tokens": 9}})
-    session = parse_rollout(rollout_builder.path)
-    entities = read_entities(write_session_rrd(session, tmp_path / "totals.rrd").path)
-    assert entities["/__properties/session"]["total_input_tokens"].to_pylist() == [[25]]
-    assert entities["/__properties/session"]["total_output_tokens"].to_pylist() == [[7]]
+def test_codex_child_and_forked_child_token_totals(rollout_builder: RolloutBuilder, tmp_path: Path) -> None:
+    """Whole-tree token totals sum main and children without double-counting replayed forked responses."""
+    home: Path = rollout_builder.path.parents[3]
+    rollout_builder.meta("main")
+    rollout_builder.add(
+        "token_usage_record", response_id="r-main",
+        usage={"input_tokens": 20, "cached_input_tokens": 5, "output_tokens": 4, "cache_write_input_tokens": 2, "reasoning_output_tokens": 1},
+    )
+    child: RolloutBuilder = RolloutBuilder(home / "sessions/2026/09/18/rollout-child.jsonl", index=5)
+    child.meta("child", parent_thread_id="main")
+    child.add(
+        "token_usage_record", response_id="r-child",
+        usage={"input_tokens": 10, "cached_input_tokens": 3, "output_tokens": 2, "cache_write_input_tokens": 1, "reasoning_output_tokens": 2},
+    )
+    forked: RolloutBuilder = RolloutBuilder(home / "sessions/2026/09/18/rollout-forked.jsonl", index=10)
+    forked.meta("forked", parent_thread_id="main", forked_from_id="main")
+    # Replays parent's response_id (must not count twice) plus adds its own unique response.
+    forked.add(
+        "token_usage_record", response_id="r-main",
+        usage={"input_tokens": 20, "cached_input_tokens": 5, "output_tokens": 4, "cache_write_input_tokens": 2, "reasoning_output_tokens": 1},
+    )
+    forked.add(
+        "token_usage_record", response_id="r-forked",
+        usage={"input_tokens": 8, "cached_input_tokens": 2, "output_tokens": 3, "cache_write_input_tokens": 0, "reasoning_output_tokens": 1},
+    )
+    entities = read_entities(write_session_rrd(parse_rollout(rollout_builder.path), tmp_path / "tree.rrd").path)
+    props = entities["/__properties/session"]
+    # Whole-tree uncached input: (20-5) + (10-3) + (8-2) = 15 + 7 + 6 = 28
+    assert props["total_input_tokens"].to_pylist() == [[28]]
+    assert props["total_cache_read_tokens"].to_pylist() == [[10]]
+    assert props["total_output_tokens"].to_pylist() == [[9]]
+    assert props["total_cache_creation_tokens"].to_pylist() == [[3]]
+    assert props["total_thinking_tokens"].to_pylist() == [[4]]
+
+
+def test_codex_forked_legacy_token_count_not_double_counted(rollout_builder: RolloutBuilder, tmp_path: Path) -> None:
+    """A forked child replaying legacy token_count records does not double-count parent turns."""
+    home: Path = rollout_builder.path.parents[3]
+    rollout_builder.meta("main")
+    rollout_builder.add("event_msg", type="task_started", turn_id="t1")
+    rollout_builder.add("event_msg", type="token_count", info={"last_token_usage": {"input_tokens": 20, "cached_input_tokens": 5, "output_tokens": 4}})
+    forked: RolloutBuilder = RolloutBuilder(home / "sessions/2026/09/18/rollout-forked-legacy.jsonl", index=10)
+    forked.meta("forked", parent_thread_id="main", forked_from_id="main")
+    forked.add("event_msg", type="task_started", turn_id="t1")
+    forked.add("event_msg", type="token_count", info={"last_token_usage": {"input_tokens": 20, "cached_input_tokens": 5, "output_tokens": 4}})
+    forked.add("event_msg", type="task_started", turn_id="t2")
+    forked.add("event_msg", type="token_count", info={"last_token_usage": {"input_tokens": 10, "cached_input_tokens": 2, "output_tokens": 3}})
+    entities = read_entities(write_session_rrd(parse_rollout(rollout_builder.path), tmp_path / "fork-legacy.rrd").path)
+    props = entities["/__properties/session"]
+    assert props["total_input_tokens"].to_pylist() == [[23]]
+    assert props["total_cache_read_tokens"].to_pylist() == [[7]]
+    assert props["total_output_tokens"].to_pylist() == [[7]]
 
 
 def test_project_filter_uses_codex_working_directory(rollout_builder: RolloutBuilder, tmp_path: Path) -> None:
@@ -746,13 +783,11 @@ def test_unknown_event_keeps_local_images(rollout_builder: RolloutBuilder, png_b
 
 
 @pytest.mark.parametrize("tag", ["function_call_output", "custom_tool_call_output"])
-def test_tool_output_images_are_media(rollout_builder: RolloutBuilder, tmp_path: Path, png_bytes: bytes, tag: str) -> None:
+def test_tool_output_images_are_media(rollout_builder: RolloutBuilder, tmp_path: Path, png_bytes: bytes, png_base64: str, tag: str) -> None:
     """Tool output images retain bytes and call provenance without base64 in text."""
-    import base64
-
     import orjson
 
-    encoded: str = base64.b64encode(png_bytes).decode()
+    encoded: str = png_base64
     rollout_builder.meta()
     rollout_builder.add("response_item", type="function_call", call_id="view", name="view_image", arguments="{}")
     output: list[dict[str, str]] = [
@@ -902,3 +937,63 @@ def test_one_thread_in_several_files_converts_the_longest_copy(rollout_builder: 
     assert "converted=1 skipped=2 failed=0" in output
     assert '"duplicate-thread":2' in output
     assert load_manifest(tmp_path / "out/codex/manifest.json").sessions["thread"].source_path == str(longest.resolve())
+
+
+def test_codex_lineage_properties_and_subagent_activity_spawn_call(rollout_builder: RolloutBuilder, tmp_path: Path) -> None:
+    """Codex SubAgentActivity links spawn_call_id and nested children populate /__properties/agents."""
+    home: Path = rollout_builder.path.parents[3]
+    rollout_builder.meta("main")
+    rollout_builder.add("event_msg", type="task_started", turn_id="t1")
+    rollout_builder.item("UserMessage", turn_id="t1", content=[{"type": "text", "text": "delegate"}])
+    rollout_builder.add("response_item", type="function_call", name="spawn_agent", call_id="call-spawn-1", arguments="{}")
+    rollout_builder.item("SubAgentActivity", turn_id="t1", id="act-1", call_id="call-spawn-1", agent_thread_id="child-1")
+    rollout_builder.add("event_msg", type="task_started", turn_id="t2")
+    rollout_builder.item("UserMessage", turn_id="t2", content=[{"type": "text", "text": "later"}])
+    child: RolloutBuilder = RolloutBuilder(home / "sessions/2026/09/18/rollout-child.jsonl", index=20)
+    child.meta("child-1", parent_thread_id="main", agent_role="researcher", agent_nickname="Scout")
+    child.item("AgentMessage", content=[{"type": "text", "text": "found"}])
+    grand: RolloutBuilder = RolloutBuilder(home / "sessions/2026/09/18/rollout-grand.jsonl", index=30)
+    grand.meta("grand-1", parent_thread_id="child-1", agent_role="worker", agent_nickname="Helper")
+    grand.item("AgentMessage", content=[{"type": "text", "text": "done"}])
+    entities = read_entities(write_session_rrd(parse_rollout(rollout_builder.path), tmp_path / "codex-lineage.rrd").path)
+    agents = entities["/__properties/agents"]
+    assert agents["agent_id"].to_pylist() == [["child-1", "grand-1"]]
+    assert agents["parent_agent_id"].to_pylist() == [["", "child-1"]]
+    assert agents["spawn_call_id"].to_pylist() == [["call-spawn-1", ""]]
+    assert agents["agent_type"].to_pylist() == [["researcher", "worker"]]
+    assert agents["description"].to_pylist() == [["Scout", "Helper"]]
+    assert agents["relation"].to_pylist() == [["subagent", "subagent"]]
+    assert agent_rows(entities["/conversation/assistant"], "child-1")["turn_id"].to_pylist() == [["t1"]]
+    assert agent_rows(entities["/conversation/assistant"], "grand-1")["turn_id"].to_pylist() == [["t1"]]
+
+
+def test_codex_parent_cycle_reported_as_failed(tmp_path: Path) -> None:
+    """Cyclic Codex parent_thread_id links are reported in Discovery.failed."""
+    home: Path = tmp_path / ".codex"
+    first: RolloutBuilder = RolloutBuilder(home / "sessions/2026/09/18/rollout-a.jsonl")
+    first.meta("cyc-a", parent_thread_id="cyc-b")
+    second: RolloutBuilder = RolloutBuilder(home / "sessions/2026/09/18/rollout-b.jsonl")
+    second.meta("cyc-b", parent_thread_id="cyc-a")
+    disc = codex.discover(home)
+    assert disc.sessions == []
+    assert set(disc.failed) == {first.path.resolve(), second.path.resolve()}
+    assert all("parent cycle" in reason for reason in disc.failed.values())
+
+
+def test_codex_mid_scan_vanished_rollout_fails_only_that_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A rollout archived between header scan and stat fails only its own tree, not the whole home."""
+    home: Path = tmp_path / ".codex"
+    kept: RolloutBuilder = RolloutBuilder(home / "sessions/2026/09/18/rollout-kept.jsonl")
+    kept.meta("kept")
+    vanished: RolloutBuilder = RolloutBuilder(home / "sessions/2026/09/18/rollout-vanished.jsonl")
+    vanished.meta("vanished")
+    real_forest = codex._rollout_forest
+
+    def unlink_mid_scan(index: dict[Path, cr.SessionMeta]) -> codex.AgentForest[Path]:
+        vanished.path.unlink()
+        return real_forest(index)
+
+    monkeypatch.setattr(codex, "_rollout_forest", unlink_mid_scan)
+    disc = codex.discover(home)
+    assert [source.session_id for source in disc.sessions] == ["kept"]
+    assert vanished.path.resolve() in disc.failed

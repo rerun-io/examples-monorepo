@@ -1,7 +1,7 @@
 [project]
 name = "agent-traces"
 version = "0.1.0"
-description = "Convert one Claude or Codex session into one Rerun recording"
+description = "Convert one Claude Code, Codex, Antigravity CLI or opencode session into one Rerun recording"
 requires-python = ">=3.12"
 dependencies = ["rerun-sdk", "pyserde", "orjson", "tyro", "numpy", "pyarrow"]
 

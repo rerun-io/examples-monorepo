@@ -9,7 +9,7 @@
 
 - Local device captures from Insta360 dual-fisheye cameras (the X4 Air and the X5 have device profiles). There is
   no upstream release and no download: copy the camera's `.insv` clips into `--root`.
-- Catalog name `dataforge-insta360`. Each `.insv` clip directly in `--root` is one sequence, named by its file stem. A two-file
+- Catalog name `dataforge.<tier>.insta360`. Each `.insv` clip directly in `--root` is one sequence, named by its file stem. A two-file
   clip (lens 0 in `…_00_…`, lens 1 in `…_10_…`) is one sequence, named by its `_00_` file.
 - `--tier smoke|small|<N>gb` (`dataforge.tiers`) lists the clips in `--root` with their `.insv` bytes, grouped by
   capture day (`VID_<YYYYMMDD>_…`). The base is about 0.28 of the clip (X4 Air; 0.14 on the X5). Clips are never deleted.

@@ -59,7 +59,7 @@ class Config:
     """Output directory: ``best.weights.pt`` (+ ``.sha256``, the input state with the new ``pinch_head.*``) and ``pinch_head.json``."""
     reference: Path | None = None
     """Also score this net with its own pinch head on the same validation crops (e.g. the deployed KeyNet)."""
-    datasets: tuple[str, ...] = ("dataforge-umetrack", "dataforge-show3d")
+    datasets: tuple[str, ...] = ("dataforge.full.umetrack", "dataforge.full.show3d")
     train_crops: int = 60_000
     """Labelled positive crops (outside the 5-15 mm band) to fit on, split evenly across ``datasets``."""
     val_crops: int = 6_000

@@ -206,7 +206,7 @@ def test_the_catalog_names_the_input_layers_and_gets_the_face_mask_layer(tmp_pat
     write_masks(masks, STAMPS)
     write_face_masks(base, masks, faces, by_file, _run(), device="cpu")
     with rr.server.Server() as server:
-        entry = ensure_dataset(server.client(), "dataforge-insta360")
+        entry = ensure_dataset(server.client(), "dataforge.full.insta360")
         register_layer(entry, [base], None)
         register_layer(entry, [faces], "cube")
         register_layer(entry, [masks], "lens_mask")
@@ -233,3 +233,27 @@ def test_the_catalog_names_the_input_layers_and_gets_the_face_mask_layer(tmp_pat
     assert sorted(by_catalog) == sorted(read_masks(by_file))
     for entity, rows in read_masks(by_file).items():
         assert [(stamp, mask.tobytes()) for stamp, mask in rows] == [(stamp, mask.tobytes()) for stamp, mask in by_catalog[entity]]
+
+
+@pytest.mark.integration
+def test_a_segment_in_a_dataset_of_another_name_is_found_by_its_name(tmp_path: Path) -> None:
+    """A tier's dataset (``dataforge.small.insta360``) is not ``dataforge.full.<prefix>``: ``dataset`` names it, and the face
+    mask layer lands there (the 2026-12-19 X4 Air run had to copy ``main`` to reach it)."""
+    from simplecv.catalog_layers import ensure_dataset, register_layer, registered_layer_files
+
+    from dataforge.apis.insta360_face_masks import Config, main
+
+    base, faces, masks = (tmp_path / f"{name}.rrd" for name in ("base", "faces", "masks"))
+    write_base(base)
+    write_faces(faces)
+    write_masks(masks, STAMPS)
+    with rr.server.Server() as server:
+        entry = ensure_dataset(server.client(), "dataforge.small.insta360")
+        register_layer(entry, [base], None)
+        register_layer(entry, [faces], "cube")
+        register_layer(entry, [masks], "lens_mask")
+        main(
+            Config(segment="insta360__clip", catalog_url=server.url(), output_dir=tmp_path / "out", device="cpu", dataset="dataforge.small.insta360")
+        )
+        registered = registered_layer_files(entry, "insta360__clip")
+    assert registered["masks"] == (tmp_path / "out" / "insta360__clip.rrd").resolve()

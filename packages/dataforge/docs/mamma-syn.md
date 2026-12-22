@@ -18,10 +18,10 @@ the eight rendered cameras with the projected keypoints (bottom).*
   distances (the rrds keep float16), and the fields the inventory marks "not ingested". A re-conversion fetches the release again
   first (see Get the raw data).
 - Two families of the `mamma` command, one catalog dataset each:
-  - `--family syn` (`dataforge-mamma-syn`): MAMMA's own renders, 14 dataset directories in three groups (Hands: Interhand;
+  - `--family syn` (`dataforge.<tier>.mamma-syn`): MAMMA's own renders, 14 dataset directories in three groups (Hands: Interhand;
     Interactions: Harmony4D, Inter-X, InteractionCouple, LatinDance10; Singles: BEDLAM bodies, MoYo), 2,115 sequence directories,
     each one scene seen by 8 fixed cameras of MAMMA's 32-camera IOI rig (one sequence, `interhand_2-6_NC_200_01/be_LGVHtwB-Rwek_seq_000019`, by 7). Identity `mamma-syn__<dataset>__<sequence>`.
-  - `--family syn-bedlam` (`dataforge-mamma-syn-bedlam`): `MammaSyn-Singles/BEDLAM_MASKS_WD`, the BEDLAM release repacked: 30
+  - `--family syn-bedlam` (`dataforge.<tier>.mamma-syn-bedlam`): `MammaSyn-Singles/BEDLAM_MASKS_WD`, the BEDLAM release repacked: 30
     batch directories of short single-camera clips (10,450). Identity `mamma-syn-bedlam__<batch>__<clip>`.
 - A sample is one camera view of one frame, three shard members under one key: `<key>.png` (2056x1504 or 1504x2056 RGBA render;
   BEDLAM 1280x720), `<key>.mask.png` (8-bit instance mask: person index + 1, 0 = background) and `<key>.data.pyd` (a pickled dict

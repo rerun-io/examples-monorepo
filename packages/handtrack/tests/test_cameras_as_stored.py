@@ -7,10 +7,10 @@ from handtrack.geometry.letterbox import detnet_letterbox
 
 
 @pytest.mark.parametrize(("dataset", "camera", "width", "height"), [
-    ("dataforge-umetrack", 3, 640, 480),  # was turned twice
-    ("dataforge-gsi-robocap", 2, 1920, 1080),  # was turned twice
-    ("dataforge-show3d", 0, 1024, 1280),  # portrait: the legacy letterbox turns it once
-    ("dataforge-hot3d-quest3", 1, 512, 640),  # portrait: the legacy letterbox turns it once
+    ("dataforge.full.umetrack", 3, 640, 480),  # was turned twice
+    ("dataforge.full.gsi-robocap", 2, 1920, 1080),  # was turned twice
+    ("dataforge.full.show3d", 0, 1024, 1280),  # portrait: the legacy letterbox turns it once
+    ("dataforge.full.hot3d-quest3", 1, 512, 640),  # portrait: the legacy letterbox turns it once
 ])
 def test_detnet_input_keeps_the_camera_as_stored(dataset: str, camera: int, width: int, height: int) -> None:
     torch = pytest.importorskip("torch")
@@ -47,7 +47,7 @@ def test_the_coco133_label_producer_places_a_portrait_hand_as_stored() -> None:
     from handtrack.data.rerun_source import coco133_row_labels
     from handtrack.labels.coco2d import COCO_SLOTS
 
-    spec = dataclasses.replace(source_spec("dataforge-gsi-robocap", 0), cameras=("/world/rig_00/cam_00",))
+    spec = dataclasses.replace(source_spec("dataforge.full.gsi-robocap", 0), cameras=("/world/rig_00/cam_00",))
     uv = np.full((1, 133, 2), np.nan, dtype=np.float32)
     weight = np.zeros((1, 133), dtype=np.float32)
     for k, slot in enumerate(COCO_SLOTS):  # the left hand's keypoints in a 40 px cluster around HAND_UV

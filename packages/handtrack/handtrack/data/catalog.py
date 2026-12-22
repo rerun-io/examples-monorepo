@@ -29,15 +29,15 @@ from handtrack.labels.keypoint_input import hand_scale
 CATALOG_URL: str = "rerun+http://127.0.0.1:51235"
 TIMELINE: str = "video_time"
 
-DatasetName: TypeAlias = Literal["dataforge-umetrack", "dataforge-show3d", "dataforge-hot3d-quest3"]
+DatasetName: TypeAlias = Literal["dataforge.full.umetrack", "dataforge.full.show3d", "dataforge.full.hot3d-quest3"]
 Domain: TypeAlias = Literal["real", "synthetic", "show3d", "hot3d"]
 SplitName: TypeAlias = Literal["train", "val", "test"]
 """Our splits: ``val`` is the held-out training users (UmeTrack) or subjects (SHOW3D); HOT3D is only ``test``."""
 RigRotation: TypeAlias = Literal["quaternion", "mat3x3"]
 
-UMETRACK: DatasetName = "dataforge-umetrack"
-SHOW3D: DatasetName = "dataforge-show3d"
-HOT3D_QUEST3: DatasetName = "dataforge-hot3d-quest3"
+UMETRACK: DatasetName = "dataforge.full.umetrack"
+SHOW3D: DatasetName = "dataforge.full.show3d"
+HOT3D_QUEST3: DatasetName = "dataforge.full.hot3d-quest3"
 
 UMETRACK_VALIDATION_USERS: tuple[str, ...] = ("user_10", "user_28", "user_46")
 """Held out of UmeTrack ``training`` for validation: positions 7, 22 and 37 of the 44 sorted training users (evenly spread).
@@ -111,12 +111,19 @@ says nothing beyond ``has_pose``; a missing pose is a gap in the mocap labels, n
 also needs HOT3D's own ``qa_pass`` for that camera and frame."""
 
 
+def dataset_stem(dataset: str) -> str:
+    """The dataset without its catalog prefix: ``show3d`` for ``dataforge.<tier>.show3d`` and for the dashed
+    ``dataforge-show3d[-<tier>]`` that track sidecars written before the dotted names hold. Only the camera layout reads it;
+    the spec tables are keyed by the full catalog name."""
+    return dataset.removeprefix("dataforge-").split(".")[-1]
+
+
 def is_show3d(dataset: str) -> bool:
-    return dataset.startswith("dataforge-show3d")
+    return dataset_stem(dataset).startswith("show3d")
 
 
 def is_hot3d(dataset: str) -> bool:
-    return dataset.startswith("dataforge-hot3d")
+    return dataset_stem(dataset).startswith("hot3d")
 
 
 def layout_for(dataset: str) -> DatasetLayout:

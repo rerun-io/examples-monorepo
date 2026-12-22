@@ -202,6 +202,11 @@ impl GuardCore {
         )
     }
 
+    /// Pass-through: no resets, and zero thresholds disable the [`InitGate`].
+    pub(crate) fn none() -> Self {
+        Self::new(Recovery::none(), InitGate::new(0.0, 0.0, 0.0))
+    }
+
     pub(crate) fn new(recovery: Recovery, init_gate: InitGate) -> Self {
         Self {
             recovery,
@@ -890,6 +895,29 @@ mod tests {
         };
         assert_eq!(flushed.t_ns, 40_000_000);
         assert!(guarded_lag.flush()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn guard_core_none_never_defers_or_resets() -> Result<(), Box<dyn std::error::Error>> {
+        let mut guard = GuardCore::none();
+        assert!(!guard.can_reset());
+
+        let mut vio = build_vio(MSDMI_CONFIG, false)?;
+        // Extreme shock IMU samples must neither arm nor trip the disabled InitGate.
+        guard.push_imu(1_000_000, [10.0, 0.0, 0.0], [0.0, 0.0, 30.0]);
+        assert!(!guard.should_defer_init(&mut vio)?);
+
+        // Even a non-finite / diverging pose must pass through untouched with no reset.
+        let mut result = VioResult {
+            t_ns: 2_000_000,
+            status: VioStatus::Tracking,
+            pose: step(0, Some(VioStatus::Tracking), f64::NAN, 0.0).pose,
+        };
+        assert!(guard.inspect::<f32>(&mut result, None).is_none());
+        assert!(result.pose.is_some());
+        assert_eq!(result.status, VioStatus::Tracking);
+        assert!(guard.into_resets().is_empty());
         Ok(())
     }
 }

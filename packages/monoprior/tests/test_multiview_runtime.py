@@ -21,6 +21,7 @@ from monopriors.gradio_ui.multiview_calibration_ui import (
 from monopriors.gradio_ui.multiview_geometry_ui import DEFAULT_PREDICTOR_CONFIG, _prepare_request
 from monopriors.models.multiview.multiview_model import MultiviewPred
 from monopriors.models.multiview.multiview_predictor import (
+    LoopMapConfig,
     MultiviewPredictor,
     MultiviewPredictorCache,
     MultiviewPredictorConfig,
@@ -53,11 +54,21 @@ def _prediction() -> MultiviewPred:
     )
 
 
-def test_gradio_apps_default_to_pure_g3t() -> None:
-    assert DEFAULT_CALIBRATOR_CONFIG.predictor_config.model_name == "g3t"
+def test_loopmap_is_the_default_backend_of_the_config_and_both_gradio_apps() -> None:
+    assert MultiviewPredictorConfig().model_name == "loopmap"
+    assert DEFAULT_CALIBRATOR_CONFIG.predictor_config.model_name == "loopmap"
     assert DEFAULT_CALIBRATOR_CONFIG.refine_depth_maps is False
     assert DEFAULT_CALIBRATOR_CONFIG.segment_people is False
-    assert DEFAULT_PREDICTOR_CONFIG.model_name == "g3t"
+    assert DEFAULT_PREDICTOR_CONFIG.model_name == "loopmap"
+
+
+def test_synced_video_calibration_takes_model_gravity_only_from_g3t(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="model-name g3t"):
+        CalibConfig(videos_dir=tmp_path, gravity="model")
+
+    calib = CalibConfig(videos_dir=tmp_path, gravity="model", predictor_config=MultiviewPredictorConfig(model_name="g3t"))
+
+    assert calib.predictor_config.model_name == "g3t"
 
 
 def test_geometry_has_one_config_source_and_forwards_center_method() -> None:
@@ -178,6 +189,38 @@ def test_predictor_cache_distinguishes_effective_cuda_compilation() -> None:
         pass
 
     assert created == [eager, compiled]
+
+
+def test_predictor_cache_reloads_loopmap_only_for_load_time_settings() -> None:
+    created: list[MultiviewPredictorConfig] = []
+
+    class FakePredictor(MultiviewPredictor):
+        def __init__(self, config: MultiviewPredictorConfig) -> None:
+            self.config = config
+            created.append(config)
+
+        def close(self) -> None:
+            pass
+
+    cache = MultiviewPredictorCache(factory=FakePredictor)
+    four_loops = MultiviewPredictorConfig(model_name="loopmap", device="cuda")
+    eight_adaptive_loops = MultiviewPredictorConfig(
+        model_name="loopmap", device="cuda", loopmap=LoopMapConfig(loops=8, adaptive_stopping=True)
+    )
+    fp32_weights = MultiviewPredictorConfig(model_name="loopmap", device="cuda", loopmap=LoopMapConfig(memory_efficient="off"))
+    vggt = MultiviewPredictorConfig(model_name="vggt", device="cuda")
+    vggt_other_loopmap = MultiviewPredictorConfig(model_name="vggt", device="cuda", loopmap=LoopMapConfig(memory_efficient="off"))
+
+    with cache.acquire(four_loops):
+        pass
+    with cache.acquire(eight_adaptive_loops) as predictor:
+        # The pass count is read per call, so the loaded model is reused with the new settings.
+        assert predictor.config.loopmap.loops == 8
+    for config in (fp32_weights, vggt, vggt_other_loopmap):
+        with cache.acquire(config):
+            pass
+
+    assert created == [four_loops, fp32_weights, vggt]
 
 
 def test_predictor_cache_cannot_replace_a_backend_while_a_run_uses_it() -> None:
@@ -378,3 +421,49 @@ def test_confidence_percentage_changes_bounded_calibration_point_count() -> None
 
     assert point_count(80.0) == 120_000
     assert point_count(100.0) == 150_000
+
+
+def test_geometry_keeps_valid_pixels_when_the_backend_has_no_confidence() -> None:
+    edge_free = _prediction()
+    edge_free.confidence_mask = None
+    edge_free.valid_mask = np.array([[True, False], [True, True]])
+    unmasked = _prediction()
+    unmasked.confidence_mask = None
+
+    class FakePredictor(MultiviewPredictor):
+        def __init__(self) -> None:
+            self.config = MultiviewPredictorConfig(model_name="loopmap", device="cpu")
+
+        def __call__(self, rgb_list: list[np.ndarray], **_kwargs: object) -> list[MultiviewPred]:
+            return [edge_free, unmasked]
+
+    result = run_multiview_geometry(
+        rgb_list=[np.zeros((2, 2, 3), dtype=np.uint8)] * 2,
+        multiview_predictor=FakePredictor(),
+        config=MultiviewGeometryConfig(keep_top_percent=10.0),
+    )
+
+    np.testing.assert_array_equal(result.depth_confidences[0], [[255, 0], [255, 255]])
+    np.testing.assert_array_equal(result.depth_confidences[1], [[255, 255], [255, 255]])
+
+
+def test_geometry_app_shows_the_unavailable_checkpoint_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    import uuid
+
+    import gradio as gr
+
+    from monopriors.gradio_ui import multiview_geometry_ui
+    from monopriors.models.multiview.multiview_predictor import CheckpointUnavailableError
+
+    def unavailable(_config: MultiviewPredictorConfig) -> MultiviewPredictor:
+        raise CheckpointUnavailableError("facebook/loopmap is gated; pick vggt")
+
+    monkeypatch.setattr(multiview_geometry_ui, "PREDICTOR_CACHE", MultiviewPredictorCache(factory=unavailable))
+    request = multiview_geometry_ui.MultiviewGeometryRequest(
+        rgb_list=[np.zeros((2, 2, 3), dtype=np.uint8)],
+        predictor_config=MultiviewPredictorConfig(device="cpu"),
+        geometry_config=MultiviewGeometryConfig(),
+    )
+
+    with pytest.raises(gr.Error, match="facebook/loopmap is gated; pick vggt"):
+        list(multiview_geometry_ui.multiview_geometry_fn(uuid.uuid4(), request))

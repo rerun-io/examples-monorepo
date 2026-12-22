@@ -132,14 +132,14 @@ def _row(dataset: GtDataset) -> EndToEndCell:
 
 
 def test_bands_pass_within_five_percent() -> None:
-    reference = [_row("dataforge-umetrack"), _row("gsi-six-view")]
-    assert failed_bands(reference, [replace(_row("dataforge-umetrack"), recall=0.9 * 0.96, epe_2d_p95_px=30.0 * 1.04), _row("gsi-six-view")]) == []
+    reference = [_row("dataforge.full.umetrack"), _row("gsi-six-view")]
+    assert failed_bands(reference, [replace(_row("dataforge.full.umetrack"), recall=0.9 * 0.96, epe_2d_p95_px=30.0 * 1.04), _row("gsi-six-view")]) == []
 
 
 def test_bands_name_each_failure_and_a_missing_reference() -> None:
-    reference = [_row("dataforge-umetrack")]
-    candidate = [replace(_row("dataforge-umetrack"), mean_iou=0.7, absolute_3d_median_mm=None), _row("gsi-six-view")]
-    assert failed_bands(reference, candidate) == ["dataforge-umetrack: mean_iou", "dataforge-umetrack: absolute_3d_median_mm", "gsi-six-view: no reference"]
+    reference = [_row("dataforge.full.umetrack")]
+    candidate = [replace(_row("dataforge.full.umetrack"), mean_iou=0.7, absolute_3d_median_mm=None), _row("gsi-six-view")]
+    assert failed_bands(reference, candidate) == ["dataforge.full.umetrack: mean_iou", "dataforge.full.umetrack: absolute_3d_median_mm", "gsi-six-view: no reference"]
 
 
 def test_lower_is_better_band_includes_five_percent() -> None:
@@ -186,4 +186,4 @@ def test_detnet_models_take_their_own_input_convention() -> None:
     assert config.models == ("detnet", "detnet-legacy")
     # As stored: no turns; legacy: Quest 3 portrait frames were turned once.
     assert DETNET_TURNS["detnet"] == {}  # trained on cameras as stored
-    assert DETNET_TURNS["detnet-legacy"] == {"dataforge-hot3d-quest3": 1, "dataforge-umetrack": 0}
+    assert DETNET_TURNS["detnet-legacy"] == {"dataforge.full.hot3d-quest3": 1, "dataforge.full.umetrack": 0}

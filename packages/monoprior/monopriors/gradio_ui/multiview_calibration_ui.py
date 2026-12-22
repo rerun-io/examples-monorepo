@@ -44,6 +44,7 @@ from monopriors.gradio_ui._multiview_runtime import PREDICTOR_CACHE
 from monopriors.models.multiview.multiview_predictor import (
     IMAGE_PREPROCESSING_MODES,
     MULTIVIEW_MODEL_NAMES,
+    CheckpointUnavailableError,
     MultiviewPredictorConfig,
 )
 
@@ -53,7 +54,7 @@ EXAMPLE_DATA_DIR: Final[Path] = Path(__file__).resolve().parents[2] / "data" / "
 gr.set_static_paths([str(EXAMPLE_DATA_DIR)])
 
 DEFAULT_CALIBRATOR_CONFIG: Final[MultiViewCalibratorConfig] = MultiViewCalibratorConfig(
-    predictor_config=MultiviewPredictorConfig(model_name="g3t", device="cuda"),
+    predictor_config=MultiviewPredictorConfig(model_name="loopmap", device="cuda"),
     geometry_config=MultiviewGeometryConfig(verbose=True),
     refine_depth_maps=False,
     segment_people=False,
@@ -80,9 +81,9 @@ def _prepare_request(
 
     Args:
         img_files: Uploaded image paths.
-        model_name: Multi-view model backend (``vggt`` or ``g3t``).
-        keep_top_percent: Percentage of highest-confidence pixels retained (1-100).
-            Higher values retain more pixels.
+        model_name: Multi-view model backend (``loopmap``, ``vggt`` or ``g3t``).
+        keep_top_percent: Percentage of highest-confidence pixels retained (1-100), and the share of the
+            point budget. LoopMap has no confidence: it keeps every non-edge pixel and this sets only the budget.
         refine_depth_maps: Whether to run MoGe depth refinement.
         segment_people: Whether to run SAM3 person segmentation.
         preprocessing_mode: Image preprocessing strategy ("crop" or "pad").
@@ -170,20 +171,24 @@ def multiview_calibration_fn(
     stream: rr.BinaryStream = recording.binary_stream()
 
     with recording:
-        with PREDICTOR_CACHE.acquire(request.config.predictor_config) as predictor:
-            auxiliary_models: CalibrationAuxiliaryModels = AUXILIARY_MODEL_CACHE.get(
-                device=request.config.predictor_config.device,
-                segment_people=request.config.segment_people,
-                refine_depth_maps=request.config.refine_depth_maps,
-            )
-            calibration_result: MVCalibResults = run_multiview_calibration(
-                rgb_list=request.rgb_list,
-                multiview_predictor=predictor,
-                config=request.config,
-                parent_log_path=PARENT_LOG_PATH,
-                seg_predictor=auxiliary_models.seg_predictor,
-                moge_predictor=auxiliary_models.moge_predictor,
-            )
+        try:
+            with PREDICTOR_CACHE.acquire(request.config.predictor_config) as predictor:
+                auxiliary_models: CalibrationAuxiliaryModels = AUXILIARY_MODEL_CACHE.get(
+                    device=request.config.predictor_config.device,
+                    segment_people=request.config.segment_people,
+                    refine_depth_maps=request.config.refine_depth_maps,
+                )
+                calibration_result: MVCalibResults = run_multiview_calibration(
+                    rgb_list=request.rgb_list,
+                    multiview_predictor=predictor,
+                    config=request.config,
+                    parent_log_path=PARENT_LOG_PATH,
+                    seg_predictor=auxiliary_models.seg_predictor,
+                    moge_predictor=auxiliary_models.moge_predictor,
+                )
+        except CheckpointUnavailableError as error:
+            # Gradio shows only a gr.Error's message; any other exception becomes a bare "Error" toast.
+            raise gr.Error(str(error)) from error
         log_calibration_results(
             rgb_list=request.rgb_list,
             output=calibration_result,
@@ -253,6 +258,7 @@ def main() -> gr.Blocks:
                             )
                             keep_top_percent_slider = gr.Slider(
                                 label="Keep Top Percent (confidence and point density)",
+                                info="LoopMap has no confidence: it keeps all non-edge pixels, and this sets only the point density.",
                                 minimum=1.0,
                                 maximum=100.0,
                                 step=1.0,

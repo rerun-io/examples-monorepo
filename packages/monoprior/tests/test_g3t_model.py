@@ -34,6 +34,7 @@ from monopriors.models.multiview.multiview_pointcloud import (
 )
 from monopriors.models.multiview.multiview_predictor import (
     G3T_CHECKPOINT_REVISION,
+    G3TBackend,
     MultiviewPredictor,
     MultiviewPredictorConfig,
     decode_g3t_camera_heads,
@@ -42,6 +43,8 @@ from monopriors.third_party.g3t.layers.attention import Attention
 from monopriors.third_party.g3t.layers.rope import PositionGetter, RotaryPositionEmbedding2D
 from monopriors.third_party.g3t.models.aggregator import Aggregator
 from monopriors.third_party.g3t.models.g3t import G3T
+
+G3T_GRID: dict[str, int] = {"target_size": G3TBackend.input_size, "patch_size": G3TBackend.patch_size}
 
 
 def _prediction() -> MultiviewPred:
@@ -358,8 +361,8 @@ def test_g3t_predictor_pins_checkpoint_skips_point_head_and_preserves_gravity(
 def test_preprocess_images_parallel_path_preserves_per_image_results() -> None:
     images = [_rgb_image(height=28, width=42), _rgb_image(height=42, width=28)]
 
-    batch = preprocess_images(images, mode="pad")
-    individual = [preprocess_images([image], mode="pad") for image in images]
+    batch = preprocess_images(images, mode="pad", **G3T_GRID)
+    individual = [preprocess_images([image], mode="pad", **G3T_GRID) for image in images]
 
     torch.testing.assert_close(batch.images, torch.stack([result.images[0] for result in individual]), rtol=0.0, atol=0.0)
     assert batch.metadata == [result.metadata[0] for result in individual]
@@ -367,7 +370,7 @@ def test_preprocess_images_parallel_path_preserves_per_image_results() -> None:
 
 def test_multiview_materialization_supports_mixed_aspect_ratios() -> None:
     images = [_rgb_image(height=28, width=42), _rgb_image(height=42, width=28)]
-    preprocessed = preprocess_images(images, mode="pad")
+    preprocessed = preprocess_images(images, mode="pad", **G3T_GRID)
     predictions = MultiviewModelPredictions(
         depth=np.ones((1, 2, 518, 518, 1), dtype=np.float32),
         depth_conf=np.ones((1, 2, 518, 518), dtype=np.float32),
@@ -399,7 +402,7 @@ def test_multiview_materialization_supports_mixed_aspect_ratios() -> None:
 @pytest.mark.parametrize("pixel_value", [0, 127, 255])
 def test_common_rgb_materialization_preserves_constant_images(pixel_value: int) -> None:
     rgb = np.full((42, 42, 3), pixel_value, dtype=np.uint8)
-    preprocessed = preprocess_images([rgb], mode="pad")
+    preprocessed = preprocess_images([rgb], mode="pad", **G3T_GRID)
     resized_height, resized_width = preprocessed.images.shape[-2:]
     predictions = MultiviewModelPredictions(
         depth=np.ones((1, 1, resized_height, resized_width, 1), dtype=np.float32),
@@ -423,7 +426,7 @@ def test_common_rgb_materialization_preserves_constant_images(pixel_value: int) 
 
 def test_common_rgb_materialization_stays_within_five_percent_of_float_resize() -> None:
     rgb = _rgb_image(height=48, width=64)
-    preprocessed = preprocess_images([rgb], mode="pad")
+    preprocessed = preprocess_images([rgb], mode="pad", **G3T_GRID)
 
     def model_predictions() -> MultiviewModelPredictions:
         return MultiviewModelPredictions(

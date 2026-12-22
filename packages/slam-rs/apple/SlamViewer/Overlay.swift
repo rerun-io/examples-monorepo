@@ -83,7 +83,7 @@ final class RunModel: ObservableObject {
             }
         }
     }
-    @Published var dataset = "dataforge-euroc-small"
+    @Published var dataset = "dataforge.small.euroc"
     @Published var segment = "euroc__MH_01_easy"
     @Published var cameras = ""
     @Published var downscale = 1
@@ -123,7 +123,7 @@ final class RunModel: ObservableObject {
         preset = next
         switch next {
         case .euroc:
-            dataset = "dataforge-euroc-small"
+            dataset = "dataforge.small.euroc"
             segment = "euroc__MH_01_easy"
             cameras = ""
             downscale = 1
@@ -132,7 +132,7 @@ final class RunModel: ObservableObject {
             configName = "euroc_config.json"
             paceFps = 20.0
         case .arkitscenes:
-            dataset = "dataforge-arkitscenes-small"
+            dataset = "dataforge.small.arkitscenes"
             segment = "arkitscenes__41126458"
             cameras = "cam_00"
             downscale = 3

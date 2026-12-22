@@ -77,6 +77,10 @@ class FakeEntry:
     """Successful segment hidden from listing to simulate a catalog fault."""
     fail: str | None = None
     """Segment whose registration fails."""
+    reject_table: bool = False
+    """Fail table-blueprint registration after the recording blueprint registered."""
+    default: str | None = None
+    """Default recording blueprint id."""
     def register(self, uris: list[str], *, layer_name: str, on_duplicate: OnDuplicateSegmentLayer) -> FakeRegistration:
         self.calls.append((uris, layer_name, on_duplicate))
         results: list[SegmentRegistrationResult] = []
@@ -121,21 +125,28 @@ class FakeEntry:
     def get_blueprint_by_name(self, name: str) -> FakeBlueprint | None:
         return next((FakeBlueprint(uri, self) for uri in self.blueprints if self.names.get(uri) == name), None)
 
-    def register_blueprint(self, uri: str, name: str, *, set_default: bool) -> None:
+    def register_blueprint(self, uri: str, name: str, *, set_default: bool) -> FakeBlueprint:
         assert set_default
         assert "table-" not in uri
-        self._add(uri, name)
+        self.default = uri
+        return self._add(uri, name)
 
-    def register_table_blueprint(self, uri: str, name: str, *, set_default: bool) -> None:
+    def register_table_blueprint(self, uri: str, name: str, *, set_default: bool) -> FakeBlueprint:
         assert set_default
         assert "table-" in uri
-        self._add(uri, name)
+        if self.reject_table:
+            raise RuntimeError("table blueprint rejected")
+        return self._add(uri, name)
 
-    def _add(self, uri: str, name: str) -> None:
+    def set_default_blueprint(self, blueprint: FakeBlueprint) -> None:
+        self.default = blueprint.id
+
+    def _add(self, uri: str, name: str) -> FakeBlueprint:
         if name in {self.names.get(registered) for registered in self.blueprints}:
             raise AssertionError(f"blueprint name {name!r} is taken")  # rerun.catalog.AlreadyExistsError on a real catalog
         self.blueprints.append(uri)
         self.names[uri] = name
+        return FakeBlueprint(uri, self)
 
 
 @dataclass
@@ -184,9 +195,9 @@ def converted(tmp_path: Path) -> Path:
 def test_profiles_are_batched(converted: Path, catalog: dict[str, FakeEntry], replace: bool) -> None:
     """Each profile becomes one dataset with one base-layer batch."""
     register.main(register.Config(catalog_url="catalog", out=(converted,), replace=replace))
-    assert set(catalog) == {"agent-traces-x", "agent-traces-y"}
+    assert set(catalog) == {"agent-traces.x", "agent-traces.y"}
     for profile in ("x", "y"):
-        assert catalog[f"agent-traces-{profile}"].calls == [
+        assert catalog[f"agent-traces.{profile}"].calls == [
             (
                 [(converted / profile / name).resolve().as_uri() for name in ("a.rrd", "b.rrd")],
                 "base",
@@ -236,7 +247,7 @@ def test_missing_rrds_are_nonfatal(converted: Path, catalog: dict[str, FakeEntry
     assert (
         "registered=0 skipped_duplicates=0 errors=0 missing=2" if missing == "both" else "registered=1 skipped_duplicates=0 errors=0 missing=1"
     ) in output
-    assert catalog["agent-traces-x"].segments == (set() if missing == "both" else {"b"})
+    assert catalog["agent-traces.x"].segments == (set() if missing == "both" else {"b"})
 
 
 @pytest.mark.parametrize(("directory", "name", "scheme", "authority", "deleted"), [
@@ -257,10 +268,10 @@ def test_retired_blueprint_ownership(converted: Path, catalog: dict[str, FakeEnt
     retired.parent.mkdir(parents=True, exist_ok=True)
     retired.write_bytes(b"retired blueprint")
     uri: str = f"{scheme}://{authority}{retired.as_uri().removeprefix('file://')}"
-    catalog["agent-traces-x"] = FakeEntry(blueprints=[uri])
+    catalog["agent-traces.x"] = FakeEntry(blueprints=[uri])
     register.main(register.Config(catalog_url="catalog", out=(converted,), profile="x"))
     assert retired.exists() is not deleted
-    assert uri not in catalog["agent-traces-x"].blueprints
+    assert uri not in catalog["agent-traces.x"].blueprints
 
 
 def test_missing_manifest_names_path(tmp_path: Path, catalog: dict[str, FakeEntry]) -> None:
@@ -272,20 +283,20 @@ def test_missing_manifest_names_path(tmp_path: Path, catalog: dict[str, FakeEntr
 
 def test_catalog_must_list_successful_session(converted: Path, catalog: dict[str, FakeEntry]) -> None:
     """A completed registration must be visible under the manifest session ID."""
-    catalog["agent-traces-x"] = FakeEntry(omit="a")
+    catalog["agent-traces.x"] = FakeEntry(omit="a")
     with pytest.raises(RuntimeError, match="a"):
         register.main(register.Config(catalog_url="catalog", out=(converted,), profile="x"))
 
 
 def test_errors_are_reported_per_recording(converted: Path, catalog: dict[str, FakeEntry], capsys: pytest.CaptureFixture[str]) -> None:
     """A wait error still exposes individual failed and successful results."""
-    catalog["agent-traces-x"] = FakeEntry(fail="a", blueprints=["existing"])
+    catalog["agent-traces.x"] = FakeEntry(fail="a", blueprints=["existing"])
     register.main(register.Config(catalog_url="catalog", out=(converted,), profile="x"))
     output: str = capsys.readouterr().out
     assert f"ERROR {(converted / 'x/a.rrd').as_uri()}: bad recording" in output
     assert "registered=1 skipped_duplicates=0 errors=1 missing=0" in output
-    assert len(catalog["agent-traces-x"].blueprints) == 2
-    assert "existing" not in catalog["agent-traces-x"].blueprints
+    assert len(catalog["agent-traces.x"].blueprints) == 2
+    assert "existing" not in catalog["agent-traces.x"].blueprints
     assert not (converted / "x/agent-traces.rbl").exists()
 
 
@@ -312,7 +323,7 @@ def test_blueprint_failure_leaves_no_partial_file(converted: Path, catalog: dict
     with pytest.raises(RuntimeError, match="save failed"):
         register.main(register.Config(catalog_url="catalog", out=(converted,), profile="x"))
     assert set((converted / "x").iterdir()) == before
-    assert not catalog["agent-traces-x"].blueprints
+    assert not catalog["agent-traces.x"].blueprints
 
 
 @pytest.mark.parametrize("failure", ["catalog", "missing"])
@@ -322,7 +333,7 @@ def test_registration_cli_exits_one_on_partial_failure(converted: Path, catalog:
     import sys
 
     if failure == "catalog":
-        catalog["agent-traces-x"] = FakeEntry(fail="a")
+        catalog["agent-traces.x"] = FakeEntry(fail="a")
     else:
         (converted / "x/a.rrd").unlink()
     config = register.Config(catalog_url="catalog", out=(converted,), profile="x")
@@ -351,14 +362,28 @@ def test_multiple_roots_share_one_batch_per_profile(converted: Path, catalog: di
     config: register.Config = tyro.cli(register.Config, args=args + (["--replace"] if replace else []))
     assert config.out == (converted, second)
     assert register.main(config) == register.Summary(6, 1, 0, 0)
-    assert set(catalog) == {"agent-traces-x", "agent-traces-y", "agent-traces-z"}
-    assert catalog["agent-traces-x"].calls == [([
+    assert set(catalog) == {"agent-traces.x", "agent-traces.y", "agent-traces.z"}
+    assert catalog["agent-traces.x"].calls == [([
         (converted / "x/a.rrd").as_uri(), (converted / "x/b.rrd").as_uri(), (second / "x/c.rrd").as_uri(),
     ], "base", OnDuplicateSegmentLayer.REPLACE if replace else OnDuplicateSegmentLayer.SKIP)]
     for name in ("y", "z"):
-        assert len(catalog[f"agent-traces-{name}"].calls) == 1
-    assert "registered=3 skipped_duplicates=1 errors=0 missing=0 dataset=agent-traces-x" in capsys.readouterr().out
+        assert len(catalog[f"agent-traces.{name}"].calls) == 1
+    assert "registered=3 skipped_duplicates=1 errors=0 missing=0 dataset=agent-traces.x" in capsys.readouterr().out
     assert len(list((converted / "x").glob("*.rbl"))) == 2
     assert not list((second / "x").glob("*.rbl"))
     assert len(list((second / "z").glob("*.rbl"))) == 2
     assert register.main(register.Config(catalog_url="catalog", out=(converted, second), profile="z")) == register.Summary(0, 1, 0, 0)
+
+
+def test_failed_table_blueprint_restores_previous_names(converted: Path, catalog: dict[str, FakeEntry]) -> None:
+    """A rejected table blueprint surfaces its own error; the previous blueprints get their names and default back."""
+    config: register.Config = register.Config(catalog_url="catalog", out=(converted,), profile="x")
+    register.main(config)
+    entry: FakeEntry = catalog["agent-traces.x"]
+    before: dict[str, str] = dict(entry.names)
+    previous_default: str | None = entry.default
+    entry.reject_table = True
+    with pytest.raises(RuntimeError, match="table blueprint rejected"):
+        register.main(config)
+    assert {uri: entry.names[uri] for uri in before} == before
+    assert entry.default == previous_default

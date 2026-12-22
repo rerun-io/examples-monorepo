@@ -12,13 +12,18 @@ import rerun as rr
 
 from agent_traces.blueprint import session_blueprint
 from agent_traces.events import Scalar, Session
-from agent_traces.rows import FACT_TYPES, ImageRow, Row, Rows, ScalarRow, TextRow, collect_rows
+from agent_traces.rows import FACT_TYPES, ImageRow, Row, Rows, ScalarRow, TextRow, collect_rows, scalar_series_name
 from agent_traces.writing import atomic_write
 
 PROPERTY_TYPES: dict[str, pa.DataType] = {
-    **dict.fromkeys(("session_id", "profile", "agent", "source_path", "source_sha256", "host", "cwd", "git_branch",
-                     "title", "cli_versions", "models", "provider", "originator", "thread_source", "forked_from", "parent_thread"), pa.string()),
-    **dict.fromkeys(("n_turns", "n_subagents", "n_tool_calls", "n_images", "n_inlined_outputs", "total_input_tokens", "total_output_tokens", "total_cache_read_tokens"), pa.int64()),
+    **dict.fromkeys((
+        "session_id", "profile", "agent", "source_path", "source_sha256", "host", "cwd", "git_branch",
+        "title", "cli_versions", "models", "provider", "originator", "thread_source", "forked_from", "parent_thread",
+    ), pa.string()),
+    **dict.fromkeys((
+        "n_turns", "n_subagents", "n_tool_calls", "n_images", "n_inlined_outputs",
+        "total_input_tokens", "total_output_tokens", "total_cache_read_tokens", "total_cache_creation_tokens", "total_thinking_tokens",
+    ), pa.int64()),
     "total_cost_usd": pa.float64(),
 }
 """Stable catalog types, including properties whose current value is null."""
@@ -71,7 +76,7 @@ def write_session_rrd(session: Session, out: Path, *, host: str | None = None) -
                 send(entity, texts, lambda batch: rr.TextLog.columns(text=[row.text for row in batch], level=[row.level for row in batch],
                                                        color=np.array([row.color for row in batch], dtype=np.uint32)))
             for entity, scalars in rows.scalars.items():
-                recording.log(entity, rr.SeriesLines(names=rows.series_names[entity]), static=True)
+                recording.log(entity, rr.SeriesLines(names=scalar_series_name(entity)), static=True)
                 send(entity, scalars, lambda batch: rr.Scalars.columns(scalars=[row.value for row in batch]))
             for entity, images in rows.images.items():
                 send(entity, images, lambda batch: rr.EncodedImage.columns(blob=[row.blob for row in batch], media_type=[row.media_type for row in batch]))
@@ -84,6 +89,9 @@ def write_session_rrd(session: Session, out: Path, *, host: str | None = None) -
                 recording.send_property("agents", rr.AnyValues(
                     n=pa.array([row.n for row in rows.agents], type=pa.int64()),
                     agent_id=pa.array([row.agent_id for row in rows.agents], type=pa.string()),
+                    parent_agent_id=pa.array([row.metadata.parent_agent_id for row in rows.agents], type=pa.string()),
+                    spawn_call_id=pa.array([row.metadata.spawn_call_id for row in rows.agents], type=pa.string()),
+                    relation=pa.array([row.metadata.relation for row in rows.agents], type=pa.string()),
                     agent_type=pa.array([row.metadata.agent_type for row in rows.agents], type=pa.string()),
                     description=pa.array([row.metadata.description for row in rows.agents], type=pa.string()),
                 ))

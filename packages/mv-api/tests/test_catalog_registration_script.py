@@ -82,6 +82,7 @@ def test_pixi_mac_registration_env_is_mac_only_and_lean() -> None:
 
     assert feature["platforms"] == ["osx-arm64"]
     assert feature["dependencies"] == {
+        "depth-png": {"path": "packages/depth-png"},
         "av": "*",
         "datasets": ">=4.0.0",
         "h5py": ">=3.13.0,<4",

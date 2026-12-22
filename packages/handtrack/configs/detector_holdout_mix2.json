@@ -1,7 +1,7 @@
 {
  "note": "mix-2, frozen 2026-12-01T02:44Z before training. dataforge-gsi-robocap (primary test set): every registered episode of 17 whole hf_shards (a shard is one scene), ~4 % of the 412 shards, picked round-robin over keyword scene types (random.Random(20261201)); training drops every episode of these shards, including ones registered later. dataforge-gen-humanego: mix-1's 40 held-out Gen-HumanEgo episodes (configs/detector_holdout.json), all with hand_mesh. Episode list refreshed 2026-12-01T03:24Z from the training catalog: 173 of 4110 registered episodes (4.2 %), same shards.",
  "segments": {
-  "dataforge-gsi-robocap": [
+  "dataforge.full.gsi-robocap": [
    "gsi-robocap__ep_01d7c1c4f1493f079d8f7372",
    "gsi-robocap__ep_043838aa234220c68805237b",
    "gsi-robocap__ep_0473408330cb275d57a6990b",
@@ -176,7 +176,7 @@
    "gsi-robocap__ep_ffb8184843bd8ba12f08e563",
    "gsi-robocap__ep_fff7d8ac66087147e73a5e84"
   ],
-  "dataforge-gen-humanego": [
+  "dataforge.full.gen-humanego": [
    "gen-humanego__0019a3c2ae424ba3bd89441c89f0acdb",
    "gen-humanego__0054295aa0f24f69848ca0bcee560744",
    "gen-humanego__00774925e45e4076ba5d7536e631df86",
@@ -220,7 +220,7 @@
   ]
  },
  "held_shards": {
-  "dataforge-gsi-robocap": [
+  "dataforge.full.gsi-robocap": [
    "shard-0035",
    "shard-0043",
    "shard-0048",

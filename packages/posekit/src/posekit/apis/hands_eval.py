@@ -102,7 +102,7 @@ EVAL_MODELS: dict[ModelName, EvalModel] = {
 }
 DETNET_TURNS: dict[str, dict[GtDataset, int]] = {
     "detnet": {},
-    "detnet-legacy": {"dataforge-hot3d-quest3": 1, "dataforge-umetrack": 0},
+    "detnet-legacy": {"dataforge.full.hot3d-quest3": 1, "dataforge.full.umetrack": 0},
 }
 """Detector-only DetNet-F entries (no pose stage, detector protocol only): clockwise quarter turns of each subset camera before the
 net; a dataset not listed gets none. ``detnet`` = trained on every camera as stored (handtrack since 2026-12-03), so no turns;

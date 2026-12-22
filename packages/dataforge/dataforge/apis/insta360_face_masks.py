@@ -29,7 +29,7 @@ from rerun.catalog import CatalogClient, DatasetEntry
 from simplecv.catalog_layers import LENS_MASK_LAYER, register_layer, registered_layer_files
 from simplecv.run_record import RunStart, start_run, write_run_record
 
-from dataforge import paths, schema, writing
+from dataforge import paths, schema, tiers, writing
 from dataforge.datasets import insta360_cube as cube
 from dataforge.datasets.insta360 import CUBE_LAYER, FACE_CAMS, RIG, LensCameras, cameras_from_recording, layer_device
 
@@ -39,13 +39,16 @@ class Config:
     """Join a segment's lens mask layer into its cube faces and register the face mask layer, all through the catalog."""
 
     segment: str
-    """The Insta360 segment (``insta360__<clip>``), in the catalog dataset ``dataforge-insta360``, with its base, cube and lens_mask layers."""
+    """The Insta360 segment (``insta360__<clip>``), with its base, cube and lens_mask layers."""
     catalog_url: str
     """The catalog; it holds the layers as files at paths this host reads too."""
     output_dir: Path
     """The face mask layer is ``<output_dir>/<segment>.rrd``, visible at the same path to the catalog server."""
     device: Literal["cuda", "cpu"] | None = None
     """Where the faces are gathered (``insta360_cube.MaskJoin``); default ``cuda`` when torch sees a GPU."""
+    dataset: str | None = None
+    """The catalog dataset holding the segment; None for ``dataforge.full.<prefix>`` (``dataforge.full.insta360``). A tier's
+    dataset such as ``dataforge.small.insta360`` has to be named."""
 
 
 def face_statics(faces: Path) -> dict[int, dict[str, object]]:
@@ -160,7 +163,7 @@ def main(config: Config) -> None:
         ValueError: If the catalog lacks one of the three layers as a file, or the output is another layer's file.
     """
     run: RunStart = start_run(config, source=Path(__file__))
-    entry: DatasetEntry = CatalogClient(config.catalog_url).get_dataset(name=f"dataforge-{config.segment.split('__', 1)[0]}")
+    entry: DatasetEntry = CatalogClient(config.catalog_url).get_dataset(name=config.dataset or tiers.catalog_name(config.segment.split("__", 1)[0], "full"))
     files: dict[str, Path] = registered_layer_files(entry, config.segment)
     needed: tuple[str, ...] = (paths.BASE_LAYER, CUBE_LAYER, LENS_MASK_LAYER)
     missing: list[str] = [layer for layer in needed if layer not in files]

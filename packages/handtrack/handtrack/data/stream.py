@@ -158,7 +158,7 @@ class KeyNetAugment:
 class StreamConfig:
     """How to build a ``CatalogStream`` (tyro-friendly)."""
 
-    datasets: tuple[DatasetName, ...] = ("dataforge-umetrack", "dataforge-show3d")
+    datasets: tuple[DatasetName, ...] = ("dataforge.full.umetrack", "dataforge.full.show3d")
     split: SplitName = "train"
     """Our split (``catalog.select_split``); ignored when ``segment_ids`` is set."""
     segment_ids: tuple[str, ...] = ()

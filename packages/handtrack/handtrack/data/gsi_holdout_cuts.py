@@ -4,7 +4,7 @@ episodes (``configs/detector_holdout_mix2.json``, whole hf_shards), every camera
 
 from handtrack.data.keynet_holdout_cuts import HoldoutCut
 
-GSI_ROBOCAP: str = "dataforge-gsi-robocap"
+GSI_ROBOCAP: str = "dataforge.full.gsi-robocap"
 GSI_HOLDOUT_SEGMENTS: tuple[str, ...] = (
     "gsi-robocap__ep_15153fabbc702f39185aa999",
     "gsi-robocap__ep_259c1485aa06307aaefb98c4",

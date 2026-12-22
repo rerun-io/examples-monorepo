@@ -23,7 +23,7 @@ JPEG_QUALITY: int = 90
 class Config:
     rr_config: RerunTyroConfig
     catalog_url: str = SPARK_CATALOG
-    dataset: str = "dataforge-mamma-markerless-dance"
+    dataset: str = "dataforge.full.mamma-markerless-dance"
     segment_id: str = "mamma-markerless-dance__140725_Breakdancemarkers_Improv_2_03686_1_1_1"
     frame_start: int = 0
     num_frames: int = 16

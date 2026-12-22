@@ -27,12 +27,9 @@ from serde.json import from_json, to_json
 from colsfm.export import EVERY_FRAME_METADATA_SUBPATH, KEYFRAME_METADATA_SUBPATH, SPARSE_DIR_NAME, write_colmap_model, write_tum_file
 from colsfm.frames_meta import FRAMES_META_NAME, FramesMeta, read_frames_meta, write_frames_meta
 from colsfm.geometry import TumPose, parse_tum_line, rigid3d_from_matrix, transform_pose
-from colsfm.rigid_fit import RigidAlignment, align_rigid
+from colsfm.rigid_fit import robust_similarity
 from colsfm.run_lifecycle import SUMMARY_NAME
 from colsfm.run_report import PipelineSummary, PriorAlignment
-
-OUTLIER_FACTOR: Final[float] = 3.0
-"""The refit drops cameras whose first-fit residual exceeds this many times the median residual."""
 
 SKIPPED_ENTRIES: Final[frozenset[str]] = frozenset({"database.db", "colsfm.rrd"})
 """Not copied into a new run directory: the database is linked (GBs on a long run), the layer is rewritten."""
@@ -48,10 +45,7 @@ def fit_prior_alignment(estimate_xyz: Float64[ndarray, "n 3"], prior_xyz: Float6
     Returns:
         The fit and its residuals.
     """
-    first: RigidAlignment = align_rigid(estimate_xyz, prior_xyz, estimate_scale=True)
-    residual: Float64[ndarray, " n"] = np.linalg.norm(first.apply(estimate_xyz) - prior_xyz, axis=1)
-    keep: ndarray = residual <= OUTLIER_FACTOR * max(float(np.median(residual)), 1e-9)
-    fit: RigidAlignment = align_rigid(estimate_xyz[keep], prior_xyz[keep], estimate_scale=True) if int(keep.sum()) >= 3 else first
+    fit, keep = robust_similarity(estimate_xyz, prior_xyz)
     kept_residual: Float64[ndarray, " k"] = np.linalg.norm(fit.apply(estimate_xyz[keep]) - prior_xyz[keep], axis=1)
     rotation: pycolmap.Rotation3d = rigid3d_from_matrix(fit.target_R_source, np.zeros(3)).rotation
     return PriorAlignment(

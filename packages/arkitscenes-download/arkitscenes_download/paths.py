@@ -1,7 +1,7 @@
 """The ARKitScenes layer contract that CA-1M, prompt-da, gauss-surf and zipdepth share: entity paths, layer names, ids.
 
 The segments come from the dataforge ``arkitscenes`` dataset (``packages/dataforge/docs/arkitscenes.md``): recording id
-``arkitscenes__<video_id>``, catalog ``dataforge-arkitscenes``, entity paths per exoego:v2
+``arkitscenes__<video_id>``, catalog ``dataforge.full.arkitscenes``, entity paths per exoego:v2
 (``packages/simplecv/docs/exoego_schema.md``). dataforge depends on this package and its ARKitScenes writer imports the
 ARKitScenes values from here (depth scale, confidence classes, entity paths, video layers), so writer and readers move
 together. The generic dataforge names (``TIMELINE``, ``APPLICATION_ID``, the layer names) restate ``dataforge.schema``,
@@ -17,7 +17,7 @@ APPLICATION_ID: Final[str] = "dataforge"
 """``dataforge.writing.APPLICATION_ID``: the derived layers stack on dataforge's base layer."""
 DATASET: Final[str] = "arkitscenes"
 """dataforge dataset name: the prefix of every recording id."""
-CATALOG_NAME: Final[str] = f"dataforge-{DATASET}"
+CATALOG_NAME: Final[str] = f"dataforge.full.{DATASET}"
 """The catalog dataset ``dataforge-register arkitscenes`` creates."""
 DEFAULT_CATALOG_URL: Final[str] = "rerun+http://127.0.0.1:51235"
 """gRPC URL of a locally running ``rerun server`` catalog."""

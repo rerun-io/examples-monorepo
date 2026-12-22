@@ -91,14 +91,14 @@ CENTRE_MARGIN: float = 0.5
 
 
 DATASET_SPECS: dict[str, tuple[tuple[str, ...], CatalogCodecName, LabelKind, int, float | None]] = {
-    "dataforge-umetrack": (tuple(f"/world/rig_00/cam_0{i}" for i in range(4)), "av1", "hand_model", 0, None),
-    "dataforge-show3d": (("/world/rig_01/cam_00", "/world/rig_01/cam_01"), "av1", "hand_model", 4, None),
+    "dataforge.full.umetrack": (tuple(f"/world/rig_00/cam_0{i}" for i in range(4)), "av1", "hand_model", 0, None),
+    "dataforge.full.show3d": (("/world/rig_01/cam_00", "/world/rig_01/cam_01"), "av1", "hand_model", 4, None),
     "gsi-six-view": (tuple(f"/world/rig_00/cam_0{i}" for i in range(6)), "hevc", "coco133", 8, None),
-    "dataforge-gen-humanego-subset": (tuple(f"/world/rig_00/cam_0{i}" for i in range(6)), "h264", "coco133", 14, 0.8),
-    "dataforge-hot3d-quest3": (("/world/rig_00/cam_00", "/world/rig_00/cam_01"), "av1", "hand_model", 6, None),
-    "dataforge-hocap": (tuple(f"/world/rig_0{i}/cam_00" for i in range(8)), "av1", "coco133_mano", 32, None),
-    "dataforge-gsi-robocap": (tuple(f"/world/rig_00/cam_0{i}" for i in range(6)), "hevc", "coco133", 20, None),
-    "dataforge-gen-humanego": (tuple(f"/world/rig_00/cam_0{i}" for i in range(6)), "h264", "coco133_mesh", 26, 0.8),
+    "dataforge.full.gen-humanego-subset": (tuple(f"/world/rig_00/cam_0{i}" for i in range(6)), "h264", "coco133", 14, 0.8),
+    "dataforge.full.hot3d-quest3": (("/world/rig_00/cam_00", "/world/rig_00/cam_01"), "av1", "hand_model", 6, None),
+    "dataforge.full.hocap": (tuple(f"/world/rig_0{i}/cam_00" for i in range(8)), "av1", "coco133_mano", 32, None),
+    "dataforge.full.gsi-robocap": (tuple(f"/world/rig_00/cam_0{i}" for i in range(6)), "hevc", "coco133", 20, None),
+    "dataforge.full.gen-humanego": (tuple(f"/world/rig_00/cam_0{i}" for i in range(6)), "h264", "coco133_mesh", 26, 0.8),
 }
 """Datasets the producers read: cameras, codec, label path, first unique camera id, and the coco133 trust score.
 HOT3D is evaluation only (its catalog split has no training segments)."""

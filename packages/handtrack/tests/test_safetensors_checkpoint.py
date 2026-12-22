@@ -10,7 +10,7 @@ from handtrack.train.checkpoint import TrainingState, load_checkpoint, save_chec
 from handtrack.train.safetensors_checkpoint import ModelCard, load_model, load_training_state, save_model, save_training_state
 
 CARD: ModelCard = ModelCard(version="train-640", input_convention="as_stored", run_id="detnet-300k", step=2, git_sha="e388ad89b",
-                            source_sha256="0" * 64, eval={"dataforge-umetrack/recall@0.5": 0.5})
+                            source_sha256="0" * 64, eval={"dataforge.full.umetrack/recall@0.5": 0.5})
 
 
 def batch(seed: int) -> Tensor:

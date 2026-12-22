@@ -95,7 +95,7 @@ def test_an_endless_detnet_producer_whose_every_frame_loses_its_labels_raises(mo
     import handtrack.data.rerun_source as rerun_source
     from handtrack.data.label_fields import LabelColumns
 
-    spec = rerun_source.source_spec("dataforge-hocap", 0)
+    spec = rerun_source.source_spec("dataforge.full.hocap", 0)
     cameras = spec.cameras
     columns = LabelColumns(uv=tuple(f"{c}/pinhole/coco133_uv:Points2D:positions" for c in cameras),
                            uv_weight=tuple(f"{c}/pinhole/coco133_uv:simplecv.KeypointConfidence2D:confidences" for c in cameras), confidence=None, score=None,
@@ -110,7 +110,7 @@ def test_an_endless_detnet_producer_whose_every_frame_loses_its_labels_raises(mo
     monkeypatch.setattr(rerun_source, "video_source", lambda dataset, path: VideoSource(path, {}))  # the fake dataset has no schema
     monkeypatch.setattr(rerun_source, "dataset_clock", lambda dataset, clock: clock)
     producer = rerun_source.nvdec_producer(spec, ["s"], dataset=object.__new__(DatasetEntry), device=torch.device("cpu"), endless=True)
-    with pytest.raises(ValueError, match=r"dataforge-hocap: .*no training sample.*\['s'\]"):
+    with pytest.raises(ValueError, match=r"dataforge.full.hocap: .*no training sample.*\['s'\]"):
         next(producer(0))
 
 
@@ -156,9 +156,9 @@ def test_an_endless_keynet_producer_whose_every_crop_is_rejected_raises(monkeypa
     monkeypatch.setattr("handtrack.data.rerun_source.dataset_clock", lambda dataset, clock: clock)
     monkeypatch.setattr(dataloader, "RerunIterableDataset", _Stream)
     monkeypatch.setattr(dataloader, "DataSource", lambda *args, **kwargs: None)
-    cuts = keynet_rerun.stream_cuts("dataforge-umetrack", 0, ["s"], dataset=object.__new__(DatasetEntry), device=torch.device("cpu"), augments=[KeyNetAugment()],
+    cuts = keynet_rerun.stream_cuts("dataforge.full.umetrack", 0, ["s"], dataset=object.__new__(DatasetEntry), device=torch.device("cpu"), augments=[KeyNetAugment()],
                                     seed=0, endless=True)
-    with pytest.raises(ValueError, match=r"dataforge-umetrack: .*no training sample.*\['s'\]"):
+    with pytest.raises(ValueError, match=r"dataforge.full.umetrack: .*no training sample.*\['s'\]"):
         next(cuts(0))
     assert len(cut) == cameras  # one pass: every camera of the one group reached the cut
 

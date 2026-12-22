@@ -44,15 +44,19 @@ Predict per-pixel surface normal direction. Defined in `monopriors/models/surfac
 Base class: `BaseNormalPredictor`
 Output: `SurfaceNormalPrediction(normal_hw3, confidence_hw1)`
 
-### Multi-view geometry (VGGT / G3T)
+### Multi-view geometry (LoopMap / VGGT / G3T)
 
 Recovers camera poses and dense depth from unposed image collections. The common data model lives in `monopriors/models/multiview/multiview_model.py`; backend loading and pose conventions live in `multiview_predictor.py`.
 
 | Predictor class | Model | Source |
 |---|---|---|
-| `MultiviewPredictor` | VGGT or gravity-aligned G3T | Selected by `MultiviewPredictorConfig.model_name` |
+| `MultiviewPredictor` | LoopMap (default), VGGT, or gravity-aligned G3T | Selected by `MultiviewPredictorConfig.model_name` |
 
 Output: one `MultiviewPred` per camera containing RGB, depth, confidence, and calibrated intrinsics/extrinsics. Point clouds are materialized separately from these predictions.
+
+Each backend declares its input grid (`input_size`, `patch_size`): VGGT and G3T take 518 px on patch 14, LoopMap 512 px on patch 16.
+
+**LoopMap** ([facebookresearch/loopmap](https://github.com/facebookresearch/loopmap), weights `facebook/loopmap` pinned to a revision, FAIR noncommercial licence, gated) is a post-trained VGGT-Ω that runs its aggregator several times. It is the default backend of `MultiviewPredictorConfig`, the CLIs and both Gradio apps; without access to the gated weights, loading fails with a message that names the repo and says how to pick `vggt` instead. `MultiviewPredictorConfig.loopmap` sets the pass count (default 4, exactly 4 passes) and opt-in adaptive stopping (stops early once the latent tokens settle; `loops` is then the upper bound); both are read per call, so changing them reuses the loaded model. LoopMap's `accelerate` / `memory_efficient` presets are fixed at load, and a change reloads the predictor (each backend names its load-time settings in `load_settings`). LoopMap has no confidence head: its predictions carry `confidence_mask=None` and a `valid_mask` that drops depth edges, and `run_multiview_geometry` keeps every valid pixel instead of a confidence percentile. Like VGGT it predicts no gravity, so up is estimated from the cameras (the base-class default; only G3T keeps its predicted gravity). Where gravity from the model is required, use G3T: `calibrate_synced_videos --gravity model` accepts only `g3t`, and exo-calib uses G3T on purpose. LoopMap's Triton kernels find `ptxas` through the activated pixi environment: run it with `pixi run` (or direnv), since the env's Python started without activation fails Triton's probe on Blackwell and falls back to slower PyTorch kernels. At load the backend prints which kernel backend `accelerate` resolved to, and warns on CUDA when it is not Triton.
 
 ### Depth completion
 
@@ -135,7 +139,7 @@ monopriors/
     metric_depth/                 # Metric depth predictors + factory
     relative_depth/               # Relative depth predictors + factory
     surface_normal/               # Normal predictors + factory
-    multiview/                    # VGGT/G3T multi-view geometry
+    multiview/                    # LoopMap/VGGT/G3T multi-view geometry
     depth_completion/             # PromptDA depth completion
     monoprior/                    # Composite model (depth + normals)
       monoprior_models.py         # MonoPriorModel / DsineAndUnidepth
@@ -213,15 +217,15 @@ RGB image (h, w, 3)
   → log to Rerun (pinhole + image + depth + points)
 ```
 
-### Multi-view (VGGT / G3T)
+### Multi-view (LoopMap / VGGT / G3T)
 
 ```
 Image set [N images]
-  → preprocess (crop/pad to 518px width, divisible by 14)
+  → preprocess (crop/pad to the backend's grid: 518 px / patch 14, LoopMap 512 px / patch 16)
   → selected backend → backend-neutral tensor predictions
       ├── pose_encoding_to_extri_intri → camera poses
       ├── depth maps per view
-      └── confidence masks
+      └── confidence masks (LoopMap: depth-edge masks instead)
   → normalize the backend's world convention to +Z up
   → multidepth_to_points → combined point cloud
   → [optional] MoGe refinement via scale-shift alignment

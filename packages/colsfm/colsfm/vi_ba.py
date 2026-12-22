@@ -14,7 +14,7 @@ from jaxtyping import Float64
 from numpy import ndarray
 
 from colsfm.imu import ImuEdge, ImuTrack, preintegrate_rig_frames
-from colsfm.mapping import SolverFailure, ba_config, fixed_sensor_poses_preserved
+from colsfm.mapping import SolverFailure, ba_config, ceres_rig_adjuster, fixed_sensor_poses_preserved
 from colsfm.point_filters import filter_after_bundle_adjustment, filter_past_rational_pole
 from colsfm.reconstruction import RigReference, rig_from_world
 from colsfm.run_report import ViBaReport
@@ -186,8 +186,8 @@ def refine_visual_inertial(
     )
     ba.ceres.solver_options.num_threads = num_threads
     summary = pyceres.SolverSummary()
-    with fixed_sensor_poses_preserved(rec, ba):
-        problem: pyceres.Problem = pycolmap.create_default_ceres_bundle_adjuster(ba, cfg, rec).problem
+    with fixed_sensor_poses_preserved(rec, ba), ceres_rig_adjuster(ba, cfg, rec) as adjuster:
+        problem: pyceres.Problem = adjuster.problem
         add_imu_factors(problem, edges, frames, imu_from_ref, poses, states, gravity, log_scale)
         solver: pyceres.SolverOptions = vi_ba_solver_options(
             ba, cfg, problem, num_threads=num_threads, max_num_iterations=max_num_iterations

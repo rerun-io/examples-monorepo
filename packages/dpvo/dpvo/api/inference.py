@@ -340,7 +340,11 @@ def load_intrinsics_model() -> Any:
 
 def estimate_intrinsics(bgr_b3hw: UInt8[Tensor, "b 3 h w"], model: Any) -> Float32[Tensor, "4"]:
     """Median ``[fx, fy, cx, cy]`` in pixels of the batch's MoGe-2 intrinsics."""
+    from monopriors.models.moge_v2 import MoGeV2TorchPredictor, MoGeV2TrtPredictor
+
     rgb_bhw3: UInt8[Tensor, "b h w 3"] = bgr_b3hw.flip(1).permute(0, 2, 3, 1).contiguous()
+    if isinstance(model, MoGeV2TrtPredictor) and not model.serves((rgb_bhw3.shape[1], rgb_bhw3.shape[2])):
+        model = MoGeV2TorchPredictor(encoder="vitl", heads="geometry")  # the engine holds aspects 1:2 to 2:1
     with torch.inference_mode():
         K_norm_b33: Float32[Tensor, "b 3 3"] = model.predict_geometry(rgb_bhw3).intrinsics_b33
     height, width = bgr_b3hw.shape[-2:]

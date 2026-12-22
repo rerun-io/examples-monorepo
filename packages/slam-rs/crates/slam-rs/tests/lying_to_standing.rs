@@ -326,3 +326,35 @@ fn lying_to_standing_initialized_on_floor_recovers_with_1deg_gravity_and_replay_
         "post-recovery standing+walk 4-DoF ATE too high: {standing_ate:.4} m"
     );
 }
+
+#[test]
+fn replay_guard_false_neither_defers_startup_nor_resets_on_visual_loss() {
+    // Guarded, `BlankFloor` defers its first framesets and `TexturedFloorWithShock` resets once (tests above).
+    for mode in [
+        LyingToStandingMode::BlankFloor,
+        LyingToStandingMode::TexturedFloorWithShock,
+    ] {
+        let fixture = lying_to_standing_fixture(mode);
+        let framesets = fixture.input.clip.framesets;
+        let run = run_replay(
+            fixture.input,
+            fixture.config,
+            ReplayOptions {
+                backend: Backend::Cpu,
+                threads: 2,
+                guard: false,
+                ..ReplayOptions::default()
+            },
+            None,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            run.track_ms.len(),
+            framesets,
+            "{mode:?}: deferred a frameset"
+        );
+        assert!(run.resets.is_empty(), "{mode:?}: {:?}", run.resets);
+        assert!(!run.published.is_empty(), "{mode:?}: published no pose");
+    }
+}

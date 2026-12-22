@@ -39,7 +39,7 @@ LAYER: str = "init_roma"
 class Config:
     catalog_url: str = SPARK_CATALOG
     """Catalog that holds the source segment (read only)."""
-    dataset: str = "dataforge-mamma-markerless-dance"
+    dataset: str = "dataforge.full.mamma-markerless-dance"
     segment_id: str = "mamma-markerless-dance__140725_Breakdancemarkers_Improv_2_03686_1_1_1"
     frame_start: int = 99
     """First frame of the training window (source ``frame_index``)."""
@@ -76,7 +76,7 @@ def companion_dataset(config: Config) -> str:
     """The local dataset that takes layers for ``config.dataset``."""
     if config.companion_dataset is not None:
         return config.companion_dataset
-    return "open4dgs-mamma" if config.dataset.startswith("dataforge-mamma") else config.dataset
+    return "open4dgs-mamma" if config.dataset.split(".")[-1].startswith("mamma") else config.dataset
 
 
 def spread_cameras(names: tuple[str, ...], centres: Float32[ndarray, "c 3"], count: int) -> tuple[str, ...]:

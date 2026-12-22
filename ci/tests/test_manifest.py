@@ -22,6 +22,12 @@ def test_every_feature_declares_platforms() -> None:
     assert not missing, "Features without platforms:\n" + "\n".join(missing)
 
 
+def test_pypi_options_reach_the_environments() -> None:
+    """A root [pypi-options] table is the default feature's, and every environment sets no-default-feature: its overrides
+    would do nothing (the fsspec one did not stop the conflict of issue #34)."""
+    assert "pypi-options" not in MANIFEST, "Move the root [pypi-options] to [workspace.pypi-options]"
+
+
 def test_one_torchcodec_and_one_ffmpeg() -> None:
     """Only feature.torchcodec declares torchcodec; every environment but robocap-recorder composes feature.ffmpeg."""
     declaring: list[str] = sorted(name for name, feature in MANIFEST["feature"].items() if "torchcodec" in feature.get("dependencies", {}))

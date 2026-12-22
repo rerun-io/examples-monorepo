@@ -19,7 +19,7 @@ from handtrack.models.keynet import KeyNetF  # noqa: E402
 from handtrack.models.onnx_graphs import pick_golden  # noqa: E402
 from handtrack.train.checkpoint import export_weights  # noqa: E402
 
-DATASETS: tuple[str, ...] = ("dataforge-umetrack", "gsi-six-view")
+DATASETS: tuple[str, ...] = ("dataforge.full.umetrack", "gsi-six-view")
 
 
 def synthetic_holdout(rows: int, dataset: Int64[Tensor, "n"], variant: Int64[Tensor, "n"]) -> KeyNetHoldout:

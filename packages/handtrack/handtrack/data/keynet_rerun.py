@@ -99,8 +99,8 @@ SegmentMeshes: TypeAlias = tuple[Int64[ndarray, "m"], Float32[Tensor, "m 2 v 3"]
 """The rows of a truth table that have a mesh read, both hands' vertices there, and which are finite."""
 NVDEC_SLICE: int = 16
 """Frames converted to RGB per call (16 x 1080p = 100 MB of uint8); the luma transform takes them ``simplecv.ops.gpu_image.GREY_CHUNK`` at a time."""
-FETCH_BLOCK_SIZE: dict[str, int] = {"dataforge-show3d": 512, "gsi-six-view": 128, "dataforge-gen-humanego-subset": 128, "dataforge-gsi-robocap": 256,
-                                     "dataforge-gen-humanego": 256}
+FETCH_BLOCK_SIZE: dict[str, int] = {"dataforge.full.show3d": 512, "gsi-six-view": 128, "dataforge.full.gen-humanego-subset": 128, "dataforge.full.gsi-robocap": 256,
+                                     "dataforge.full.gen-humanego": 256}
 """Frames per dataloader block (default 1024). The dataloader decodes every camera of a block before yielding it, at native
 resolution here (KeyNet crops need the detail): six 1080p cameras cost 12.4 MB per frame, so a block of 128 holds about 1.5 GB and one
 of 256 about 3 GB (the six-camera datasets; 1,024 ran out of a 14 GB training budget)."""

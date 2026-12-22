@@ -11,9 +11,9 @@
   32-camera IOI rigs and four iPhones. Access needs an MPI account. The six MPI collections (~221 GB, every video HEVC Rext
   4:4:4 CRF 16 at 30 fps) were downloaded 2026-07-27..29 to the raw root (`mamma/`) and verified complete. MammaSyn, the
   synthetic WebDataset part, is in [mamma-syn.md](mamma-syn.md).
-- One command, one catalog dataset per family (`--family`): `dataforge-mamma-eval` (`mamma_eval_singles`, `_extra`, `_dance`:
-  MoSh++ ground truth from Vicon markers), `dataforge-mamma-markerless-dance`, `dataforge-mamma-markerless-multiple-people` and
-  `dataforge-mamma-markerless-iphones` (the MAMMA model's own predictions). Identity `mamma-<family>__<path>`: the sequence
+- One command, one catalog dataset per family (`--family`): `dataforge.<tier>.mamma-eval` (`mamma_eval_singles`, `_extra`, `_dance`:
+  MoSh++ ground truth from Vicon markers), `dataforge.<tier>.mamma-markerless-dance`, `dataforge.<tier>.mamma-markerless-multiple-people` and
+  `dataforge.<tier>.mamma-markerless-iphones` (the MAMMA model's own predictions). Identity `mamma-<family>__<path>`: the sequence
   directory under its collection, after the eval set's short name for eval (`mamma-eval__singles__230929_WhiteRabbit_CatchBall_50048_1`,
   `mamma-markerless-iphones__indoors__crossing_arms`).
 - Rig `NN` is the sequence's `NN`-th camera in name order (`IOI_01` is rig 1; the iPhones `A001`–`D001` are rigs 1–4), each one

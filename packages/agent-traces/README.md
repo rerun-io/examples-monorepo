@@ -1,6 +1,6 @@
 # agent-traces
 
-Convert Claude Code and Codex session transcripts into Rerun recordings: one `.rrd` per session.
+Convert Claude Code, Codex, Antigravity CLI (`agy`) and opencode sessions into Rerun recordings: one `.rrd` per session.
 You can then open a session in the Rerun viewer, or register many sessions on a Rerun catalog and query them together.
 
 Recordings hold full transcripts and tool outputs, which may include secrets. Treat converted files as sensitive.
@@ -14,7 +14,7 @@ Read the catalog with `event` to retain repeated `wall` timestamps; use `wall` f
 | Entity (family) | Typed columns | Notes |
 | --- | --- | --- |
 | Temporal rows | `wall` timestamp; `event` integer sequence | Transcript timestamps stay unchanged, including repeats. A unique event number follows wall order with a stable emission-order tie-break across all families, including turns. The catalog reader keeps only one row per index value. |
-| All content rows | `agent_id`; `turn_id`, `call_id`, `model`, `effort` when supplied | IDs, model and effort are strings. Child `turn_id` inherits the main turn of an explicit spawn call; without that link, it uses the main [human prompt, next human prompt) interval containing the row. It is empty when no parent turn is known. `metadata_json` keeps source line, prompt/message IDs and provider extras. Large payload strings stay in `input_json`, `tool_use_result_json`, and Codex `native_json`, never in `metadata_json`. |
+| All content rows | `agent_id`; `turn_id`, `call_id`, `model`, `effort` when supplied | IDs, model and effort are strings. Child `turn_id` inherits the main turn of an explicit spawn call (including parent lineage); without an explicit spawn link, it pins to the main [human prompt, next human prompt) interval active at the child's first event. It is empty when no parent turn is known. `metadata_json` keeps source line, prompt/message IDs and provider extras. Large payload strings stay in `input_json`, `tool_use_result_json`, and Codex `native_json`, never in `metadata_json`. |
 | `conversation/<role>` | TextLog text, severity, colour; shared facts above | Full user, assistant, injected, inter-agent, thinking, and compaction text. Child rows share the entity, start with `[a<n>] `, and use a darker role colour. Encrypted inter-agent parts retain a size placeholder. |
 | `conversation/current` | Markdown text; shared facts | Latest main-agent message with role and time; thinking stays in its own view. |
 | `tools` | Strings `tool`, `phase`, `kind`, `input_json`, `tool_use_result_json`; bool `is_error`; float64 `elapsed_ms`; shared facts | One row per model call or output part; `phase` is `call` or `result`, and calls set `is_error=false`. Tool names are values, including `mcp/<server>/<tool>`. Unknown elapsed time is null. Spawned `child_agent_id` stays in `metadata_json`. Output replays are deduplicated only when an explicit output ID is present; repeated text at later source lines is retained. Codex calls keep their raw arguments or scripts and raw outputs. |
@@ -27,8 +27,8 @@ Read the catalog with `event` to retain repeated `wall` timestamps; use `wall` f
 | `lifecycle/workflows`, `lifecycle/workflow_scripts` | TextLog; shared facts | Claude `workflows/wf_*.json` sidecars retain the full run document: status, errors, results, phases, logs and token totals. Scripts from `workflows/scripts/*.js` are shown verbatim, never executed. Both enter the inventory and fingerprint. Runs use their reported time; scripts and untimed runs use the earliest timed event across the session, children and workflows. Sidecars without any timed event cause a source-naming error. |
 | `turns` | TextLog; strings `turn_id`, `model`, `effort`, `agent_id`; int64 `turn_index`, `n_tool_calls`, `n_assistant_messages`, `n_images`, all token counters; float64 `elapsed_ms` | One row per human prompt; only human prompts start or name turns. Elapsed time runs from the prompt to the last assistant, thinking, tool or usage activity. Rows at or after the next human prompt join the next turn; injected/context rows do not extend elapsed time. Source line and prompt ID stay in `metadata_json`. Missing turn model/effort is an empty string. |
 | `turns/elapsed_ms`, `turns/output_tokens`, `turns/tool_calls` | Float scalar; shared facts | Main-session turn summaries. |
-| `agents` property table | `n`, `agent_id`, `agent_type`, `description` | Static child inventory; time-ordered `n` maps `[a<n>]` to the source identity. Claude discovers workflow subagents recursively; `.meta.json` labels enter the inventory and fingerprint. |
-| Session properties | Typed session ID, agent (`claude` or `codex`), profile, host, working directory, git branch, CLI versions, models, counts | Static, like scalar series labels. Start time is the first session event. Claude replays increment `property:skipped:replayed_record`. Codex totals come from the last available thread snapshot and are null when unknown. |
+| `agents` property table | `n`, `agent_id`, `parent_agent_id`, `spawn_call_id`, `relation`, `agent_type`, `description` | Static child inventory; time-ordered `n` maps `[a<n>]` to the source identity, parent lineage (`""` for direct children of main) and spawn call link. Depth and active time spans are query-time derivations from `parent_agent_id` and the child rows. Claude discovers workflow subagents recursively; `.meta.json` labels (`agentType`, `description`, `toolUseId`) enter the inventory and fingerprint. |
+| Session properties | Typed session ID, agent (`claude`, `codex`, `antigravity` or `opencode`), profile, host, working directory, git branch, CLI versions, models, counts, token totals | Static, like scalar series labels. Start time is the first session event. Claude replays increment `property:skipped:replayed_record`. Session token totals (`total_input_tokens`, `total_output_tokens`, `total_cache_read_tokens`, `total_cache_creation_tokens`, `total_thinking_tokens`) are always derived from leaf `usage/*` samples across the whole tree (null when absent). opencode `total_cost_usd` sums the whole session tree. |
 
 Claude tool references retain their names. Offloaded text is read without newline translation; missing files leave the preview and increment `property:skipped:offloaded_output_missing`.
 
@@ -54,6 +54,24 @@ Filter with `--project`, `--session-id`, or `--since YYYY-MM-DD`. `--project` ma
 
 To convert one transcript, use `agent-traces-convert --session <file>.jsonl --out <file>.rrd`. Single-file Codex conversion reads every rollout header in the home to find children. Invalid input layouts return exit status 1 without creating output files.
 
+## Antigravity CLI and opencode
+
+Both readers map their sessions onto the same entities as Claude and Codex; `convert-all` detects them by home layout.
+
+- **Antigravity CLI** (`agy`, which also runs Neon): pass `--home ~/.gemini/antigravity-cli --profile antigravity`.
+  Each conversation is read from `brain/<id>/.system_generated/logs/transcript_full.jsonl`; the protobuf
+  `conversations/<id>.db` is not read, and a conversation without that log is skipped as `no_transcript`.
+  Subagents fold under their parent through `conversation_summaries.db`, which also gives the title and workspace.
+  Tool calls carry no ID: each result step answers the oldest open call of the preceding response, so calls get IDs
+  `<step>.<n>`. Steps have whole-second timestamps and no execution time, so tool elapsed is unknown.
+  Media references in steps are counted as `property:skipped:media_reference`, not inlined.
+- **opencode**: pass `--home ~/.local/share/opencode --profile opencode`. All sessions share `opencode.db`; the reader
+  copies it with its WAL files and reads `session_v2`, `session_message` and `session_part` from the copy. A database
+  with only the older `session` tables is skipped as `opencode_v1_schema`. Each session is fingerprinted by its own rows,
+  so a change to one session converts only that one again. Child sessions fold under their root. Tool elapsed runs
+  from execution start to completion; file outputs are counted as `property:skipped:tool_file_output`.
+  `agent-traces-convert` cannot select one session from the shared database: use `convert-all --session-id`.
+
 ## Profiles
 
 The profile is the home folder's name without the dot: `~/.claude` gives `claude`, and `~/.codex` gives `codex`.
@@ -71,7 +89,8 @@ pixi run -e agent-traces rerun server --host 127.0.0.1
 pixi run -e agent-traces agent-traces-register --catalog-url <catalog-url> --out ~/agent-traces/<computer-a> ~/agent-traces/<computer-b>
 ```
 
-Profiles are the union across the supplied roots. Each profile becomes one dataset, `agent-traces-<profile>`, with one registration batch and one segment per session. Roots are processed in argument order; if a session appears in several roots, the first copy wins and later copies count as skipped duplicates, including with `--replace`. Blueprints are written once per profile under the first root that contains it.
+Profiles are the union across the supplied roots. Each profile becomes one dataset, `agent-traces.<profile>`, with one registration batch and one segment per session. Roots are processed in argument order; if a session appears in several roots, the first copy wins and later copies count as skipped duplicates, including with `--replace`. Blueprints are written once per profile under the first root that contains it.
+Datasets registered before 2026-12-21 are named `agent-traces-<profile>`. Registration does not rename them: rename one with `DatasetEntry.set_name`, or delete it, before you register again, or the catalog holds each session twice.
 `host`, `profile`, and `agent` are segment-table columns, so a query can group or filter by them. The table starts with recording name, wall start, turns, host, agent, and profile; skipped-record counters are hidden. Every registration refreshes both default layouts and retires older blueprint registrations. After unregistering them, it deletes local files named `agent-traces-<32 hex>.rbl` or `agent-traces-table-<32 hex>.rbl` whose parent directory has the registered profile's name, including files under other output roots. Only `file://` URLs with an empty or `localhost` authority qualify; other files, including `agent-traces.rbl`, are left alone. Existing datasets are reused.
 The server opens each recording through its `file://` path, so it must be able to read the output folder. All files are written readable by every user (mode 644).
 

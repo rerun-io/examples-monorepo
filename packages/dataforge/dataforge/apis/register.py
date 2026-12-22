@@ -29,12 +29,12 @@ class Config:
     """Register a dataset's converted recordings into a catalog."""
 
     dataset: AnnotatedDatasetUnion = field(default_factory=RobocapConfig)
-    """Dataset whose rrds get registered, into the catalog dataset ``dataforge-<name>``. ``<dataset> --sequences a b`` registers only
+    """Dataset whose rrds get registered, into the catalog dataset ``dataforge.<tier>.<name>``. ``<dataset> --sequences a b`` registers only
     the files those entries name by the generic rule (``select_recordings``: recording id, key or one part), whatever rule the
     dataset's own ``discover`` applies."""
     tier: str = "full"
     """smoke, bench, small, full or ``<N>gb`` (``dataforge.tiers``): registers the tier's output root, every segment in it, into
-    ``dataforge-<name>-<tier>`` (full: ``dataforge-<name>``)."""
+    ``dataforge.<tier>.<name>`` (full: ``dataforge.full.<name>``)."""
     catalog_url: str = "rerun+http://127.0.0.1:51235"
     """gRPC URL of a locally running ``rerun server`` catalog."""
     catalog_name: str | None = None

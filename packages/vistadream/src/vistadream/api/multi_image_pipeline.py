@@ -12,8 +12,9 @@ import torch
 from einops import rearrange
 from jaxtyping import Bool, Float, Float32, UInt8
 from monopriors.apis.multiview_calibration import load_rgb_images
+from monopriors.apis.multiview_geometry import depth_keep_mask
 from monopriors.depth_utils import depth_edges_mask, multidepth_to_points
-from monopriors.models.multiview.multiview_model import MultiviewPred, robust_filter_confidences
+from monopriors.models.multiview.multiview_model import MultiviewPred
 from monopriors.models.multiview.multiview_predictor import MultiviewPredictor, MultiviewPredictorConfig
 from monopriors.models.relative_depth import (
     MoGeV1Predictor,
@@ -472,8 +473,7 @@ def run_inference(config: VGGTInferenceConfig) -> None:
 
     # create depth confidence values using robust filtering for top keep percentile
     depth_confidences: list[UInt8[ndarray, "H W"]] = [
-        robust_filter_confidences(mv_pred.confidence_mask, keep_top_percent=config.keep_top_percent)
-        for mv_pred in mv_pred_list
+        depth_keep_mask(mv_pred, keep_top_percent=config.keep_top_percent) for mv_pred in mv_pred_list
     ]
     pc_conf_mask: Bool[ndarray, "num_points"] = np.concatenate(
         [rearrange(depth_conf, "h w -> (h w)") for depth_conf in depth_confidences]

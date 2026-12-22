@@ -3,16 +3,22 @@
 import hashlib
 import io
 import os
+import shutil
+import sqlite3
+import tempfile
+import time
 import warnings
+import weakref
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, Generic, TypeAlias, TypeVar
 
 import orjson
 import zstandard
 from serde import SerdeError
+from serde import field as serde_field
 
 from agent_traces.events import Session
 
@@ -21,6 +27,53 @@ MISSING_INPUT: str = "missing"
 
 
 DecodedRecord = TypeVar("DecodedRecord")
+NodeId = TypeVar("NodeId")
+
+
+def passthrough_field(**default: Any) -> Any:
+    """Keep a third-party pyserde field uninterpreted at the decoding boundary."""
+    return serde_field(serializer=lambda value: value, deserializer=lambda value: value, **default)
+
+
+@dataclass(frozen=True, slots=True)
+class AgentForest(Generic[NodeId]):  # noqa: UP046 - Runtime TypeVar annotations for beartype.
+    """Cycle-safe parent-to-child forest traversal shared by multi-agent providers."""
+
+    trees: dict[NodeId, tuple[NodeId, ...]]
+    """Root-keyed BFS descendant tuples (root first)."""
+    cycles: tuple[NodeId, ...]
+    """Nodes unreachable from any root because their parent links form a cycle."""
+
+
+def fold_agent_tree(  # noqa: UP047 - Runtime TypeVar annotations.
+    nodes: Iterable[NodeId],
+    parent_of: Callable[[NodeId], NodeId | None],
+) -> AgentForest[NodeId]:
+    """Group nodes into root-owned BFS trees while detecting unreachable parent cycles."""
+    ordered: list[NodeId] = list(nodes)
+    known: set[NodeId] = set(ordered)
+    children: dict[NodeId, list[NodeId]] = {}
+    roots: list[NodeId] = []
+    for node in ordered:
+        parent: NodeId | None = parent_of(node)
+        if parent is not None and parent in known:
+            children.setdefault(parent, []).append(node)
+        else:
+            roots.append(node)
+    trees: dict[NodeId, tuple[NodeId, ...]] = {}
+    covered: set[NodeId] = set()
+    for root in roots:
+        tree: list[NodeId] = [root]
+        seen: set[NodeId] = {root}
+        for current in tree:
+            for child in children.get(current, []):
+                if child not in seen:
+                    seen.add(child)
+                    tree.append(child)
+        trees[root] = tuple(tree)
+        covered.update(seen)
+    cycles: tuple[NodeId, ...] = tuple(node for node in ordered if node not in covered)
+    return AgentForest(trees, cycles)
 
 
 def open_transcript(path: Path) -> io.BufferedReader:
@@ -28,16 +81,108 @@ def open_transcript(path: Path) -> io.BufferedReader:
     stream: io.BufferedReader = path.open("rb")
     if path.suffix != ".zst":
         return stream
-    return io.BufferedReader(zstandard.ZstdDecompressor().stream_reader(stream, read_across_frames=True))
+    try:
+        return io.BufferedReader(zstandard.ZstdDecompressor().stream_reader(stream, read_across_frames=True))
+    except zstandard.ZstdError as error:
+        stream.close()
+        raise ValueError(f"{path}: invalid zstd stream ({error})") from None
 
 
 def transcript_size(path: Path) -> int:
-    """Decompressed byte count of a transcript, read in blocks."""
+    """Decompressed byte count of a transcript, using stat for plain files."""
+    if path.suffix != ".zst":
+        return path.stat().st_size
     size: int = 0
-    with open_transcript(path) as stream:
-        while block := stream.read(1024 * 1024):
-            size += len(block)
+    try:
+        with open_transcript(path) as stream:
+            while block := stream.read(1024 * 1024):
+                size += len(block)
+    except zstandard.ZstdError as error:
+        raise ValueError(f"{path}: invalid zstd stream ({error})") from None
     return size
+
+
+SnapshotStamp: TypeAlias = tuple[tuple[int, int], tuple[int, bytes] | None]
+
+
+def _snapshot_stamp(path: Path) -> SnapshotStamp:
+    """Read DB stat and WAL size + 32-byte header (checkpoint sequence and salts)."""
+    db_stat: os.stat_result = path.stat()
+    wal: Path = path.with_name(path.name + "-wal")
+    try:
+        wal_stat: os.stat_result = wal.stat()
+        with wal.open("rb") as stream:
+            wal_header: bytes = stream.read(32)
+    except FileNotFoundError:
+        return ((db_stat.st_size, db_stat.st_mtime_ns), None)
+    return ((db_stat.st_size, db_stat.st_mtime_ns), (wal_stat.st_size, wal_header))
+
+
+def _snapshot_compatible(before: SnapshotStamp, after: SnapshotStamp) -> bool:
+    """Allow harmless WAL growth; reject main-DB writes, WAL header/salt resets, or WAL truncation."""
+    if before[0] != after[0]:
+        return False
+    before_wal: tuple[int, bytes] | None = before[1]
+    after_wal: tuple[int, bytes] | None = after[1]
+    if before_wal is None or after_wal is None:
+        return before_wal is None and after_wal is None
+    return before_wal[1] == after_wal[1] and after_wal[0] >= before_wal[0]
+
+
+class SqliteSnapshot:
+    """Lock-free private copy of a SQLite database and its WAL/SHM files with torn-copy retry."""
+
+    __slots__ = ("connection", "_finalizer", "__weakref__")
+
+    def __init__(self, path: Path, *, max_attempts: int = 5, backoff_s: float = 0.02) -> None:
+        tmpdir: tempfile.TemporaryDirectory[str] = tempfile.TemporaryDirectory(prefix="agent-traces-")
+        try:
+            copy: Path = Path(tmpdir.name) / path.name
+            for attempt in range(max_attempts):
+                for suffix in ("", "-wal", "-shm"):
+                    copy.with_name(copy.name + suffix).unlink(missing_ok=True)
+                before: SnapshotStamp = _snapshot_stamp(path)
+                shutil.copyfile(path, copy)
+                try:
+                    for suffix in ("-wal", "-shm"):
+                        source: Path = path.with_name(path.name + suffix)
+                        if source.is_file():
+                            shutil.copyfile(source, copy.with_name(copy.name + suffix))
+                except FileNotFoundError:
+                    pass  # WAL/SHM vanished during a checkpoint; retry with fresh stamps.
+                else:
+                    if _snapshot_compatible(before, _snapshot_stamp(path)):
+                        break
+                if attempt + 1 < max_attempts and backoff_s > 0:
+                    time.sleep(backoff_s * (attempt + 1))
+            else:
+                raise ValueError(f"{path}: database changed during snapshot after {max_attempts} attempts")
+            try:
+                connection: sqlite3.Connection = sqlite3.connect(copy)
+                connection.execute("PRAGMA query_only = ON")
+            except sqlite3.Error as error:
+                raise ValueError(f"{path}: cannot open SQLite snapshot ({error})") from None
+        except Exception:
+            tmpdir.cleanup()
+            raise
+
+        def cleanup(conn: sqlite3.Connection = connection, folder: tempfile.TemporaryDirectory[str] = tmpdir) -> None:
+            conn.close()
+            folder.cleanup()
+
+        self.connection: sqlite3.Connection = connection
+        self._finalizer: weakref.finalize = weakref.finalize(self, cleanup)
+
+    def close(self) -> None:
+        """Close the SQLite connection and delete the temporary snapshot directory."""
+        if self._finalizer.alive:
+            self._finalizer()
+
+    def __enter__(self) -> sqlite3.Connection:
+        return self.connection
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
 
 def recover_suffix(line: bytes, index: int, decode: Callable[[dict[str, object], int], DecodedRecord], validate: Callable[[DecodedRecord], object] | None) -> DecodedRecord | None:  # noqa: UP047 - Runtime TypeVar annotations.
@@ -66,26 +211,29 @@ def iter_jsonl(path: Path, decode: Callable[[dict[str, object], int], DecodedRec
         skipped[reason] += 1
         warnings.warn(f"{path}:{index + 1}: {reason}", stacklevel=3)
 
-    with open_transcript(path) as stream:
-        for index, original in enumerate(stream):
-            line: bytes = original.lstrip(b"\0")
-            if line != original:
-                warn(index, "nul-padded-line")
-            try:
-                raw: object = orjson.loads(line)
-            except orjson.JSONDecodeError:
-                recovered: DecodedRecord | None = recover_suffix(line, index, decode, validate_recovered)
-                warn(index, "damaged-line")
-                if recovered is not None:
-                    warn(index, "merged-line")
-                    yield recovered
-                continue
-            if not isinstance(raw, dict):
-                raise ValueError(f"{path}:{index + 1}: expected a JSON object")
-            try:
-                yield decode(raw, index)
-            except (SerdeError, ValueError) as error:
-                raise ValueError(f"{path}:{index + 1}: invalid record structure ({type(error).__name__})") from None
+    try:
+        with open_transcript(path) as stream:
+            for index, original in enumerate(stream):
+                line: bytes = original.lstrip(b"\0")
+                if line != original:
+                    warn(index, "nul-padded-line")
+                try:
+                    raw: object = orjson.loads(line)
+                except orjson.JSONDecodeError:
+                    recovered: DecodedRecord | None = recover_suffix(line, index, decode, validate_recovered)
+                    warn(index, "damaged-line")
+                    if recovered is not None:
+                        warn(index, "merged-line")
+                        yield recovered
+                    continue
+                if not isinstance(raw, dict):
+                    raise ValueError(f"{path}:{index + 1}: expected a JSON object")
+                try:
+                    yield decode(raw, index)
+                except (SerdeError, ValueError) as error:
+                    raise ValueError(f"{path}:{index + 1}: invalid record structure ({type(error).__name__})") from None
+    except zstandard.ZstdError as error:
+        raise ValueError(f"{path}: invalid zstd stream ({error})") from None
 
 
 FOLDED_SUBAGENT: str = "folded-subagent"
@@ -108,10 +256,19 @@ class SessionSource:
     """Resolved files, in fingerprint order, with the main transcript first."""
     parse: Callable[[], Session]
     """Parse the inventoried files without discovering them again."""
+    fingerprint: Callable[[], str]
+    """Lazy content digest covering every input and metadata field consumed by parse()."""
+    updated_at: float
+    """Session modification timestamp (Unix seconds) for `--since` filtering."""
     project: str = ""
     """Provider working directory or encoded project directory for filtering."""
-    folded: tuple[Path, ...] = ()
-    """Children counted as folded only after their owner produces a recording."""
+    folded_count: int = 0
+    """Number of folded child sessions owned by this recording."""
+
+    def __post_init__(self) -> None:
+        """Require a safe single-component session identifier so output paths cannot escape."""
+        if not self.session_id or self.session_id in {".", ".."} or "/" in self.session_id or "\\" in self.session_id or "\0" in self.session_id:
+            raise ValueError(f"invalid session_id: {self.session_id!r}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,8 +292,7 @@ def fingerprint(inputs: tuple[Path, ...]) -> str:
         digest.update(str(source.stat().st_size).encode("ascii"))
         digest.update(b"\0")
         with source.open("rb") as stream:
-            while block := stream.read(1024 * 1024):
-                digest.update(block)
+            hashlib.file_digest(stream, lambda: digest)
     return digest.hexdigest()
 
 

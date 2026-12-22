@@ -58,7 +58,7 @@ class Config:
     segment_ids: tuple[str, ...] = ()
     """Segment ids to run; empty runs every segment."""
     donor_catalog_url: str | None = None
-    """Read-only catalog whose dataforge-selfcap holds camera-50 donors; None borrows from the run's own dataset."""
+    """Read-only catalog whose dataforge.full.selfcap holds camera-50 donors; None borrows from the run's own dataset."""
     oak_egohand_assets: Path | None = None
     """Optional local EgoHand root, passed to calibrate; None takes the pinned downloads."""
     soma_assets: Path | None = None

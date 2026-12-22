@@ -13,7 +13,7 @@ pixi run -e kornia-staging kornia-staging-patch-deps
 pixi run -e slam-rs bash -c 'cd packages/slam-rs && cargo build --release -p slam-rs-cli --features catalog,gpu-wgpu'
 cd packages/slam-rs
 target/release/slam-rs replay --catalog "$SLAM_RS_CATALOG_URL" \
-  --dataset dataforge-msd-g2 --segment msd-g2__MGO_others__MGO07_mapping_easy --max-framesets 1596 \
+  --dataset dataforge.full.msd-g2 --segment msd-g2__MGO_others__MGO07_mapping_easy --max-framesets 1596 \
   --config configs/msdmg_config.json --out slam_rs.csv --out-vio slam_rs_vio.csv --summary summary.json
 ```
 
@@ -24,7 +24,7 @@ then finds every crate, including aws-lc-rs, which a plain `--offline` build on 
 `--dataset` is the catalog dataset that holds the segment, under whatever name the catalog
 gives it. `--config` is a VIO config JSON: the dataset's file in `configs/` (`slam.toml` maps
 each dataset to one) runs as is. For a profile overlay, write the resolved text, e.g.
-`pixi run -e slam-rs python -c "from slam_rs.config import load_slam_config as c; print(c().vio_config_text('dataforge-msd-g2', 'fast'))" > resolved-config.json`.
+`pixi run -e slam-rs python -c "from slam_rs.config import load_slam_config as c; print(c().vio_config_text('dataforge.full.msd-g2', 'fast'))" > resolved-config.json`.
 A segment that states no IMU noise or IMU time shift needs `--imu-noise` and `--imu-time-shift-ns`;
 `--cameras` picks and orders cameras (default: every video camera), `--downscale` is an integer
 area reduction of frames and intrinsics.
@@ -38,6 +38,18 @@ the host has a usable adapter, otherwise the CPU with one warning (the choice is
 `slam_rs::select_backend`, shared with the Python tools). `--backend cpu` and
 `--backend gpu` force a lane; `gpu` fails if it cannot run. The catalog mode needs no Python or local
 fixture. `--config -` reads the resolved config from stdin.
+
+`--guard on` (the default) matches the live and iOS apps: it delays the start until the IMU is calm, and
+resets the estimator on divergence or, with several cameras, after 0.5 s of visual loss while moving. Poses
+can be missing around both. `--guard off` runs the bare estimator, as the Python tools do; it then publishes
+diverged poses too. With one camera, `off` also removes the shock suppression and the stationary hold. On the
+GPU, `off` also turns on IMU lookahead, so do not compare the speed of `on` and `off` runs as the cost of the
+guard. The summary JSON records the choice under `"guard"`.
+
+To get the same numbers as the Python tools, `--guard off` is not enough. Pass the same resolved
+profile (they default to `fast`; the files in `configs/` are `reference`), and compare `--out-vio` with
+the gate, which scores the raw VIO. With `--downscale` above 1 the pixels can differ (see below), so the
+poses can too.
 
 The catalog build uses the Rerun 0.46.1 protocol/chunk crates without
 DataFusion and static OpenH264. AV1 uses dav1d 1.2: `libdav1d.so.6` on Linux, found through the env's library

@@ -5,6 +5,8 @@ from typing import TypeAlias
 
 from serde import SerdeError, field, from_dict, serde
 
+from agent_traces.sources import passthrough_field
+
 
 @serde
 @dataclass(frozen=True, slots=True)
@@ -183,6 +185,8 @@ class OtherTool:
     """Call identifier."""
     type: str = ""
     """Native tool category."""
+    agent_thread_id: str = ""
+    """Spawned child thread identifier on SubAgentActivity items, when present."""
 
 
 Item: TypeAlias = MessageItem | ReasoningItem | CommandExecution | FileChange | McpToolCall | OtherTool | ContextCompaction | UnknownItem
@@ -253,8 +257,6 @@ class TokenUsage:
 class TokenInfo:
     """Partial TokenInfo payload."""
 
-    total_token_usage: TokenUsage | None = None
-    """Cumulative thread counters."""
     last_token_usage: TokenUsage | None = None
     """Last response counters."""
 
@@ -357,7 +359,7 @@ class ToolCallOutput(ResponseItem):
 
     call_id: str = ""
     """Call correlation identifier."""
-    output: object = field(default=None, serializer=lambda value: value, deserializer=lambda value: value)
+    output: object = passthrough_field(default=None)
     """Uninterpreted raw output."""
 
 
@@ -401,8 +403,6 @@ class TokenRecord:
     """Usage deduplication identifier."""
     usage: TokenUsage = field(default_factory=TokenUsage)
     """Per-response counters."""
-    thread_token_usage: TokenUsage | None = None
-    """Final cumulative thread counters."""
 
 
 @serde
@@ -514,7 +514,7 @@ class Envelope:
     """ISO wall timestamp."""
     type: str
     """Envelope tag."""
-    payload: dict[str, object] = field(serializer=lambda value: value, deserializer=lambda value: value)
+    payload: dict[str, object] = passthrough_field()
     """Raw payload, consumed only at the decoder boundary."""
 
 
