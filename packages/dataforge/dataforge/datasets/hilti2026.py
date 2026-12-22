@@ -30,10 +30,8 @@ from pathlib import Path
 from typing import ClassVar, Literal
 
 import numpy as np
-import pyarrow as pa
 import rerun as rr
 import rerun.blueprint as rrb
-import rerun.chunk as rrc
 import torch
 from jaxtyping import Int64, UInt8
 from numpy import ndarray
@@ -80,6 +78,7 @@ from dataforge.logging_toolkit import (
     log_rig_node,
     log_video_stream,
     read_frame_times,
+    read_accel,
 )
 from dataforge.video_encoding import AV1_CQ, AV1_GOP, FrameSource, encode_frames_to_mp4, require_av1_nvenc, resolve_ffmpeg, work_dir
 from dataforge.world_up import WORLD_UP_VIEW_COORDINATES, MeasuredUp, WorldUpAxis, measured_world_up
@@ -290,17 +289,6 @@ def _static_mask_annotation() -> rr.AnnotationContext:
             rr.AnnotationInfo(id=0, label="valid", color=(0, 0, 0, 0)),
             rr.AnnotationInfo(id=1, label="masked", color=(255, 64, 64, 96)),
         ]
-    )
-
-
-def _read_accel(base_rrd: Path) -> ImuChannel:
-    """Read logged ``imu_00/accel`` samples back out of ``base_rrd`` for gravity world-up verification."""
-    entity_path: str = schema.accel_path(RIG, IMU)
-    store: rrc.ChunkStore = rrc.RrdReader(base_rrd).store().stream().filter(content=entity_path).collect()
-    samples: pa.Table = store.reader(index=schema.TIMELINE).to_arrow_table().sort_by(schema.TIMELINE)
-    return ImuChannel(
-        times_ns=np.asarray(samples.column(schema.TIMELINE).combine_chunks().cast(pa.int64()), dtype=np.int64),
-        values_xyz=np.asarray(samples.column(f"{entity_path}:Scalars:scalars").combine_chunks().flatten(), dtype=np.float64).reshape(-1, 3),
     )
 
 
@@ -534,7 +522,7 @@ class Hilti2026Dataset(DataforgeDataset[Hilti2026Config, Hilti2026Source]):
     def write_gt(self, recording: rr.RecordingStream, base_rrd: Path, poses: GtTrajectory) -> None:
         """Log ``world_T_rig`` on ``rig_00``, path, per-frame trail, spans, and gravity world-up check."""
         frame_times_ns: Int64[ndarray, "n_pairs"] = read_frame_times(base_rrd, RIG, NUM_LENSES)
-        accel: ImuChannel = _read_accel(base_rrd)
+        accel: ImuChannel = read_accel(base_rrd, RIG, IMU)
         measured: MeasuredUp = measured_world_up(poses.times_ns, poses.quaternions_xyzw, accel)
         if measured.axis != WORLD_UP or measured.fraction < WORLD_UP_MIN_FRACTION_OF_G:
             print(f"  warning: measured world_up {measured.axis} ({measured.fraction:.3f} g), expected {WORLD_UP} (>= {WORLD_UP_MIN_FRACTION_OF_G} g)")

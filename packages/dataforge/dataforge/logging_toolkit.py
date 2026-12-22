@@ -808,6 +808,29 @@ def read_frame_times(base_rrd: Path, rig: int, num_cameras: int) -> Int64[ndarra
     return fastest_frame_times([np.sort(np.concatenate(chunks)) for chunks in stamps.values()])
 
 
+def read_accel(base_rrd: Path, rig: int, imu: int) -> ImuChannel:
+    """One IMU's accelerometer, read back out of a base layer's ``accel`` samples, for ``world_up.measured_world_up``.
+
+    The base layer already holds every sample, so a gt layer measures gravity from there and not from the raw capture, a
+    file of several GB that may be gone. Only that entity's chunks are decoded.
+
+    Args:
+        base_rrd: A base-layer rrd whose IMU ``imu`` of ``rig`` was logged with ``log_imu``.
+        rig: The rig the IMU belongs to.
+        imu: The IMU's index on the rig.
+
+    Returns:
+        The channel in m/s^2, on the ``video_time`` stamps the base layer logged it with, ascending.
+    """
+    entity_path: str = schema.accel_path(rig, imu)
+    store: rrc.ChunkStore = rrc.RrdReader(base_rrd).store().stream().filter(content=entity_path).collect()
+    samples: pa.Table = store.reader(index=schema.TIMELINE).to_arrow_table().sort_by(schema.TIMELINE)
+    return ImuChannel(
+        times_ns=np.asarray(samples.column(schema.TIMELINE).combine_chunks().cast(pa.int64()), dtype=np.int64),
+        values_xyz=np.asarray(samples.column(f"{entity_path}:Scalars:scalars").combine_chunks().flatten(), dtype=np.float64).reshape(-1, 3),
+    )
+
+
 GT_GAP_NS: int = 1_000_000_000
 """A pause in a ground truth longer than this splits it into spans: the path and the trail break there (the rig keeps its
 last pose, ``log_gt_path``).
