@@ -149,3 +149,56 @@ Measured on 2026-12-15 at `3fecc1662`, the top of the PR stack that merged as [#
 - [docs/design-notes.md](docs/design-notes.md): core modules, the Python API, design decisions.
 - [apple/README.md](apple/README.md): the iPad and iPhone apps.
 - [crates/slam-rs-cli/README.md](crates/slam-rs-cli/README.md): the native replay CLI.
+
+## Acknowledgements
+
+Thanks to the following great works!
+
+[Basalt](https://gitlab.com/VladyslavUsenko/basalt)
+```bibtex
+@article{usenko2020basalt,
+  title={Visual-Inertial Mapping with Non-Linear Factor Recovery},
+  author={Usenko, Vladyslav and Demmel, Nikolaus and Schubert, David and St{\"u}ckler, J{\"o}rg and Cremers, Daniel},
+  journal={IEEE Robotics and Automation Letters (RA-L)},
+  year={2020},
+  doi={10.1109/LRA.2019.2961227},
+  eprint={1904.06504},
+  archivePrefix={arXiv}
+}
+```
+
+[RootSLAM](https://arxiv.org/abs/2610.15157)
+```bibtex
+@misc{santucci2026rootslam,
+  title={RootSLAM: Square Root Bundle Adjustment for Visual-Inertial SLAM},
+  author={Santucci, Tom{\'a}s and de Mayo, Mateo and Cremers, Daniel and Pire, Taih{\'u}},
+  year={2026},
+  eprint={2610.15157},
+  archivePrefix={arXiv},
+  primaryClass={cs.RO}
+}
+```
+
+[cuVSLAM](https://github.com/nvidia-isaac/cuVSLAM)
+```bibtex
+@article{korovko2025cuvslam,
+  title={cuVSLAM: CUDA accelerated visual odometry and mapping},
+  author={Alexander Korovko and Dmitry Slepichev and Alexander Efitorov and Aigul Dzhumamuratova and Viktor Kuznetsov and Hesam Rabeti and Joydeep Biswas and Soha Pouya},
+  year={2025},
+  eprint={2506.04359},
+  archivePrefix={arXiv},
+  primaryClass={cs.RO}
+}
+```
+
+[GLidE-SLAM](https://github.com/capsMD/GLidE-SLAM)
+```bibtex
+@inproceedings{desousa2026glideslam,
+  title={GLidE-SLAM: GL-Accelerated Indirect-Direct Embedded SLAM},
+  author={Pinheiro de Sousa, Carlos A. and Hamann, Heiko and Deussen, Oliver},
+  booktitle={IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS)},
+  year={2026},
+  eprint={2607.16897},
+  archivePrefix={arXiv}
+}
+```
