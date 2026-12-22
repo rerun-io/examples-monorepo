@@ -95,6 +95,7 @@ from dataforge.dual_fisheye_layers import (
     encode_faces,
     face_rig,
     layer_device,
+    log_cube_property,
     log_face_cameras,
 )
 from dataforge.dual_fisheye_video import LENS_MAX_SIZE, BaseLensVideos, lens_pictures, read_base_lens_videos
@@ -399,13 +400,7 @@ class Insta360Dataset(DataforgeDataset[Insta360Config, ClipSource]):
         masks and splat training read) and log each face as AV1 on the frameset's stamp at ``pinhole/video``."""
         rig: FaceRig = face_rig(base, self.config.cube_face_size)
         indices: Int64[ndarray, " k"] = self.analysis_indices(rig.source.num_frames)
-        recording.send_property(
-            "cube",
-            rr.AnyValues(
-                face_size=rig.size, stride=self.config.cube_stride, framesets=int(indices.size), first_cam=FIRST_FACE_CAM,
-                faces=[face.name for face in rig.faces], cq=self.config.cube_cq, gop=self.config.cube_gop,
-            ),
-        )
+        log_cube_property(recording, rig, indices, stride=self.config.cube_stride, cq=self.config.cube_cq, gop=self.config.cube_gop)
         log_face_cameras(recording, rig)
         with self.timer.stage("cube:faces"):
             encode_faces(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -12,6 +13,9 @@ from conftest import assert_raw_root_guarded
 from PIL import Image
 from scipy.spatial.transform import Rotation
 from test_hilti2026_source import write_synthetic_bag
+
+if TYPE_CHECKING:
+    from dataforge.datasets.hilti2026 import Hilti2026Dataset
 
 
 def _jpeg_bytes(width: int, height: int, *, top_rgb: tuple[int, int, int], bottom_rgb: tuple[int, int, int]) -> bytes:
@@ -192,20 +196,18 @@ def _video_sample_times(rrd_path: Path, entity: str) -> np.ndarray:
     return np.sort(np.concatenate(parts)) if parts else np.empty(0, dtype=np.int64)
 
 
-def test_hilti2026_converts_all_four_layers_without_sidecars(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Synthetic end-to-end conversion writes base, gt, sensor_metadata, and full-rate cube RRDs on CPU with zero sidecars."""
+def _software_dataset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Hilti2026Dataset:
+    """The converter on a synthetic raw tree under ``tmp_path``, encoding with software libsvtav1 so unit tests stay GPU-free."""
     import torch
 
-    from dataforge import dual_fisheye_layers, paths
+    from dataforge import dual_fisheye_layers
     from dataforge.datasets import hilti2026
     from dataforge.datasets.hilti2026 import Hilti2026Config
 
     raw = tmp_path / "raw"
-    out = tmp_path / "out"
     _populate_raw_tree(raw)
-    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(out))
+    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
 
-    # Encode synthetic frames with software libsvtav1 so unit tests stay GPU-free.
     def fake_encode(frames, output: Path, *, source, fps: int, gop: int = 30, cq: int = 32, rotate_cw_quarter_turns: int = 0, **_: object) -> int:
         imgs = []
         for raw_jpg in frames:
@@ -221,10 +223,15 @@ def test_hilti2026_converts_all_four_layers_without_sidecars(tmp_path: Path, mon
     monkeypatch.setattr(hilti2026, "encode_frames_to_mp4", fake_encode)
     monkeypatch.setattr(dual_fisheye_layers, "av1_nvenc_encodes", lambda: False)
 
-    cfg = Hilti2026Config(root=raw, cube_face_size=32, cube_device="cpu")
-    assert cfg.cube_stride == 1
-    assert cfg.cube_gop == 30
-    ds = cfg.setup()
+    return Hilti2026Config(root=raw, cube_face_size=32, cube_device="cpu").setup()
+
+
+def test_hilti2026_converts_all_four_layers_without_sidecars(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Synthetic end-to-end conversion writes base, gt, sensor_metadata, and full-rate cube RRDs on CPU with zero sidecars."""
+    from dataforge import paths
+
+    ds = _software_dataset(tmp_path, monkeypatch)
+    out = tmp_path / "out"
     pairs = ds.discover()
     assert len(pairs) == 1
     identity, source = pairs[0]
@@ -275,3 +282,28 @@ def test_hilti2026_converts_all_four_layers_without_sidecars(tmp_path: Path, mon
     assert cube_statics["/__properties/cube:face_size"][0][0] == 32
     assert cube_statics["/__properties/cube:stride"][0][0] == 1
     assert cube_statics["/__properties/cube:framesets"][0][0] == 12
+
+
+@pytest.mark.parametrize(
+    ("layer", "unused"),
+    [
+        ("base", ("camera_calibration/kalibr_imu_chain.yaml", "groundtruth/*.txt")),
+        ("gt", ("camera_calibration/kalibr_imu_chain.yaml", "camera_calibration/rs_config.yaml", "camera_calibration/mask_cam*.png", "SEQUENCES.md", "data/**/rosbag.db3")),
+        ("sensor_metadata", ("camera_calibration/rs_config.yaml", "camera_calibration/mask_cam*.png", "SEQUENCES.md", "groundtruth/*.txt", "data/**/rosbag.db3")),
+        ("cube", ("camera_calibration/kalibr_imu_chain.yaml", "camera_calibration/rs_config.yaml", "SEQUENCES.md", "groundtruth/*.txt", "data/**/rosbag.db3")),
+    ],
+)
+def test_one_layer_is_rebuilt_without_the_raw_files_it_does_not_read(layer: str, unused: tuple[str, ...], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ds = _software_dataset(tmp_path, monkeypatch)
+    ((identity, source),) = ds.discover()
+    ds.convert(identity, source, force=False)
+    rebuilt: Path = ds.targets(identity)[layer]
+    rebuilt.unlink()
+    for pattern in unused:
+        files: list[Path] = list((tmp_path / "raw").glob(pattern))
+        assert files, pattern
+        for file in files:
+            file.unlink()
+
+    ds.convert(identity, source, force=False)
+    assert rebuilt.is_file()

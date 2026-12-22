@@ -55,7 +55,7 @@ from dataforge.datasets.hilti2026_source import (
     read_static_mask,
     read_tum_gt,
 )
-from dataforge.dual_fisheye_cube import FACE_CAMS, FACES, FIRST_FACE_CAM, RIG, MaskJoin
+from dataforge.dual_fisheye_cube import FACE_CAMS, FACES, RIG, MaskJoin
 from dataforge.dual_fisheye_layers import (
     CUBE_LAYER,
     FaceRig,
@@ -63,6 +63,7 @@ from dataforge.dual_fisheye_layers import (
     encode_faces,
     face_rig,
     layer_device,
+    log_cube_property,
     log_face_cameras,
 )
 from dataforge.euroc import nominal_fps
@@ -77,8 +78,8 @@ from dataforge.logging_toolkit import (
     log_imu,
     log_rig_node,
     log_video_stream,
-    read_frame_times,
     read_accel,
+    read_frame_times,
 )
 from dataforge.video_encoding import AV1_CQ, AV1_GOP, FrameSource, encode_frames_to_mp4, require_av1_nvenc, resolve_ffmpeg, work_dir
 from dataforge.world_up import WORLD_UP_VIEW_COORDINATES, MeasuredUp, WorldUpAxis, measured_world_up
@@ -395,29 +396,37 @@ class Hilti2026Dataset(DataforgeDataset[Hilti2026Config, Hilti2026Source]):
         targets, pending = self.pending_layers(identity, force=force, roots=[self.config.root])
         if not pending:
             return targets[paths.BASE_LAYER]
-        camchain: HiltiCamchain = read_camchain(self.config.root / IMUCAM_REL_PATH)
-        imu_cal: ImuCalibration = read_imu_chain(self.config.root / IMU_REL_PATH)
-        rs: RollingShutterConfig = read_rolling_shutter(self.config.root / RS_REL_PATH)
-        conditions: dict[str, SequenceConditions] = read_sequence_conditions(self.config.root / SEQUENCES_MD_REL_PATH)
-        seq_cond: SequenceConditions = conditions[source.sequence]
-        masks: tuple[UInt8[ndarray, "h w"], UInt8[ndarray, "h w"]] = (
-            read_static_mask(self.config.root / MASK_REL_PATHS[0], expected_wh=camchain.cam0.resolution, rotate_cw_quarter_turns=ROTATE_CW_QUARTER_TURNS),
-            read_static_mask(self.config.root / MASK_REL_PATHS[1], expected_wh=camchain.cam1.resolution, rotate_cw_quarter_turns=ROTATE_CW_QUARTER_TURNS),
-        )
         if paths.BASE_LAYER in pending and not source.bag_path.is_file():
             raise FileNotFoundError(
                 f"{source.bag_path} is missing: run `dataforge-download hilti2026 --sequences {source.sequence}` first"
             )
+        root: Path = self.config.root
+        base_rrd: Path = targets[paths.BASE_LAYER]
+        camchain: HiltiCamchain = read_camchain(root / IMUCAM_REL_PATH)
+        # Only a pending layer's writer runs, so the files read inside it are needed for that layer alone.
         writers: dict[str, Callable[[rr.RecordingStream], None]] = {
-            paths.BASE_LAYER: lambda rec: self.write_base(rec, identity, source, camchain, rs, seq_cond, masks),
-            paths.SENSOR_METADATA_LAYER: lambda rec: self.write_sensor_metadata(rec, camchain, imu_cal),
-            CUBE_LAYER: lambda rec: self.write_cube(rec, targets[paths.BASE_LAYER], masks),
+            paths.BASE_LAYER: lambda rec: self.write_base(
+                rec,
+                identity,
+                source,
+                camchain,
+                read_rolling_shutter(root / RS_REL_PATH),
+                read_sequence_conditions(root / SEQUENCES_MD_REL_PATH)[source.sequence],
+                self.read_masks(camchain),
+            ),
+            paths.GT_LAYER: lambda rec: self.write_gt(rec, base_rrd, read_tum_gt(source.gt_path, cam0_T_imu=camchain.cam0.cam_T_imu)),
+            paths.SENSOR_METADATA_LAYER: lambda rec: self.write_sensor_metadata(rec, camchain, read_imu_chain(root / IMU_REL_PATH)),
+            CUBE_LAYER: lambda rec: self.write_cube(rec, base_rrd, self.read_masks(camchain)),
         }
-        if paths.GT_LAYER in pending:
-            poses: GtTrajectory = read_tum_gt(source.gt_path, cam0_T_imu=camchain.cam0.cam_T_imu)
-            writers[paths.GT_LAYER] = lambda rec: self.write_gt(rec, targets[paths.BASE_LAYER], poses)
         self.write_layers(identity, targets, pending, writers)
-        return targets[paths.BASE_LAYER]
+        return base_rrd
+
+    def read_masks(self, camchain: HiltiCamchain) -> tuple[UInt8[ndarray, "h w"], UInt8[ndarray, "h w"]]:
+        """Both lenses' static masks, turned upright like the videos."""
+        return (
+            read_static_mask(self.config.root / MASK_REL_PATHS[0], expected_wh=camchain.cam0.resolution, rotate_cw_quarter_turns=ROTATE_CW_QUARTER_TURNS),
+            read_static_mask(self.config.root / MASK_REL_PATHS[1], expected_wh=camchain.cam1.resolution, rotate_cw_quarter_turns=ROTATE_CW_QUARTER_TURNS),
+        )
 
     def write_base(
         self,
@@ -575,18 +584,7 @@ class Hilti2026Dataset(DataforgeDataset[Hilti2026Config, Hilti2026Source]):
         """Build the 6-face upright cubemap (``cam_02..cam_07``) from ``base_rrd``'s KB4 lenses and videos."""
         rig: FaceRig = face_rig(base_rrd, self.config.cube_face_size)
         indices: Int64[ndarray, " k"] = cube_indices(rig.source.num_frames, self.config.cube_stride, None)
-        recording.send_property(
-            CUBE_LAYER,
-            rr.AnyValues(
-                face_size=rig.size,
-                stride=self.config.cube_stride,
-                framesets=indices.size,
-                first_cam=FIRST_FACE_CAM,
-                faces=[face.name for face in rig.faces],
-                cq=self.config.cube_cq,
-                gop=self.config.cube_gop,
-            ),
-        )
+        log_cube_property(recording, rig, indices, stride=self.config.cube_stride, cq=self.config.cube_cq, gop=self.config.cube_gop)
         log_face_cameras(recording, rig)
         device: torch.device = layer_device(self.config.cube_device)
         mask_annotation: rr.AnnotationContext = _static_mask_annotation()

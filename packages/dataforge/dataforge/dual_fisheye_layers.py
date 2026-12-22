@@ -31,7 +31,7 @@ from torch import Tensor
 
 from dataforge import dual_fisheye_cube as cube
 from dataforge import schema
-from dataforge.dual_fisheye_cube import FACE_CAMS, RIG
+from dataforge.dual_fisheye_cube import FACE_CAMS, FIRST_FACE_CAM, RIG
 from dataforge.dual_fisheye_video import LENS_FPS, BaseLensVideos, lens_pictures, read_base_lens_videos
 from dataforge.logging_toolkit import log_video_stream
 from dataforge.video_encoding import NVENC_PRESET, nvenc_av1_options, nvenc_slot, work_dir
@@ -133,6 +133,23 @@ def log_face_cameras(recording: rr.RecordingStream, rig: FaceRig) -> None:
             static=True,
             recording=recording,
         )
+
+
+def log_cube_property(recording: rr.RecordingStream, rig: FaceRig, indices: Int64[ndarray, " k"], *, stride: int, cq: int, gop: int) -> None:
+    """The ``cube`` recording property: the faces, the framesets ``indices`` they sample and how they are encoded. posekit
+    reads ``stride`` from it and monoprior ``faces``."""
+    recording.send_property(
+        CUBE_LAYER,
+        rr.AnyValues(
+            face_size=rig.size,
+            stride=stride,
+            framesets=int(indices.size),
+            first_cam=FIRST_FACE_CAM,
+            faces=[face.name for face in rig.faces],
+            cq=cq,
+            gop=gop,
+        ),
+    )
 
 
 def layer_device(choice: Literal["cuda", "cpu"] | None) -> torch.device:
