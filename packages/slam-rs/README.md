@@ -191,6 +191,29 @@ Thanks to the following great works!
 }
 ```
 
+[kornia-rs](https://github.com/kornia/kornia-rs)
+```bibtex
+@misc{riba2025korniars,
+  title={Kornia-rs: A Low-Level 3D Computer Vision Library In Rust},
+  author={Edgar Riba and Jian Shi and Aditya Kumar and Andrew Shen and Gary Bradski},
+  year={2025},
+  eprint={2505.12425},
+  archivePrefix={arXiv},
+  primaryClass={cs.CV}
+}
+```
+
+[kornia-slam](https://github.com/kornia/kornia-slam)
+```bibtex
+@inproceedings{purackal2026korniaslam,
+  title={Kornia-SLAM: An End-to-End Visual-Inertial SLAM System in Rust},
+  author={Purackal, Christie J. and Riba, Edgar and Srivastava, Astik},
+  booktitle={Rust for Robotics Workshop at the IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS)},
+  year={2026},
+  url={https://github.com/kornia/kornia-slam/releases/download/v0.1.0/kornia-slam-iros2026-r4r-paper.pdf}
+}
+```
+
 [GLidE-SLAM](https://github.com/capsMD/GLidE-SLAM)
 ```bibtex
 @inproceedings{desousa2026glideslam,
