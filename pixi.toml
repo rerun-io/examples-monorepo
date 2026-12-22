@@ -22,9 +22,9 @@ requires-pixi = ">=0.83"
 preview = ["pixi-build"]
 
 # ─── pypi-options (workspace-level) ─────────────────────────────────────────
-[pypi-options]
-
-[pypi-options.dependency-overrides]
+# Under `workspace`: a plain [pypi-options] table is the default feature's, and the
+# environments set no-default-feature.
+[workspace.pypi-options.dependency-overrides]
 iopath = ">=0.1.10"
 fsspec = ">=2025.3"
 
