@@ -6,6 +6,7 @@ Each camera owns an independent SAM3 video session so temporal tracking memory n
 upstream per-person records the multiview optimizer reads.
 """
 
+import gc
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -155,6 +156,7 @@ class Sam3VideoSegmenter:
             session = self.processor.init_video_session(
                 video=None,
                 inference_device=self.device,
+                inference_state_device=self.config.video_storage_device,
                 processing_device=self.config.processing_device,
                 video_storage_device=self.config.video_storage_device,
                 dtype=self.dtype,
@@ -164,8 +166,14 @@ class Sam3VideoSegmenter:
         return self._sessions[camera_id]
 
     def release_session(self, camera_id: str) -> None:
-        """Drop a camera's cached video session to free its stored frame history."""
-        self._sessions.pop(camera_id, None)
+        """Drop a camera's cached video session to free its stored frame and tracking state."""
+        session = self._sessions.pop(camera_id, None)
+        if session is not None and hasattr(session, "reset_inference_session"):
+            session.reset_inference_session()
+        del session
+        gc.collect()
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     def segment(self, frame_rgb: UInt8[ndarray, "h w 3"], camera_id: str = "default") -> CameraSegmentation:
         """Run SAM3 detection and tracking on the next frame of ``camera_id``."""
