@@ -16,17 +16,16 @@ pixi run -e dpvo --frozen dpvo-demo
 
 ## Notes
 
-- This package uses the prebuilt `lietorch` package from Pixi instead of building the vendored copy in-tree.
-- `lietorch` is ABI-coupled to the exact PyTorch/libtorch build. If `pixi` upgrades `pytorch` without a matching `lietorch` build, imports will fail with undefined-symbol errors from `lietorch_backends`.
-- The current working combination is driven by `pyproject.toml`/`pixi.lock`; avoid changing `pytorch`, `libtorch`, `torchvision`, or `lietorch` independently.
+- The Lie-group ops come from the workspace package `lietorch-mojo`, not from the C++ `lietorch` package. The `_lietorch-mojo-build` task builds it, as a `depends-on` step of the same tasks that build the kernels below.
+- The dependency versions are set in the root `pixi.toml` and `pixi.lock`.
 - `torch_scatter` was intentionally removed from the runtime dependency set and replaced with local scatter helpers implemented with native PyTorch ops in `dpvo/scatter_utils.py`.
-- This was not a cleanup preference. It was a compatibility decision required to move onto the newer PyTorch/CUDA stack needed by the prebuilt `lietorch` package and the current 5090-tested environment.
+- This was not a cleanup preference. It was a compatibility decision required to move onto the newer PyTorch/CUDA stack of the current 5090-tested environment.
 - In practice: reintroducing `torch_scatter` means re-checking wheel availability and ABI compatibility against the exact `pytorch`/`libtorch`/CUDA combination in this repo. Do not assume a PyPI or PyG wheel will be compatible just because it exists for a nearby Torch/CUDA version.
 - That `torch_scatter` replacement is a narrow compatibility workaround for the current app/demo path and has not been broadly validated outside this workflow yet.
 - The kernels (correlation, patchify, bundle adjustment, loop closure's pose graph) are Mojo (`dpvo.mojo_backend`), one source for CPU and CUDA, built by the `dpvo-mojo-build` task, which runs automatically as a `depends-on` step of `dpvo-demo`, `dpvo-app`, and `dpvo-eval-euroc`. You can also build them directly with `pixi run -e dpvo --frozen dpvo-mojo-build`. They are forward passes only: DPVO's training backward passes are not ported.
 - Example assets and checkpoints are now fetched through `hf download`, not `huggingface-cli`.
 - `pixi run -e dpvo --frozen dpvo-demo` has been validated on an RTX 5090 with the current lockfile.
-- Rerun and GUI flows require a valid display session. In headless shells, Rerun will fail unless `DISPLAY`/`XAUTHORITY` are set.
+- The demo opens a Rerun viewer, which needs a display. Without one, save a recording instead: `pixi run -e dpvo --frozen dpvo-demo --rr-config.save /tmp/dpvo.rrd`.
 
 ## Extension points
 
