@@ -492,6 +492,7 @@ pub struct ReplayOptions {
     pub threads: usize,
     pub pace_fps: Option<f64>,
     pub drop_late: bool,
+    pub guard: bool,
 }
 
 impl Default for ReplayOptions {
@@ -501,6 +502,7 @@ impl Default for ReplayOptions {
             threads: crate::sched::default_estimator_threads(),
             pace_fps: None,
             drop_late: false,
+            guard: true,
         }
     }
 }
@@ -624,7 +626,11 @@ pub fn run_replay(
         video_tracks: _,
     } = input;
     let mut pixels = ReplayPixels::from_source(pixels);
-    let guard = GuardCore::for_rig(&config, clip.num_cameras, calibration.gravity_ms2);
+    let guard = if options.guard {
+        GuardCore::for_rig(&config, clip.num_cameras, calibration.gravity_ms2)
+    } else {
+        GuardCore::none()
+    };
     let framesets = clip.framesets;
     if let Some(ext) = &frame_extrinsics
         && ext.len() != framesets

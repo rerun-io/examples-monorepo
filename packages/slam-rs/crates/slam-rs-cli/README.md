@@ -39,6 +39,11 @@ the host has a usable adapter, otherwise the CPU with one warning (the choice is
 `--backend gpu` force a lane; `gpu` fails if it cannot run. The catalog mode needs no Python or local
 fixture. `--config -` reads the resolved config from stdin.
 
+`--guard` defaults to `on`: it runs `InitGate` and `Recovery` to match the live and iOS apps
+(the cross-entry-point parity tests rely on this default). `--guard off` disables both to match
+the Python `slam-rs-replay` and `slam-rs-gate` path for offline benchmarks; the choice is recorded
+under `"guard"` in the summary JSON.
+
 The catalog build uses the Rerun 0.46.1 protocol/chunk crates without
 DataFusion and static OpenH264. AV1 uses dav1d 1.2: `libdav1d.so.6` on Linux, found through the env's library
 path that the conda toolchain writes into the binary, and `$CONDA_PREFIX/lib/libdav1d.6.dylib` on macOS (run the
