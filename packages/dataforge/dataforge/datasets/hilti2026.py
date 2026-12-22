@@ -641,13 +641,17 @@ class Hilti2026Dataset(DataforgeDataset[Hilti2026Config, Hilti2026Source]):
         ]
 
     def table_blueprint(self) -> rrb.Blueprint:
-        """Preview card: 3D GT trail beside upright ``cam0`` video only (no mask tint, no other videos decoded)."""
+        """Preview card: the 3D GT trail with the two lens frusta, beside the upright ``cam0`` video (no cube faces, no masks, no other video)."""
         return blueprints.table_blueprint(
             NUM_LENSES + len(FACES),
             rig=RIG,
             run_source=schema.GT_RUN_SOURCE,
             chase=blueprints.ChaseEye(WORLD_UP, CHASE_DISTANCE_M),
             front_pane=blueprints.camera_view("cam0", RIG, 0, contents=[schema.video_path(RIG, 0)]),
+            exclude=[
+                *(schema.cam_path(RIG, cam) for cam in FACE_CAMS),
+                *(f"{schema.pinhole_path(RIG, cam)}/{STATIC_MASK_NAME}" for cam in range(NUM_LENSES)),
+            ],
         )
 
     def table_fields(self) -> writing.TableFields:

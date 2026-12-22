@@ -108,7 +108,7 @@ class FaceRig:
 def face_rig(base: Path, face_size: int | None) -> FaceRig:
     """The base's lens videos and cameras, and the six faces with their tables; ``face_size`` None = ``default_face_size``."""
     lenses: LensCameras = cameras_from_recording(base)
-    size: int = face_size or cube.default_face_size(lenses.size[0])
+    size: int = cube.default_face_size(lenses.size[0]) if face_size is None else face_size
     faces: list[cube.CubeFace] = cube.cube_faces(size)
     tables: list[cube.FaceTable] = [cube.face_table(face, lenses.cameras, lenses.lens1_from_lens0, lenses.size) for face in faces]
     return FaceRig(source=read_base_lens_videos(base), lenses=lenses, size=size, faces=faces, tables=tables)

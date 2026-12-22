@@ -154,10 +154,11 @@ class Kb4Camera:
         t2: Float64[ndarray, " n"] = theta * theta
         k1, k2, k3, k4 = self.k
         theta_d: Float64[ndarray, " n"] = theta * (1.0 + t2 * (k1 + t2 * (k2 + t2 * (k3 + t2 * k4))))
-        safe_r: Float64[ndarray, " n"] = np.where(r > 1e-12, r, 1.0)
-        scale: Float64[ndarray, " n"] = np.where(r > 1e-12, theta_d / safe_r, 1.0)
+        # Relative to the ray's length, so a ray's scale changes nothing; a ray on the axis is the principal point.
+        off_axis: Bool[ndarray, " n"] = r > 1e-12 * norm
+        scale: Float64[ndarray, " n"] = np.where(off_axis, theta_d / np.where(off_axis, r, 1.0), 0.0)
         pixels: Float64[ndarray, "n 2"] = np.stack([self.fx * x * scale + self.cx, self.fy * y * scale + self.cy], axis=-1)
-        valid: Bool[ndarray, " n"] = (norm > 1e-12) & (theta <= fold_rad) & ((r > 1e-12) | (z > 0.0))
+        valid: Bool[ndarray, " n"] = (norm > 0.0) & (theta <= fold_rad) & (off_axis | (z > 0.0))
         return pixels, valid
 
 

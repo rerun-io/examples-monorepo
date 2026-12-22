@@ -425,6 +425,18 @@ def test_a_kb4_lens_that_never_folds_holds_the_front_pole_but_not_the_rear_one(s
     np.testing.assert_allclose(pixels[[0, 2]], [[50.0, 40.0], [350.0, 40.0]], atol=1e-9)
 
 
+@pytest.mark.parametrize("scale", [1e-20, 1e-11, 1.0, 1e20])
+def test_a_kb4_lens_reads_a_rays_direction_and_not_its_length(scale: float) -> None:
+    from dataforge.dual_fisheye_cube import Kb4Camera
+
+    lens = Kb4Camera(fx=100.0, fy=100.0, cx=50.0, cy=40.0, k=(0.0, 0.0, 0.0, 0.0))
+    # On the axis, within rounding of it, atan(0.05) off it, 90 deg off it; then behind the lens, within rounding of the axis.
+    rays: Float64[ndarray, "n 3"] = np.array([[0.0, 0.0, 1.0], [1e-13, 0.0, 1.0], [0.05, 0.0, 1.0], [0.0, 1.0, 0.0], [1e-13, 0.0, -1.0]])
+    pixels, valid = lens.project(scale * rays)
+    assert valid.tolist() == [True, True, True, True, False]
+    np.testing.assert_allclose(pixels[:4], [[50.0, 40.0], [50.0, 40.0], [54.995839572194, 40.0], [50.0, 197.079632679490]], atol=1e-9)
+
+
 def test_a_kb4_lens_holds_no_ray_that_is_not_finite() -> None:
     from dataforge.dual_fisheye_cube import Kb4Camera
 
@@ -434,16 +446,13 @@ def test_a_kb4_lens_holds_no_ray_that_is_not_finite() -> None:
     assert valid.tolist() == [False] * 5 + [True]
 
 
-def test_cameras_from_recording_reads_kb4_lenses(tmp_path: Path) -> None:
-    """``dual_fisheye_layers.cameras_from_recording`` decodes KB4 dual-fisheye bases into ``Kb4Camera`` projectors."""
+def write_kb4_base(base: Path) -> None:
+    """A base recording with the statics of two back-to-back 1472x1440 KB4 lenses, and no video."""
     from simplecv.camera_parameters import Extrinsics, Fisheye62Parameters, Intrinsics, KannalaBrandtDistortion
 
     from dataforge import writing
-    from dataforge.dual_fisheye_cube import Kb4Camera
-    from dataforge.dual_fisheye_layers import cameras_from_recording
     from dataforge.logging_toolkit import log_camera_node
 
-    base: Path = tmp_path / "kb4_base.rrd"
     cam_t_rig = [np.eye(4, dtype=np.float64), np.diag([-1.0, 1.0, -1.0, 1.0])]
     with writing.atomic_recording(base, recording_id="kb4__seg") as rec:
         for idx, pose in enumerate(cam_t_rig):
@@ -455,6 +464,14 @@ def test_cameras_from_recording_reads_kb4_lenses(tmp_path: Path) -> None:
             )
             log_camera_node(rec, 0, idx, params, name=f"cam{idx}", kind="rgb", image_plane_distance=0.05, camera_model="kb4")
 
+
+def test_cameras_from_recording_reads_kb4_lenses(tmp_path: Path) -> None:
+    """``dual_fisheye_layers.cameras_from_recording`` decodes KB4 dual-fisheye bases into ``Kb4Camera`` projectors."""
+    from dataforge.dual_fisheye_cube import Kb4Camera
+    from dataforge.dual_fisheye_layers import cameras_from_recording
+
+    base: Path = tmp_path / "kb4_base.rrd"
+    write_kb4_base(base)
     lenses = cameras_from_recording(base)
     assert lenses.size == (1472, 1440)
     assert all(isinstance(cam, Kb4Camera) for cam in lenses.cameras)
@@ -463,6 +480,15 @@ def test_cameras_from_recording_reads_kb4_lenses(tmp_path: Path) -> None:
     assert cam0.fx == pytest.approx(465.0)
     assert cam0.k == pytest.approx((0.025, -0.01, -0.001, 0.0001))
     np.testing.assert_allclose(lenses.lens1_from_lens0, np.diag([-1.0, 1.0, -1.0]), atol=1e-6)
+
+
+def test_a_face_size_of_zero_is_refused_not_replaced_by_the_default(tmp_path: Path) -> None:
+    from dataforge.dual_fisheye_layers import face_rig
+
+    base: Path = tmp_path / "kb4_base.rrd"
+    write_kb4_base(base)
+    with pytest.raises(ValueError, match="face size 0 is not a positive multiple"):
+        face_rig(base, 0)
 
 
 def test_a_kb4_lens_with_terms_the_projector_lacks_is_refused(tmp_path: Path) -> None:

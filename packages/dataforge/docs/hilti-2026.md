@@ -58,7 +58,7 @@ bottom-to-top readout consistently.
 | ✅ | `camera_calibration/kalibr_imu_chain.yaml`: Kalibr IMU noise densities, random walks, and `update_rate` (1000 Hz) | static | sensor_metadata | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `ImuCalibration` (custom) | `/world/rig_00/imu_00` |
 | ✅ | `camera_calibration/rs_config.yaml` (GitHub): `frame_readout_time` (`31.051 ms`, `top_to_bottom`) | static | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | `/world/rig_00/cam_{00,01}:rolling_shutter_readout_s` (`-0.03105122184753418` s after 180° CW image rotation) |
 | ✅ | `camera_calibration/mask_cam{0,1}.png` (GitHub): 1472×1440 static circular lens masks | static | base · cube | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `SegmentationImage` · <img src="media/icons/view_2d.svg" width="14" alt="2D"> `AnnotationContext` | Rotated 180° and logged static as class IDs (`0` = valid, `1` = masked) at `/world/rig_00/cam_{00,01}/pinhole/static_mask` (`base`) and projected onto `cam_{02..07}/pinhole/static_mask` (`cube`) |
-| ✅ | `groundtruth/<sequence>.txt`: dense 6-DoF `cam0 -> map` poses in TUM format (`t tx ty tz qx qy qz qw`) | 30 Hz | gt | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `LineStrips3D` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `ViewCoordinates` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | Rebased to the IMU rig frame (`world_T_rig = world_T_cam0_raw @ cam0_raw_T_imu`) on `/world/rig_00`; path `/world/runs/gt/trajectory` and trail `/world/runs/gt/trail`; `+z` world up verified against IMU gravity (`property:gt:measured_world_up_*`); `property:gt:eval_start_ns` marks `start + 5 s` per challenge rules |
+| ✅ | `groundtruth/<sequence>.txt`: dense 6-DoF `cam0 -> map` poses in TUM format (`t tx ty tz qx qy qz qw`) | 30 Hz | gt | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `LineStrips3D` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `ViewCoordinates` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | Rebased to the IMU rig frame (`world_T_rig = world_T_cam0_raw @ cam0_raw_T_imu`) on `/world/rig_00`; path `/world/runs/gt/trajectory` and trail `/world/runs/gt/trail`; `+z` world up verified against IMU gravity (`property:gt:measured_world_up_*`); `property:gt:eval_start_ns` marks the challenge's evaluation start, `10,005 s` (see [Clocks](#clocks)) |
 | ✅ | `SEQUENCES.md`: per-sequence challenge difficulty table | static | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | Boolean capture properties `dynamic_init`, `low_light`, `clutter`, `aggressive_motion`, and `poor_texture` |
 | ❌ | `data/floor_<N>/<date>/run_<k>/rosbag/metadata.yaml`: ROS 2 rosbag2 metadata | static | — | — | Bag container bookkeeping; stream counts and timing are read directly from `rosbag.db3` |
 | ❌ | `camera_calibration/{cam0_cam1,cam0_imu,cam1_imu}/rosbag/*.db3`: four raw Kalibr AprilTag calibration bags | static | — | — | Not converted; the solved Kalibr chains are already shipped and logged |
@@ -76,8 +76,11 @@ Upstream shifts all sequence timestamps to start at `10,000.0 s` (`10_000_000_00
 keeps the camera timestamps verbatim on `video_time` (`frame_index` counts stereo pairs from `0`). The 1000 Hz IMU
 timestamps are shifted onto the camera clock by subtracting the mean Kalibr camera–IMU offset
 (`mean(timeshift_cam_imu) = -6,568,905` ns, i.e., `+6,568,905` ns added to raw IMU stamps; the 4.4 µs inter-lens spread
-and per-camera offsets are recorded in `sensor_metadata`). Ground truth uses the same camera clock; the challenge skips
-the first 5 seconds for initialization, recorded as `property:gt:eval_start_ns = start_time_ns + 5 s`.
+and per-camera offsets are recorded in `sensor_metadata`). Ground truth uses the same camera clock. The challenge does
+not evaluate the first 5 seconds of a run, because the LiDAR starts after the camera
+([rules](https://github.com/Hilti-Research/hilti-trimble-slam-challenge-2026/blob/655df637120786621be8ffb14c4ee367abfee85a/docs/challenge-evaluation.md#notes)).
+`property:gt:eval_start_ns` records that as the fixed value `10,005 s` (`10_005_000_000_000` ns); all 30 sequences have their
+first camera frame at exactly `10,000 s`.
 
 ## Layers and entities
 

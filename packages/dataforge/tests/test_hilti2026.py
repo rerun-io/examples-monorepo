@@ -165,6 +165,27 @@ def test_hilti2026_raw_root_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert_raw_root_guarded("hilti2026", source, tmp_path, monkeypatch)
 
 
+def test_the_card_shows_the_trail_and_the_lens_frusta_and_no_cube_face_or_mask() -> None:
+    """``dataforge-preview`` copies what the card selects, so a cube face or a mask on the card is also in every preview layer."""
+    from dataforge import preview
+    from dataforge.datasets.hilti2026 import Hilti2026Config
+
+    # Every entity the base, gt, sensor_metadata and cube layers write.
+    entities: list[str] = ["/", "/world/rig_00", "/world/rig_00/imu_00", "/world/rig_00/imu_00/accel", "/world/rig_00/imu_00/gyro"]
+    entities += ["/world/runs/gt/trail", "/world/runs/gt/trajectory"]
+    for cam in range(8):
+        node: str = f"/world/rig_00/cam_{cam:02d}"
+        entities += [node, f"{node}/pinhole", f"{node}/pinhole/video", f"{node}/pinhole/static_mask"]
+
+    card = Hilti2026Config().setup().table_blueprint()
+    camera: preview.PreviewCamera | None = preview.pane_camera(card)
+    assert camera == preview.PreviewCamera(0, 0)
+    assert preview.card_entities(preview.entity_placeholders(entities), card, camera) == {
+        "/", "/world", "/world/rig_00", "/world/rig_00/cam_00", "/world/rig_00/cam_00/pinhole", "/world/rig_00/cam_01", "/world/rig_00/cam_01/pinhole",
+        "/world/rig_00/imu_00", "/world/rig_00/imu_00/accel", "/world/rig_00/imu_00/gyro", "/world/runs/gt/trail",
+    }  # fmt: skip
+
+
 def _read_static_columns(rrd_path: Path) -> dict[str, list[object]]:
     """Collect static chunk component values keyed by ``'<entity>:<component>'``."""
     out: dict[str, list[object]] = {}
