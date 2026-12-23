@@ -68,6 +68,8 @@ class LoopMapTrtConfig:
     """Restrict aggregator NVFP4 quantization to MLP linears (keep attn.qkv and attn.proj in FP8)."""
     fp8_attention: bool = True
     """Quantize encoder and aggregator attention."""
+    fp8_inter_frame_attention: bool = True
+    """Quantize aggregator inter-frame cross-view attention when ``fp8_attention`` is enabled."""
     use_cuda_graph: bool = True
     """Capture engine execution in CUDA graphs."""
     gpu_preprocess: bool = True
@@ -344,7 +346,12 @@ def build_qdq_plan(component: Component, onnx_model: ModelProto, calibration: Lo
     attention: list[Fp8Attention | KeepPrecision] = []
     for i in range(count):
         comp_prec = enc_prec_att if component == "image_encoder" else config.precision
-        if component == "camera_head" or not config.fp8_attention or comp_prec == "bf16":
+        if (
+            component == "camera_head"
+            or not config.fp8_attention
+            or comp_prec == "bf16"
+            or (component == "aggregator" and i % 2 == 1 and not config.fp8_inter_frame_attention)
+        ):
             attention.append(KeepPrecision())
             continue
         block = f"patch_embed.blocks.{i}" if component == "image_encoder" else f"{'inter_' if i % 2 else ''}frame_blocks.{i // 2}"
@@ -361,8 +368,16 @@ def preprocess_rgb_gpu(
         height, width = target_size, round(w * (target_size / h) / patch_size) * patch_size
     else:
         height, width = round(h * (target_size / w) / patch_size) * patch_size, target_size
-    image = torch.from_numpy(rgb).to(device, non_blocking=True).permute(2, 0, 1)[None].float() / 255
-    image = F.interpolate(image, (height, width), mode="bicubic", align_corners=False, antialias=True).clamp(0.0, 1.0)
+    # In crop mode with portrait inputs, drop exact phase-aligned vertical margins before H2D + bicubic resize.
+    if mode == "crop" and height > target_size:
+        g = math.gcd(h, height)
+        step_in, step_out = h // g, height // g
+        k = max(0, ((height - target_size) // 2 - 2) // step_out)
+        if k > 0:
+            rgb = rgb[k * step_in : h - k * step_in]
+            height -= 2 * k * step_out
+    image = torch.from_numpy(rgb).to(device, non_blocking=True).permute(2, 0, 1)[None].float().mul_(1.0 / 255.0)
+    image = F.interpolate(image, (height, width), mode="bicubic", align_corners=False, antialias=True).clamp_(0.0, 1.0)
     if mode == "pad":
         dx, dy = target_size - width, target_size - height
         image = F.pad(image, (dx // 2, dx - dx // 2, dy // 2, dy - dy // 2), value=1.0)
@@ -550,7 +565,7 @@ class LoopMapTrtStreamer:
         agg_suffix = (
             f"{tag[:24]}-d{cfg.aggregator_depth}-{views}-{h}x{w}-p{cfg.patch_size}"
             f"-{cfg.precision}-h{cfg.fp8_head_blocks}-fp8{cfg.fp8_tail_blocks}-bf16{cfg.bf16_tail_blocks}"
-            f"-mlponly{int(cfg.nvfp4_mlp_only)}-attn{int(cfg.fp8_attention)}-{digest}"
+            f"-mlponly{int(cfg.nvfp4_mlp_only)}-attn{int(cfg.fp8_attention)}-ifattn{int(cfg.fp8_inter_frame_attention)}-{digest}"
         )
         cam_suffix = f"{tag[:24]}-{views}-{cfg.head_precision}-{digest}"
         dpt_suffix = f"{tag[:24]}-{h}x{w}-p{cfg.patch_size}-dv{dv}-bf16"
