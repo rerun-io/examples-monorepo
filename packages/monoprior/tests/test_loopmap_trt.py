@@ -85,6 +85,7 @@ def test_onnx_export_and_qdq_plan(model: LoopMap, tmp_path: Path, monkeypatch: p
             input_names=["x"],
             output_names=["patches"] if count == 24 else [f"c{i}" for i in range(4)],
             opset_version=23,
+            # Without BF16 autocast, folding transposes removes the weight names trtkit needs.
             export_fn=partial(torch.onnx.export, optimize=False),
         )
         graph = onnx.load(path)
@@ -158,3 +159,19 @@ def test_alignment_uses_all_centers_and_only_trailing_depth() -> None:
     aligned, depth, scale = trt._align_trt(poses, torch.ones(2, 16, 16), overlap)
     assert scale == 2.0 and aligned[0, 3] == 7.0
     torch.testing.assert_close(depth, torch.full_like(depth, 2.0))
+
+
+@pytest.mark.parametrize("axis", [0.0, -1.0])
+def test_alignment_preserves_proper_rotation(axis: float, monkeypatch: pytest.MonkeyPatch) -> None:
+    poses = torch.eye(4).repeat(2, 1, 1)
+    previous = torch.eye(4)
+    previous[2, 2] = axis
+    depths = torch.ones(2, 16, 16)
+    # Even a singular cross matrix yields orthogonal SVD factors. Force the zero branch explicitly.
+    with monkeypatch.context() as patch:
+        if axis == 0.0:
+            patch.setattr(torch.linalg, "det", lambda matrix: matrix.new_zeros(()))
+        aligned, _, _ = trt._align_trt(poses, depths, deque([(previous, depths[0])]))
+    rotation = aligned[:3, :3]
+    torch.testing.assert_close(rotation.T @ rotation, torch.eye(3))
+    torch.testing.assert_close(torch.linalg.det(rotation), torch.tensor(1.0))

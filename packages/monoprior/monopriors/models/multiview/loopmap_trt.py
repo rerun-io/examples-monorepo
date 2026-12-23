@@ -19,9 +19,9 @@ from jaxtyping import Float32, Float64, UInt8
 from numpy import ndarray
 from torch import Tensor, nn
 
-from .loopmap_live import LiveFrameResult, PoseDepth
-from .multiview_model import preprocess_images
-from .multiview_predictor import LOOPMAP_CHECKPOINT_REVISION, LOOPMAP_REPO_ID, ImagePreprocessingMode
+from monopriors.models.multiview.loopmap_live import LiveFrameResult, PoseDepth
+from monopriors.models.multiview.multiview_model import preprocess_images
+from monopriors.models.multiview.multiview_predictor import LOOPMAP_CHECKPOINT_REVISION, LOOPMAP_REPO_ID, ImagePreprocessingMode
 
 if TYPE_CHECKING:
     from loopmap import LoopMapper
@@ -317,7 +317,7 @@ def _align_trt(
     cross: Tensor = (target[:, :3, :3] @ source[:-1, :3, :3].mT).sum(0)
     u, _, vh = torch.linalg.svd(cross)
     signs = torch.ones(3, dtype=u.dtype, device=u.device)
-    signs[-1] = torch.linalg.det(u @ vh).sign()
+    signs[-1] = torch.where(torch.linalg.det(u @ vh) < 0, -1.0, 1.0)
     rotation: Tensor = (u * signs) @ vh
 
     old: Tensor = torch.stack([d[::8, ::8] for _, d in previous[1 - len(depths) :]]).double()
@@ -447,7 +447,6 @@ class LoopMapTrtStreamer:
         examples = tuple(torch.zeros(shape, device=cfg.device) for shape in shapes.values())
         with TemporaryDirectory(dir=path.parent) as directory:
             raw = Path(directory) / "raw.onnx" if quantize else path
-            # Constant folding erases the named weight Transpose nodes used by trtkit.
             export_onnx(
                 bake_masked_linears(adapter),
                 examples,
@@ -456,7 +455,6 @@ class LoopMapTrtStreamer:
                 output_names=outputs,
                 compute_dtype=torch.bfloat16,
                 opset_version=23,
-                export_fn=partial(torch.onnx.export, optimize=False),
             )
             if quantize:
                 assert self.calibration is not None
