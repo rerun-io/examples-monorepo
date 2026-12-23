@@ -421,6 +421,11 @@ class LoopMapTrtStreamer:
         self.window: deque[tuple[Tensor, Tensor]] = deque(maxlen=config.window_size - 1)
         self.overlap: deque[PoseDepth] = deque(maxlen=config.window_size - 1)
         self._overlap_poses_cpu: deque[Tensor] = deque(maxlen=config.window_size - 1)
+        self._cam_stream: torch.cuda.Stream | None = (
+            torch.cuda.Stream(device=torch.device(config.device))
+            if config.device == "cuda" and torch.cuda.is_available() and not self.injected
+            else None
+        )
         self.frame_index = 0
         self.resolution: tuple[int, int] | None = None
 
@@ -538,8 +543,19 @@ class LoopMapTrtStreamer:
             outputs = aggregate({"tokens": current})
         last = outputs["c3"]
         dv = min(self.config.dpt_views, self.config.window_size)
-        pose = self.runtimes["camera_head"]({"special_tokens": last[:, :, : model.patch_token_start].float().contiguous()})["pose_enc"]
-        depth = self.runtimes["dense_head"]({f"c{i}": outputs[f"c{i}"][:, -dv:].float().contiguous() for i in range(4)})["depth"]
+        special = last[:, :, : model.patch_token_start].float().contiguous()
+        cam_stream = self._cam_stream
+        if cam_stream is not None and original.is_cuda:
+            main_stream = torch.cuda.current_stream(original.device)
+            cam_stream.wait_stream(main_stream)
+            special.record_stream(cam_stream)
+            with torch.cuda.stream(cam_stream):
+                pose = self.runtimes["camera_head"]({"special_tokens": special})["pose_enc"]
+            depth = self.runtimes["dense_head"]({f"c{i}": outputs[f"c{i}"][:, -dv:].float().contiguous() for i in range(4)})["depth"]
+            main_stream.wait_stream(cam_stream)
+        else:
+            pose = self.runtimes["camera_head"]({"special_tokens": special})["pose_enc"]
+            depth = self.runtimes["dense_head"]({f"c{i}": outputs[f"c{i}"][:, -dv:].float().contiguous() for i in range(4)})["depth"]
         return pose, depth
 
     @torch.inference_mode()
