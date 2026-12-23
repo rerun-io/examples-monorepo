@@ -137,6 +137,7 @@ def test_streamer_lifecycle_with_injected_runtimes(model: LoopMap) -> None:
         dict(builder_optimization_level=6),
         dict(window_size=4, window_offsets=(-4, -2, 0)),
         dict(window_size=4, window_offsets=(-4, -2, -1, -1)),
+        dict(align_recency_decay=-0.1),
     ):
         with pytest.raises(ValueError):
             trt.LoopMapTrtConfig(**kwargs)
@@ -174,6 +175,8 @@ def test_alignment_uses_all_centers_and_only_trailing_depth() -> None:
     aligned, depth, scale = trt._align_trt(poses, torch.ones(2, 16, 16), overlap)
     assert scale == 2.0 and aligned[0, 3] == 7.0
     torch.testing.assert_close(depth, torch.full_like(depth, 2.0))
+    weighted = trt._align_pose_cpu(poses, list(previous), 2.0, weights=[0.0, 0.0, 1.0])
+    assert weighted[0, 3].item() == pytest.approx(6.0)
 
 
 @pytest.mark.parametrize("axis", [0.0, -1.0])

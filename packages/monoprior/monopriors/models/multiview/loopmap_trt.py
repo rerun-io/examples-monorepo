@@ -44,6 +44,8 @@ class LoopMapTrtConfig:
     """Views in a full replay window."""
     window_offsets: tuple[int, ...] | None = None
     """Optional strictly increasing non-positive frame offsets ending in 0 (length == window_size) for strided temporal anchors."""
+    align_recency_decay: float = 0.0
+    """Exponential recency decay for Sim(3) overlap pose alignment (w_i = exp(-decay * |offset_i|); 0.0 = uniform)."""
     loops: int = 2
     """Number of refinement passes."""
     input_size: int = 256
@@ -116,6 +118,8 @@ class LoopMapTrtConfig:
             and 0 <= self.bf16_tail_blocks <= self.aggregator_depth
         ):
             raise ValueError("head/tail blocks must be in [0, aggregator_depth]")
+        if self.align_recency_decay < 0.0 or not math.isfinite(self.align_recency_decay):
+            raise ValueError("align_recency_decay must be finite and >= 0")
         if not 0 <= self.builder_optimization_level <= 5:
             raise ValueError("builder_optimization_level must be in [0,5]")
 
@@ -408,19 +412,36 @@ def _depth_scale_gpu(depths: Float32[Tensor, "D H W"], overlap: Sequence[PoseDep
     return torch.where(torch.isfinite(median), median, depths.new_ones(()))
 
 
-def _align_pose_cpu(poses_cpu: Float32[Tensor, "V 4 4"], overlap_poses_cpu: list[Tensor], scale_val: float) -> Float32[Tensor, "4 4"]:
+def _align_pose_cpu(
+    poses_cpu: Float32[Tensor, "V 4 4"],
+    overlap_poses_cpu: list[Tensor],
+    scale_val: float,
+    weights: Sequence[float] | None = None,
+) -> Float32[Tensor, "4 4"]:
     pose: Float32[Tensor, "4 4"] = torch.eye(4, dtype=torch.float32)
     if not overlap_poses_cpu:
         return pose
     source: Float64[Tensor, "V 4 4"] = poses_cpu.double()
     target: Float64[Tensor, "N 4 4"] = torch.stack(overlap_poses_cpu).double()
-    cross: Tensor = (target[:, :3, :3] @ source[:-1, :3, :3].mT).sum(0)
-    u, _, vh = torch.linalg.svd(cross)
-    signs = torch.ones(3, dtype=u.dtype)
-    signs[-1] = torch.where(torch.linalg.det(u @ vh) < 0, -1.0, 1.0)
-    rotation: Tensor = (u * signs) @ vh
-    centers: Tensor = scale_val * (source[:, :3, 3] @ rotation.T)
-    translation: Tensor = (target[:, :3, 3] - centers[:-1]).mean(0)
+    n = int(target.shape[0])
+    if weights is not None and len(weights) == n:
+        w: Tensor = torch.tensor(weights, dtype=torch.float64)
+        w = w / w.sum()
+        cross: Tensor = (w[:, None, None] * (target[:, :3, :3] @ source[:-1, :3, :3].mT)).sum(0)
+        u, _, vh = torch.linalg.svd(cross)
+        signs = torch.ones(3, dtype=u.dtype)
+        signs[-1] = torch.where(torch.linalg.det(u @ vh) < 0, -1.0, 1.0)
+        rotation: Tensor = (u * signs) @ vh
+        centers: Tensor = scale_val * (source[:, :3, 3] @ rotation.T)
+        translation: Tensor = (w[:, None] * (target[:, :3, 3] - centers[:-1])).sum(0)
+    else:
+        cross = (target[:, :3, :3] @ source[:-1, :3, :3].mT).sum(0)
+        u, _, vh = torch.linalg.svd(cross)
+        signs = torch.ones(3, dtype=u.dtype)
+        signs[-1] = torch.where(torch.linalg.det(u @ vh) < 0, -1.0, 1.0)
+        rotation = (u * signs) @ vh
+        centers = scale_val * (source[:, :3, 3] @ rotation.T)
+        translation = (target[:, :3, 3] - centers[:-1]).mean(0)
     pose[:3, :3] = (rotation @ source[-1, :3, :3]).float()
     pose[:3, 3] = (centers[-1] + translation).float()
     return pose
@@ -733,7 +754,10 @@ class LoopMapTrtStreamer:
         poses_cpu = cast(Tensor, closed_form_inverse_se3(poses_cpu[:1, :3, :])) @ poses_cpu
         matrix_cpu = intrinsics[0, -1].float().clone()
         matrix_cpu[:2, 2] += 0.5
-        pose_cpu: Tensor = _align_pose_cpu(poses_cpu, [self._overlap_poses_cpu[i] for i in sel_indices], scale)
+        align_weights: list[float] | None = None
+        if cfg.align_recency_decay > 0.0 and sel_indices:
+            align_weights = [math.exp(-cfg.align_recency_decay * (n_hist - i)) for i in sel_indices]
+        pose_cpu: Tensor = _align_pose_cpu(poses_cpu, [self._overlap_poses_cpu[i] for i in sel_indices], scale, weights=align_weights)
         device = depths_v.device
         pose: Tensor = pose_cpu.to(device, non_blocking=True)
         matrix: Tensor = matrix_cpu.to(device, non_blocking=True)
