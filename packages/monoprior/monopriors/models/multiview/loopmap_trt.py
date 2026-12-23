@@ -72,6 +72,12 @@ class LoopMapTrtConfig:
     """ONNX and engine cache root."""
     weights_path: Path | None = None
     """Local safetensors checkpoint override."""
+    aggregator_depth: int = 24
+    """Number of frame/inter-frame block pairs in the LoopMap aggregator."""
+    register_attention_block_indices: tuple[int, ...] = (2, 6, 9, 14, 20)
+    """Aggregator block indices that use register-only inter-frame attention."""
+    cached_layer_indices: tuple[int, ...] = (4, 11, 17, 23)
+    """Four strictly increasing aggregator layer indices feeding DenseHead."""
     builder_optimization_level: int = 3
     """TensorRT tactic search level."""
     preprocessing_mode: ImagePreprocessingMode = "crop"
@@ -86,8 +92,10 @@ class LoopMapTrtConfig:
             raise ValueError("window_size and dpt_views must be >=2 and loops >=1")
         if self.patch_size <= 0 or self.input_size <= 0 or self.input_size % self.patch_size:
             raise ValueError("input_size must be a positive multiple of positive patch_size")
-        if not (0 <= self.fp8_tail_blocks <= 24 and 0 <= self.bf16_tail_blocks <= 24):
-            raise ValueError("tail blocks must be in [0,24]")
+        if self.aggregator_depth < 4 or len(self.cached_layer_indices) != 4:
+            raise ValueError("aggregator_depth must be >=4 and cached_layer_indices must have 4 entries")
+        if not (0 <= self.fp8_tail_blocks <= self.aggregator_depth and 0 <= self.bf16_tail_blocks <= self.aggregator_depth):
+            raise ValueError("tail blocks must be in [0, aggregator_depth]")
         if not 0 <= self.builder_optimization_level <= 5:
             raise ValueError("builder_optimization_level must be in [0,5]")
 
@@ -402,7 +410,12 @@ class LoopMapTrtStreamer:
             self.model = cast(Model, mapper.model)
         else:
             assert config.weights_path is not None
-            self.model = Model.from_checkpoint(config.weights_path, device=config.device)
+            model_cfg: dict[str, Any] = {
+                "depth": config.aggregator_depth,
+                "register_attention_block_indices": config.register_attention_block_indices,
+                "cached_layer_indices": config.cached_layer_indices,
+            }
+            self.model = Model.from_checkpoint(config.weights_path, model_config=model_cfg, device=config.device)
         self.runtimes: dict[str, Runtime] = runtimes if runtimes is not None else {}
         self.injected = runtimes is not None
         self.window: deque[tuple[Tensor, Tensor]] = deque(maxlen=config.window_size - 1)
@@ -450,7 +463,7 @@ class LoopMapTrtStreamer:
         )
         views = cfg.window_size
         dv = min(views, cfg.dpt_views)
-        suffix = f"{tag[:24]}-{views}-{h}x{w}-p{cfg.patch_size}-dv{cfg.dpt_views}-{cfg.precision}-e{enc_prec}-{cfg.head_precision}-fp8{cfg.fp8_tail_blocks}-bf16{cfg.bf16_tail_blocks}-attn{int(cfg.fp8_attention)}-{digest}"
+        suffix = f"{tag[:24]}-d{cfg.aggregator_depth}-{views}-{h}x{w}-p{cfg.patch_size}-dv{cfg.dpt_views}-{cfg.precision}-e{enc_prec}-{cfg.head_precision}-fp8{cfg.fp8_tail_blocks}-bf16{cfg.bf16_tail_blocks}-attn{int(cfg.fp8_attention)}-{digest}"
         grid = (h // cfg.patch_size, w // cfg.patch_size)
         s, c = model.patch_token_start, model.embed_dim
         t = s + grid[0] * grid[1]
