@@ -56,8 +56,8 @@ class LoopMapTrtConfig:
     """Aggregator (and default encoder) linear precision."""
     encoder_precision: LoopMapPrecision | None = None
     """Optional override for image_encoder linear precision; None uses ``precision``."""
-    head_precision: Literal["bf16", "fp8"] = "bf16"
-    """Camera linear precision."""
+    head_precision: Literal["fp32", "bf16", "fp8"] = "fp32"
+    """Camera head precision (default fp32 preserves full quaternion precision, hidden behind dense_head on a second stream)."""
     fp8_tail_blocks: int = 0
     """Final aggregator pairs promoted from NVFP4 to FP8."""
     bf16_tail_blocks: int = 0
@@ -242,7 +242,20 @@ class CameraHeadAdapter(nn.Module):
         self.camera_head: Any = camera_head
 
     def forward(self, special_tokens: Tensor) -> Tensor:
-        return self.camera_head._decode_camera_and_register_tokens(special_tokens)
+        from loopmap.models.heads.camera_head import _apply_camera_activation
+
+        ch = self.camera_head
+        tokens = ch.token_norm(special_tokens)
+        batch_size, num_frames, patch_token_start, _ = tokens.shape
+        tokens = tokens.reshape(batch_size, num_frames * patch_token_start, -1)
+        for block in ch.trunk:
+            tokens = block(tokens, None)
+        tokens = tokens.reshape(batch_size, num_frames, patch_token_start, -1)
+        # Keep final pose regression & quaternion activation in FP32 to avoid 7-bit BF16 quaternion quantization (~0.45 deg/ULP).
+        with torch.autocast(device_type=special_tokens.device.type, enabled=False):
+            camera_tokens = ch.trunk_norm(tokens[:, :, 0].float())
+            raw_output = ch.camera_branch(camera_tokens)
+            return _apply_camera_activation(raw_output)
 
 
 class DenseHeadAdapter(nn.Module):
@@ -309,7 +322,7 @@ def build_qdq_plan(component: Component, onnx_model: ModelProto, calibration: Lo
                 precision = "bf16"
             elif remaining <= config.fp8_tail_blocks and precision == "nvfp4":
                 precision = "fp8"
-        if precision == "bf16":
+        if precision in ("bf16", "fp32"):
             modules[key] = KeepPrecision()
         else:
             limit = calibration.input_amax[f"{component}.{path}"] * LINEAR_INPUT_HEADROOM
@@ -467,7 +480,7 @@ class LoopMapTrtStreamer:
         model = self.model
         cal = self.calibration
         enc_prec = cfg.precision if cfg.encoder_precision is None else cfg.encoder_precision
-        if cal is None and (cfg.precision != "bf16" or enc_prec != "bf16" or cfg.head_precision != "bf16"):
+        if cal is None and (cfg.precision != "bf16" or enc_prec != "bf16" or cfg.head_precision == "fp8"):
             raise ValueError("Quantized engines require LoopMap calibration")
         tag = LOOPMAP_CHECKPOINT_REVISION if cfg.weights_path is None else files_content_hash([cfg.weights_path], cache_dir=cfg.cache_dir)
         digest = (
@@ -515,18 +528,22 @@ class LoopMapTrtStreamer:
         cfg = self.config
         enc_prec = cfg.precision if cfg.encoder_precision is None else cfg.encoder_precision
         quantize = key != "dense_head" and (
-            cfg.head_precision if key == "camera_head" else enc_prec if key == "encoder" else cfg.precision
-        ) != "bf16"
+            cfg.head_precision == "fp8" if key == "camera_head" else (enc_prec != "bf16" if key == "encoder" else cfg.precision != "bf16")
+        )
+        export_compute: torch.dtype | None = None if (key == "camera_head" and cfg.head_precision == "fp32") else torch.bfloat16
         examples = tuple(torch.zeros(shape, device=cfg.device) for shape in shapes.values())
         with TemporaryDirectory(dir=path.parent) as directory:
             raw = Path(directory) / "raw.onnx"
+            baked_adapter = bake_masked_linears(adapter)
+            if export_compute is None:
+                baked_adapter = baked_adapter.float()
             export_onnx(
-                bake_masked_linears(adapter),
+                baked_adapter,
                 examples,
                 raw,
                 input_names=list(shapes),
                 output_names=outputs,
-                compute_dtype=torch.bfloat16,
+                compute_dtype=export_compute,
                 opset_version=23,
             )
             graph = onnx.load(raw)
