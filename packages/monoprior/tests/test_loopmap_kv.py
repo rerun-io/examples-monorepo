@@ -66,6 +66,7 @@ def test_ring(mapper: LoopMapper, anchor: bool) -> None:
     with patch.object(model.dense_head, "forward", wraps=model.dense_head.forward) as spy:
         for i in range(12):
             result = stream.step(frame(i))
+            assert result.depth.dtype == torch.float32
             assert result.window_size_used == min(i + 1, 5)
             buffers = [b for cache in (stream.k_cache, stream.v_cache) for layers in cache for b in layers]
             if i == 0:
@@ -135,3 +136,18 @@ def test_alignment() -> None:
 def test_validation(field: str, value: int) -> None:
     with pytest.raises(ValueError, match=field):
         replace(LoopMapKvConfig(), **{field: value})
+
+
+def test_float16_hook_cleanup(mapper: LoopMapper) -> None:
+    cfg = LoopMapKvConfig(device="cpu", input_size=32, loops=1, compute_dtype="float16", cast_weights=True, head_dtype="bfloat16")
+    stream = LoopMapKvStreamer(cfg, mapper=mapper)
+    linears = [m for m in stream.model.image_encoder.modules() if isinstance(m, torch.nn.Linear)]
+    projection = stream.model.dense_head.proj
+    assert linears and all(m.weight.dtype == torch.float16 and m._forward_pre_hooks for m in linears)
+    assert projection._forward_hooks
+    stream.step(frame(0))
+    result = stream.step(frame(1))
+    assert result.depth.dtype == torch.float32
+    stream.close()
+    assert all(not m._forward_pre_hooks for m in linears)
+    assert not projection._forward_hooks

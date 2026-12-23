@@ -1,17 +1,14 @@
 """Causal LoopMap inference with bounded per-pass attention caches."""
 
 from dataclasses import dataclass
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 import torch
 from jaxtyping import Float32, Float64, UInt8
-from loopmap import LoopMapper
-from loopmap.models.layers.attention import SelfAttention
-from loopmap.models.layers.block import SelfAttentionBlock
-from loopmap.models.loopmap import LoopMap
 from numpy import ndarray
 from torch import Tensor
 from torch.nn import functional as F
+from torch.utils.hooks import RemovableHandle
 
 from monopriors.models.multiview.loopmap_live import LiveFrameResult
 from monopriors.models.multiview.multiview_model import preprocess_images
@@ -21,6 +18,14 @@ from monopriors.models.multiview.multiview_predictor import (
     CheckpointUnavailableError,
     ImagePreprocessingMode,
 )
+
+if TYPE_CHECKING:
+    from loopmap import LoopMapper
+    from loopmap.models.layers.attention import SelfAttention
+    from loopmap.models.layers.block import SelfAttentionBlock
+    from loopmap.models.loopmap import LoopMap
+else:
+    LoopMapper = SelfAttention = SelfAttentionBlock = LoopMap = object
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,7 +92,7 @@ def _align(poses: Float32[Tensor, "V 4 4"], target: Float64[Tensor, "N 4 4"], de
     pose = poses[-1].double()
     pose[:3, :3] = rotation @ pose[:3, :3]
     pose[:3, 3] = scale * (rotation @ pose[:3, 3]) + offset
-    return pose.float(), depth * scale, float(scale)
+    return pose.float(), (depth.double() * scale).float(), float(scale)
 
 
 def _attend(block: SelfAttentionBlock, x: Tensor, keys: Tensor, values: Tensor, count: int) -> Tensor:
@@ -140,15 +145,20 @@ class LoopMapKvStreamer:
         self.config: LoopMapKvConfig = config
         self.model = cast(LoopMap, mapper.model)
         self.dtype = {"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch.float16}[config.compute_dtype]
+        self._hooks: list[RemovableHandle] = []
         if config.cast_weights and self.dtype != torch.float32:
+            from loopmap.models._device import device_compute_dtype
+
+            encoder_dtype = device_compute_dtype(torch.device(config.device)) or torch.float32
             for component in (self.model.image_encoder, self.model.aggregator):
                 for module in component.modules():
                     if isinstance(module, torch.nn.Linear):
                         module.to(dtype=self.dtype)
-                        # LoopMap disables CPU autocast inside ImageEncoder.
-                        if config.device == "cpu" and component is self.model.image_encoder:
-                            module.register_forward_pre_hook(_cast_input)
-        self._projection_hook = self.model.dense_head.proj.register_forward_hook(_float_logits) if config.head_dtype == "bfloat16" else None
+                        # ImageEncoder chooses its own autocast dtype inside forward.
+                        if component is self.model.image_encoder and self.dtype != encoder_dtype:
+                            self._hooks.append(module.register_forward_pre_hook(_cast_input))
+        if config.head_dtype == "bfloat16":
+            self._hooks.append(self.model.dense_head.proj.register_forward_hook(_float_logits))
         self.reset()
 
     def reset(self) -> None:
@@ -164,8 +174,9 @@ class LoopMapKvStreamer:
 
     def close(self) -> None:
         self.reset()
-        if self._projection_hook is not None:
-            self._projection_hook.remove()
+        for hook in self._hooks:
+            hook.remove()
+        self._hooks.clear()
         self.mapper.model.cpu()
 
     def _allocate(self, height: int, width: int, device: torch.device) -> None:
