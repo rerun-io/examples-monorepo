@@ -402,6 +402,44 @@ def _align_trt(
     return pose_cpu.to(depths.device, non_blocking=True), scaled_depth, scale_val
 
 
+class _Fp32CameraHeadRuntime:
+    """Exact FP32 PyTorch runtime for CameraHead (TensorRT 11 lacks FP32 IAttention kernels)."""
+
+    def __init__(self, camera_head: nn.Module, shape: tuple[int, int, int, int], device: torch.device, *, use_cuda_graph: bool) -> None:
+        self._adapter: nn.Module = CameraHeadAdapter(bake_masked_linears(camera_head)).to(device=device, dtype=torch.float32).eval().requires_grad_(False)
+        self._device = device
+        self._graph: torch.cuda.CUDAGraph | None = None
+        self._inp: Tensor | None = None
+        self._out: Tensor | None = None
+        if use_cuda_graph and device.type == "cuda":
+            self._inp = torch.zeros(shape, device=device, dtype=torch.float32)
+            capture_stream = torch.cuda.Stream(device=device)
+            capture_stream.wait_stream(torch.cuda.current_stream(device))
+            with torch.cuda.stream(capture_stream), torch.inference_mode(), torch.autocast(device_type="cuda", enabled=False):
+                for _ in range(3):
+                    _ = self._adapter(self._inp)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=capture_stream):
+                    self._out = self._adapter(self._inp)
+            torch.cuda.current_stream(device).wait_stream(capture_stream)
+            self._graph = graph
+
+    def __call__(self, inputs: dict[str, Tensor]) -> dict[str, Tensor]:
+        special = inputs["special_tokens"].float()
+        if self._graph is not None and self._inp is not None and self._out is not None:
+            self._inp.copy_(special)
+            self._graph.replay()
+            return {"pose_enc": self._out}
+        with torch.autocast(device_type=self._device.type, enabled=False):
+            return {"pose_enc": self._adapter(special)}
+
+    def close(self) -> None:
+        self._graph = None
+        self._inp = None
+        self._out = None
+        self._adapter.cpu()
+
+
 class LoopMapTrtStreamer:
     def __init__(
         self,
@@ -490,32 +528,47 @@ class LoopMapTrtStreamer:
         )
         views = cfg.window_size
         dv = min(views, cfg.dpt_views)
-        suffix = f"{tag[:24]}-d{cfg.aggregator_depth}-{views}-{h}x{w}-p{cfg.patch_size}-dv{cfg.dpt_views}-{cfg.precision}-e{enc_prec}-{cfg.head_precision}-fp8{cfg.fp8_tail_blocks}-bf16{cfg.bf16_tail_blocks}-attn{int(cfg.fp8_attention)}-{digest}"
         grid = (h // cfg.patch_size, w // cfg.patch_size)
         s, c = model.patch_token_start, model.embed_dim
         t = s + grid[0] * grid[1]
         device = torch.device(cfg.device)
         names = [f"c{i}" for i in range(4)]
-        specs = [
-            ("encoder", ImageEncoderAdapter(model.image_encoder), {"images": (1, 3, h, w)}, ["patches"]),
-            ("aggregator", AggregatorPassAdapter(model.aggregator, grid, device), {"tokens": (1, views, t, c)}, names),
-            ("camera_head", CameraHeadAdapter(model.camera_head), {"special_tokens": (1, views, s, 2 * c)}, ["pose_enc"]),
-            ("dense_head", DenseHeadAdapter(model.dense_head, h, w, s), {n: (1, dv, t, 2 * c) for n in names}, ["depth"]),
+        enc_suffix = f"{tag[:24]}-{h}x{w}-p{cfg.patch_size}-e{enc_prec}-attn{int(cfg.fp8_attention)}-{digest}"
+        agg_suffix = (
+            f"{tag[:24]}-d{cfg.aggregator_depth}-{views}-{h}x{w}-p{cfg.patch_size}"
+            f"-{cfg.precision}-fp8{cfg.fp8_tail_blocks}-bf16{cfg.bf16_tail_blocks}-attn{int(cfg.fp8_attention)}-{digest}"
+        )
+        cam_suffix = f"{tag[:24]}-{views}-{cfg.head_precision}-{digest}"
+        dpt_suffix = f"{tag[:24]}-{h}x{w}-p{cfg.patch_size}-dv{dv}-bf16"
+        specs: list[tuple[str, str, nn.Module, dict[str, tuple[int, int, int, int]], list[str]]] = [
+            ("encoder", enc_suffix, ImageEncoderAdapter(model.image_encoder), {"images": (1, 3, h, w)}, ["patches"]),
+            ("aggregator", agg_suffix, AggregatorPassAdapter(model.aggregator, grid, device), {"tokens": (1, views, t, c)}, names),
+            ("dense_head", dpt_suffix, DenseHeadAdapter(model.dense_head, h, w, s), {n: (1, dv, t, 2 * c) for n in names}, ["depth"]),
         ]
+        if cfg.head_precision != "fp32":
+            specs.insert(2, ("camera_head", cam_suffix, CameraHeadAdapter(model.camera_head), {"special_tokens": (1, views, s, 2 * c)}, ["pose_enc"]))
         with ExitStack() as cleanup:
-            for key, adapter, shapes, outputs in specs:
-                path = cfg.cache_dir / f"{key}-{suffix}.onnx"
+            for key, comp_suffix, adapter, shapes, outputs in specs:
+                path = cfg.cache_dir / f"{key}-{comp_suffix}.onnx"
                 build_once(path, partial(self._export, key, adapter, shapes, outputs, path))
                 options = TrtBuildConfig(
                     max_batch_size=1,
                     opt_batch_size=1,
                     builder_optimization_level=cfg.builder_optimization_level,
-                    fp8_attention=cfg.fp8_attention and cfg.precision != "bf16" and key in ("encoder", "aggregator"),
+                    fp8_attention=cfg.fp8_attention
+                    and ((enc_prec != "bf16") if key == "encoder" else (cfg.precision != "bf16"))
+                    and key in ("encoder", "aggregator"),
                 )
                 engine = ensure_engine(path, options, cache_dir=cfg.cache_dir)
                 runtime = TensorRtRuntime(engine, use_cuda_graph=cfg.use_cuda_graph)
                 self.runtimes[key] = runtime
                 cleanup.callback(runtime.close)
+            if cfg.head_precision == "fp32":
+                cam_runtime = _Fp32CameraHeadRuntime(
+                    model.camera_head, (1, views, s, 2 * c), device, use_cuda_graph=cfg.use_cuda_graph
+                )
+                self.runtimes["camera_head"] = cam_runtime
+                cleanup.callback(cam_runtime.close)
             cleanup.pop_all()
 
     def _export(self, key: str, adapter: nn.Module, shapes: dict[str, tuple[int, int, int, int]], outputs: list[str], path: Path) -> None:

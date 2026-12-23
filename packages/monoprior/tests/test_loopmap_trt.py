@@ -47,6 +47,9 @@ def test_adapters_parity(model: LoopMap) -> None:
     torch.testing.assert_close(layers, tuple(expected), atol=1e-5, rtol=1e-5)
     pose, depth = model.decode_refinement(images, expected, 3)
     torch.testing.assert_close(trt.CameraHeadAdapter(model.camera_head)(layers[-1][:, :, :3]), pose, atol=1e-5, rtol=1e-5)
+    fp32_cam = trt._Fp32CameraHeadRuntime(model.camera_head, (1, 2, 3, 128), torch.device("cpu"), use_cuda_graph=False)
+    torch.testing.assert_close(fp32_cam({"special_tokens": layers[-1][:, :, :3]})["pose_enc"], pose, atol=1e-5, rtol=1e-5)
+    fp32_cam.close()
     torch.testing.assert_close(trt.DenseHeadAdapter(model.dense_head, 32, 32, 3)(*layers), depth, atol=1e-5, rtol=1e-5)
 
 
