@@ -374,7 +374,13 @@ def build_qdq_plan(component: Component, onnx_model: ModelProto, calibration: Lo
 
 
 def preprocess_rgb_gpu(
-    rgb: UInt8[ndarray, "H W 3"], *, mode: ImagePreprocessingMode, target_size: int, patch_size: int, device: torch.device
+    rgb: UInt8[ndarray, "H W 3"],
+    *,
+    mode: ImagePreprocessingMode,
+    target_size: int,
+    patch_size: int,
+    device: torch.device,
+    staging: list[Tensor] | None = None,
 ) -> Float32[Tensor, "1 1 3 H2 W2"]:
     h, w = rgb.shape[:2]
     if mode == "pad" and h > w:
@@ -389,7 +395,18 @@ def preprocess_rgb_gpu(
         if k > 0:
             rgb = rgb[k * step_in : h - k * step_in]
             height -= 2 * k * step_out
-    image = torch.from_numpy(rgb).to(device, non_blocking=True).permute(2, 0, 1)[None].float().mul_(1.0 / 255.0)
+    if staging is not None and device.type == "cuda":
+        shape = rgb.shape
+        if len(staging) != 2 or staging[0].shape != shape:
+            staging[:] = [
+                torch.empty(shape, dtype=torch.uint8, pin_memory=True),
+                torch.empty(shape, dtype=torch.uint8, device=device),
+            ]
+        staging[0].copy_(torch.from_numpy(rgb))
+        staging[1].copy_(staging[0], non_blocking=True)
+        image = staging[1].permute(2, 0, 1)[None].float().mul_(1.0 / 255.0)
+    else:
+        image = torch.from_numpy(rgb).to(device, non_blocking=True).permute(2, 0, 1)[None].float().mul_(1.0 / 255.0)
     image = F.interpolate(image, (height, width), mode="bicubic", align_corners=False, antialias=True).clamp_(0.0, 1.0)
     if mode == "pad":
         dx, dy = target_size - width, target_size - height
@@ -416,16 +433,16 @@ def _align_pose_cpu(
     poses_cpu: Float32[Tensor, "V 4 4"],
     overlap_poses_cpu: list[Tensor],
     scale_val: float,
-    weights: Sequence[float] | None = None,
+    weights: Sequence[float] | Tensor | None = None,
 ) -> Float32[Tensor, "4 4"]:
     pose: Float32[Tensor, "4 4"] = torch.eye(4, dtype=torch.float32)
     if not overlap_poses_cpu:
         return pose
     source: Float64[Tensor, "V 4 4"] = poses_cpu.double()
     target: Float64[Tensor, "N 4 4"] = torch.stack(overlap_poses_cpu).double()
-    n = int(target.shape[0])
+    n = target.shape[0]
     if weights is not None and len(weights) == n:
-        w: Tensor = torch.tensor(weights, dtype=torch.float64)
+        w: Tensor = weights if isinstance(weights, Tensor) else torch.tensor(weights, dtype=torch.float64)
         w = w / w.sum()
         cross: Tensor = (w[:, None, None] * (target[:, :3, :3] @ source[:-1, :3, :3].mT)).sum(0)
         u, _, vh = torch.linalg.svd(cross)
@@ -544,6 +561,13 @@ class LoopMapTrtStreamer:
             if config.device == "cuda" and torch.cuda.is_available() and not self.injected
             else None
         )
+        self._rgb_staging: list[Tensor] = []
+        self._tokens_buf: Tensor | None = None
+        self._steady_align_w: Tensor | None = None
+        if config.align_recency_decay > 0.0:
+            offs = config.window_offsets[:-1] if config.window_offsets is not None else tuple(range(-(config.window_size - 1), 0))
+            w_t = torch.tensor([math.exp(config.align_recency_decay * o) for o in offs], dtype=torch.float64)
+            self._steady_align_w = w_t / w_t.sum()
         self.frame_index = 0
         self.resolution: tuple[int, int] | None = None
 
@@ -559,6 +583,8 @@ class LoopMapTrtStreamer:
             if close is not None:
                 close()
         self.runtimes = {}
+        self._rgb_staging.clear()
+        self._tokens_buf = None
         self.resolution = None
 
     def close(self) -> None:
@@ -709,7 +735,12 @@ class LoopMapTrtStreamer:
         model = self.model
         if cfg.gpu_preprocess:
             image = preprocess_rgb_gpu(
-                rgb, mode=cfg.preprocessing_mode, target_size=cfg.input_size, patch_size=cfg.patch_size, device=torch.device(cfg.device)
+                rgb,
+                mode=cfg.preprocessing_mode,
+                target_size=cfg.input_size,
+                patch_size=cfg.patch_size,
+                device=torch.device(cfg.device),
+                staging=self._rgb_staging,
             )
         else:
             image = (
@@ -730,11 +761,20 @@ class LoopMapTrtStreamer:
         views = len(sel_indices) + 1
         steady = views == cfg.window_size
         patches = self.runtimes["encoder"]({"images": image[0]})["patches"].clone() if steady else model.image_encoder(image)
-        tokens = torch.cat([*(self.window[i][0] for i in sel_indices), patches])
-        original = torch.cat([model.special_tokens(1, views).to(tokens), tokens], dim=1).unsqueeze(0)
         if steady:
-            encoding, depths = self._steady(original)
+            s_tok = model.patch_token_start
+            t_total = s_tok + patches.shape[1]
+            if self._tokens_buf is None or self._tokens_buf.shape != (1, views, t_total, patches.shape[-1]):
+                buf = torch.empty((1, views, t_total, patches.shape[-1]), device=patches.device, dtype=torch.float32)
+                buf[0, :, :s_tok].copy_(model.special_tokens(1, views).to(device=patches.device, dtype=torch.float32))
+                self._tokens_buf = buf
+            for out_i, win_i in enumerate(sel_indices):
+                self._tokens_buf[0, out_i, s_tok:].copy_(self.window[win_i][0][0])
+            self._tokens_buf[0, -1, s_tok:].copy_(patches[0])
+            encoding, depths = self._steady(self._tokens_buf)
         else:
+            tokens = torch.cat([*(self.window[i][0] for i in sel_indices), patches])
+            original = torch.cat([model.special_tokens(1, views).to(tokens), tokens], dim=1).unsqueeze(0)
             images = torch.cat([*(self.window[i][1] for i in sel_indices), image], dim=1)
             replay = LatentReplayInputs(original_tokens=original)
             layers, start, latent = model.refine_latent_once(images, replay, None, retained_outputs="dense")
@@ -754,9 +794,12 @@ class LoopMapTrtStreamer:
         poses_cpu = cast(Tensor, closed_form_inverse_se3(poses_cpu[:1, :3, :])) @ poses_cpu
         matrix_cpu = intrinsics[0, -1].float().clone()
         matrix_cpu[:2, 2] += 0.5
-        align_weights: list[float] | None = None
+        align_weights: Sequence[float] | Tensor | None = None
         if cfg.align_recency_decay > 0.0 and sel_indices:
-            align_weights = [math.exp(-cfg.align_recency_decay * (n_hist - i)) for i in sel_indices]
+            if steady and self._steady_align_w is not None:
+                align_weights = self._steady_align_w
+            else:
+                align_weights = [math.exp(-cfg.align_recency_decay * (n_hist - i)) for i in sel_indices]
         pose_cpu: Tensor = _align_pose_cpu(poses_cpu, [self._overlap_poses_cpu[i] for i in sel_indices], scale, weights=align_weights)
         device = depths_v.device
         pose: Tensor = pose_cpu.to(device, non_blocking=True)
