@@ -1,0 +1,535 @@
+"""Calibrated static-window LoopMap inference."""
+
+import hashlib
+import math
+import os
+import re
+from collections import deque
+from collections.abc import Callable
+from contextlib import ExitStack
+from copy import deepcopy
+from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, cast
+
+import torch
+import torch.nn.functional as F
+from jaxtyping import Float32, Float64, UInt8
+from numpy import ndarray
+from torch import Tensor, nn
+
+from .loopmap_live import LiveFrameResult, PoseDepth
+from .multiview_model import preprocess_images
+from .multiview_predictor import LOOPMAP_CHECKPOINT_REVISION, LOOPMAP_REPO_ID, ImagePreprocessingMode
+
+if TYPE_CHECKING:
+    from loopmap import LoopMapper
+    from loopmap.models.loopmap import LoopMap
+    from onnx import ModelProto
+    from trtkit.onnx_qdq import QdqPlan
+else:
+    ModelProto = LoopMapper = LoopMap = QdqPlan = object
+
+LoopMapPrecision = Literal["bf16", "fp8", "nvfp4"]
+Component = Literal["image_encoder", "aggregator", "camera_head"]
+Runtime = Callable[[dict[str, Tensor]], dict[str, Tensor]]
+LINEAR_INPUT_HEADROOM = 2.0
+DEFAULT_TRT_CACHE_DIR = Path(os.environ.get("TRTKIT_TRT_CACHE", "~/.cache/trtkit/trt")).expanduser()
+
+
+@dataclass(frozen=True, slots=True)
+class LoopMapTrtConfig:
+    window_size: int = 8
+    """Views in a full replay window."""
+    loops: int = 2
+    """Number of refinement passes."""
+    input_size: int = 256
+    """Target image width in pixels."""
+    patch_size: int = 16
+    """Encoder patch width in pixels."""
+    dpt_views: int = 4
+    """Trailing depth views including the newest frame."""
+    precision: LoopMapPrecision = "nvfp4"
+    """Encoder and aggregator linear precision."""
+    head_precision: Literal["bf16", "fp8"] = "bf16"
+    """Camera linear precision."""
+    fp8_tail_blocks: int = 0
+    """Final aggregator pairs promoted from NVFP4 to FP8."""
+    bf16_tail_blocks: int = 0
+    """Final pairs kept in BF16 regardless of FP8 promotion."""
+    fp8_attention: bool = True
+    """Quantize encoder and aggregator attention."""
+    use_cuda_graph: bool = True
+    """Capture engine execution in CUDA graphs."""
+    gpu_preprocess: bool = True
+    """Resize frames on the inference device."""
+    calibration_path: Path | None = None
+    """Activation ranges recorded in Rerun."""
+    cache_dir: Path = DEFAULT_TRT_CACHE_DIR / "loopmap"
+    """ONNX and engine cache root."""
+    weights_path: Path | None = None
+    """Local safetensors checkpoint override."""
+    builder_optimization_level: int = 3
+    """TensorRT tactic search level."""
+    preprocessing_mode: ImagePreprocessingMode = "crop"
+    """How to fit frames to the target."""
+    device: Literal["cuda", "cpu"] = "cuda"
+    """Inference device."""
+    local_files_only: bool = True
+    """Restrict checkpoint lookup to cached files."""
+
+    def __post_init__(self) -> None:
+        if self.window_size < 2 or self.dpt_views < 2 or self.loops < 1:
+            raise ValueError("window_size and dpt_views must be >=2 and loops >=1")
+        if self.patch_size <= 0 or self.input_size <= 0 or self.input_size % self.patch_size:
+            raise ValueError("input_size must be a positive multiple of positive patch_size")
+        if not (0 <= self.fp8_tail_blocks <= 24 and 0 <= self.bf16_tail_blocks <= 24):
+            raise ValueError("tail blocks must be in [0,24]")
+        if not 0 <= self.builder_optimization_level <= 5:
+            raise ValueError("builder_optimization_level must be in [0,5]")
+
+
+@dataclass(frozen=True, slots=True)
+class LoopMapCalibration:
+    revision: str
+    input_amax: dict[str, float]
+    attention_amax: dict[str, tuple[float, float, float]]
+
+    def __post_init__(self) -> None:
+        if not self.revision.strip() or not self.input_amax or not self.attention_amax:
+            raise ValueError("Missing revision or calibration ranges")
+        for name, values in self.attention_amax.items():
+            if not name or len(values) != 3 or not all(math.isfinite(x) and x > 0 for x in values):
+                raise ValueError(f"Invalid attention range for {name}")
+        for name, x in self.input_amax.items():
+            if not name or not math.isfinite(x) or x <= 0:
+                raise ValueError(f"Invalid input range for {name}")
+
+
+def write_loopmap_calibration(path: Path, calibration: LoopMapCalibration) -> None:
+    from trtkit.calibration_rrd import CalibrationRecording, range_tables, write_calibration_rrd
+
+    flat = {f"{name}.{key}": v for name, values in calibration.attention_amax.items() for key, v in zip("qkv", values, strict=True)}
+    write_calibration_rrd(
+        path, CalibrationRecording({"model": "loopmap", "revision": calibration.revision}, range_tables(calibration.input_amax, flat))
+    )
+
+
+def read_loopmap_calibration(path: Path) -> LoopMapCalibration:
+    from trtkit.calibration_rrd import read_calibration_rrd
+
+    record = read_calibration_rrd(path, model="loopmap")
+    flat = record.ranges("attention_amax")
+    names = dict.fromkeys(k.rsplit(".", 1)[0] for k in flat)
+    return LoopMapCalibration(
+        str(record.properties["revision"]), record.ranges("input_amax"), {n: (flat[n + ".q"], flat[n + ".k"], flat[n + ".v"]) for n in names}
+    )
+
+
+class LoopMapActivationObserver:
+    def __init__(self, model: LoopMap) -> None:
+        self.model = model
+        self.stack = ExitStack()
+        self.inputs: dict[str, Tensor] = {}
+        self.attention: dict[str, Tensor] = {}
+
+    def _linear(self, name: str, _module: nn.Module, args: tuple[Tensor, ...]) -> None:
+        value = args[0].detach().abs().amax()
+        self.inputs[name] = torch.maximum(value, self.inputs.get(name, value))
+
+    def _observe(self, name: str, module: Any, original: Callable[..., Tensor], qkv: Tensor, attn_bias: Any = None, rope: Any = None) -> Tensor:
+        q, k, v = qkv.detach().reshape(*qkv.shape[:2], 3, module.num_heads, -1).transpose(1, 3).unbind(2)
+        with torch.no_grad():
+            if module.use_qk_norm:
+                q, k = module.q_norm(q), module.k_norm(k)
+            if rope is not None:
+                q, k = module.apply_rope(q, k, rope)
+            value = torch.stack([x.abs().amax() for x in (q, k, v)])
+            self.attention[name] = torch.maximum(value, self.attention.get(name, value))
+        return original(qkv, attn_bias, rope)
+
+    def __enter__(self) -> "LoopMapActivationObserver":
+        from loopmap.models.layers.attention import SelfAttention
+
+        for component in ("image_encoder", "aggregator", "camera_head"):
+            for name, module in getattr(self.model, component).named_modules(prefix=component):
+                if isinstance(module, nn.Linear):
+                    self.stack.callback(module.register_forward_pre_hook(partial(self._linear, name)).remove)
+                if isinstance(module, SelfAttention):
+                    original = module.compute_attention
+                    if "compute_attention" in vars(module):
+                        self.stack.callback(setattr, module, "compute_attention", original)
+                    else:
+                        self.stack.callback(delattr, module, "compute_attention")
+                    module.compute_attention = partial(self._observe, name, module, original)
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.stack.close()
+
+    def to_calibration(self, revision: str) -> LoopMapCalibration:
+        return LoopMapCalibration(
+            revision, {n: float(x) for n, x in self.inputs.items()}, {n: (float(x[0]), float(x[1]), float(x[2])) for n, x in self.attention.items()}
+        )
+
+
+def bake_masked_linears(root: nn.Module) -> nn.Module:
+    from loopmap.models.layers.attention import LinearKMaskedBias
+
+    result = deepcopy(root).eval()
+    for name, m in list(result.named_modules()):
+        if isinstance(m, LinearKMaskedBias):
+            linear = nn.Linear(m.in_features, m.out_features, bias=False, device="meta").eval()
+            linear.weight = m.weight
+            if m.bias is not None:
+                linear.bias = nn.Parameter(m.bias * m.bias_mask.to(m.bias.dtype), requires_grad=m.bias.requires_grad)
+            if not name:
+                return linear
+            result.set_submodule(name, linear)
+    return result
+
+
+class ImageEncoderAdapter(nn.Module):
+    def __init__(self, image_encoder: nn.Module) -> None:
+        super().__init__()
+        self.encoder = image_encoder
+
+    def forward(self, images: Tensor) -> Tensor:
+        return self.encoder(images.unsqueeze(0))
+
+
+class AggregatorPassAdapter(nn.Module):
+    def __init__(self, aggregator: Any, patch_grid_hw: tuple[int, int], device: torch.device) -> None:
+        super().__init__()
+        self.agg: Any = aggregator
+        sin, cos = aggregator.patch_rope(patch_grid_hw, device)
+        self.register_buffer("rope_sin", sin)
+        self.register_buffer("rope_cos", cos)
+
+    def forward(self, tokens: Tensor) -> tuple[Tensor, ...]:
+        b, w, t, c = tokens.shape
+        cached: list[Tensor] = []
+        for i in range(self.agg.depth):
+            tokens, frame = self.agg._run_frame_block(tokens, b, w, t, c, i, (self.rope_sin, self.rope_cos))
+            tokens = self.agg._run_inter_frame_attention_block(tokens, b, w, t, c, i)
+            if i in self.agg.cached_layer_indices:
+                cached.append(torch.cat([frame, tokens], dim=-1))
+        return tuple(cached)
+
+
+class CameraHeadAdapter(nn.Module):
+    def __init__(self, camera_head: nn.Module) -> None:
+        super().__init__()
+        self.camera_head: Any = camera_head
+
+    def forward(self, special_tokens: Tensor) -> Tensor:
+        return self.camera_head._decode_camera_and_register_tokens(special_tokens)
+
+
+class DenseHeadAdapter(nn.Module):
+    def __init__(self, dense_head: nn.Module, height: int, width: int, patch_token_start: int) -> None:
+        super().__init__()
+        self.head: Any = dense_head
+        self.height, self.width, self.start = height, width, patch_token_start
+
+    def forward(self, *cached: Tensor) -> Tensor:
+        indices = self.head.intermediate_layer_idx
+        outputs: list[Tensor | None] = [None] * (max(indices) + 1)
+        for i, c in zip(sorted(indices), cached, strict=True):
+            outputs[i] = c
+        images = cached[0].new_empty(()).expand(1, cached[0].size(1), 3, self.height, self.width)
+        return self.head._forward_impl(outputs, images, self.start).squeeze(-1).float()
+
+
+def build_qdq_plan(component: Component, onnx_model: ModelProto, calibration: LoopMapCalibration, config: LoopMapTrtConfig) -> QdqPlan:
+    from trtkit.onnx_qdq import Fp8Attention, Fp8Linear, KeepPrecision, Nvfp4Linear, QdqPlan
+
+    graph = onnx_model.graph
+    producers = {out: n for n in graph.node for out in n.output}
+    weights = {w.name for w in graph.initializer}
+    count = sum(n.op_type == "Attention" for n in graph.node)
+    depth = count // 2 if component == "aggregator" else count
+    modules: dict[str, Fp8Linear | Nvfp4Linear | KeepPrecision] = {}
+    for node in graph.node:
+        if node.op_type != "MatMul":
+            continue
+        name = node.input[1]
+        while name not in weights and name in producers and producers[name].input:
+            name = producers[name].input[0]
+        if name not in weights or not name.endswith(".weight"):
+            continue
+        key = name.removeprefix("inner.").removesuffix(".weight")
+        path = key.removeprefix("agg.").removeprefix("encoder.").removeprefix(component + ".")
+        precision = config.head_precision if component == "camera_head" else config.precision
+        match = re.match(r"(?:inter_)?frame_blocks\.(\d+)\.", path)
+        if component == "aggregator" and match:
+            remaining = depth - int(match[1])
+            if remaining <= config.bf16_tail_blocks:
+                precision = "bf16"
+            elif remaining <= config.fp8_tail_blocks and precision == "nvfp4":
+                precision = "fp8"
+        if precision == "bf16":
+            modules[key] = KeepPrecision()
+        else:
+            limit = calibration.input_amax[f"{component}.{path}"] * LINEAR_INPUT_HEADROOM
+            modules[key] = Nvfp4Linear(limit) if precision == "nvfp4" else Fp8Linear(limit)
+    attention: list[Fp8Attention | KeepPrecision] = []
+    for i in range(count):
+        if component == "camera_head" or not config.fp8_attention or config.precision == "bf16":
+            attention.append(KeepPrecision())
+            continue
+        block = f"patch_embed.blocks.{i}" if component == "image_encoder" else f"{'inter_' if i % 2 else ''}frame_blocks.{i // 2}"
+        name = f"{component}.{block}.attn"
+        attention.append(Fp8Attention(name, calibration.attention_amax[name]))
+    return QdqPlan(modules, tuple(attention), weight_device="cuda" if torch.cuda.is_available() else "cpu")
+
+
+def preprocess_rgb_gpu(
+    rgb: UInt8[ndarray, "H W 3"], *, mode: ImagePreprocessingMode, target_size: int, patch_size: int, device: torch.device
+) -> Float32[Tensor, "1 1 3 H2 W2"]:
+    h, w = rgb.shape[:2]
+    if mode == "pad" and h > w:
+        height, width = target_size, round(w * (target_size / h) / patch_size) * patch_size
+    else:
+        height, width = round(h * (target_size / w) / patch_size) * patch_size, target_size
+    image = torch.from_numpy(rgb).to(device, non_blocking=True).permute(2, 0, 1)[None].float() / 255
+    image = F.interpolate(image, (height, width), mode="bicubic", align_corners=False, antialias=True).clamp(0.0, 1.0)
+    if mode == "pad":
+        dx, dy = target_size - width, target_size - height
+        image = F.pad(image, (dx // 2, dx - dx // 2, dy // 2, dy - dy // 2), value=1.0)
+    elif height > target_size:
+        top = (height - target_size) // 2
+        image = image[:, :, top : top + target_size]
+    return image.unsqueeze(0).contiguous()
+
+
+def _align_trt(
+    poses: Float32[Tensor, "V 4 4"], depths: Float32[Tensor, "D H W"], overlap: deque[PoseDepth]
+) -> tuple[Float32[Tensor, "4 4"], Float32[Tensor, "H W"], float]:
+    pose: Float32[Tensor, "4 4"] = torch.eye(4, device=poses.device, dtype=torch.float32)
+    if not overlap:
+        return pose, depths[-1].clone(), 1.0
+
+    previous: list[PoseDepth] = list(overlap)[1 - len(poses) :]
+    source: Float64[Tensor, "V 4 4"] = poses.double()
+    target: Float64[Tensor, "N 4 4"] = torch.stack([p for p, _ in previous]).double()
+    cross: Tensor = (target[:, :3, :3] @ source[:-1, :3, :3].mT).sum(0)
+    u, _, vh = torch.linalg.svd(cross)
+    signs = torch.ones(3, dtype=u.dtype, device=u.device)
+    signs[-1] = torch.linalg.det(u @ vh).sign()
+    rotation: Tensor = (u * signs) @ vh
+
+    old: Tensor = torch.stack([d[::8, ::8] for _, d in previous[1 - len(depths) :]]).double()
+    new: Tensor = depths[:-1, ::8, ::8].double()
+    ratios: Tensor = old / new
+    valid: Tensor = (old > 0) & (new > 0) & torch.isfinite(ratios) & (ratios > 0)
+    median: Tensor = ratios.masked_fill(~valid, torch.nan).nanmedian()
+    scale: Tensor = torch.where(torch.isfinite(median), median, 1.0)
+    centers: Tensor = scale * (source[:, :3, 3] @ rotation.T)
+    translation: Tensor = (target[:, :3, 3] - centers[:-1]).mean(0)
+    pose[:3, :3] = rotation @ source[-1, :3, :3]
+    pose[:3, 3] = centers[-1] + translation
+    return pose, (depths[-1].double() * scale).float(), float(scale.item())
+
+
+class LoopMapTrtStreamer:
+    def __init__(
+        self,
+        config: LoopMapTrtConfig,
+        *,
+        mapper: LoopMapper | None = None,
+        calibration: LoopMapCalibration | None = None,
+        runtimes: dict[str, Runtime] | None = None,
+    ) -> None:
+        from loopmap import LoopMapper as Loader
+        from loopmap.models.loopmap import LoopMap as Model
+
+        self.config = config
+        self.calibration = calibration
+        if calibration is None and config.calibration_path is not None:
+            self.calibration = read_loopmap_calibration(config.calibration_path)
+        if mapper is None and config.weights_path is None:
+            mapper = Loader.from_pretrained(
+                LOOPMAP_REPO_ID,
+                revision=LOOPMAP_CHECKPOINT_REVISION,
+                local_files_only=config.local_files_only,
+                device=config.device,
+                accelerate="off",
+                memory_efficient="off",
+            )
+        if mapper is not None:
+            self.model = cast(Model, mapper.model)
+        else:
+            assert config.weights_path is not None
+            self.model = Model.from_checkpoint(config.weights_path, device=config.device)
+        self.runtimes: dict[str, Runtime] = runtimes if runtimes is not None else {}
+        self.injected = runtimes is not None
+        self.window: deque[tuple[Tensor, Tensor]] = deque(maxlen=config.window_size - 1)
+        self.overlap: deque[PoseDepth] = deque(maxlen=config.window_size - 1)
+        self.frame_index = 0
+        self.resolution: tuple[int, int] | None = None
+
+    def reset(self) -> None:
+        self.window.clear()
+        self.overlap.clear()
+        self.frame_index = 0
+
+    def _release(self) -> None:
+        for runtime in self.runtimes.values():
+            close = getattr(runtime, "close", None)
+            if close is not None:
+                close()
+        self.runtimes = {}
+        self.resolution = None
+
+    def close(self) -> None:
+        self.reset()
+        self._release()
+        self.model.cpu()
+
+    @torch.inference_mode(False)
+    def _build(self, h: int, w: int) -> None:
+        from trtkit.artifacts import build_once
+        from trtkit.tensorrt_runtime import TensorRtRuntime
+        from trtkit.trt_builder import TrtBuildConfig, ensure_engine, files_content_hash
+
+        cfg = self.config
+        model = self.model
+        cal = self.calibration
+        if cal is None and (cfg.precision != "bf16" or cfg.head_precision != "bf16"):
+            raise ValueError("Quantized engines require LoopMap calibration")
+        tag = LOOPMAP_CHECKPOINT_REVISION if cfg.weights_path is None else files_content_hash([cfg.weights_path], cache_dir=cfg.cache_dir)
+        digest = (
+            hashlib.sha256(repr((cal.revision, sorted(cal.input_amax.items()), sorted(cal.attention_amax.items()))).encode()).hexdigest()[:12]
+            if cal
+            else "none"
+        )
+        views = cfg.window_size
+        dv = min(views, cfg.dpt_views)
+        suffix = f"{tag[:24]}-{views}-{h}x{w}-p{cfg.patch_size}-dv{cfg.dpt_views}-{cfg.precision}-{cfg.head_precision}-fp8{cfg.fp8_tail_blocks}-bf16{cfg.bf16_tail_blocks}-attn{int(cfg.fp8_attention)}-{digest}"
+        grid = (h // cfg.patch_size, w // cfg.patch_size)
+        s, c = model.patch_token_start, model.embed_dim
+        t = s + grid[0] * grid[1]
+        device = torch.device(cfg.device)
+        names = [f"c{i}" for i in range(4)]
+        specs = [
+            ("encoder", ImageEncoderAdapter(model.image_encoder), {"images": (1, 3, h, w)}, ["patches"]),
+            ("aggregator", AggregatorPassAdapter(model.aggregator, grid, device), {"tokens": (1, views, t, c)}, names),
+            ("camera_head", CameraHeadAdapter(model.camera_head), {"special_tokens": (1, views, s, 2 * c)}, ["pose_enc"]),
+            ("dense_head", DenseHeadAdapter(model.dense_head, h, w, s), {n: (1, dv, t, 2 * c) for n in names}, ["depth"]),
+        ]
+        with ExitStack() as cleanup:
+            for key, adapter, shapes, outputs in specs:
+                path = cfg.cache_dir / f"{key}-{suffix}.onnx"
+                build_once(path, partial(self._export, key, adapter, shapes, outputs, path))
+                options = TrtBuildConfig(
+                    max_batch_size=1,
+                    opt_batch_size=1,
+                    builder_optimization_level=cfg.builder_optimization_level,
+                    fp8_attention=cfg.fp8_attention and cfg.precision != "bf16" and key in ("encoder", "aggregator"),
+                )
+                engine = ensure_engine(path, options, cache_dir=cfg.cache_dir)
+                runtime = TensorRtRuntime(engine, use_cuda_graph=cfg.use_cuda_graph)
+                self.runtimes[key] = runtime
+                cleanup.callback(runtime.close)
+            cleanup.pop_all()
+
+    def _export(self, key: str, adapter: nn.Module, shapes: dict[str, tuple[int, int, int, int]], outputs: list[str], path: Path) -> None:
+        from tempfile import TemporaryDirectory
+
+        import onnx
+        from trtkit.onnx_export import export_onnx
+        from trtkit.onnx_qdq import quantize_qdq, save_with_external_data
+
+        cfg = self.config
+        quantize = key != "dense_head" and (cfg.head_precision if key == "camera_head" else cfg.precision) != "bf16"
+        examples = tuple(torch.zeros(shape, device=cfg.device) for shape in shapes.values())
+        with TemporaryDirectory(dir=path.parent) as directory:
+            raw = Path(directory) / "raw.onnx" if quantize else path
+            # Constant folding erases the named weight Transpose nodes used by trtkit.
+            export_onnx(
+                bake_masked_linears(adapter),
+                examples,
+                raw,
+                input_names=list(shapes),
+                output_names=outputs,
+                compute_dtype=torch.bfloat16,
+                opset_version=23,
+                export_fn=partial(torch.onnx.export, optimize=False),
+            )
+            if quantize:
+                assert self.calibration is not None
+                graph = onnx.load(raw)
+                component = cast(Component, "image_encoder" if key == "encoder" else key)
+                plan = build_qdq_plan(component, graph, self.calibration, cfg)
+                save_with_external_data(quantize_qdq(graph, plan), path)
+
+    def _steady(self, original: Tensor) -> tuple[Tensor, Tensor]:
+        model = self.model
+        original = original.float()
+        aggregate = self.runtimes["aggregator"]
+        outputs = aggregate({"tokens": original})
+        for _ in range(1, self.config.loops):
+            # Runtime outputs alias persistent buffers overwritten by the next pass.
+            latent = outputs["c3"][..., model.embed_dim :].clone()
+            with torch.autocast(device_type=original.device.type, enabled=False):
+                current = model._fuse_tokens(original, latent.float())
+            outputs = aggregate({"tokens": current})
+        last = outputs["c3"]
+        dv = min(self.config.dpt_views, self.config.window_size)
+        pose = self.runtimes["camera_head"]({"special_tokens": last[:, :, : model.patch_token_start].float().contiguous()})["pose_enc"]
+        depth = self.runtimes["dense_head"]({f"c{i}": outputs[f"c{i}"][:, -dv:].float().contiguous() for i in range(4)})["depth"]
+        return pose, depth
+
+    @torch.inference_mode()
+    def step(self, rgb: UInt8[ndarray, "H W 3"]) -> LiveFrameResult:
+        from loopmap.models.loopmap import LatentReplayInputs
+        from loopmap.utils.camera import closed_form_inverse_se3, encoding_to_camera
+
+        cfg = self.config
+        model = self.model
+        if cfg.gpu_preprocess:
+            image = preprocess_rgb_gpu(
+                rgb, mode=cfg.preprocessing_mode, target_size=cfg.input_size, patch_size=cfg.patch_size, device=torch.device(cfg.device)
+            )
+        else:
+            image = (
+                preprocess_images([rgb], mode=cfg.preprocessing_mode, target_size=cfg.input_size, patch_size=cfg.patch_size)
+                .images[None]
+                .to(cfg.device)
+            )
+        h, w = image.shape[-2:]
+        if self.resolution != (h, w):
+            if self.window:
+                raise ValueError("Model input resolution changed during the stream")
+            if not self.injected:
+                self._release()
+                self._build(h, w)
+            self.resolution = (h, w)
+        views = len(self.window) + 1
+        steady = views == cfg.window_size
+        patches = self.runtimes["encoder"]({"images": image[0]})["patches"].clone() if steady else model.image_encoder(image)
+        tokens = torch.cat([*(p for p, _ in self.window), patches])
+        original = torch.cat([model.special_tokens(1, views).to(tokens), tokens], dim=1).unsqueeze(0)
+        if steady:
+            encoding, depths = self._steady(original)
+        else:
+            images = torch.cat([*(im for _, im in self.window), image], dim=1)
+            replay = LatentReplayInputs(original_tokens=original)
+            layers, start, latent = model.refine_latent_once(images, replay, None, retained_outputs="dense")
+            for _ in range(1, cfg.loops):
+                layers, start, latent = model.refine_latent_once(images, replay, latent, retained_outputs="dense")
+            encoding, depths = model.decode_refinement(images, layers, start)
+        extrinsics, intrinsics = encoding_to_camera(encoding.float(), (h, w))
+        assert intrinsics is not None
+        poses = cast(Tensor, closed_form_inverse_se3(extrinsics.reshape(-1, 3, 4)))
+        poses = cast(Tensor, closed_form_inverse_se3(poses[:1, :3, :])) @ poses
+        matrix = intrinsics[0, -1].float().clone()
+        matrix[:2, 2] += 0.5
+        pose, depth, scale = _align_trt(poses, depths[0].float(), self.overlap)
+        result = LiveFrameResult(self.frame_index, pose, depth, matrix, views, cfg.loops, scale)
+        self.window.append((patches, image))
+        self.overlap.append((pose, depth))
+        self.frame_index += 1
+        return result
