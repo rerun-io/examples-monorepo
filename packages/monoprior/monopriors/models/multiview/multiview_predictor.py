@@ -4,12 +4,12 @@ import gc
 import warnings
 from _thread import LockType
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Generator, Hashable
+from collections.abc import Callable, Generator, Hashable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from threading import Lock
 from timeit import default_timer as timer
-from typing import ClassVar, Literal, TypeAlias, TypeGuard, get_args
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeAlias, TypeGuard, get_args
 
 import numpy as np
 import torch
@@ -33,7 +33,17 @@ from monopriors.models.multiview.multiview_model import (
 from monopriors.third_party.g3t.models.g3t import G3T
 from monopriors.third_party.g3t.utils.pose_enc import pose_encoding_to_extri_intri as decode_g3t_pose_encoding
 
-MultiviewModelName: TypeAlias = Literal["vggt", "g3t", "loopmap"]
+if TYPE_CHECKING:
+    from memor import SceneMemory
+else:
+    SceneMemory = Any  # Keep Memor optional under runtime type checking.
+
+MemorBackendMode: TypeAlias = Literal["auto", "exact_optimized", "exact_eager", "accelerated", "accelerated_w8a16_kv8"]
+MemorPointmapHead: TypeAlias = Literal["dpt", "linear"]
+MEMOR_REPO_ID: str = "facebook/memor"
+MEMOR_CHECKPOINT_REVISION: str = "23cd35792ff576613a7a64a0e9e2d5674652c123"
+
+MultiviewModelName: TypeAlias = Literal["vggt", "g3t", "loopmap", "memor"]
 CenterMethod: TypeAlias = Literal["poses", "focus", "none"]
 ImagePreprocessingMode: TypeAlias = Literal["crop", "pad"]
 LoopMapAccelerate: TypeAlias = Literal["auto", "balanced", "sparse", "low_vram", "off"]
@@ -81,6 +91,20 @@ class LoopMapConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class MemorConfig:
+    """Memor inference and geometry settings."""
+
+    backend: MemorBackendMode = "auto"
+    """Execution mode fixed at load."""
+    pointmap_head: MemorPointmapHead = "dpt"
+    """Pointmap decoder fixed at load."""
+    metric: bool = True
+    """Decode metric scale on this call."""
+    filter_edges: bool = True
+    """Exclude depth edges from the validity mask on this call."""
+
+
+@dataclass(frozen=True, slots=True)
 class MultiviewPredictorConfig:
     """Load-time and per-call settings for a predictor; ``cache_key`` selects the load-time part.
 
@@ -91,7 +115,7 @@ class MultiviewPredictorConfig:
     """
 
     model_name: MultiviewModelName = "loopmap"
-    """Model backend: looped LoopMap (default; gated weights), standard VGGT, or gravity-aligned G3T."""
+    """Model backend: looped LoopMap (default; gated weights), standard VGGT, gravity-aligned G3T, or Memor."""
     device: Literal["cuda", "cpu"] = "cuda"
     """Torch execution device."""
     local_files_only: bool = False
@@ -100,6 +124,9 @@ class MultiviewPredictorConfig:
     """Compile G3T for fixed-shape CUDA workloads; ignored by VGGT and CPU runs."""
     loopmap: LoopMapConfig = field(default_factory=LoopMapConfig)
     """LoopMap settings; ignored by the other backends."""
+
+    memor: MemorConfig = field(default_factory=MemorConfig)
+    """Settings used only by Memor."""
 
     @property
     def cache_key(self) -> "MultiviewPredictorKey":
@@ -492,10 +519,100 @@ class LoopMapBackend(MultiviewBackend):
         self.mapper.model.cpu()
 
 
+class MemorBackend(MultiviewBackend):
+    """Decode geometry from a batch or an appendable scene memory."""
+
+    input_size: ClassVar[int] = 512
+    patch_size: ClassVar[int] = 16
+
+    @classmethod
+    def load_settings(cls, config: MultiviewPredictorConfig) -> Hashable:
+        return (config.memor.backend, config.memor.pointmap_head)
+
+    def __init__(self, config: MultiviewPredictorConfig) -> None:
+        from huggingface_hub.errors import LocalEntryNotFoundError, RepositoryNotFoundError
+        from memor import GeometryDecoder, Memor
+
+        try:
+            self.model = Memor.from_pretrained(
+                MEMOR_REPO_ID,
+                revision=MEMOR_CHECKPOINT_REVISION,
+                local_files_only=config.local_files_only,
+                device=config.device,
+                backend=config.memor.backend,
+            )
+            self.geometry = GeometryDecoder.from_pretrained(
+                MEMOR_REPO_ID,
+                revision=MEMOR_CHECKPOINT_REVISION,
+                local_files_only=config.local_files_only,
+                device=config.device,
+                backend=config.memor.backend,
+                pointmap_head=config.memor.pointmap_head,
+            )
+        except (RepositoryNotFoundError, LocalEntryNotFoundError) as error:
+            raise CheckpointUnavailableError(
+                f"{MEMOR_REPO_ID} is gated under the FAIR Noncommercial Research License or missing from the local cache. "
+                "Select --model-name loopmap, --model-name vggt, or --model-name g3t."
+            ) from error
+
+    def start_stream(self, images: Float32[Tensor, "num_cams 3 H W"], config: MultiviewPredictorConfig) -> SceneMemory:
+        """Build caller-owned memory. Use it as a context manager to release its cache."""
+        return self.model.build_memory(images, backend=config.memor.backend)
+
+    def extend_and_decode(
+        self,
+        memory: SceneMemory,
+        new_images: Float32[Tensor, "num_cams 3 H W"],
+        config: MultiviewPredictorConfig,
+        *,
+        view_indices: Sequence[int] | None = None,
+    ) -> MultiviewModelPredictions:
+        """Append views and decode selected indices in the first camera frame. By default decode only new views."""
+        first_new: int = memory.num_views
+        memory.extend(new_images)
+        if view_indices is None:
+            view_indices = list(range(first_new, memory.num_views))
+        return self._decode(memory, config, view_indices)
+
+    def _run_and_decode(
+        self, images: Float32[Tensor, "num_cams 3 H W"], config: MultiviewPredictorConfig
+    ) -> MultiviewModelPredictions:
+        with self.start_stream(images, config) as memory:
+            return self._decode(memory, config)
+
+    def _decode(
+        self, memory: SceneMemory, config: MultiviewPredictorConfig, view_indices: Sequence[int] | None = None
+    ) -> MultiviewModelPredictions:
+        geom = self.geometry.decode(
+            memory,
+            view_indices=view_indices,
+            metric=config.memor.metric,
+            relative_to_first_view=True,
+            filter_edges=config.memor.filter_edges,
+        )
+        world_T_cam: Float32[Tensor, "num_cams 4 4"] = geom.camera_to_world
+        intrinsics: Float32[Tensor, "num_cams 3 3"] = geom.intrinsics.clone()
+        # Convert integer pixel centres to the pinhole convention.
+        intrinsics[:, :2, 2] += 0.5
+        valid_mask: Bool[ndarray, "num_cams H W"] = geom.mask.numpy(force=True).astype(bool)
+        return _numpy_predictions(
+            depth=rearrange(geom.depth, "num_cams h w -> 1 num_cams h w 1"),
+            depth_conf=None,
+            cam_T_world_b34=rearrange(torch.linalg.inv(world_T_cam)[:, :3, :], "num_cams r c -> 1 num_cams r c"),
+            intrinsics=rearrange(intrinsics, "num_cams r c -> 1 num_cams r c"),
+            valid_mask=rearrange(valid_mask, "num_cams h w -> 1 num_cams h w"),
+        )
+
+    def close(self) -> None:
+        self.model.cpu()
+        self.geometry.to("cpu")
+
+
 BACKENDS: dict[MultiviewModelName, type[MultiviewBackend]] = {
     "vggt": VGGTBackend,
     "g3t": G3TBackend,
     "loopmap": LoopMapBackend,
+    "memor": MemorBackend,
 }
 
 
