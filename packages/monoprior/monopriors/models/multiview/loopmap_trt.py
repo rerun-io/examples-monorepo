@@ -51,7 +51,9 @@ class LoopMapTrtConfig:
     dpt_views: int = 4
     """Trailing depth views including the newest frame."""
     precision: LoopMapPrecision = "nvfp4"
-    """Encoder and aggregator linear precision."""
+    """Aggregator (and default encoder) linear precision."""
+    encoder_precision: LoopMapPrecision | None = None
+    """Optional override for image_encoder linear precision; None uses ``precision``."""
     head_precision: Literal["bf16", "fp8"] = "bf16"
     """Camera linear precision."""
     fp8_tail_blocks: int = 0
@@ -230,8 +232,23 @@ class CameraHeadAdapter(nn.Module):
 class DenseHeadAdapter(nn.Module):
     def __init__(self, dense_head: nn.Module, height: int, width: int, patch_token_start: int) -> None:
         super().__init__()
-        self.head: Any = dense_head
+        from loopmap.models.heads.utils import create_uv_grid, position_grid_to_embed
+
+        head: Any = cast(Any, dense_head)
+        self.head: Any = head
         self.height, self.width, self.start = height, width, patch_token_start
+        patch_size: int = int(head.patch_size)
+        patch_h, patch_w = height // patch_size, width // patch_size
+        device = next(dense_head.parameters()).device
+        specs: list[tuple[int, int, int]] = [(int(proj.out_channels), patch_h, patch_w) for proj in head.projects]
+        features: int = int(head.scratch.layer1_rn.out_channels)
+        specs.append((features, patch_h * 4, patch_w * 4))
+        self._pos_specs: list[tuple[int, int, int]] = list(dict.fromkeys(specs))
+        with torch.no_grad():
+            for idx, (channels, grid_h, grid_w) in enumerate(self._pos_specs):
+                uv = create_uv_grid(grid_w, grid_h, aspect_ratio=width / height, dtype=torch.float32, device=device)
+                embed = (position_grid_to_embed(uv, channels) * 0.1).permute(2, 0, 1)[None].contiguous()
+                self.register_buffer(f"_pos_{idx}", embed)
 
     def forward(self, *cached: Tensor) -> Tensor:
         indices = self.head.intermediate_layer_idx
@@ -239,7 +256,13 @@ class DenseHeadAdapter(nn.Module):
         for i, c in zip(sorted(indices), cached, strict=True):
             outputs[i] = c
         images = cached[0].new_empty(()).expand(1, cached[0].size(1), 3, self.height, self.width)
-        return self.head._forward_impl(outputs, images, self.start).squeeze(-1).float()
+        pos_cache: dict[tuple[object, ...], Tensor] = {}
+        for idx, (channels, grid_h, grid_w) in enumerate(self._pos_specs):
+            buf: Tensor | None = self._buffers[f"_pos_{idx}"]
+            assert buf is not None
+            for dt in (torch.float32, torch.bfloat16, torch.float16):
+                pos_cache[(channels, grid_h, grid_w, self.width, self.height, dt, buf.device, 0.1)] = buf.to(dtype=dt)
+        return self.head._forward_impl(outputs, images, self.start, position_cache=pos_cache).squeeze(-1).float()
 
 
 def build_qdq_plan(component: Component, onnx_model: ModelProto, calibration: LoopMapCalibration, config: LoopMapTrtConfig) -> QdqPlan:
@@ -261,7 +284,8 @@ def build_qdq_plan(component: Component, onnx_model: ModelProto, calibration: Lo
             continue
         key = name.removeprefix("inner.").removesuffix(".weight")
         path = key.removeprefix("agg.").removeprefix("encoder.").removeprefix(component + ".")
-        precision = config.head_precision if component == "camera_head" else config.precision
+        enc_prec: LoopMapPrecision = config.precision if config.encoder_precision is None else config.encoder_precision
+        precision = config.head_precision if component == "camera_head" else enc_prec if component == "image_encoder" else config.precision
         match = re.match(r"(?:inter_)?frame_blocks\.(\d+)\.", path)
         if component == "aggregator" and match:
             remaining = depth - int(match[1])
@@ -274,9 +298,11 @@ def build_qdq_plan(component: Component, onnx_model: ModelProto, calibration: Lo
         else:
             limit = calibration.input_amax[f"{component}.{path}"] * LINEAR_INPUT_HEADROOM
             modules[key] = Nvfp4Linear(limit) if precision == "nvfp4" else Fp8Linear(limit)
+    enc_prec_att: LoopMapPrecision = config.precision if config.encoder_precision is None else config.encoder_precision
     attention: list[Fp8Attention | KeepPrecision] = []
     for i in range(count):
-        if component == "camera_head" or not config.fp8_attention or config.precision == "bf16":
+        comp_prec = enc_prec_att if component == "image_encoder" else config.precision
+        if component == "camera_head" or not config.fp8_attention or comp_prec == "bf16":
             attention.append(KeepPrecision())
             continue
         block = f"patch_embed.blocks.{i}" if component == "image_encoder" else f"{'inter_' if i % 2 else ''}frame_blocks.{i // 2}"
@@ -397,7 +423,8 @@ class LoopMapTrtStreamer:
         cfg = self.config
         model = self.model
         cal = self.calibration
-        if cal is None and (cfg.precision != "bf16" or cfg.head_precision != "bf16"):
+        enc_prec = cfg.precision if cfg.encoder_precision is None else cfg.encoder_precision
+        if cal is None and (cfg.precision != "bf16" or enc_prec != "bf16" or cfg.head_precision != "bf16"):
             raise ValueError("Quantized engines require LoopMap calibration")
         tag = LOOPMAP_CHECKPOINT_REVISION if cfg.weights_path is None else files_content_hash([cfg.weights_path], cache_dir=cfg.cache_dir)
         digest = (
@@ -407,7 +434,7 @@ class LoopMapTrtStreamer:
         )
         views = cfg.window_size
         dv = min(views, cfg.dpt_views)
-        suffix = f"{tag[:24]}-{views}-{h}x{w}-p{cfg.patch_size}-dv{cfg.dpt_views}-{cfg.precision}-{cfg.head_precision}-fp8{cfg.fp8_tail_blocks}-bf16{cfg.bf16_tail_blocks}-attn{int(cfg.fp8_attention)}-{digest}"
+        suffix = f"{tag[:24]}-{views}-{h}x{w}-p{cfg.patch_size}-dv{cfg.dpt_views}-{cfg.precision}-e{enc_prec}-{cfg.head_precision}-fp8{cfg.fp8_tail_blocks}-bf16{cfg.bf16_tail_blocks}-attn{int(cfg.fp8_attention)}-{digest}"
         grid = (h // cfg.patch_size, w // cfg.patch_size)
         s, c = model.patch_token_start, model.embed_dim
         t = s + grid[0] * grid[1]
@@ -443,10 +470,13 @@ class LoopMapTrtStreamer:
         from trtkit.onnx_qdq import quantize_qdq, save_with_external_data
 
         cfg = self.config
-        quantize = key != "dense_head" and (cfg.head_precision if key == "camera_head" else cfg.precision) != "bf16"
+        enc_prec = cfg.precision if cfg.encoder_precision is None else cfg.encoder_precision
+        quantize = key != "dense_head" and (
+            cfg.head_precision if key == "camera_head" else enc_prec if key == "encoder" else cfg.precision
+        ) != "bf16"
         examples = tuple(torch.zeros(shape, device=cfg.device) for shape in shapes.values())
         with TemporaryDirectory(dir=path.parent) as directory:
-            raw = Path(directory) / "raw.onnx" if quantize else path
+            raw = Path(directory) / "raw.onnx"
             export_onnx(
                 bake_masked_linears(adapter),
                 examples,
@@ -456,12 +486,15 @@ class LoopMapTrtStreamer:
                 compute_dtype=torch.bfloat16,
                 opset_version=23,
             )
+            graph = onnx.load(raw)
             if quantize:
                 assert self.calibration is not None
-                graph = onnx.load(raw)
                 component = cast(Component, "image_encoder" if key == "encoder" else key)
                 plan = build_qdq_plan(component, graph, self.calibration, cfg)
-                save_with_external_data(quantize_qdq(graph, plan), path)
+                quantize_qdq(graph, plan)
+            # Re-saving via save_with_external_data keeps tiny constants (<1 KB, e.g. DenseHead pos_embed
+            # scalars/vectors) inline so TensorRT never rejects external-data FP64/small initializers.
+            save_with_external_data(graph, path)
 
     def _steady(self, original: Tensor) -> tuple[Tensor, Tensor]:
         model = self.model

@@ -96,6 +96,9 @@ def test_onnx_export_and_qdq_plan(model: LoopMap, tmp_path: Path, monkeypatch: p
             for block in ("frame_blocks", "inter_frame_blocks"):
                 assert isinstance(plan.modules[f"agg.{block}.2.attn.qkv"], Fp8Linear)
                 assert isinstance(plan.modules[f"agg.{block}.3.attn.qkv"], KeepPrecision)
+        else:
+            fp8_enc_plan = trt.build_qdq_plan(component, graph, cal, trt.LoopMapTrtConfig(precision="nvfp4", encoder_precision="fp8"))
+            assert all(isinstance(p, Fp8Linear) for p in fp8_enc_plan.modules.values())
         quantize_qdq(graph, plan)
         ops = [node.op_type for node in graph.graph.node]
         assert ops.count("Attention") == count and "QuantizeLinear" in ops
