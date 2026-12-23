@@ -1,0 +1,155 @@
+{
+  "mode": "offline",
+  "host": "spark-9232",
+  "gpu": "NVIDIA GB10",
+  "git_commit": "9cbf44ca6",
+  "settings": {
+    "window_size": 8,
+    "loops": 4,
+    "adaptive_stopping": false,
+    "accelerate": "off",
+    "memory_efficient": "off",
+    "input_size": 512
+  },
+  "clips": {
+    "arkitscenes_val1": {
+      "clip_name": "arkitscenes_val1",
+      "pose": {
+        "ate_sim3_m": 0.02142248884897608,
+        "sim3_scale": 1.3871289349139417,
+        "rpe_trans_m": 0.008143350782156293,
+        "rpe_rot_deg": 0.17131666478213578,
+        "rot_auc_5": 0.8956657724193879,
+        "rot_auc_15": 0.965221924139796,
+        "trans_auc_5": 0.6036612278689387,
+        "trans_auc_15": 0.8592710365467625,
+        "num_frames": 120,
+        "num_pairs_rot": 1000,
+        "num_pairs_trans": 992
+      },
+      "depth": {
+        "abs_rel_global_scale": 0.09735012295181267,
+        "delta1_global_scale": 0.9271537064732658,
+        "abs_rel_seq_median": 0.07336572087471223,
+        "delta1_seq_median": 0.9414149971635865,
+        "seq_median_scale": 1.3209960533762004,
+        "valid_pixels": 5894768
+      },
+      "timing": {
+        "batch_elapsed_s": 89.35925507999491
+      },
+      "model_resolution_hw": [
+        512,
+        512
+      ],
+      "reference_rrd": "/mnt/nas/ssd-8tb/scratch/memor-60fps/references/loopmap_fp32/arkitscenes_val1_offline.rrd"
+    },
+    "arkitscenes_val2": {
+      "clip_name": "arkitscenes_val2",
+      "pose": {
+        "ate_sim3_m": 0.026853769342172068,
+        "sim3_scale": 1.3194466632263604,
+        "rpe_trans_m": 0.009175869264509357,
+        "rpe_rot_deg": 0.16455652100611218,
+        "rot_auc_5": 0.9138642701443203,
+        "rot_auc_15": 0.9712880900481068,
+        "trans_auc_5": 0.6879173177154931,
+        "trans_auc_15": 0.8892924928113042,
+        "num_frames": 120,
+        "num_pairs_rot": 1000,
+        "num_pairs_trans": 998
+      },
+      "depth": {
+        "abs_rel_global_scale": 0.034338128362495626,
+        "delta1_global_scale": 0.9676211226314471,
+        "abs_rel_seq_median": 0.033387213876959,
+        "delta1_seq_median": 0.96758687612061,
+        "seq_median_scale": 1.31218199157796,
+        "valid_pixels": 5840011
+      },
+      "timing": {
+        "batch_elapsed_s": 56.215294583002105
+      },
+      "model_resolution_hw": [
+        384,
+        512
+      ],
+      "reference_rrd": "/mnt/nas/ssd-8tb/scratch/memor-60fps/references/loopmap_fp32/arkitscenes_val2_offline.rrd"
+    },
+    "euroc_v1_01": {
+      "clip_name": "euroc_v1_01",
+      "pose": {
+        "ate_sim3_m": 0.04978051790497364,
+        "sim3_scale": 1.790383055662055,
+        "rpe_trans_m": 0.015420935146415488,
+        "rpe_rot_deg": 0.36369777127083136,
+        "rot_auc_5": 0.38192995576127603,
+        "rot_auc_15": 0.7870677390994955,
+        "trans_auc_5": 0.16383997343972528,
+        "trans_auc_15": 0.6578227538213999,
+        "num_frames": 120,
+        "num_pairs_rot": 1000,
+        "num_pairs_trans": 999
+      },
+      "depth": null,
+      "timing": {
+        "batch_elapsed_s": 43.97277361800661
+      },
+      "model_resolution_hw": [
+        320,
+        512
+      ],
+      "reference_rrd": "/mnt/nas/ssd-8tb/scratch/memor-60fps/references/loopmap_fp32/euroc_v1_01_offline.rrd"
+    },
+    "hilti_floor6": {
+      "clip_name": "hilti_floor6",
+      "pose": {
+        "ate_sim3_m": 0.03968478395604941,
+        "sim3_scale": 3.262079219895843,
+        "rpe_trans_m": 0.04817612348386479,
+        "rpe_rot_deg": 1.006863344145518,
+        "rot_auc_5": 0.8570372700886205,
+        "rot_auc_15": 0.9511792044896744,
+        "trans_auc_5": 0.8734072339132339,
+        "trans_auc_15": 0.956409850731355,
+        "num_frames": 120,
+        "num_pairs_rot": 1000,
+        "num_pairs_trans": 1000
+      },
+      "depth": null,
+      "timing": {
+        "batch_elapsed_s": 92.12916583794868
+      },
+      "model_resolution_hw": [
+        512,
+        512
+      ],
+      "reference_rrd": "/mnt/nas/ssd-8tb/scratch/memor-60fps/references/loopmap_fp32/hilti_floor6_offline.rrd"
+    },
+    "k1_soak": {
+      "clip_name": "k1_soak",
+      "pose": {
+        "ate_sim3_m": 0.006041033290295202,
+        "sim3_scale": 0.4679245851515229,
+        "rpe_trans_m": 0.008262641311027661,
+        "rpe_rot_deg": 0.43936962407761043,
+        "rot_auc_5": 0.9226106906642247,
+        "rot_auc_15": 0.9721008336154704,
+        "trans_auc_5": 0.0,
+        "trans_auc_15": 0.0,
+        "num_frames": 120,
+        "num_pairs_rot": 1000,
+        "num_pairs_trans": 72
+      },
+      "depth": null,
+      "timing": {
+        "batch_elapsed_s": 66.90715631598141
+      },
+      "model_resolution_hw": [
+        416,
+        512
+      ],
+      "reference_rrd": "/mnt/nas/ssd-8tb/scratch/memor-60fps/references/loopmap_fp32/k1_soak_offline.rrd"
+    }
+  }
+}

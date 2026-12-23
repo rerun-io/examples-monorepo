@@ -1,0 +1,41 @@
+{
+  "catalog_url": "rerun+http://127.0.0.1:51235",
+  "eval_clips": [
+    {
+      "name": "tumvi_room4",
+      "source": "catalog",
+      "dataset": "dataforge.small.tum-vi",
+      "segment_id": "tum-vi__room4",
+      "video_entity": "/world/rig_00/cam_00/pinhole/video",
+      "camera_entity": "/world/rig_00/cam_00",
+      "rig_entity": "/world/rig_00",
+      "depth_entity": null,
+      "timeline": "video_time",
+      "start_frame": 100,
+      "stride": 5,
+      "num_frames": 120,
+      "has_gt_depth": false,
+      "depth_max_m": null,
+      "undistort": true,
+      "description": "HIDDEN: Indoor handheld/head-mounted MoCap room (TUM-VI room4, KB4 rectified pinhole)"
+    },
+    {
+      "name": "arkitscenes_hidden",
+      "source": "catalog",
+      "dataset": "dataforge.small.arkitscenes",
+      "segment_id": "arkitscenes__47334237",
+      "video_entity": "/world/rig_00/cam_00/pinhole/video",
+      "camera_entity": "/world/rig_00/cam_00",
+      "rig_entity": "/world/rig_00",
+      "depth_entity": "/world/rig_00/cam_02/pinhole/depth",
+      "timeline": "video_time",
+      "start_frame": 0,
+      "stride": 15,
+      "num_frames": 120,
+      "has_gt_depth": true,
+      "depth_max_m": 5.5,
+      "undistort": false,
+      "description": "HIDDEN: Held-out ARKitScenes Validation indoor RGB-D (GT poses + GT LiDAR depth)"
+    }
+  ]
+}

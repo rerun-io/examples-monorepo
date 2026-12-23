@@ -1,0 +1,118 @@
+{
+  "catalog_url": "rerun+http://127.0.0.1:51235",
+  "eval_clips": [
+    {
+      "name": "arkitscenes_val1",
+      "source": "catalog",
+      "dataset": "dataforge.small.arkitscenes",
+      "segment_id": "arkitscenes__42445028",
+      "video_entity": "/world/rig_00/cam_00/pinhole/video",
+      "camera_entity": "/world/rig_00/cam_00",
+      "rig_entity": "/world/rig_00",
+      "depth_entity": "/world/rig_00/cam_02/pinhole/depth",
+      "timeline": "video_time",
+      "start_frame": 0,
+      "stride": 15,
+      "num_frames": 120,
+      "has_gt_depth": true,
+      "depth_max_m": 5.5,
+      "undistort": false,
+      "description": "Indoor handheld iPhone RGB-D (Validation split, GT ARKit poses + GT LiDAR depth)"
+    },
+    {
+      "name": "arkitscenes_val2",
+      "source": "catalog",
+      "dataset": "dataforge.small.arkitscenes",
+      "segment_id": "arkitscenes__42446541",
+      "video_entity": "/world/rig_00/cam_00/pinhole/video",
+      "camera_entity": "/world/rig_00/cam_00",
+      "rig_entity": "/world/rig_00",
+      "depth_entity": "/world/rig_00/cam_02/pinhole/depth",
+      "timeline": "video_time",
+      "start_frame": 0,
+      "stride": 15,
+      "num_frames": 120,
+      "has_gt_depth": true,
+      "depth_max_m": 5.5,
+      "undistort": false,
+      "description": "Indoor handheld iPhone RGB-D scene 2 (Validation split, GT ARKit poses + GT LiDAR depth)"
+    },
+    {
+      "name": "euroc_v1_01",
+      "source": "catalog",
+      "dataset": "dataforge.small.euroc",
+      "segment_id": "euroc__V1_01_easy",
+      "video_entity": "/world/rig_00/cam_00/pinhole/video",
+      "camera_entity": "/world/rig_00/cam_00",
+      "rig_entity": "/world/rig_00",
+      "depth_entity": null,
+      "timeline": "video_time",
+      "start_frame": 200,
+      "stride": 5,
+      "num_frames": 120,
+      "has_gt_depth": false,
+      "depth_max_m": null,
+      "undistort": true,
+      "description": "Indoor MAV/robot flight (EuRoC V1_01_easy, Brown-Conrady undistorted, GT Vicon poses)"
+    },
+    {
+      "name": "hilti_floor6",
+      "source": "catalog",
+      "dataset": "dataforge.small.hilti2026",
+      "segment_id": "hilti2026__floor_6_2025-12-02_run_1",
+      "video_entity": "/world/rig_00/cam_02/pinhole/video",
+      "camera_entity": "/world/rig_00/cam_02",
+      "rig_entity": "/world/rig_00",
+      "depth_entity": null,
+      "timeline": "video_time",
+      "start_frame": 300,
+      "stride": 7,
+      "num_frames": 120,
+      "has_gt_depth": false,
+      "depth_max_m": null,
+      "undistort": false,
+      "description": "Indoor multi-room SLAM (Hilti 2026 floor 6, 608x608 pinhole cube face, GT poses)"
+    },
+    {
+      "name": "k1_soak",
+      "source": "rrd",
+      "rrd_path": "/mnt/nas/ssd-8tb/scratch/k1-splat-10x/l3-gates/k1_soak_clean_sog.rrd",
+      "video_entity": "/world/camera/rgb",
+      "pose_entity": "/world/camera",
+      "timeline": "video_time",
+      "start_frame": 0,
+      "stride": 5,
+      "num_frames": 120,
+      "has_gt_depth": false,
+      "depth_max_m": null,
+      "undistort": false,
+      "description": "Booster K1 robot camera clip (SLAM reference trajectory, live robot input check)"
+    }
+  ],
+  "speed_clip": {
+    "name": "arkitscenes_speed_60s",
+    "source": "catalog",
+    "dataset": "dataforge.small.arkitscenes",
+    "segment_id": "arkitscenes__42445028",
+    "video_entity": "/world/rig_00/cam_00/pinhole/video",
+    "camera_entity": "/world/rig_00/cam_00",
+    "rig_entity": "/world/rig_00",
+    "timeline": "video_time",
+    "start_frame": 0,
+    "stride": 1,
+    "num_frames": 3600,
+    "description": "60 s continuous 60 FPS real indoor camera stream (3600 consecutive frames)"
+  },
+  "calibration_clips": [
+    {
+      "dataset": "dataforge.small.arkitscenes",
+      "segment_id": "arkitscenes__44796214",
+      "split": "Training"
+    },
+    {
+      "dataset": "dataforge.small.arkitscenes",
+      "segment_id": "arkitscenes__47115379",
+      "split": "Training"
+    }
+  ]
+}

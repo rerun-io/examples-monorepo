@@ -1,0 +1,140 @@
+{
+  "mode": "trt_eval",
+  "host": "pablo-dl-server",
+  "gpu": "NVIDIA GeForce RTX 5090",
+  "git_commit": "eb335d1c4",
+  "settings": {
+    "mode": "eval",
+    "manifest": "/mnt/nas/ssd-8tb/scratch/memor-60fps/eval/hidden_manifest.json",
+    "catalog_url": null,
+    "clips": null,
+    "window_size": 5,
+    "window_offsets": [
+      -6,
+      -4,
+      -2,
+      -1,
+      0
+    ],
+    "align_recency_decay": 0.5,
+    "loops": 1,
+    "input_size": 320,
+    "dpt_views": 3,
+    "precision": "fp8",
+    "encoder_precision": "fp8",
+    "head_precision": "fp8",
+    "dense_precision": "fp8",
+    "fp8_head_blocks": 0,
+    "fp8_tail_blocks": 0,
+    "bf16_tail_blocks": 0,
+    "nvfp4_mlp_only": false,
+    "no_fp8_attention": true,
+    "encoder_fp8_attention": "auto",
+    "no_cuda_graph": false,
+    "cpu_preprocess": false,
+    "calibration_path": "/mnt/nas/ssd-8tb/scratch/memor-60fps/references/loopmap_calib_d24_w5_l1_320_anchor64210_purefp8_s6.rrd",
+    "calibration_out": null,
+    "cache_dir": "/tmp/loopmap_trt_cache",
+    "weights_path": "/mnt/nas/ssd-8tb/scratch/memor-60fps/checkpoints/loopmap_d24_w5_l1_320_anchor64210_purefp8_s6.safetensors",
+    "aggregator_depth": 24,
+    "register_blocks": [
+      2,
+      6,
+      9,
+      14,
+      20
+    ],
+    "cached_layers": [
+      4,
+      11,
+      17,
+      23
+    ],
+    "builder_opt_level": 5,
+    "device": "cuda",
+    "baseline_json": "/mnt/nas/ssd-8tb/scratch/memor-60fps/references/final_s6_d51f2b390/stage2_live_hidden.json",
+    "compare_ref_dir": null,
+    "save_ref_dir": null,
+    "max_speed_frames": null,
+    "warmup_frames": 24,
+    "out_json": "/mnt/nas/ssd-8tb/scratch/memor-60fps/references/final_s6_eb335d1c4/eval_hidden.json"
+  },
+  "clips": {
+    "tumvi_room4": {
+      "clip_name": "tumvi_room4",
+      "pose": {
+        "ate_sim3_m": 0.6971055786940981,
+        "sim3_scale": 0.32312064562545467,
+        "rpe_trans_m": 0.2572750390843029,
+        "rpe_rot_deg": 7.319160036906012,
+        "rot_auc_5": 0.052729039015048815,
+        "rot_auc_15": 0.2779271178434517,
+        "trans_auc_5": 0.006810487745970076,
+        "trans_auc_15": 0.05021459701163453,
+        "num_frames": 120,
+        "num_pairs_rot": 1000,
+        "num_pairs_trans": 1000
+      },
+      "depth": null,
+      "timing": {
+        "ms_mean": 16.395836364245042,
+        "ms_steady_mean": 15.848457373921638,
+        "ms_steady_p95": 15.882834419608116,
+        "fps_steady": 63.09762372491109
+      },
+      "model_resolution_hw": [
+        320,
+        320
+      ],
+      "degradation_vs_baseline_pct": {
+        "ate_sim3_rel_pct": -6.539687841693367,
+        "rpe_trans_rel_pct": -3.170252616003827,
+        "rpe_rot_rel_pct": -3.526903281274866,
+        "rot_auc15_rel_pct": -28.364154083786488
+      }
+    },
+    "arkitscenes_hidden": {
+      "clip_name": "arkitscenes_hidden",
+      "pose": {
+        "ate_sim3_m": 0.032203773529661146,
+        "sim3_scale": 0.1952927729518638,
+        "rpe_trans_m": 0.01320122448030412,
+        "rpe_rot_deg": 0.44608561771925687,
+        "rot_auc_5": 0.4712740382935058,
+        "rot_auc_15": 0.8183018447002883,
+        "trans_auc_5": 0.49452032635542986,
+        "trans_auc_15": 0.8212223019833857,
+        "num_frames": 120,
+        "num_pairs_rot": 1000,
+        "num_pairs_trans": 966
+      },
+      "depth": {
+        "abs_rel_global_scale": 0.10219698683975606,
+        "delta1_global_scale": 0.9377779558543923,
+        "abs_rel_seq_median": 0.07804130011635473,
+        "delta1_seq_median": 0.9515386753261702,
+        "seq_median_scale": 0.18488365747108598,
+        "valid_pixels": 5890099
+      },
+      "timing": {
+        "ms_mean": 16.923663499377046,
+        "ms_steady_mean": 16.425152155368224,
+        "ms_steady_p95": 16.33398118428886,
+        "fps_steady": 60.882236617404516
+      },
+      "model_resolution_hw": [
+        320,
+        320
+      ],
+      "degradation_vs_baseline_pct": {
+        "ate_sim3_rel_pct": 43.90179164583346,
+        "rpe_trans_rel_pct": 55.60060133727852,
+        "rpe_rot_rel_pct": 31.2006366193104,
+        "rot_auc15_rel_pct": 1.6087679323653443,
+        "trans_auc15_rel_pct": 4.072883707675915,
+        "depth_absrel_rel_pct": 2.0248363379116876,
+        "depth_d1_rel_pct": -0.18085493728794888
+      }
+    }
+  }
+}
