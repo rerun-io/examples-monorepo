@@ -32,7 +32,7 @@ else:
     ModelProto = LoopMapper = LoopMap = QdqPlan = object
 
 LoopMapPrecision = Literal["bf16", "fp8", "nvfp4"]
-Component = Literal["image_encoder", "aggregator", "camera_head"]
+Component = Literal["image_encoder", "aggregator", "camera_head", "dense_head"]
 Runtime = Callable[[dict[str, Tensor]], dict[str, Tensor]]
 LINEAR_INPUT_HEADROOM = 2.0
 DEFAULT_TRT_CACHE_DIR = Path(os.environ.get("TRTKIT_TRT_CACHE", "~/.cache/trtkit/trt")).expanduser()
@@ -58,6 +58,8 @@ class LoopMapTrtConfig:
     """Optional override for image_encoder linear precision; None uses ``precision``."""
     head_precision: Literal["fp32", "bf16", "fp8"] = "fp32"
     """Camera head precision (default fp32 preserves full quaternion precision, hidden behind dense_head on a second stream)."""
+    dense_precision: Literal["bf16", "fp8"] = "bf16"
+    """Dense depth head convolution precision (fp8 quantizes hidden Conv2d layers via trtkit Fp8Conv)."""
     fp8_head_blocks: int = 0
     """Leading aggregator pairs promoted from NVFP4 to FP8."""
     fp8_tail_blocks: int = 0
@@ -180,9 +182,9 @@ class LoopMapActivationObserver:
     def __enter__(self) -> "LoopMapActivationObserver":
         from loopmap.models.layers.attention import SelfAttention
 
-        for component in ("image_encoder", "aggregator", "camera_head"):
+        for component in ("image_encoder", "aggregator", "camera_head", "dense_head"):
             for name, module in getattr(self.model, component).named_modules(prefix=component):
-                if isinstance(module, nn.Linear):
+                if isinstance(module, nn.Linear) or (component == "dense_head" and isinstance(module, nn.Conv2d)):
                     self.stack.callback(module.register_forward_pre_hook(partial(self._linear, name)).remove)
                 if isinstance(module, SelfAttention):
                     original = module.compute_attention
@@ -305,16 +307,18 @@ class DenseHeadAdapter(nn.Module):
 
 
 def build_qdq_plan(component: Component, onnx_model: ModelProto, calibration: LoopMapCalibration, config: LoopMapTrtConfig) -> QdqPlan:
-    from trtkit.onnx_qdq import Fp8Attention, Fp8Linear, KeepPrecision, Nvfp4Linear, QdqPlan
+    from trtkit.onnx_qdq import Fp8Attention, Fp8Conv, Fp8Linear, KeepPrecision, Nvfp4Linear, QdqPlan
 
     graph = onnx_model.graph
     producers = {out: n for n in graph.node for out in n.output}
     weights = {w.name for w in graph.initializer}
     count = sum(n.op_type == "Attention" for n in graph.node)
     depth = count // 2 if component == "aggregator" else count
-    modules: dict[str, Fp8Linear | Nvfp4Linear | KeepPrecision] = {}
+    modules: dict[str, Fp8Linear | Nvfp4Linear | Fp8Conv | KeepPrecision] = {}
     for node in graph.node:
-        if node.op_type != "MatMul":
+        if node.op_type not in ("MatMul", "Conv"):
+            continue
+        if (node.op_type == "Conv") != (component == "dense_head"):
             continue
         name = node.input[1]
         while name not in weights and name in producers and producers[name].input:
@@ -322,6 +326,14 @@ def build_qdq_plan(component: Component, onnx_model: ModelProto, calibration: Lo
         if name not in weights or not name.endswith(".weight"):
             continue
         key = name.removeprefix("inner.").removesuffix(".weight")
+        if component == "dense_head":
+            path = key.removeprefix("head.")
+            cal_key = f"dense_head.{path}"
+            if config.dense_precision == "fp8" and "output_conv" not in path and cal_key in calibration.input_amax:
+                modules[key] = Fp8Conv(calibration.input_amax[cal_key] * LINEAR_INPUT_HEADROOM)
+            else:
+                modules[key] = KeepPrecision()
+            continue
         path = key.removeprefix("agg.").removeprefix("encoder.").removeprefix(component + ".")
         enc_prec: LoopMapPrecision = config.precision if config.encoder_precision is None else config.encoder_precision
         precision = config.head_precision if component == "camera_head" else enc_prec if component == "image_encoder" else config.precision
@@ -543,7 +555,7 @@ class LoopMapTrtStreamer:
         model = self.model
         cal = self.calibration
         enc_prec = cfg.precision if cfg.encoder_precision is None else cfg.encoder_precision
-        if cal is None and (cfg.precision != "bf16" or enc_prec != "bf16" or cfg.head_precision == "fp8"):
+        if cal is None and (cfg.precision != "bf16" or enc_prec != "bf16" or cfg.head_precision == "fp8" or cfg.dense_precision == "fp8"):
             raise ValueError("Quantized engines require LoopMap calibration")
         tag = LOOPMAP_CHECKPOINT_REVISION if cfg.weights_path is None else files_content_hash([cfg.weights_path], cache_dir=cfg.cache_dir)
         digest = (
@@ -566,7 +578,7 @@ class LoopMapTrtStreamer:
             f"-mlponly{int(cfg.nvfp4_mlp_only)}-attn{int(cfg.fp8_attention)}-{digest}"
         )
         cam_suffix = f"{tag[:24]}-{views}-{cfg.head_precision}-{digest}"
-        dpt_suffix = f"{tag[:24]}-{h}x{w}-p{cfg.patch_size}-dv{dv}-bf16"
+        dpt_suffix = f"{tag[:24]}-{h}x{w}-p{cfg.patch_size}-dv{dv}-{cfg.dense_precision}" + (f"-{digest}" if cfg.dense_precision == "fp8" else "")
         specs: list[tuple[str, str, nn.Module, dict[str, tuple[int, int, int, int]], list[str]]] = [
             ("encoder", enc_suffix, ImageEncoderAdapter(model.image_encoder), {"images": (1, 3, h, w)}, ["patches"]),
             ("aggregator", agg_suffix, AggregatorPassAdapter(model.aggregator, grid, device), {"tokens": (1, views, t, c)}, names),
@@ -606,8 +618,12 @@ class LoopMapTrtStreamer:
 
         cfg = self.config
         enc_prec = cfg.precision if cfg.encoder_precision is None else cfg.encoder_precision
-        quantize = key != "dense_head" and (
-            cfg.head_precision == "fp8" if key == "camera_head" else (enc_prec != "bf16" if key == "encoder" else cfg.precision != "bf16")
+        quantize = (
+            cfg.dense_precision == "fp8"
+            if key == "dense_head"
+            else cfg.head_precision == "fp8"
+            if key == "camera_head"
+            else (enc_prec != "bf16" if key == "encoder" else cfg.precision != "bf16")
         )
         export_compute: torch.dtype | None = None if (key == "camera_head" and cfg.head_precision == "fp32") else torch.bfloat16
         examples = tuple(torch.zeros(shape, device=cfg.device) for shape in shapes.values())

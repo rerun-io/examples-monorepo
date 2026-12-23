@@ -59,6 +59,7 @@ def test_calibration_observer_and_rrd_roundtrip(model: LoopMap, tmp_path: Path) 
     assert all(not m._forward_pre_hooks and "compute_attention" not in vars(m) for m in model.modules())
     cal = observer.to_calibration("tiny")
     assert "aggregator.frame_blocks.0.attn.qkv" in cal.input_amax
+    assert "dense_head.projects.0" in cal.input_amax
     assert len(cal.attention_amax) == 24 + 8 + 4
     path = tmp_path / "ranges.rrd"
     trt.write_loopmap_calibration(path, cal)
