@@ -67,9 +67,9 @@ class LoopMapTrtConfig:
     nvfp4_mlp_only: bool = False
     """Restrict aggregator NVFP4 quantization to MLP linears (keep attn.qkv and attn.proj in FP8)."""
     fp8_attention: bool = True
-    """Quantize encoder and aggregator attention."""
-    fp8_inter_frame_attention: bool = True
-    """Quantize aggregator inter-frame cross-view attention when ``fp8_attention`` is enabled."""
+    """Quantize aggregator (and default encoder) attention."""
+    encoder_fp8_attention: bool | None = None
+    """Optional override for image_encoder FP8 attention; None uses ``fp8_attention``."""
     use_cuda_graph: bool = True
     """Capture engine execution in CUDA graphs."""
     gpu_preprocess: bool = True
@@ -343,15 +343,12 @@ def build_qdq_plan(component: Component, onnx_model: ModelProto, calibration: Lo
             limit = calibration.input_amax[f"{component}.{path}"] * LINEAR_INPUT_HEADROOM
             modules[key] = Nvfp4Linear(limit) if precision == "nvfp4" else Fp8Linear(limit)
     enc_prec_att: LoopMapPrecision = config.precision if config.encoder_precision is None else config.encoder_precision
+    enc_fp8_att: bool = config.fp8_attention if config.encoder_fp8_attention is None else config.encoder_fp8_attention
     attention: list[Fp8Attention | KeepPrecision] = []
     for i in range(count):
         comp_prec = enc_prec_att if component == "image_encoder" else config.precision
-        if (
-            component == "camera_head"
-            or not config.fp8_attention
-            or comp_prec == "bf16"
-            or (component == "aggregator" and i % 2 == 1 and not config.fp8_inter_frame_attention)
-        ):
+        use_fp8_att = enc_fp8_att if component == "image_encoder" else config.fp8_attention
+        if component == "camera_head" or not use_fp8_att or comp_prec == "bf16":
             attention.append(KeepPrecision())
             continue
         block = f"patch_embed.blocks.{i}" if component == "image_encoder" else f"{'inter_' if i % 2 else ''}frame_blocks.{i // 2}"
@@ -561,11 +558,12 @@ class LoopMapTrtStreamer:
         t = s + grid[0] * grid[1]
         device = torch.device(cfg.device)
         names = [f"c{i}" for i in range(4)]
-        enc_suffix = f"{tag[:24]}-{h}x{w}-p{cfg.patch_size}-e{enc_prec}-attn{int(cfg.fp8_attention)}-{digest}"
+        enc_fp8_att = cfg.fp8_attention if cfg.encoder_fp8_attention is None else cfg.encoder_fp8_attention
+        enc_suffix = f"{tag[:24]}-{h}x{w}-p{cfg.patch_size}-e{enc_prec}-attn{int(enc_fp8_att)}-{digest}"
         agg_suffix = (
             f"{tag[:24]}-d{cfg.aggregator_depth}-{views}-{h}x{w}-p{cfg.patch_size}"
             f"-{cfg.precision}-h{cfg.fp8_head_blocks}-fp8{cfg.fp8_tail_blocks}-bf16{cfg.bf16_tail_blocks}"
-            f"-mlponly{int(cfg.nvfp4_mlp_only)}-attn{int(cfg.fp8_attention)}-ifattn{int(cfg.fp8_inter_frame_attention)}-{digest}"
+            f"-mlponly{int(cfg.nvfp4_mlp_only)}-attn{int(cfg.fp8_attention)}-{digest}"
         )
         cam_suffix = f"{tag[:24]}-{views}-{cfg.head_precision}-{digest}"
         dpt_suffix = f"{tag[:24]}-{h}x{w}-p{cfg.patch_size}-dv{dv}-bf16"
@@ -584,8 +582,7 @@ class LoopMapTrtStreamer:
                     max_batch_size=1,
                     opt_batch_size=1,
                     builder_optimization_level=cfg.builder_optimization_level,
-                    fp8_attention=cfg.fp8_attention
-                    and ((enc_prec != "bf16") if key == "encoder" else (cfg.precision != "bf16"))
+                    fp8_attention=((enc_fp8_att and enc_prec != "bf16") if key == "encoder" else (cfg.fp8_attention and cfg.precision != "bf16"))
                     and key in ("encoder", "aggregator"),
                 )
                 engine = ensure_engine(path, options, cache_dir=cfg.cache_dir)
