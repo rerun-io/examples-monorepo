@@ -330,33 +330,47 @@ def preprocess_rgb_gpu(
     return image.unsqueeze(0).contiguous()
 
 
-def _align_trt(
-    poses: Float32[Tensor, "V 4 4"], depths: Float32[Tensor, "D H W"], overlap: deque[PoseDepth]
-) -> tuple[Float32[Tensor, "4 4"], Float32[Tensor, "H W"], float]:
-    pose: Float32[Tensor, "4 4"] = torch.eye(4, device=poses.device, dtype=torch.float32)
+def _depth_scale_gpu(depths: Float32[Tensor, "D H W"], overlap: deque[PoseDepth]) -> Tensor:
     if not overlap:
-        return pose, depths[-1].clone(), 1.0
-
-    previous: list[PoseDepth] = list(overlap)[1 - len(poses) :]
-    source: Float64[Tensor, "V 4 4"] = poses.double()
-    target: Float64[Tensor, "N 4 4"] = torch.stack([p for p, _ in previous]).double()
-    cross: Tensor = (target[:, :3, :3] @ source[:-1, :3, :3].mT).sum(0)
-    u, _, vh = torch.linalg.svd(cross)
-    signs = torch.ones(3, dtype=u.dtype, device=u.device)
-    signs[-1] = torch.where(torch.linalg.det(u @ vh) < 0, -1.0, 1.0)
-    rotation: Tensor = (u * signs) @ vh
-
-    old: Tensor = torch.stack([d[::8, ::8] for _, d in previous[1 - len(depths) :]]).double()
-    new: Tensor = depths[:-1, ::8, ::8].double()
+        return depths.new_ones(())
+    previous: list[PoseDepth] = list(overlap)[1 - len(depths) :]
+    old: Tensor = torch.stack([d[::8, ::8] for _, d in previous]).float()
+    new: Tensor = depths[:-1, ::8, ::8].float()
     ratios: Tensor = old / new
     valid: Tensor = (old > 0) & (new > 0) & torch.isfinite(ratios) & (ratios > 0)
     median: Tensor = ratios.masked_fill(~valid, torch.nan).nanmedian()
-    scale: Tensor = torch.where(torch.isfinite(median), median, 1.0)
-    centers: Tensor = scale * (source[:, :3, 3] @ rotation.T)
+    return torch.where(torch.isfinite(median), median, depths.new_ones(()))
+
+
+def _align_pose_cpu(poses_cpu: Float32[Tensor, "V 4 4"], overlap_poses_cpu: list[Tensor], scale_val: float) -> Float32[Tensor, "4 4"]:
+    pose: Float32[Tensor, "4 4"] = torch.eye(4, dtype=torch.float32)
+    if not overlap_poses_cpu:
+        return pose
+    source: Float64[Tensor, "V 4 4"] = poses_cpu.double()
+    target: Float64[Tensor, "N 4 4"] = torch.stack(overlap_poses_cpu).double()
+    cross: Tensor = (target[:, :3, :3] @ source[:-1, :3, :3].mT).sum(0)
+    u, _, vh = torch.linalg.svd(cross)
+    signs = torch.ones(3, dtype=u.dtype)
+    signs[-1] = torch.where(torch.linalg.det(u @ vh) < 0, -1.0, 1.0)
+    rotation: Tensor = (u * signs) @ vh
+    centers: Tensor = scale_val * (source[:, :3, 3] @ rotation.T)
     translation: Tensor = (target[:, :3, 3] - centers[:-1]).mean(0)
-    pose[:3, :3] = rotation @ source[-1, :3, :3]
-    pose[:3, 3] = centers[-1] + translation
-    return pose, (depths[-1].double() * scale).float(), float(scale.item())
+    pose[:3, :3] = (rotation @ source[-1, :3, :3]).float()
+    pose[:3, 3] = (centers[-1] + translation).float()
+    return pose
+
+
+def _align_trt(
+    poses: Float32[Tensor, "V 4 4"], depths: Float32[Tensor, "D H W"], overlap: deque[PoseDepth]
+) -> tuple[Float32[Tensor, "4 4"], Float32[Tensor, "H W"], float]:
+    if not overlap:
+        return torch.eye(4, device=depths.device, dtype=torch.float32), depths[-1].clone(), 1.0
+    scale_t: Tensor = _depth_scale_gpu(depths, overlap)
+    scaled_depth: Tensor = depths[-1].float() * scale_t
+    scale_val: float = float(scale_t.item())
+    previous: list[PoseDepth] = list(overlap)[1 - len(poses) :]
+    pose_cpu: Tensor = _align_pose_cpu(poses.detach().cpu(), [p.detach().cpu() for p, _ in previous], scale_val)
+    return pose_cpu.to(depths.device, non_blocking=True), scaled_depth, scale_val
 
 
 class LoopMapTrtStreamer:
@@ -393,12 +407,14 @@ class LoopMapTrtStreamer:
         self.injected = runtimes is not None
         self.window: deque[tuple[Tensor, Tensor]] = deque(maxlen=config.window_size - 1)
         self.overlap: deque[PoseDepth] = deque(maxlen=config.window_size - 1)
+        self._overlap_poses_cpu: deque[Tensor] = deque(maxlen=config.window_size - 1)
         self.frame_index = 0
         self.resolution: tuple[int, int] | None = None
 
     def reset(self) -> None:
         self.window.clear()
         self.overlap.clear()
+        self._overlap_poses_cpu.clear()
         self.frame_index = 0
 
     def _release(self) -> None:
@@ -552,15 +568,25 @@ class LoopMapTrtStreamer:
             for _ in range(1, cfg.loops):
                 layers, start, latent = model.refine_latent_once(images, replay, latent, retained_outputs="dense")
             encoding, depths = model.decode_refinement(images, layers, start)
-        extrinsics, intrinsics = encoding_to_camera(encoding.float(), (h, w))
+        depths_v: Tensor = depths[0].float()
+        scale_t: Tensor = _depth_scale_gpu(depths_v, self.overlap)
+        depth: Tensor = depths_v[-1] * scale_t if self.overlap else depths_v[-1].clone()
+        packet_cpu: Tensor = torch.cat([encoding.reshape(-1).float(), scale_t.reshape(1)]).cpu()
+        scale: float = float(packet_cpu[-1].item())
+        encoding_cpu: Tensor = packet_cpu[:-1].reshape(encoding.shape)
+        extrinsics, intrinsics = encoding_to_camera(encoding_cpu, (h, w))
         assert intrinsics is not None
-        poses = cast(Tensor, closed_form_inverse_se3(extrinsics.reshape(-1, 3, 4)))
-        poses = cast(Tensor, closed_form_inverse_se3(poses[:1, :3, :])) @ poses
-        matrix = intrinsics[0, -1].float().clone()
-        matrix[:2, 2] += 0.5
-        pose, depth, scale = _align_trt(poses, depths[0].float(), self.overlap)
+        poses_cpu = cast(Tensor, closed_form_inverse_se3(extrinsics.reshape(-1, 3, 4)))
+        poses_cpu = cast(Tensor, closed_form_inverse_se3(poses_cpu[:1, :3, :])) @ poses_cpu
+        matrix_cpu = intrinsics[0, -1].float().clone()
+        matrix_cpu[:2, 2] += 0.5
+        pose_cpu: Tensor = _align_pose_cpu(poses_cpu, list(self._overlap_poses_cpu)[1 - views :], scale)
+        device = depths_v.device
+        pose: Tensor = pose_cpu.to(device, non_blocking=True)
+        matrix: Tensor = matrix_cpu.to(device, non_blocking=True)
         result = LiveFrameResult(self.frame_index, pose, depth, matrix, views, cfg.loops, scale)
         self.window.append((patches, image))
         self.overlap.append((pose, depth))
+        self._overlap_poses_cpu.append(pose_cpu)
         self.frame_index += 1
         return result
