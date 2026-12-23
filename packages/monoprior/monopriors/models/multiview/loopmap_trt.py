@@ -58,10 +58,14 @@ class LoopMapTrtConfig:
     """Optional override for image_encoder linear precision; None uses ``precision``."""
     head_precision: Literal["fp32", "bf16", "fp8"] = "fp32"
     """Camera head precision (default fp32 preserves full quaternion precision, hidden behind dense_head on a second stream)."""
+    fp8_head_blocks: int = 0
+    """Leading aggregator pairs promoted from NVFP4 to FP8."""
     fp8_tail_blocks: int = 0
     """Final aggregator pairs promoted from NVFP4 to FP8."""
     bf16_tail_blocks: int = 0
     """Final pairs kept in BF16 regardless of FP8 promotion."""
+    nvfp4_mlp_only: bool = False
+    """Restrict aggregator NVFP4 quantization to MLP linears (keep attn.qkv and attn.proj in FP8)."""
     fp8_attention: bool = True
     """Quantize encoder and aggregator attention."""
     use_cuda_graph: bool = True
@@ -102,8 +106,12 @@ class LoopMapTrtConfig:
             or any(a >= b for a, b in zip(self.window_offsets, self.window_offsets[1:], strict=False))
         ):
             raise ValueError("window_offsets must be strictly increasing integers of length window_size ending in 0")
-        if not (0 <= self.fp8_tail_blocks <= self.aggregator_depth and 0 <= self.bf16_tail_blocks <= self.aggregator_depth):
-            raise ValueError("tail blocks must be in [0, aggregator_depth]")
+        if not (
+            0 <= self.fp8_head_blocks <= self.aggregator_depth
+            and 0 <= self.fp8_tail_blocks <= self.aggregator_depth
+            and 0 <= self.bf16_tail_blocks <= self.aggregator_depth
+        ):
+            raise ValueError("head/tail blocks must be in [0, aggregator_depth]")
         if not 0 <= self.builder_optimization_level <= 5:
             raise ValueError("builder_optimization_level must be in [0,5]")
 
@@ -317,10 +325,15 @@ def build_qdq_plan(component: Component, onnx_model: ModelProto, calibration: Lo
         precision = config.head_precision if component == "camera_head" else enc_prec if component == "image_encoder" else config.precision
         match = re.match(r"(?:inter_)?frame_blocks\.(\d+)\.", path)
         if component == "aggregator" and match:
-            remaining = depth - int(match[1])
+            block_idx = int(match[1])
+            remaining = depth - block_idx
             if remaining <= config.bf16_tail_blocks:
                 precision = "bf16"
-            elif remaining <= config.fp8_tail_blocks and precision == "nvfp4":
+            elif precision == "nvfp4" and (
+                block_idx < config.fp8_head_blocks
+                or remaining <= config.fp8_tail_blocks
+                or (config.nvfp4_mlp_only and ".mlp." not in path)
+            ):
                 precision = "fp8"
         if precision in ("bf16", "fp32"):
             modules[key] = KeepPrecision()
@@ -536,7 +549,8 @@ class LoopMapTrtStreamer:
         enc_suffix = f"{tag[:24]}-{h}x{w}-p{cfg.patch_size}-e{enc_prec}-attn{int(cfg.fp8_attention)}-{digest}"
         agg_suffix = (
             f"{tag[:24]}-d{cfg.aggregator_depth}-{views}-{h}x{w}-p{cfg.patch_size}"
-            f"-{cfg.precision}-fp8{cfg.fp8_tail_blocks}-bf16{cfg.bf16_tail_blocks}-attn{int(cfg.fp8_attention)}-{digest}"
+            f"-{cfg.precision}-h{cfg.fp8_head_blocks}-fp8{cfg.fp8_tail_blocks}-bf16{cfg.bf16_tail_blocks}"
+            f"-mlponly{int(cfg.nvfp4_mlp_only)}-attn{int(cfg.fp8_attention)}-{digest}"
         )
         cam_suffix = f"{tag[:24]}-{views}-{cfg.head_precision}-{digest}"
         dpt_suffix = f"{tag[:24]}-{h}x{w}-p{cfg.patch_size}-dv{dv}-bf16"
