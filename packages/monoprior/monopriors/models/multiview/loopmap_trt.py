@@ -5,7 +5,7 @@ import math
 import os
 import re
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass
@@ -42,6 +42,8 @@ DEFAULT_TRT_CACHE_DIR = Path(os.environ.get("TRTKIT_TRT_CACHE", "~/.cache/trtkit
 class LoopMapTrtConfig:
     window_size: int = 8
     """Views in a full replay window."""
+    window_offsets: tuple[int, ...] | None = None
+    """Optional strictly increasing non-positive frame offsets ending in 0 (length == window_size) for strided temporal anchors."""
     loops: int = 2
     """Number of refinement passes."""
     input_size: int = 256
@@ -94,6 +96,12 @@ class LoopMapTrtConfig:
             raise ValueError("input_size must be a positive multiple of positive patch_size")
         if self.aggregator_depth < 4 or len(self.cached_layer_indices) != 4:
             raise ValueError("aggregator_depth must be >=4 and cached_layer_indices must have 4 entries")
+        if self.window_offsets is not None and (
+            len(self.window_offsets) != self.window_size
+            or self.window_offsets[-1] != 0
+            or any(a >= b for a, b in zip(self.window_offsets, self.window_offsets[1:], strict=False))
+        ):
+            raise ValueError("window_offsets must be strictly increasing integers of length window_size ending in 0")
         if not (0 <= self.fp8_tail_blocks <= self.aggregator_depth and 0 <= self.bf16_tail_blocks <= self.aggregator_depth):
             raise ValueError("tail blocks must be in [0, aggregator_depth]")
         if not 0 <= self.builder_optimization_level <= 5:
@@ -338,7 +346,7 @@ def preprocess_rgb_gpu(
     return image.unsqueeze(0).contiguous()
 
 
-def _depth_scale_gpu(depths: Float32[Tensor, "D H W"], overlap: deque[PoseDepth]) -> Tensor:
+def _depth_scale_gpu(depths: Float32[Tensor, "D H W"], overlap: Sequence[PoseDepth]) -> Tensor:
     if not overlap:
         return depths.new_ones(())
     previous: list[PoseDepth] = list(overlap)[1 - len(depths) :]
@@ -418,9 +426,10 @@ class LoopMapTrtStreamer:
             self.model = Model.from_checkpoint(config.weights_path, model_config=model_cfg, device=config.device)
         self.runtimes: dict[str, Runtime] = runtimes if runtimes is not None else {}
         self.injected = runtimes is not None
-        self.window: deque[tuple[Tensor, Tensor]] = deque(maxlen=config.window_size - 1)
-        self.overlap: deque[PoseDepth] = deque(maxlen=config.window_size - 1)
-        self._overlap_poses_cpu: deque[Tensor] = deque(maxlen=config.window_size - 1)
+        history_len = -config.window_offsets[0] if config.window_offsets is not None else config.window_size - 1
+        self.window: deque[tuple[Tensor, Tensor]] = deque(maxlen=history_len)
+        self.overlap: deque[PoseDepth] = deque(maxlen=history_len)
+        self._overlap_poses_cpu: deque[Tensor] = deque(maxlen=history_len)
         self._cam_stream: torch.cuda.Stream | None = (
             torch.cuda.Stream(device=torch.device(config.device))
             if config.device == "cuda" and torch.cuda.is_available() and not self.injected
@@ -583,23 +592,26 @@ class LoopMapTrtStreamer:
                 self._release()
                 self._build(h, w)
             self.resolution = (h, w)
-        views = len(self.window) + 1
+        n_hist = len(self.window)
+        sel_indices = list(range(n_hist)) if cfg.window_offsets is None else [n_hist + o for o in cfg.window_offsets[:-1] if n_hist + o >= 0]
+        views = len(sel_indices) + 1
         steady = views == cfg.window_size
         patches = self.runtimes["encoder"]({"images": image[0]})["patches"].clone() if steady else model.image_encoder(image)
-        tokens = torch.cat([*(p for p, _ in self.window), patches])
+        tokens = torch.cat([*(self.window[i][0] for i in sel_indices), patches])
         original = torch.cat([model.special_tokens(1, views).to(tokens), tokens], dim=1).unsqueeze(0)
         if steady:
             encoding, depths = self._steady(original)
         else:
-            images = torch.cat([*(im for _, im in self.window), image], dim=1)
+            images = torch.cat([*(self.window[i][1] for i in sel_indices), image], dim=1)
             replay = LatentReplayInputs(original_tokens=original)
             layers, start, latent = model.refine_latent_once(images, replay, None, retained_outputs="dense")
             for _ in range(1, cfg.loops):
                 layers, start, latent = model.refine_latent_once(images, replay, latent, retained_outputs="dense")
             encoding, depths = model.decode_refinement(images, layers, start)
         depths_v: Tensor = depths[0].float()
-        scale_t: Tensor = _depth_scale_gpu(depths_v, self.overlap)
-        depth: Tensor = depths_v[-1] * scale_t if self.overlap else depths_v[-1].clone()
+        sel_overlap: list[PoseDepth] = [self.overlap[i] for i in sel_indices]
+        scale_t: Tensor = _depth_scale_gpu(depths_v, sel_overlap)
+        depth: Tensor = depths_v[-1] * scale_t if sel_overlap else depths_v[-1].clone()
         packet_cpu: Tensor = torch.cat([encoding.reshape(-1).float(), scale_t.reshape(1)]).cpu()
         scale: float = float(packet_cpu[-1].item())
         encoding_cpu: Tensor = packet_cpu[:-1].reshape(encoding.shape)
@@ -609,7 +621,7 @@ class LoopMapTrtStreamer:
         poses_cpu = cast(Tensor, closed_form_inverse_se3(poses_cpu[:1, :3, :])) @ poses_cpu
         matrix_cpu = intrinsics[0, -1].float().clone()
         matrix_cpu[:2, 2] += 0.5
-        pose_cpu: Tensor = _align_pose_cpu(poses_cpu, list(self._overlap_poses_cpu)[1 - views :], scale)
+        pose_cpu: Tensor = _align_pose_cpu(poses_cpu, [self._overlap_poses_cpu[i] for i in sel_indices], scale)
         device = depths_v.device
         pose: Tensor = pose_cpu.to(device, non_blocking=True)
         matrix: Tensor = matrix_cpu.to(device, non_blocking=True)

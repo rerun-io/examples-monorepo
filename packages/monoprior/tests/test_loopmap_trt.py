@@ -125,6 +125,8 @@ def test_streamer_lifecycle_with_injected_runtimes(model: LoopMap) -> None:
         dict(fp8_tail_blocks=25),
         dict(bf16_tail_blocks=-1),
         dict(builder_optimization_level=6),
+        dict(window_size=4, window_offsets=(-4, -2, 0)),
+        dict(window_size=4, window_offsets=(-4, -2, -1, -1)),
     ):
         with pytest.raises(ValueError):
             trt.LoopMapTrtConfig(**kwargs)
