@@ -57,7 +57,7 @@ images of an entity as one video stream, which cannot change its size.
 """
 LOSS_ENTITY: str = "/loss"
 CANDIDATES_ENTITY: str = f"{WORLD}/candidates"
-"""The cameras of the hole search: brighter for more holes, green for the chosen one, grey for those ruled out."""
+"""The cameras of the hole search, purple to yellow: brighter for more holes, green for the chosen one, grey for those ruled out."""
 HOLE_RGB: tuple[int, int, int] = (255, 0, 110)
 """Marks what FLUX has to paint."""
 EDGE_LOG_DEPTH: float = 0.04
@@ -506,7 +506,7 @@ class SingleImagePipeline:
         found: bool = bool(ratios[best] >= 0.05)
         colors: UInt8[ndarray, "n_poses 3"] = np.full((len(candidates), 3), 90, dtype=np.uint8)
         usable: Bool[ndarray, "n_poses"] = ratios > 0.0
-        colors[usable] = cv2.applyColorMap((ratios[usable] / 0.25 * 255).astype(np.uint8), cv2.COLORMAP_INFERNO)[:, 0, ::-1]
+        colors[usable] = cv2.applyColorMap((80 + ratios[usable] / 0.25 * 175).astype(np.uint8), cv2.COLORMAP_INFERNO)[:, 0, ::-1]
         if found:
             colors[best] = (0, 255, 120)
         self._now()

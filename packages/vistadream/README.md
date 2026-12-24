@@ -20,5 +20,9 @@ the office photo:
 
 `black-forest-labs/FLUX.1-Fill-dev` is gated: accept its terms on Hugging Face and log in before you use a stage that paints.
 
+The recording runs on a real-time clock (`elapsed`) and changes its layout with each part of the run: FLUX painting the border
+(what the sampler holds, where it is heading, what changed, noise left), the first splats, each view from holes to splats, and
+the finished scene with a camera flight that loops on its own clock (`flight`).
+
 The scene is one photo deep. It looks right from near the photo's camera; from the side there are holes and stretched
 surfaces. Sky has no depth, so it stands as a backdrop behind the scene.
