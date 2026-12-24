@@ -1601,7 +1601,7 @@ omegaconf = "*"
 
 [feature.vistadream.activation.env]
 PACKAGE_DIR = "packages/vistadream"
-PYREFLY_TARGET = "src/vistadream/api src/vistadream/gradio src/vistadream/resize_utils.py src/vistadream/__init__.py tools"
+PYREFLY_TARGET = "src/vistadream/api src/vistadream/gradio_ui src/vistadream/resize_utils.py src/vistadream/__init__.py tools"
 CUDA_HOME = "${CONDA_PREFIX}/targets/x86_64-linux"
 CPATH = "${CONDA_PREFIX}/targets/x86_64-linux/include:${CPATH}"
 PATH = "${CONDA_PREFIX}/nvvm/bin:${PATH}"
@@ -1612,10 +1612,15 @@ cmd = "python tools/run_single_img.py --image-path data/office/IMG_4029.jpg"
 cwd = "packages/vistadream"
 description = "Run VistaDream single image 3D reconstruction"
 
+[feature.vistadream.tasks._vistadream-download-examples]
+cmd = "mkdir -p data/examples && (test -f data/examples/reading-room.png || curl -fsSL --retry 3 https://raw.githubusercontent.com/WHU-USI3DV/VistaDream/f7200ab20ae96b9f97acceb411de437ba193b994/data/sd_readingroom/color.png -o data/examples/reading-room.png) && (test -f data/examples/living-room.jpg || curl -fsSL --retry 3 https://raw.githubusercontent.com/microsoft/MoGe/7ff472ddecc2f05fa2efc5396337b3e0de5f7247/example_images/01_HouseIndoor.jpg -o data/examples/living-room.jpg) && (test -f data/examples/buddha.png || curl -fsSL --retry 3 https://raw.githubusercontent.com/microsoft/MoGe/7ff472ddecc2f05fa2efc5396337b3e0de5f7247/example_images/06_MaitreyaBuddha.png -o data/examples/buddha.png)"
+cwd = "packages/vistadream"
+
 [feature.vistadream.tasks.vistadream-gradio-app]
 cmd = "python tools/gradio_app.py"
+depends-on = ["_vistadream-download-examples"]
 cwd = "packages/vistadream"
-description = "Launch VistaDream Gradio web interface"
+description = "Launch the VistaDream Gradio app: one photo in, a 3D Gaussian scene in an embedded Rerun viewer (needs the GPU)"
 
 # ═══════════════════════════════════════════════════════════════════════════
 # pyvrs-viewer

@@ -1,3 +1,5 @@
+import math
+
 from PIL import Image
 
 
@@ -49,9 +51,9 @@ def add_border_and_mask(
         top_pad += int(orig_height * extra_each_side)
         bottom_pad += int(orig_height * extra_each_side)
 
-    # Calculate new dimensions (ensure they're multiples of 32)
-    new_width = 32 * round((orig_width + left_pad + right_pad) / 32)
-    new_height = 32 * round((orig_height + top_pad + bottom_pad) / 32)
+    # Calculate new dimensions (multiples of 32, rounded up: rounding down would cut the photo when the border is thin)
+    new_width = 32 * math.ceil((orig_width + left_pad + right_pad) / 32)
+    new_height = 32 * math.ceil((orig_height + top_pad + bottom_pad) / 32)
 
     # Create new image with black border
     bordered_image = Image.new("RGB", (new_width, new_height), (0, 0, 0))

@@ -1,0 +1,88 @@
+"""The single-image pipeline's pure parts: photos of any format, depth with sky, the splats handed to Rerun."""
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from jaxtyping import Bool, Float32
+from numpy import ndarray
+from PIL import Image
+
+from vistadream.api.single_img_pipeline import depth_edges, fill_backdrop, load_photo
+from vistadream.ops.flux import predicted_image_latents
+from vistadream.ops.gs.basic import Frame, Gaussian_Scene
+
+
+def test_a_photo_keeps_its_exif_orientation_and_drops_alpha(tmp_path: Path) -> None:
+    path: Path = tmp_path / "phone.jpg"
+    exif: Image.Exif = Image.Exif()
+    exif[0x0112] = 6  # stored landscape, shown portrait
+    Image.new("RGB", (40, 30)).save(path, exif=exif)
+    assert load_photo(path).size == (30, 40)
+
+    png: Path = tmp_path / "alpha.png"
+    Image.new("RGBA", (8, 8)).save(png)
+    assert load_photo(png).mode == "RGB"
+
+
+def test_sky_becomes_a_finite_backdrop_behind_the_scene() -> None:
+    depth: Float32[ndarray, "2 3"] = np.array([[np.inf, np.nan, 5.0], [1.0, 2.0, 4.0]], dtype=np.float32)
+    valid: Bool[ndarray, "2 3"] = np.array([[False, False, True], [True, True, True]])
+    filled: Float32[ndarray, "2 3"] = fill_backdrop(depth, valid)
+    assert np.isfinite(filled).all() and filled.dtype == np.float32
+    assert (filled[0, :2] > 5.0).all()
+    np.testing.assert_array_equal(filled[valid], depth[valid])
+
+
+def test_a_photo_without_any_depth_is_refused() -> None:
+    with pytest.raises(ValueError, match="depth"):
+        fill_backdrop(np.full((2, 2), np.inf, dtype=np.float32), np.zeros((2, 2), dtype=np.bool_))
+
+
+def test_edges_are_occlusions_not_receding_surfaces_at_any_scale() -> None:
+    """A floor that recedes smoothly stays; a step between two objects goes; the depth's unknown scale changes neither."""
+    floor: Float32[ndarray, "50 40"] = np.repeat(np.geomspace(1.0, 2.0, 50, dtype=np.float32)[:, None], 40, axis=1)
+    step: Float32[ndarray, "50 40"] = np.ones((50, 40), dtype=np.float32)
+    step[:, 20:] = 1.5
+    for scale in (0.1, 1.0, 100.0):
+        assert not depth_edges(floor * np.float32(scale)).any()
+        edges: Bool[ndarray, "50 40"] = depth_edges(step * np.float32(scale))
+        assert edges[:, 19:21].all() and not edges[:, :18].any() and not edges[:, 22:].any()
+
+
+def test_the_scene_hands_rerun_activated_xyzw_splats() -> None:
+    size: int = 4
+    rgb: Float32[ndarray, "4 4 3"] = np.full((size, size, 3), 0.25, dtype=np.float32)
+    scene: Gaussian_Scene = Gaussian_Scene()
+    scene.device = "cpu"
+    everywhere: Bool[ndarray, "4 4"] = np.ones((size, size), dtype=np.bool_)
+    scene._add_trainable_frame(
+        Frame(
+            H=size,
+            W=size,
+            rgb=rgb,
+            dpt=np.full((size, size), 2.0, dtype=np.float32),
+            intrinsic=np.array([[4.0, 0.0, 2.0], [0.0, 4.0, 2.0], [0.0, 0.0, 1.0]]),
+            inpaint=everywhere,
+            inpaint_wo_edge=everywhere,
+        )
+    )
+    with torch.no_grad():
+        scene.gaussian_frames[0].rotation[:] = torch.tensor([0.0, 2.0, 0.0, 0.0])  # wxyz, not unit length
+    splats = scene.splats()
+    assert splats.centers.shape == (16, 3)
+    np.testing.assert_allclose(splats.centers[:, 2], 2.0)
+    np.testing.assert_allclose(splats.scales, 2.0 / 4.0 / np.sqrt(2.0), rtol=1e-5)  # one pixel's footprint
+    np.testing.assert_allclose(splats.quaternions_xyzw, np.tile([1.0, 0.0, 0.0, 0.0], (16, 1)))
+    np.testing.assert_array_equal(splats.colors_rgba, np.tile([64, 64, 64, 204], (16, 1)))  # 0.25 and opacity 0.8
+
+
+def test_a_preview_shows_where_the_sampler_is_heading() -> None:
+    clean = torch.tensor([[[1.0, -2.0]]])
+    noise = torch.tensor([[[0.5, 3.0]]])
+
+    def at(sigma: float) -> torch.Tensor:
+        return (1.0 - sigma) * clean + sigma * noise
+
+    torch.testing.assert_close(predicted_image_latents(at(0.8), at(0.6), 0.8, 0.6), clean)

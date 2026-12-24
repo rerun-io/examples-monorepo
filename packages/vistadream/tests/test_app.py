@@ -1,0 +1,125 @@
+"""The Gradio app without a GPU: it builds, maps its settings onto the CLI's config, saves each run, waits for the GPU
+lock only around a run, and reports stopped and failed runs."""
+
+import fcntl
+import os
+import time
+from collections.abc import Generator, Iterator
+from pathlib import Path
+
+import gradio as gr
+import pytest
+import rerun as rr
+from gradio_rerun import Rerun
+from rerun.chunk import RrdReader
+
+from vistadream.api.single_img_pipeline import Progress, SceneConfig, SceneResult
+from vistadream.gradio_ui import app
+
+
+class QuickPipeline:
+    """A run that logs one point through the current recording; ``hold`` keeps it running until it is stopped."""
+
+    hold: bool = False
+    fail: bool = False
+    seen: list[SceneConfig] = []
+
+    def __init__(self, config: SceneConfig, on_progress: Progress) -> None:
+        self.config: SceneConfig = config
+        self.on_progress: Progress = on_progress
+        self.seen.append(config)
+
+    def __call__(self) -> SceneResult:
+        self.on_progress("Predicting depth")
+        time.sleep(0.05)
+        rr.log("world/point", rr.Points3D([[0.0, 0.0, 0.0]]))
+        if self.fail:
+            raise ValueError("no depth here")
+        while self.hold:
+            self.on_progress("Outpainting")
+            time.sleep(0.01)
+        ply: Path = self.config.output_dir / "scene.ply"
+        ply.write_bytes(b"ply")
+        return SceneResult(ply=ply, num_splats=1234, num_filled=2, seconds={"depth": 0.1})
+
+
+@pytest.fixture
+def photo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    monkeypatch.setattr(app, "SingleImagePipeline", QuickPipeline)
+    monkeypatch.setattr(app, "RUNS_DIR", tmp_path / "runs")
+    monkeypatch.setattr(app, "PUMP_SECONDS", 0.02)
+    monkeypatch.setattr(app.SLOT, "gpu_lock", None)
+    monkeypatch.setattr(QuickPipeline, "seen", [])
+    yield tmp_path / "photo.jpg"
+
+
+def start(photo: Path) -> Generator[app.RunYield, None, None]:
+    return app.run_app(str(photo), "coarse", 40, 6, 512, 12, 20.0)
+
+
+def status(step: app.RunYield) -> str:
+    assert isinstance(step[1], str)
+    return step[1]
+
+
+def test_the_app_has_one_photo_input_and_one_streaming_viewer() -> None:
+    blocks: list[object] = list(app.build(examples=[]).blocks.values())
+    viewers: list[Rerun] = [block for block in blocks if isinstance(block, Rerun)]
+    assert len(viewers) == 1 and viewers[0].streaming
+    assert len([block for block in blocks if isinstance(block, gr.Image)]) == 1
+
+
+def test_run_without_a_photo_asks_for_one() -> None:
+    (step,) = list(app.run_app(None, "coarse", 30, 10, 512, 25, 30.0))
+    assert status(step) == "Choose a photo first."
+
+
+def test_a_run_uses_the_clis_config_and_offers_the_recording_and_the_splats(photo: Path) -> None:
+    steps: list[app.RunYield] = list(start(photo))
+    (config,) = QuickPipeline.seen
+    assert (config.image_path, config.stage, config.n_frames, config.max_resolution) == (photo, "coarse", 6, 512)
+    assert (config.expansion_percent, config.num_steps, config.guidance) == (0.4, 12, 20.0)
+
+    *_, done, play = steps
+    assert any(isinstance(step[0], bytes) and step[0] for step in steps)
+    assert status(done).startswith("Done in")
+    assert "1,234" in str(done[2])
+    assert isinstance(play[0], dict)  # after the finished layout: play the flight from its start
+    assert (play[0]["_command"]["timeline"], play[0]["_command"]["time"], play[0]["_command"]["play"]) == ("flight", "0", True)
+    files = done[4]
+    assert isinstance(files, dict)
+    saved, ply = (Path(path) for path in files["value"])
+    assert "/world/point" in {str(chunk.entity_path) for chunk in RrdReader(saved).stream().to_chunks()}
+    assert ply.name == "scene.ply"
+
+
+def test_stop_ends_the_run_and_frees_the_slot(photo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(QuickPipeline, "hold", True)
+    run = start(photo)
+    next(run)
+    assert list(app.stop_status())[-1] == "Stopped."
+    assert status(list(run)[-1]).startswith("Stopped after")
+    assert app.SLOT.lock.acquire(blocking=False)
+    app.SLOT.lock.release()
+
+
+def test_a_failed_run_raises_its_error_and_frees_the_slot(photo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(QuickPipeline, "fail", True)
+    with pytest.raises(gr.Error, match="no depth here"):
+        list(start(photo))
+    assert app.SLOT.lock.acquire(blocking=False)
+    app.SLOT.lock.release()
+
+
+def test_the_gpu_lock_is_held_around_a_run_only(photo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lock: Path = tmp_path / "gpu.lock"
+    monkeypatch.setattr(app.SLOT, "gpu_lock", lock)
+    other: int = os.open(lock, os.O_RDWR | os.O_CREAT)
+    fcntl.flock(other, fcntl.LOCK_EX)
+    run = start(photo)
+    assert status(next(run)).startswith("Waiting for the GPU")
+    os.close(other)
+    assert any(isinstance(step[1], str) and step[1].startswith("Done") for step in run)
+    mine: int = os.open(lock, os.O_RDWR)
+    fcntl.flock(mine, fcntl.LOCK_EX | fcntl.LOCK_NB)  # free again
+    os.close(mine)

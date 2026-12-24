@@ -7,11 +7,10 @@ from typing import Literal
 
 import gsplat as gs
 import numpy as np
-import PIL
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from jaxtyping import Bool, Float
+from jaxtyping import Bool, Float, Float32, UInt8
 from numpy import ndarray
 from plyfile import PlyData, PlyElement
 from torch import Tensor
@@ -59,13 +58,8 @@ class Frame:
         self._extr_rect()
 
     def _rgb_rect(self):
-        if self.rgb is not None:
-            if isinstance(self.rgb, PIL.PngImagePlugin.PngImageFile):
-                self.rgb = np.array(self.rgb)
-            if isinstance(self.rgb, PIL.JpegImagePlugin.JpegImageFile):
-                self.rgb = np.array(self.rgb)
-            if np.amax(self.rgb) > 1.1:
-                self.rgb = self.rgb / 255
+        if self.rgb is not None and np.amax(self.rgb) > 1.1:
+            self.rgb = self.rgb / 255
 
     def _extr_rect(self):
         if self.cam_T_world is None:
@@ -251,6 +245,19 @@ class RenderOutput:
         return self  # Already tensor
 
 
+@dataclass(frozen=True, slots=True)
+class Splats:
+    """The whole scene in Rerun's conventions (``rr.GaussianSplats3D``)."""
+
+    centers: Float32[ndarray, "n_splats 3"]
+    scales: Float32[ndarray, "n_splats 3"]
+    """Standard deviations in scene units (the parameters store their logarithm)."""
+    quaternions_xyzw: Float32[ndarray, "n_splats 4"]
+    """Unit length; gsplat stores wxyz."""
+    colors_rgba: UInt8[ndarray, "n_splats 4"]
+    """Alpha is the splat's opacity."""
+
+
 class Gaussian_Scene:
     def __init__(self):
         # frames initialing the frame
@@ -267,6 +274,21 @@ class Gaussian_Scene:
         self.traj_max_percentage = 50
         self.traj_forward_ratio: float = 0.3
         self.traj_backward_ratio: float = 0.4
+
+    @torch.no_grad()
+    def splats(self) -> Splats:
+        """Every frame's Gaussians as one set: a viewer sorts splats within an entity only."""
+        opacity: Float[Tensor, "n_splats 1"] = torch.cat([gf.opacity.reshape(-1, 1) for gf in self.gaussian_frames])
+        rgb: Float[Tensor, "n_splats 3"] = torch.cat([gf.rgb.reshape(-1, 3) for gf in self.gaussian_frames])
+        rgba: Float[Tensor, "n_splats 4"] = torch.cat([self.rgbs_act(rgb), self.opacity_act(opacity)], dim=1)
+        rotation_wxyz: Float[Tensor, "n_splats 4"] = torch.cat([gf.rotation.reshape(-1, 4) for gf in self.gaussian_frames])
+        scale: Float[Tensor, "n_splats 3"] = torch.cat([gf.scale.reshape(-1, 3) for gf in self.gaussian_frames])
+        return Splats(
+            centers=torch.cat([gf.xyz.reshape(-1, 3) for gf in self.gaussian_frames]).cpu().numpy(),
+            scales=self.scales_act(scale).cpu().numpy(),
+            quaternions_xyzw=torch.roll(F.normalize(rotation_wxyz, dim=1), shifts=-1, dims=1).cpu().numpy(),
+            colors_rgba=(rgba * 255.0 + 0.5).to(torch.uint8).cpu().numpy(),
+        )
 
     # basic operations
     def _render_RGBD(

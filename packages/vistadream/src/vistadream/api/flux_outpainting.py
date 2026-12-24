@@ -71,7 +71,9 @@ def main(config: FluxOutpaintingConfig) -> None:
     rr.set_time("time", sequence=0)
     rr.log("/", rr.ViewCoordinates.RDF, static=True)
 
-    flux_inpainter: FluxInpainting = FluxInpainting(FluxInpaintingConfig())
+    flux_inpainter: FluxInpainting = FluxInpainting(
+        FluxInpaintingConfig(offload=config.offload, num_steps=config.num_steps, guidance=config.guidance)
+    )
 
     input_image: Image.Image = Image.open(config.image_path).convert("RGB")
     # ensures image is correctly sized and processed

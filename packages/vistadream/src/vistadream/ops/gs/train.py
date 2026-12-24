@@ -1,12 +1,9 @@
 from collections.abc import Callable
 
 import numpy as np
-import rerun as rr
 import torch
 import torch.nn.functional as F
 import tqdm
-from jaxtyping import Float
-from numpy import ndarray
 from torch import Tensor
 from torchmetrics.image import StructuralSimilarityIndexMeasure
 
@@ -79,7 +76,8 @@ class GS_Train_Tool:
         tensor = torch.from_numpy(tensor.astype(np.float32)).to("cuda")
         return tensor
 
-    def __call__(self, target_frames: list[Frame] | None = None, log: bool = False) -> Gaussian_Scene:
+    def __call__(self, target_frames: list[Frame] | None = None, on_iteration: Callable[[int, float], None] | None = None) -> Gaussian_Scene:
+        """Fit the trainable Gaussians; ``on_iteration`` gets the number of finished iterations and the loss."""
         target_frames: list[Frame] = self.GS.frames if target_frames is None else target_frames
         for it in tqdm.tqdm(range(self.iters)):
             frame_idx: int = np.random.randint(0, len(target_frames))
@@ -92,35 +90,8 @@ class GS_Train_Tool:
             self.optimizer.step()
             self.optimizer.zero_grad()
 
-            if log:
-                rr.set_time("time", sequence=it + 1)
-                # log gaussians
-                xyz: Float[ndarray, "n_splats 3"] = (
-                    torch.cat([gf.xyz.reshape(-1, 3) for gf in self.GS.gaussian_frames], dim=0)
-                    .clone()
-                    .detach()
-                    .cpu()
-                    .numpy()
-                )
-                scale: Float[ndarray, "n_splats 3"] = (
-                    torch.cat([gf.scale.reshape(-1, 3) for gf in self.GS.gaussian_frames], dim=0)
-                    .clone()
-                    .detach()
-                    .cpu()
-                    .numpy()
-                )
-                rgb: Float[torch.Tensor, "n_splats 3"] = torch.sigmoid(
-                    torch.cat([gf.rgb.reshape(-1, 3) for gf in self.GS.gaussian_frames], dim=0)
-                )
-                # log the gaussian scene
-                rr.log(
-                    "world/gaussian_scene",
-                    rr.Points3D(
-                        positions=xyz,
-                        radii=scale,
-                        colors=rgb.clone().detach().cpu().numpy(),
-                    ),
-                )
+            if on_iteration is not None:
+                on_iteration(it + 1, float(loss))
 
         refined_scene: Gaussian_Scene = self.GS
         for gf in refined_scene.gaussian_frames:
