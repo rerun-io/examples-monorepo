@@ -8,10 +8,11 @@ import torch
 from jaxtyping import Bool, Float32, UInt8
 from numpy import ndarray
 from PIL import Image
+from plyfile import PlyData
 
 from vistadream.api.single_img_pipeline import change_map, depth_edges, fill_backdrop, load_photo
 from vistadream.ops.flux import predicted_image_latents
-from vistadream.ops.gs.basic import Frame, Gaussian_Scene
+from vistadream.ops.gs.basic import Frame, Gaussian_Scene, save_ply
 
 
 def test_a_photo_keeps_its_exif_orientation_and_drops_alpha(tmp_path: Path) -> None:
@@ -51,7 +52,8 @@ def test_edges_are_occlusions_not_receding_surfaces_at_any_scale() -> None:
         assert edges[:, 19:21].all() and not edges[:, :18].any() and not edges[:, 22:].any()
 
 
-def test_the_scene_hands_rerun_activated_xyzw_splats() -> None:
+def flat_scene() -> Gaussian_Scene:
+    """A 4 x 4 px view of a wall 2 units away: colour 0.25, opacity 0.8."""
     size: int = 4
     rgb: Float32[ndarray, "4 4 3"] = np.full((size, size, 3), 0.25, dtype=np.float32)
     scene: Gaussian_Scene = Gaussian_Scene()
@@ -68,6 +70,11 @@ def test_the_scene_hands_rerun_activated_xyzw_splats() -> None:
             inpaint_wo_edge=everywhere,
         )
     )
+    return scene
+
+
+def test_the_scene_hands_rerun_activated_xyzw_splats() -> None:
+    scene: Gaussian_Scene = flat_scene()
     with torch.no_grad():
         scene.gaussian_frames[0].rotation[:] = torch.tensor([0.0, 2.0, 0.0, 0.0])  # wxyz, not unit length
     splats = scene.splats()
@@ -95,3 +102,15 @@ def test_the_change_map_is_dark_where_the_prediction_stands_still() -> None:
     picture, mean = change_map(before, after)
     assert mean == pytest.approx(40 / 16)
     assert int(picture[0, 0].astype(int).sum()) > 300 > 30 > int(picture[1:].astype(int).max())
+
+
+def test_the_saved_ply_holds_standard_3dgs_parameters(tmp_path: Path) -> None:
+    save_ply(flat_scene(), tmp_path / "scene.ply")
+    vertices = PlyData.read(tmp_path / "scene.ply")["vertex"]
+    assert len(vertices.data) == 16
+    np.testing.assert_allclose(vertices["z"], 2.0)
+    np.testing.assert_allclose(vertices["f_dc_0"] * 0.28209479 + 0.5, 0.25, atol=1e-6)
+    np.testing.assert_allclose(1.0 / (1.0 + np.exp(-vertices["opacity"])), 0.8, atol=1e-6)
+    np.testing.assert_allclose(np.exp(vertices["scale_0"]), 0.5 / np.sqrt(2.0), rtol=1e-5)
+    np.testing.assert_allclose(vertices["rot_0"], 1.0)  # wxyz, as in every 3DGS PLY
+    assert (tmp_path / "scene.compressed.ply").stat().st_size > 0

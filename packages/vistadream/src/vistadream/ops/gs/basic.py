@@ -1,6 +1,3 @@
-import os
-import subprocess
-from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -12,14 +9,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 from jaxtyping import Bool, Float, Float32, UInt8
 from numpy import ndarray
-from plyfile import PlyData, PlyElement
 from torch import Tensor
 
 from vistadream.ops.utils import (
     alpha_inpaint_mask,
     dpt2xyz,
-    numpy_normalize,
-    numpy_quaternion_from_matrix,
     transform_points,
 )
 
@@ -46,11 +40,8 @@ class Frame:
     dpt: np.ndarray | None = None
     inpaint: Bool[ndarray, "H W"] | None = None
     inpaint_wo_edge: Bool[ndarray, "H W"] | None = None
-    dpt_conf_mask: Bool[ndarray, "H W"] | None = None
     intrinsic: Float[ndarray, "3 3"] | None = None
     cam_T_world: Float[ndarray, "4 4"] | None = None
-    ideal_dpt: Float[ndarray, "H W"] | None = None
-    ideal_nml: Float[ndarray, "H W 3"] | None = None
     keep: bool = False  # for keep supervision
 
     def __post_init__(self):
@@ -138,35 +129,6 @@ class Gaussian_Frame:
         self.opacity = torch.from_numpy(self.opacity.astype(np.float32)).to(self.device)
         self.rotation = torch.from_numpy(self.rotation.astype(np.float32)).to(self.device)
 
-    def _fine_init_scale_rotations(self):
-        # from https://arxiv.org/pdf/2406.09394
-        """Compute rotation matrices that align z-axis with given normal vectors using matrix operations."""
-        up_axis = np.array([0, 1, 0])
-        nml = self.nml @ self.world_T_cam[0:3, 0:3]
-        qz = numpy_normalize(nml)
-        qx = np.cross(up_axis, qz)
-        qx = numpy_normalize(qx)
-        qy = np.cross(qz, qx)
-        qy = numpy_normalize(qy)
-        rot = np.concatenate([qx[..., None], qy[..., None], qz[..., None]], axis=-1)
-        self.rotation = numpy_quaternion_from_matrix(rot)
-        # scale
-        safe_nml = deepcopy(self.nml)
-        safe_nml[safe_nml[:, :, -1] < 0.2, -1] = 0.2
-        normal_xoz = deepcopy(safe_nml)
-        normal_yoz = deepcopy(safe_nml)
-        normal_xoz[..., 1] = 0.0
-        normal_yoz[..., 0] = 0.0
-        normal_xoz = numpy_normalize(normal_xoz)
-        normal_yoz = numpy_normalize(normal_yoz)
-        cos_theta_x = np.abs(normal_xoz[..., 2])
-        cos_theta_y = np.abs(normal_yoz[..., 2])
-        scale_basic = self.dpt / self.intrinsic[0, 0] / np.sqrt(2)
-        scale_x = scale_basic / cos_theta_x
-        scale_y = scale_basic / cos_theta_y
-        scale_z = (scale_x + scale_y) / 10.0
-        self.scale = np.concatenate([scale_x[..., None], scale_y[..., None], scale_z[..., None]], axis=-1)
-
     def _coarse_init_scale_rotations(self):
         # gaussian property -- HW3 scale
         self.scale = self.dpt / self.intrinsic[0, 0] / np.sqrt(2)
@@ -211,38 +173,6 @@ class Gaussian_Frame:
         self.scale = self.scale.requires_grad_(sign)
         self.opacity = self.opacity.requires_grad_(sign)
         self.rotation = self.rotation.requires_grad_(sign)
-
-
-@dataclass
-class RenderOutput:
-    """
-    Output from Gaussian splatting rendering containing RGB, depth, and alpha channels.
-    Supports both PyTorch tensors and numpy arrays for flexible usage.
-    """
-
-    rgb: Float[Tensor, "H W 3"] | Float[ndarray, "H W 3"]
-    depth: Float[Tensor, "H W"] | Float[ndarray, "H W"]
-    alpha: Float[Tensor, "1 H W 1"] | Float[ndarray, "1 H W 1"]
-
-    def to_numpy(self) -> "RenderOutput":
-        """Convert all tensors to numpy arrays, returning new RenderOutput."""
-        if isinstance(self.rgb, torch.Tensor):
-            return RenderOutput(
-                rgb=self.rgb.detach().cpu().numpy(),
-                depth=self.depth.detach().cpu().numpy(),
-                alpha=self.alpha.detach().cpu().numpy(),
-            )
-        return self  # Already numpy
-
-    def to_tensor(self, device: str = "cuda") -> "RenderOutput":
-        """Convert all numpy arrays to tensors, returning new RenderOutput."""
-        if isinstance(self.rgb, np.ndarray):
-            return RenderOutput(
-                rgb=torch.from_numpy(self.rgb.astype(np.float32)).to(device),
-                depth=torch.from_numpy(self.depth.astype(np.float32)).to(device),
-                alpha=torch.from_numpy(self.alpha.astype(np.float32)).to(device),
-            )
-        return self  # Already tensor
 
 
 @dataclass(frozen=True, slots=True)
@@ -328,7 +258,6 @@ class Gaussian_Scene:
             viewmats=extrinsic[None],
             width=W,
             height=H,
-            packed=False,
             near_plane=0.01,
             render_mode="RGB+ED",
             backgrounds=background,
@@ -364,86 +293,22 @@ class Gaussian_Scene:
         self.gaussian_frames.append(gf)
 
 
-def color2feat(color: Float[Tensor, "n_splats 3"]) -> Float[Tensor, "n_splats 3 16"]:
-    """
-    Converts input color values to a set of features for spherical harmonics (SH) representation.
-
-    Args:
-        color (torch.Tensor): Input color tensor of shape (N, 3), where N is the number of color samples.
-
-    Returns:
-        torch.Tensor: SH features tensor of shape (N, 3, 16).
-    """
-    max_sh_degree = 3
-    # https://medium.com/data-science/a-comprehensive-overview-of-gaussian-splatting-e7d570081362#4cd8:~:text=While%20a%20bit,through%20SH.
-    fused_color = (color - 0.5) / 0.28209479177387814
-    features = np.zeros((fused_color.shape[0], 3, (max_sh_degree + 1) ** 2))
-    features: Float[Tensor, "n_splats 3 16"] = torch.from_numpy(features.astype(np.float32))
-    # Set the DC coefficients for RGB channels, everything else is zero.
-    features[:, :3, 0] = fused_color
-    features[:, 3:, 1:] = 0.0
-    return features
+SH_C0: float = 0.28209479177387814
+"""Degree-0 spherical-harmonics constant: a stored coefficient is ``(rgb - 0.5) / SH_C0``."""
 
 
-def construct_list_of_attributes(features_dc, features_rest, scale, rotation) -> list[str]:
-    attributes: list[str] = ["x", "y", "z", "nx", "ny", "nz"]
-    # All channels except the 3 DC
-    for i in range(features_dc.shape[1] * features_dc.shape[2]):
-        attributes.append(f"f_dc_{i}")
-    for i in range(features_rest.shape[1] * features_rest.shape[2]):
-        attributes.append(f"f_rest_{i}")
-    attributes.append("opacity")
-    for i in range(scale.shape[1]):
-        attributes.append(f"scale_{i}")
-    for i in range(rotation.shape[1]):
-        attributes.append(f"rot_{i}")
-    return attributes
-
-
+@torch.no_grad()
 def save_ply(scene: Gaussian_Scene, path: Path) -> None:
-    # extract data from scene.gaussian_frames
-    xyz: Float[ndarray, "n_splats 3"] = (
-        torch.cat([gf.xyz.reshape(-1, 3) for gf in scene.gaussian_frames], dim=0).detach().cpu().numpy()
-    )
-    scale: Float[ndarray, "n_splats 3"] = (
-        torch.cat([gf.scale.reshape(-1, 3) for gf in scene.gaussian_frames], dim=0).detach().cpu().numpy()
-    )
-    opacities: Float[ndarray, "n_splats 1"] = (
-        torch.cat([gf.opacity.reshape(-1) for gf in scene.gaussian_frames], dim=0)[:, None].detach().cpu().numpy()
-    )
-    rotation: Float[ndarray, "n_splats 4"] = (
-        torch.cat([gf.rotation.reshape(-1, 4) for gf in scene.gaussian_frames], dim=0).detach().cpu().numpy()
-    )
-    rgb: Float[torch.Tensor, "n_splats 3"] = torch.sigmoid(
-        torch.cat([gf.rgb.reshape(-1, 3) for gf in scene.gaussian_frames], dim=0)
-    )
-    # rgb
-    features: Float[Tensor, "n_splats 3 16"] = color2feat(rgb)
-    features_dc: Float[Tensor, "n_splats 3 1"] = features[:, :, 0:1]
-    features_rest: Float[Tensor, "n_splats 3 15"] = features[:, :, 1:]
-
-    f_dc: Float[ndarray, "n_splats 3"] = features_dc.flatten(start_dim=1).detach().cpu().numpy()
-    f_rest: Float[ndarray, "n_splats 45"] = features_rest.flatten(start_dim=1).detach().cpu().numpy()
-    normals = np.zeros_like(xyz)
-    # construct dtype for PLY saving
-    dtype_full: list[tuple[str, str]] = [
-        (attribute, "f4") for attribute in construct_list_of_attributes(features_dc, features_rest, scale, rotation)
-    ]
-    elements = np.empty(xyz.shape[0], dtype=dtype_full)
-    attributes = np.concatenate((xyz, normals, f_dc, f_rest, opacities, scale, rotation), axis=1)
-    elements[:] = list(map(tuple, attributes))
-    el = PlyElement.describe(elements, "vertex")
-    PlyData([el]).write(path)
-    # compress using splat-transform
-    conda_prefix = os.environ.get("CONDA_PREFIX", "")
-    splat_transform_path = Path(conda_prefix) / "bin" / "splat-transform"
-
-    # Convert to compressed PLY
-    compressed_path: Path = path.parent / f"{path.stem}.compressed.ply"
-    cmd = [str(splat_transform_path), "-w", str(path), str(compressed_path)]
-    try:
-        process = subprocess.run(cmd, capture_output=True, text=True)
-        if process.returncode != 0:
-            raise RuntimeError(f"Failed to compress PLY: {process.stderr}")
-    except Exception as e:
-        print(f"Error during PLY compression: {e}")
+    """Write the scene as a standard 3DGS PLY (colour in the DC term only) and as ``<stem>.compressed.ply`` beside it."""
+    frames: list[Gaussian_Frame] = scene.gaussian_frames
+    rgb: Float[Tensor, "n_splats 3"] = scene.rgbs_act(torch.cat([gf.rgb.reshape(-1, 3) for gf in frames])).cpu()
+    parameters: dict[str, Tensor] = {
+        "means": torch.cat([gf.xyz.reshape(-1, 3) for gf in frames]).cpu(),
+        "scales": torch.cat([gf.scale.reshape(-1, 3) for gf in frames]).cpu(),
+        "quats": F.normalize(torch.cat([gf.rotation.reshape(-1, 4) for gf in frames]), dim=1).cpu(),
+        "opacities": torch.cat([gf.opacity.reshape(-1) for gf in frames]).cpu(),
+        "sh0": ((rgb - 0.5) / SH_C0)[:, None],
+        "shN": torch.zeros(len(rgb), 0, 3),
+    }
+    gs.export_splats(**parameters, format="ply", save_to=str(path))
+    gs.export_splats(**parameters, format="ply_compressed", save_to=str(path.with_suffix(".compressed.ply")))
