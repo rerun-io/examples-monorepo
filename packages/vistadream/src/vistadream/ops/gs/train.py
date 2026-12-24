@@ -11,9 +11,9 @@ from vistadream.ops.gs.basic import Frame, Gaussian_Frame, Gaussian_Scene
 
 
 class RGB_Loss:
-    def __init__(self, w_lpips: int | float = 0.2, w_ssim: int | float = 0.2) -> None:
+    def __init__(self, device: str, w_lpips: int | float = 0.2, w_ssim: int | float = 0.2) -> None:
         self.rgb_loss: Callable[..., Tensor] = F.smooth_l1_loss
-        self.ssim: StructuralSimilarityIndexMeasure = StructuralSimilarityIndexMeasure(data_range=1.0).to("cuda")
+        self.ssim: StructuralSimilarityIndexMeasure = StructuralSimilarityIndexMeasure(data_range=1.0).to(device)
         self.w_ssim: int | float = w_ssim
         self.w_lpips: int | float = w_lpips
 
@@ -53,7 +53,7 @@ class GS_Train_Tool:
         # hyperparameters for training
         self.iters: int = iters
         self._init_optimizer()
-        self.rgb_lossfunc = RGB_Loss(w_lpips=0)
+        self.rgb_lossfunc = RGB_Loss(self.device, w_lpips=0)
 
     def _init_optimizer(self):
         self.optimize_frames: list[Gaussian_Frame] = [gf for gf in self.GS.gaussian_frames if gf.rgb.requires_grad]
@@ -73,7 +73,7 @@ class GS_Train_Tool:
         return rgb, dpt, alpha
 
     def _to_cuda(self, tensor: np.ndarray) -> torch.Tensor:
-        tensor = torch.from_numpy(tensor.astype(np.float32)).to("cuda")
+        tensor = torch.from_numpy(tensor.astype(np.float32)).to(self.device)
         return tensor
 
     def __call__(self, target_frames: list[Frame] | None = None, on_iteration: Callable[[int, float], None] | None = None) -> Gaussian_Scene:

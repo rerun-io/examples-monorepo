@@ -10,9 +10,10 @@ from numpy import ndarray
 from PIL import Image
 from plyfile import PlyData
 
-from vistadream.api.single_img_pipeline import change_map, depth_edges, fill_backdrop, load_photo
+from vistadream.api.single_img_pipeline import candidate_colors, change_map, depth_edges, fill_backdrop, load_photo
 from vistadream.ops.flux import predicted_image_latents
 from vistadream.ops.gs.basic import Frame, Gaussian_Scene, save_ply
+from vistadream.resize_utils import process_image
 
 
 def test_a_photo_keeps_its_exif_orientation_and_drops_alpha(tmp_path: Path) -> None:
@@ -25,6 +26,27 @@ def test_a_photo_keeps_its_exif_orientation_and_drops_alpha(tmp_path: Path) -> N
     png: Path = tmp_path / "alpha.png"
     Image.new("RGBA", (8, 8)).save(png)
     assert load_photo(png).mode == "RGB"
+
+
+@pytest.mark.parametrize(
+    ("size", "expected"),
+    [
+        ((512, 512), (512, 512)),
+        ((300, 200), (288, 192)),  # a small photo is not scaled up, only rounded to multiples of 32
+        ((1020, 768), (512, 384)),
+        ((2000, 50), (512, 32)),  # a panorama keeps at least one 32 px block
+    ],
+)
+def test_the_working_image_never_grows_past_the_photo_or_the_longest_side(size: tuple[int, int], expected: tuple[int, int]) -> None:
+    assert process_image(Image.new("RGB", size), max_dimension=512).size == expected
+
+
+def test_a_hole_search_without_any_usable_view_still_colours_its_cameras() -> None:
+    """The normal end of a run: every hole is filled. OpenCV's colour map kills the process on an empty array."""
+    np.testing.assert_array_equal(candidate_colors(np.zeros(3), None), np.full((3, 3), 90, dtype=np.uint8))
+    colors: UInt8[ndarray, "3 3"] = candidate_colors(np.array([0.0, 0.1, 0.25]), 2)
+    assert colors[0].tolist() == [90, 90, 90] and colors[2].tolist() == [0, 255, 120]
+    assert len(set(colors[1].tolist())) > 1  # on the colour scale
 
 
 def test_sky_becomes_a_finite_backdrop_behind_the_scene() -> None:
@@ -52,10 +74,10 @@ def test_edges_are_occlusions_not_receding_surfaces_at_any_scale() -> None:
         assert edges[:, 19:21].all() and not edges[:, :18].any() and not edges[:, 22:].any()
 
 
-def flat_scene() -> Gaussian_Scene:
-    """A 4 x 4 px view of a wall 2 units away: colour 0.25, opacity 0.8."""
+def flat_scene(color: float = 0.25) -> Gaussian_Scene:
+    """A 4 x 4 px view of a wall 2 units away: one grey, opacity 0.8."""
     size: int = 4
-    rgb: Float32[ndarray, "4 4 3"] = np.full((size, size, 3), 0.25, dtype=np.float32)
+    rgb: Float32[ndarray, "4 4 3"] = np.full((size, size, 3), color, dtype=np.float32)
     scene: Gaussian_Scene = Gaussian_Scene()
     scene.device = "cpu"
     everywhere: Bool[ndarray, "4 4"] = np.ones((size, size), dtype=np.bool_)
@@ -83,6 +105,13 @@ def test_the_scene_hands_rerun_activated_xyzw_splats() -> None:
     np.testing.assert_allclose(splats.scales, 2.0 / 4.0 / np.sqrt(2.0), rtol=1e-5)  # one pixel's footprint
     np.testing.assert_allclose(splats.quaternions_xyzw, np.tile([1.0, 0.0, 0.0, 0.0], (16, 1)))
     np.testing.assert_array_equal(splats.colors_rgba, np.tile([64, 64, 64, 204], (16, 1)))  # 0.25 and opacity 0.8
+
+
+@pytest.mark.parametrize("color", [0.0, 1.0])
+def test_a_black_or_white_pixel_becomes_a_splat_that_can_be_trained(color: float) -> None:
+    scene: Gaussian_Scene = flat_scene(color)
+    assert torch.isfinite(scene.gaussian_frames[0].rgb).all()  # an infinite parameter has no gradient
+    np.testing.assert_array_equal(scene.splats().colors_rgba[:, :3], round(color * 255))
 
 
 def test_a_preview_shows_where_the_sampler_is_heading() -> None:

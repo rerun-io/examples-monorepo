@@ -41,7 +41,10 @@ Stage: TypeAlias = Literal["no-outpaint", "outpaint", "coarse"]
 """How far to go: the photo's own splats; plus an outpainted border; plus filled holes."""
 Resolution: TypeAlias = Literal[512, 1024, 1920]
 Progress: TypeAlias = Callable[[str], None]
-"""Gets one line per step. An exception it raises ends the run: that is how a caller stops it."""
+"""Gets one line per step."""
+CheckStop: TypeAlias = Callable[[], None]
+"""Called several times a second, in training and in the hole search too. An exception it raises ends the run: that is how a
+caller stops it."""
 
 WORLD: Path = Path("/world")
 SPLATS_ENTITY: str = f"{WORLD}/splats"
@@ -106,6 +109,17 @@ def change_map(before: UInt8[ndarray, "h w 3"], after: UInt8[ndarray, "h w 3"]) 
     scaled: UInt8[ndarray, "h w"] = (difference / 40.0 * 255.0).clip(0.0, 255.0).astype(np.uint8)
     picture_bgr: UInt8[ndarray, "h w 3"] = cv2.applyColorMap(scaled, cv2.COLORMAP_INFERNO)
     return picture_bgr[..., ::-1].copy(), float(difference.mean())
+
+
+def candidate_colors(ratios: Float64[ndarray, "n_poses"], chosen: int | None) -> UInt8[ndarray, "n_poses 3"]:
+    """Colours of the hole search's cameras from their hole ratios (0 = ruled out): see :data:`CANDIDATES_ENTITY`."""
+    colors: UInt8[ndarray, "n_poses 3"] = np.full((len(ratios), 3), 90, dtype=np.uint8)
+    usable: Bool[ndarray, "n_poses"] = ratios > 0.0
+    if usable.any():  # OpenCV kills the process on an empty array
+        colors[usable] = cv2.applyColorMap((80 + ratios[usable] / 0.25 * 175).astype(np.uint8), cv2.COLORMAP_INFERNO)[:, 0, ::-1]
+    if chosen is not None:
+        colors[chosen] = (0, 255, 120)
+    return colors
 
 
 @dataclass(kw_only=True)
@@ -302,9 +316,10 @@ def finished_blueprint(stage: Stage, distance: float) -> rrb.Blueprint:
 class SingleImagePipeline:
     """Runs one :class:`SceneConfig`; loads its models at the start of the run and holds them for that run only."""
 
-    def __init__(self, config: SceneConfig, on_progress: Progress = print) -> None:
+    def __init__(self, config: SceneConfig, on_progress: Progress = print, check_stop: CheckStop = lambda: None) -> None:
         self.config: SceneConfig = config
         self.on_progress: Progress = on_progress
+        self.check_stop: CheckStop = check_stop
         self.scene: Gaussian_Scene = Gaussian_Scene()
         self.smooth_connector: Smooth_Connect_Tool = Smooth_Connect_Tool()
         self.seconds: dict[str, float] = {}
@@ -313,6 +328,7 @@ class SingleImagePipeline:
     @contextmanager
     def _timed(self, stage: str, message: str | None = None) -> Iterator[None]:
         """Report ``message`` (by default the stage's name) and add the wall time to the stage's :attr:`seconds`."""
+        self.check_stop()
         self.on_progress(message or stage)
         start: float = timer()
         yield
@@ -361,6 +377,7 @@ class SingleImagePipeline:
 
         def on_step(state: DenoisingStep) -> None:
             nonlocal last
+            self.check_stop()
             self._now()
             log_image(f"/{part}/noisy", state.noisy)
             rr.log(f"/{part}/noise_level", rr.Scalars(state.noise_level))
@@ -399,6 +416,7 @@ class SingleImagePipeline:
         newest: Frame = self.scene.frames[-1]
 
         def on_iteration(iteration: int, loss: float) -> None:
+            self.check_stop()
             if iteration % 10 != 0:
                 return
             self._now()
@@ -498,17 +516,14 @@ class SingleImagePipeline:
         """
         ratios: Float64[ndarray, "n_poses"] = np.zeros(len(candidates))
         for index, cam_T_world in enumerate(candidates):
+            self.check_stop()
             if any(abs(index - other) <= 1 for other in used):
                 continue
             ratio: float = float(np.mean(_require(pose_to_frame(self.scene, cam_T_world).inpaint, "inpaint")))
             ratios[index] = ratio if ratio <= 0.25 else 0.0
         best: int = int(np.argmax(ratios))
         found: bool = bool(ratios[best] >= 0.05)
-        colors: UInt8[ndarray, "n_poses 3"] = np.full((len(candidates), 3), 90, dtype=np.uint8)
-        usable: Bool[ndarray, "n_poses"] = ratios > 0.0
-        colors[usable] = cv2.applyColorMap((80 + ratios[usable] / 0.25 * 175).astype(np.uint8), cv2.COLORMAP_INFERNO)[:, 0, ::-1]
-        if found:
-            colors[best] = (0, 255, 120)
+        colors: UInt8[ndarray, "n_poses 3"] = candidate_colors(ratios, best if found else None)
         self._now()
         centers: Float[ndarray, "n_poses 3"] = np.linalg.inv(candidates)[:, :3, 3]
         rr.log(CANDIDATES_ENTITY, rr.Points3D(centers, colors=colors, radii=rr.Radius.ui_points(4.0)))
@@ -543,6 +558,7 @@ class SingleImagePipeline:
         rr.set_time(FLIGHT_TIMELINE, duration=0.0)
         self._log_splats()
         for index, cam_T_world in enumerate(_generate_trajectory(self.scene, nframes=FLIGHT_FRAMES)):
+            self.check_stop()
             if index % 30 == 0:
                 self.on_progress(f"Flying through the scene: {index}/{FLIGHT_FRAMES}")
             self._now()

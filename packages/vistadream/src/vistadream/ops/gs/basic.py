@@ -157,7 +157,7 @@ class Gaussian_Frame:
         self._paint_filter(frame.inpaint_wo_edge)
         self._to_cuda()
         # de-activate
-        self.rgb = self.rgbs_deact(self.rgb)
+        self.rgb = self.rgbs_deact(self.rgb, eps=1e-6)  # a black or white pixel would be infinite, without a gradient
         self.scale = self.scales_deact(self.scale)
         self.opacity = self.opacity_deact(self.opacity)
         # to torch parameters

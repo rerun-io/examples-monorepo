@@ -94,6 +94,13 @@ def summary_table(result: SceneResult, wall_s: float) -> str:
     return run_table(rows + [(stage, f"{seconds:.1f} s") for stage, seconds in result.seconds.items() if seconds >= 1.0])
 
 
+def clear_frames(error: BaseException | None) -> None:
+    """Drop the local variables, and with them the models, that a held error and the errors behind it keep alive."""
+    while error is not None:
+        traceback.clear_frames(error.__traceback__)
+        error = error.__cause__ or error.__context__
+
+
 def _wait_for_gpu(path: Path) -> Generator[None, None, int]:
     """Yield while another job holds the lock file; returns the descriptor that holds it."""
     descriptor: int = os.open(path, os.O_RDWR | os.O_CREAT, 0o664)
@@ -125,7 +132,11 @@ def run_app(
         yield None, "Choose a photo first.", skip, skip, skip
         return
     stop: threading.Event = threading.Event()
+    SLOT.stop = stop  # from here on Stop means this run, also while it waits
     while not SLOT.lock.acquire(timeout=PUMP_SECONDS):
+        if stop.is_set():
+            yield b"", "Stopped.", skip, skip, skip
+            return
         yield b"", "Waiting for the previous run to stop…", skip, skip, skip
     # The slot is ours: whatever fails before the worker owns it frees it (and the GPU lock) here.
     gpu_lock: int | None = None
@@ -140,7 +151,6 @@ def run_app(
     messages: list[tuple[float, str]] = []
     started: float = time.perf_counter()
     try:
-        SLOT.stop = stop
         if SLOT.gpu_lock is not None:
             waiting: Generator[None, None, int] = _wait_for_gpu(SLOT.gpu_lock)
             while gpu_lock is None:
@@ -172,18 +182,20 @@ def run_app(
 
         def on_progress(message: str) -> None:
             messages.append((time.perf_counter() - started, message))
+
+        def check_stop() -> None:
             if stop.is_set():
                 raise RunStopped
 
         def work() -> None:
             try:
                 with recording:
-                    results.append(SingleImagePipeline(config, on_progress)())
+                    results.append(SingleImagePipeline(config, on_progress, check_stop)())
             except RunStopped:
                 pass
             except Exception as error:  # handed to the generator below, beartype violations included
                 traceback.print_exc()
-                traceback.clear_frames(error.__traceback__)  # its frames hold the models
+                clear_frames(error)
                 errors.append(error)
             finally:
                 free_gpu()

@@ -47,6 +47,30 @@ def test_the_photos_splats_show_the_photo_from_its_camera(tmp_path: Path) -> Non
     assert -10.0 * np.log10(error) > 25.0  # PSNR in dB
 
 
+class Stopped(Exception):
+    pass
+
+
+@pytest.mark.integration
+def test_a_run_can_be_stopped_in_the_middle_of_training(tmp_path: Path) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA GPU")
+    from vistadream.api.single_img_pipeline import SceneConfig, SingleImagePipeline
+
+    messages: list[str] = []
+    checks: list[str] = []
+
+    def check_stop() -> None:
+        checks.append(messages[-1] if messages else "")
+        if checks.count("Training splats") == 3:
+            raise Stopped
+
+    with pytest.raises(Stopped), rr.RecordingStream("vistadream-test") as recording:
+        recording.save(tmp_path / "stopped.rrd")
+        SingleImagePipeline(SceneConfig(image_path=OFFICE_PHOTO, output_dir=tmp_path), messages.append, check_stop)()
+    assert messages[-1] == "Training splats" and not (tmp_path / "scene.ply").exists()
+
+
 @pytest.mark.integration
 def test_a_filled_scene_shows_the_diffusion_and_the_candidate_cameras(tmp_path: Path) -> None:
     """FLUX with few steps: the point is what gets logged, not the picture."""

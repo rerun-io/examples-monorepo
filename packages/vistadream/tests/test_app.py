@@ -4,6 +4,7 @@ lock only around a run, and reports stopped and failed runs."""
 import fcntl
 import os
 import time
+import weakref
 from collections.abc import Generator, Iterator
 from pathlib import Path
 
@@ -13,8 +14,15 @@ import rerun as rr
 from gradio_rerun import Rerun
 from rerun.chunk import RrdReader
 
-from vistadream.api.single_img_pipeline import Progress, SceneConfig, SceneResult
+from vistadream.api.single_img_pipeline import CheckStop, Progress, SceneConfig, SceneResult
 from vistadream.gradio_ui import app
+
+
+class Model:
+    """Stands for a model that must leave the GPU with the run that loaded it."""
+
+    def predict(self) -> None:
+        raise KeyError("depth")
 
 
 class QuickPipeline:
@@ -23,9 +31,11 @@ class QuickPipeline:
     hold: bool = False
     fail: bool = False
     seen: list[SceneConfig] = []
+    models: list[weakref.ref[Model]] = []
 
-    def __init__(self, config: SceneConfig, on_progress: Progress) -> None:
+    def __init__(self, config: SceneConfig, on_progress: Progress, check_stop: CheckStop) -> None:
         self.config: SceneConfig = config
+        self.check_stop: CheckStop = check_stop
         self.on_progress: Progress = on_progress
         self.seen.append(config)
 
@@ -34,9 +44,14 @@ class QuickPipeline:
         time.sleep(0.05)
         rr.log("world/point", rr.Points3D([[0.0, 0.0, 0.0]]))
         if self.fail:
-            raise ValueError("no depth here")
+            model: Model = Model()
+            self.models.append(weakref.ref(model))
+            try:
+                model.predict()
+            except KeyError as error:
+                raise ValueError("no depth here") from error
         while self.hold:
-            self.on_progress("Outpainting")
+            self.check_stop()
             time.sleep(0.01)
         ply: Path = self.config.output_dir / "scene.ply"
         ply.write_bytes(b"ply")
@@ -104,10 +119,21 @@ def test_stop_ends_the_run_and_frees_the_slot(photo: Path, monkeypatch: pytest.M
     app.SLOT.lock.release()
 
 
+def test_stop_also_ends_the_wait_for_the_previous_run(photo: Path) -> None:
+    app.SLOT.lock.acquire()  # a run whose page was closed, still ending
+    run = start(photo)
+    assert status(next(run)).startswith("Waiting for the previous run")
+    app.request_stop()
+    assert status(next(run)) == "Stopped."
+    app.SLOT.lock.release()
+    assert list(run) == [] and QuickPipeline.seen == []
+
+
 def test_a_failed_run_raises_its_error_and_frees_the_slot(photo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(QuickPipeline, "fail", True)
-    with pytest.raises(gr.Error, match="no depth here"):
+    with pytest.raises(gr.Error, match="no depth here") as _held:
         list(start(photo))
+    assert QuickPipeline.models[-1]() is None  # the error is still held here, and must not hold its frames' models
     assert app.SLOT.lock.acquire(blocking=False)
     app.SLOT.lock.release()
 
