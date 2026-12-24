@@ -9,8 +9,22 @@ from jaxtyping import Float, UInt8
 from PIL import Image
 from torch import Tensor
 
-OnStep: TypeAlias = Callable[[int, UInt8[np.ndarray, "h w 3"] | None], None]
-"""Gets the number of finished denoising steps and the image FLUX is heading for (None after the first step)."""
+
+@dataclass(frozen=True, slots=True)
+class DenoisingStep:
+    """The sampler's state after one step, as pictures."""
+
+    step: int
+    """Finished steps, from 1."""
+    noise_level: float
+    """Sigma: the share of noise left, from 1 to 0."""
+    noisy: UInt8[np.ndarray, "h w 3"]
+    """What the sampler holds."""
+    prediction: UInt8[np.ndarray, "h w 3"] | None
+    """The clean picture this step was heading for; None after the first step, whose start the pipeline does not give."""
+
+
+OnStep: TypeAlias = Callable[[DenoisingStep], None]
 
 
 def predicted_image_latents(
@@ -59,14 +73,14 @@ class FluxInpainting:
         self,
         rgb_hw3: UInt8[np.ndarray, "h w 3"],
         mask: UInt8[np.ndarray, "h w"],
-        on_step: OnStep = lambda _step, _preview: None,
+        on_step: OnStep | None = None,
     ) -> Image.Image:
         """Run Flux Fill inpainting.
 
         Args:
             rgb_hw3: Input RGB image. Masked regions should contain the border/background.
             mask: Inpainting mask where 255 = fill (inpaint), 0 = keep.
-            on_step: Called after every denoising step; an exception it raises ends the run.
+            on_step: Gets every denoising step, which costs about 6 ms a step; an exception it raises ends the run.
 
         Returns:
             Inpainted PIL Image.
@@ -80,15 +94,21 @@ class FluxInpainting:
 
         def step_done(pipe: FluxFillPipeline, step: int, _timestep: Tensor, tensors: dict[str, Tensor]) -> dict[str, Tensor]:
             nonlocal before
+            if on_step is None:
+                return tensors
+
+            def picture(latents: Tensor) -> UInt8[np.ndarray, "h w 3"]:
+                decoded: Tensor = self.preview_decoder.decode(pipe._unpack_latents(latents, height, width, pipe.vae_scale_factor)).sample
+                return ((decoded[0].permute(1, 2, 0).float().clamp(-1.0, 1.0) + 1.0) * 127.5).to(torch.uint8).cpu().numpy()
+
             after: Tensor = tensors["latents"]
-            preview: UInt8[np.ndarray, "h w 3"] | None = None
+            sigma_before: float = float(pipe.scheduler.sigmas[step])
+            sigma_after: float = float(pipe.scheduler.sigmas[step + 1])
+            prediction: UInt8[np.ndarray, "h w 3"] | None = None
             if before is not None:
-                sigmas: Tensor = pipe.scheduler.sigmas
-                clean: Tensor = predicted_image_latents(before, after, float(sigmas[step]), float(sigmas[step + 1]))
-                decoded: Tensor = self.preview_decoder.decode(pipe._unpack_latents(clean, height, width, pipe.vae_scale_factor)).sample
-                preview = ((decoded[0].permute(1, 2, 0).float().clamp(-1.0, 1.0) + 1.0) * 127.5).to(torch.uint8).cpu().numpy()
+                prediction = picture(predicted_image_latents(before, after, sigma_before, sigma_after))
             before = after.clone()
-            on_step(step + 1, preview)
+            on_step(DenoisingStep(step=step + 1, noise_level=sigma_after, noisy=picture(after), prediction=prediction))
             return tensors
 
         result = self.pipe(

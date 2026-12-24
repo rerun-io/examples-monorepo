@@ -5,11 +5,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-from jaxtyping import Bool, Float32
+from jaxtyping import Bool, Float32, UInt8
 from numpy import ndarray
 from PIL import Image
 
-from vistadream.api.single_img_pipeline import depth_edges, fill_backdrop, load_photo
+from vistadream.api.single_img_pipeline import change_map, depth_edges, fill_backdrop, load_photo
 from vistadream.ops.flux import predicted_image_latents
 from vistadream.ops.gs.basic import Frame, Gaussian_Scene
 
@@ -86,3 +86,12 @@ def test_a_preview_shows_where_the_sampler_is_heading() -> None:
         return (1.0 - sigma) * clean + sigma * noise
 
     torch.testing.assert_close(predicted_image_latents(at(0.8), at(0.6), 0.8, 0.6), clean)
+
+
+def test_the_change_map_is_dark_where_the_prediction_stands_still() -> None:
+    before: UInt8[ndarray, "4 4 3"] = np.full((4, 4, 3), 100, dtype=np.uint8)
+    after: UInt8[ndarray, "4 4 3"] = before.copy()
+    after[0, 0] = 60  # darker counts like brighter
+    picture, mean = change_map(before, after)
+    assert mean == pytest.approx(40 / 16)
+    assert int(picture[0, 0].astype(int).sum()) > 300 > 30 > int(picture[1:].astype(int).max())

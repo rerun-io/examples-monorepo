@@ -29,7 +29,7 @@ from simplecv.camera_parameters import Extrinsics, Intrinsics, PinholeParameters
 from simplecv.rerun_log_utils import RerunTyroConfig, log_pinhole
 
 from vistadream.ops.connect import Smooth_Connect_Tool
-from vistadream.ops.flux import FluxInpainting, FluxInpaintingConfig
+from vistadream.ops.flux import DenoisingStep, FluxInpainting, FluxInpaintingConfig
 from vistadream.ops.gs.basic import Frame, Gaussian_Scene, Splats, save_ply
 from vistadream.ops.gs.train import GS_Train_Tool
 from vistadream.ops.trajs import _generate_trajectory
@@ -49,14 +49,17 @@ ELAPSED_TIMELINE: str = "elapsed"
 FLIGHT_TIMELINE: str = "flight"
 FLIGHT_FRAMES: int = 150
 FLIGHT_FPS: int = 30
-PAINTING_ENTITY: str = "/live/painting"
-"""What FLUX is heading for, after every denoising step."""
-HOLES_ENTITY: str = "/live/holes"
-"""The view being filled, its holes in :data:`HOLE_RGB`."""
+Part: TypeAlias = Literal["border", "start", "view"]
+"""The part of the run a picture belongs to: painting the border, the first splats, or filling one view after the other.
+
+Each part logs to its own entities (``/<part>/...``). Its pictures have their own size, and the viewer decodes the encoded
+images of an entity as one video stream, which cannot change its size.
+"""
+LOSS_ENTITY: str = "/loss"
+CANDIDATES_ENTITY: str = f"{WORLD}/candidates"
+"""The cameras of the hole search: brighter for more holes, green for the chosen one, grey for those ruled out."""
 HOLE_RGB: tuple[int, int, int] = (255, 0, 110)
-TRAINING_ENTITY: str = "/live/training"
-"""The newest view, rendered from the splats in training."""
-LOSS_ENTITY: str = "/live/loss"
+"""Marks what FLUX has to paint."""
 EDGE_LOG_DEPTH: float = 0.04
 """Change of log depth per pixel above which a pixel straddles two surfaces."""
 VIEW_FOV_DEG: float = 55.0
@@ -95,6 +98,14 @@ def depth_edges(depth: Float32[ndarray, "h w"]) -> Bool[ndarray, "h w"]:
     recede from the camera.
     """
     return depth_edges_mask(np.log(depth), threshold=EDGE_LOG_DEPTH)
+
+
+def change_map(before: UInt8[ndarray, "h w 3"], after: UInt8[ndarray, "h w 3"]) -> tuple[UInt8[ndarray, "h w 3"], float]:
+    """Where two predictions differ, black to yellow over 0 to 40 grey levels, and the mean difference in grey levels."""
+    difference: Float32[ndarray, "h w"] = np.abs(after.astype(np.float32) - before.astype(np.float32)).mean(axis=2)
+    scaled: UInt8[ndarray, "h w"] = (difference / 40.0 * 255.0).clip(0.0, 255.0).astype(np.uint8)
+    picture_bgr: UInt8[ndarray, "h w 3"] = cv2.applyColorMap(scaled, cv2.COLORMAP_INFERNO)
+    return picture_bgr[..., ::-1].copy(), float(difference.mean())
 
 
 @dataclass(kw_only=True)
@@ -155,20 +166,13 @@ def log_image(entity: str, rgb: UInt8[ndarray, "h w 3"], static: bool = False) -
     rr.log(entity, rr.Image(rgb, color_model=rr.ColorModel.RGB).compress(jpeg_quality=90), static=static)
 
 
-def log_camera(name: str, frame: Frame, frustum: float) -> None:
+def log_camera(name: str, frame: Frame, frustum: float, with_depth: bool = True) -> None:
     """Log a view's camera under ``/world/<name>`` with its image and depth; ``frustum`` is how deep it is drawn."""
     cam_log_path: Path = WORLD / name
     intrinsic: Float[ndarray, "3 3"] = _require(frame.intrinsic, "frame.intrinsic")
     cam_T_world: Float[ndarray, "4 4"] = _require(frame.cam_T_world, "frame.cam_T_world")
     rgb: Float[ndarray, "h w 3"] = _require(frame.rgb, "frame.rgb")
     rgb_uint8: UInt8[ndarray, "h w 3"] = (rgb.clip(0.0, 1.0) * 255).astype(np.uint8)
-    # A 16-bit PNG over the view's own range: raw float depth for every frame of the flight is ~100 MB.
-    depth: Float[ndarray, "h w"] = _require(frame.dpt, "frame.dpt")
-    meter: float = 65535.0 / max(float(depth.max()), 1e-6)
-    ok, png = cv2.imencode(".png", (depth * meter).astype(np.uint16), [cv2.IMWRITE_PNG_COMPRESSION, 1])
-    if not ok:
-        raise ValueError(f"cannot encode the depth of {name}")
-
     log_pinhole(
         PinholeParameters(
             name=name,
@@ -187,6 +191,13 @@ def log_camera(name: str, frame: Frame, frustum: float) -> None:
         image_plane_distance=frustum,
     )
     log_image(f"{cam_log_path}/pinhole/rgb", rgb_uint8)
+    if not with_depth:
+        return
+    depth: Float[ndarray, "h w"] = _require(frame.dpt, "frame.dpt")
+    meter: float = 65535.0 / max(float(depth.max()), 1e-6)  # a 16-bit PNG over the view's own range
+    ok, png = cv2.imencode(".png", (depth * meter).astype(np.uint16), [cv2.IMWRITE_PNG_COMPRESSION, 1])
+    if not ok:
+        raise ValueError(f"cannot encode the depth of {name}")
     rr.log(f"{cam_log_path}/pinhole/depth", rr.EncodedDepthImage(blob=png.tobytes(), media_type="image/png", meter=meter))
 
 
@@ -210,7 +221,7 @@ def _scene_view(camera: str, distance: float) -> rrb.Spatial3DView:
     """The splats with ``camera``'s frustum, seen from ``distance`` behind the photo's camera."""
     return rrb.Spatial3DView(
         origin=str(WORLD),
-        contents=[SPLATS_ENTITY, f"{WORLD}/{camera}", f"{WORLD}/{camera}/pinhole"],  # not its images: they would cover the splats
+        contents=[SPLATS_ENTITY, *([CANDIDATES_ENTITY] if camera == "view" else []), f"{WORLD}/{camera}", f"{WORLD}/{camera}/pinhole"],  # not its images: they would cover the splats
         name="Gaussian scene",
         background=(0, 0, 0),  # what the splats are trained on: they are not fully opaque
         eye_controls=rrb.EyeControls3D(position=(0.0, 0.0, -distance), look_target=(0.0, 0.0, 1.0), eye_up=(0.0, -1.0, 0.0)),
@@ -219,34 +230,54 @@ def _scene_view(camera: str, distance: float) -> rrb.Spatial3DView:
 
 
 def painting_blueprint() -> rrb.Blueprint:
-    """While FLUX paints the border: the canvas, step by step, beside the photo."""
+    """While FLUX paints the border: the diffusion, step by step, beside the photo."""
     return rrb.Blueprint(
         rrb.Horizontal(
-            rrb.Vertical(_picture("/photo", "Photo"), _picture(HOLES_ENTITY, "To paint (pink)")),
-            _picture(PAINTING_ENTITY, "FLUX paints the border"),
-            column_shares=[1, 3],
+            rrb.Vertical(_picture("/photo", "Photo"), _picture("/border/holes", "To paint (pink)")),
+            rrb.Vertical(
+                rrb.Horizontal(_picture("/border/noisy", "FLUX: what it holds (noise)"), _picture("/border/prediction", "FLUX: where it is heading")),
+                rrb.Horizontal(
+                    _picture("/border/change", "Change since the last step"),
+                    rrb.TimeSeriesView(origin="/border/noise_level", name="Noise left"),
+                    rrb.TimeSeriesView(origin="/border/mean_change", name="Mean change (grey levels)"),
+                ),
+                row_shares=[3, 2],
+            ),
+            column_shares=[1, 4],
         ),
         collapse_panels=True,
     )
 
 
-def building_blueprint(stage: Stage, distance: float) -> rrb.Blueprint:
-    """While the scene grows: the splats, and what is happening to the newest view."""
-    loss: rrb.TimeSeriesView = rrb.TimeSeriesView(origin=LOSS_ENTITY, name="Training loss")
-    depth: rrb.Spatial2DView = _picture(f"{WORLD}/view/pinhole/depth", "Its depth (MoGe)")
-    training: rrb.Spatial2DView = _picture(TRAINING_ENTITY, "Its splats in training")
-    steps: rrb.Vertical = (
-        rrb.Vertical(
-            rrb.Horizontal(_picture(HOLES_ENTITY, "New view, holes in pink"), _picture(PAINTING_ENTITY, "FLUX paints")),
-            rrb.Horizontal(depth, training),
-            loss,
-            row_shares=[2, 2, 1],
-        )
-        if stage == "coarse"
-        else rrb.Vertical(depth, training, loss)
-    )
+def first_splats_blueprint(distance: float) -> rrb.Blueprint:
+    """While the first splats train: the scene, the depth they come from, and their render."""
     return rrb.Blueprint(
-        rrb.Horizontal(_scene_view("view", distance), steps, column_shares=[1, 1] if stage == "coarse" else [2, 1]), collapse_panels=True
+        rrb.Horizontal(
+            _scene_view("start", distance),
+            rrb.Vertical(
+                _picture(f"{WORLD}/start/pinhole/depth", "Depth (MoGe)"),
+                _picture("/start/training", "Splats in training"),
+                rrb.TimeSeriesView(origin=LOSS_ENTITY, name="Training loss"),
+            ),
+            column_shares=[2, 1],
+        ),
+        collapse_panels=True,
+    )
+
+
+def filling_blueprint(distance: float) -> rrb.Blueprint:
+    """While holes are filled: the growing scene with the candidate cameras, and every step for the view being filled."""
+    return rrb.Blueprint(
+        rrb.Horizontal(
+            _scene_view("view", distance),
+            rrb.Vertical(
+                rrb.Horizontal(_picture("/view/holes", "New view, holes in pink"), _picture(f"{WORLD}/view/pinhole/depth", "Its depth")),
+                rrb.Horizontal(_picture("/view/noisy", "FLUX: what it holds"), _picture("/view/prediction", "FLUX: where it is heading")),
+                rrb.Horizontal(_picture("/view/training", "Its splats in training"), rrb.TimeSeriesView(origin=LOSS_ENTITY, name="Training loss")),
+            ),
+            column_shares=[1, 1],
+        ),
+        collapse_panels=True,
     )
 
 
@@ -319,18 +350,28 @@ class SingleImagePipeline:
             ply=ply, num_splats=len(self.scene.splats().centers), num_filled=len(self.scene.frames) - num_initial, seconds=self.seconds
         )
 
-    def _inpaint(self, stage: str, message: str, rgb: UInt8[ndarray, "h w 3"], mask: Bool[ndarray, "h w"]) -> UInt8[ndarray, "h w 3"]:
+    def _inpaint(self, part: Part, stage: str, message: str, rgb: UInt8[ndarray, "h w 3"], mask: Bool[ndarray, "h w"]) -> UInt8[ndarray, "h w 3"]:
         """Fill ``mask`` with FLUX, reporting and showing every denoising step."""
         self._now()
         shown: UInt8[ndarray, "h w 3"] = rgb.copy()
         shown[mask] = HOLE_RGB
-        log_image(HOLES_ENTITY, shown)
+        log_image(f"/{part}/holes", shown)
 
-        def on_step(step: int, preview: UInt8[ndarray, "h w 3"] | None) -> None:
-            if preview is not None:
-                self._now()
-                log_image(PAINTING_ENTITY, preview)
-            self.on_progress(f"{message}: step {step}/{self.config.num_steps}")
+        last: UInt8[ndarray, "h w 3"] | None = None
+
+        def on_step(state: DenoisingStep) -> None:
+            nonlocal last
+            self._now()
+            log_image(f"/{part}/noisy", state.noisy)
+            rr.log(f"/{part}/noise_level", rr.Scalars(state.noise_level))
+            if state.prediction is not None:
+                log_image(f"/{part}/prediction", state.prediction)
+                if last is not None:
+                    change, mean_change = change_map(last, state.prediction)
+                    log_image(f"/{part}/change", change)
+                    rr.log(f"/{part}/mean_change", rr.Scalars(mean_change))
+                last = state.prediction
+            self.on_progress(f"{message}: step {state.step}/{self.config.num_steps}")
 
         with self._timed(stage, message):
             image: Image.Image = _require(self.flux, "flux")(
@@ -340,7 +381,7 @@ class SingleImagePipeline:
             )
         painted: UInt8[ndarray, "h w 3"] = np.array(image.convert("RGB"))
         self._now()
-        log_image(PAINTING_ENTITY, painted)
+        log_image(f"/{part}/prediction", painted)
         return painted
 
     def _predict_depth(self, rgb: UInt8[ndarray, "h w 3"]) -> tuple[Float32[ndarray, "h w"], Float32[ndarray, "3 3"]]:
@@ -351,7 +392,7 @@ class SingleImagePipeline:
             raise ValueError("VistaDream requires MoGe (the only relative predictor with a validity mask)")
         return fill_backdrop(prediction.depth, prediction.confidence > 0), prediction.K_33
 
-    def _train(self, iters: int) -> None:
+    def _train(self, part: Part, iters: int) -> None:
         """Fit the newest frames' splats and show them: in 3D as soon as they exist, then their render as it sharpens."""
         self._now()
         self._log_splats()
@@ -365,7 +406,7 @@ class SingleImagePipeline:
             if iteration % 20 == 0:
                 with torch.no_grad():
                     rendered: Float[torch.Tensor, "h w 3"] = self.scene._render_RGBD(newest)[0]
-                log_image(TRAINING_ENTITY, (rendered.clamp(0.0, 1.0) * 255).to(torch.uint8).cpu().numpy())
+                log_image(f"/{part}/training", (rendered.clamp(0.0, 1.0) * 255).to(torch.uint8).cpu().numpy())
 
         with self._timed("Training splats"):
             GS_Train_Tool(self.scene, iters=iters)(self.scene.frames, on_iteration=on_iteration)
@@ -388,7 +429,7 @@ class SingleImagePipeline:
             per_side: float = self.config.expansion_percent / 2.0
             canvas, border_image = add_border_and_mask(photo, zoom_left=per_side, zoom_right=per_side, zoom_up=per_side, zoom_down=per_side)
             border = np.array(border_image).astype(np.bool_)
-            canvas_rgb = self._inpaint("Outpainting", "Outpainting", np.array(canvas), border)
+            canvas_rgb = self._inpaint("border", "Outpainting", "Outpainting", np.array(canvas), border)
             log_image("/outpainted", canvas_rgb, static=True)
 
         # One depth map covers both frames; the photo's part is a crop of it.
@@ -430,15 +471,16 @@ class SingleImagePipeline:
         self.photo_frame: Frame = photo_frame
         self.distance: float = viewing_distance(photo_frame)
         self.frustum: float = 0.1 * float(np.median(depth))
-        rr.send_blueprint(building_blueprint(self.config.stage, self.distance))
+        rr.send_blueprint(first_splats_blueprint(self.distance))
         self._now()
-        log_camera("view", self.scene.frames[0], self.frustum)
-        self._train(iters=100)
+        log_camera("start", self.scene.frames[0], self.frustum)
+        self._train("start", iters=100)
 
     def _coarse(self) -> None:
         """Fill the scene's holes, one rendered view at a time."""
         candidates: Float[ndarray, "n_poses 4 4"] = _generate_trajectory(self.scene, nframes=self.config.n_frames * 10)
         used: list[int] = []
+        rr.send_blueprint(filling_blueprint(self.distance))
         for number in range(3, self.config.n_frames + 1):  # the outpainted frame and the photo are views 1 and 2
             with self._timed("Looking for holes"):
                 frame: Frame | None = self._next_frame(candidates, used)
@@ -447,7 +489,7 @@ class SingleImagePipeline:
                 break
             self._fill(frame, number)
             self.scene._add_trainable_frame(frame, require_grad=True)
-            self._train(iters=500)
+            self._train("view", iters=500)
 
     def _next_frame(self, candidates: Float[ndarray, "n_poses 4 4"], used: list[int]) -> Frame | None:
         """The unused candidate view with the largest holes between 5 % and 25 % of its area; None when there is none.
@@ -461,7 +503,16 @@ class SingleImagePipeline:
             ratio: float = float(np.mean(_require(pose_to_frame(self.scene, cam_T_world).inpaint, "inpaint")))
             ratios[index] = ratio if ratio <= 0.25 else 0.0
         best: int = int(np.argmax(ratios))
-        if ratios[best] < 0.05:
+        found: bool = bool(ratios[best] >= 0.05)
+        colors: UInt8[ndarray, "n_poses 3"] = np.full((len(candidates), 3), 90, dtype=np.uint8)
+        usable: Bool[ndarray, "n_poses"] = ratios > 0.0
+        colors[usable] = cv2.applyColorMap((ratios[usable] / 0.25 * 255).astype(np.uint8), cv2.COLORMAP_INFERNO)[:, 0, ::-1]
+        if found:
+            colors[best] = (0, 255, 120)
+        self._now()
+        centers: Float[ndarray, "n_poses 3"] = np.linalg.inv(candidates)[:, :3, 3]
+        rr.log(CANDIDATES_ENTITY, rr.Points3D(centers, colors=colors, radii=rr.Radius.ui_points(4.0)))
+        if not found:
             return None
         used.append(best)
         return pose_to_frame(self.scene, candidates[best])
@@ -473,7 +524,7 @@ class SingleImagePipeline:
         holes: Bool[ndarray, "h w"] = _require(frame.inpaint, "frame.inpaint")
         rendered_rgb: Float[ndarray, "h w 3"] = _require(frame.rgb, "frame.rgb")
         rendered: UInt8[ndarray, "h w 3"] = (rendered_rgb.clip(0.0, 1.0) * 255).astype(np.uint8)
-        painted: UInt8[ndarray, "h w 3"] = self._inpaint("Filling holes", f"Filling view {number}", rendered, holes)
+        painted: UInt8[ndarray, "h w 3"] = self._inpaint("view", "Filling holes", f"Filling view {number}", rendered, holes)
         depth, _ = self._predict_depth(painted)
         aligned: Float[ndarray, "h w"] = self.smooth_connector._affine_dpt_to_GS(
             render_dpt=_require(frame.dpt, "frame.dpt"), inpaint_dpt=depth, inpaint_msk=holes
@@ -497,7 +548,7 @@ class SingleImagePipeline:
             self._now()
             rr.set_time(FLIGHT_TIMELINE, duration=index / FLIGHT_FPS)
             frame: Frame = self.scene._render_for_inpaint(Frame(H=photo.H, W=photo.W, intrinsic=photo.intrinsic, cam_T_world=cam_T_world))
-            log_camera("flight", frame, self.frustum)
+            log_camera("flight", frame, self.frustum, with_depth=False)
         rr.send_blueprint(finished_blueprint(self.config.stage, self.distance))
 
 
