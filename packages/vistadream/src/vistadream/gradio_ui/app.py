@@ -7,6 +7,7 @@ at its end, so an idle app holds no model. The look is our apps' shared one (:mo
 
 import fcntl
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -25,6 +26,7 @@ from gradio_rerun.commands import set_time
 from simplecv.app_theme import APP_CSS, DARK_HEAD, EXAMPLES_PER_PAGE, app_title, run_table
 
 from vistadream.api.single_img_pipeline import FLIGHT_TIMELINE, Resolution, SceneConfig, SceneResult, SingleImagePipeline, Stage, free_gpu
+from vistadream.ops.flux import FluxInpaintingConfig
 
 # Beartype runs only under pytest; its violations must not become a message in the page.
 BeartypeException: tuple[type[Exception], ...] = (sys.modules["beartype.roar"].BeartypeException,) if "beartype.roar" in sys.modules else ()
@@ -101,20 +103,14 @@ def clear_frames(error: BaseException | None) -> None:
         error = error.__cause__ or error.__context__
 
 
-def _wait_for_gpu(path: Path) -> Generator[None, None, int]:
-    """Yield while another job holds the lock file; returns the descriptor that holds it."""
-    descriptor: int = os.open(path, os.O_RDWR | os.O_CREAT, 0o664)
-    try:
-        while True:
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return descriptor
-            except BlockingIOError:
-                yield
-                time.sleep(PUMP_SECONDS)
-    except BaseException:
-        os.close(descriptor)
-        raise
+def optimize_recording(path: Path) -> None:
+    """Merge the many small chunks of a live recording, in place: the viewer's frame rate falls with their number.
+
+    The recording stays as it is when that fails; the reason is on the terminal.
+    """
+    optimized: Path = path.with_suffix(".optimized.rrd")
+    if subprocess.run(["rerun", "rrd", "optimize", "--output", str(optimized), str(path)], check=False).returncode == 0:
+        optimized.replace(path)
 
 
 def run_app(
@@ -152,17 +148,16 @@ def run_app(
     started: float = time.perf_counter()
     try:
         if SLOT.gpu_lock is not None:
-            waiting: Generator[None, None, int] = _wait_for_gpu(SLOT.gpu_lock)
-            while gpu_lock is None:
+            gpu_lock = os.open(SLOT.gpu_lock, os.O_RDWR | os.O_CREAT, 0o664)
+            while True:
                 try:
-                    next(waiting)
-                except StopIteration as acquired:
-                    gpu_lock = acquired.value
-                else:
+                    fcntl.flock(gpu_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
                     if stop.is_set():
-                        waiting.close()
-                        raise RunStopped
-                    yield b"", "Waiting for the GPU (another job holds it)…", skip, skip, skip
+                        raise RunStopped from None
+                yield b"", "Waiting for the GPU (another job holds it)…", skip, skip, skip
+                time.sleep(PUMP_SECONDS)
         run_dir: Path = RUNS_DIR / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
         run_dir.mkdir(parents=True)
         config: SceneConfig = SceneConfig(
@@ -172,8 +167,7 @@ def run_app(
             max_resolution=max_resolution,
             expansion_percent=float(expansion_percent) / 100.0,
             n_frames=int(n_frames),
-            num_steps=int(num_steps),
-            guidance=float(guidance),
+            flux=FluxInpaintingConfig(num_steps=int(num_steps), guidance=float(guidance)),
         )
         saved: Path = run_dir / f"{Path(photo).stem}.rrd"
         recording: rr.RecordingStream = rr.RecordingStream("vistadream", recording_id=uuid.uuid4())
@@ -199,7 +193,7 @@ def run_app(
                 errors.append(error)
             finally:
                 free_gpu()
-                recording.flush()
+                recording.disconnect()  # completes the file however the run ended; the viewer's bytes stay readable
                 release()
 
         worker: threading.Thread = threading.Thread(target=work, name=f"vistadream-{run_dir.name}", daemon=True)
@@ -232,7 +226,6 @@ def run_app(
             yield viewer_bytes.read(), line, skip, log_text(), skip
         wall_s: float = time.perf_counter() - started
         rest: bytes | None = viewer_bytes.read()
-        recording.disconnect()  # completes the file
         if errors:
             if BeartypeException and isinstance(errors[0], BeartypeException):
                 raise errors[0]
@@ -240,6 +233,7 @@ def run_app(
         if not results:
             yield rest, f"Stopped after {wall_s:.0f} s.", "Stopped.", log_text(), skip
             return
+        optimize_recording(saved)
         files: dict[str, object] = gr.update(value=[str(saved), str(results[0].sog), str(results[0].ply)], visible=True)
         yield rest, f"Done in {wall_s:.0f} s: {results[0].num_splats:,} splats.", summary_table(results[0], wall_s), log_text(), files
         # A separate step: the finished layout, with its paused clock, must reach the viewer before the command to play.
@@ -281,8 +275,8 @@ def build(examples: list[Path] | None = None) -> gr.Blocks:
                                 3, 20, value=defaults.n_frames, step=1, label="Most views", info="Filling stops earlier when no large hole is left."
                             )
                             resolution: gr.Radio = gr.Radio(label="Longest side (px)", choices=[512, 1024], value=defaults.max_resolution)
-                            num_steps: gr.Slider = gr.Slider(8, 50, value=defaults.num_steps, step=1, label="FLUX steps")
-                            guidance: gr.Slider = gr.Slider(1, 60, value=defaults.guidance, step=1, label="FLUX guidance")
+                            num_steps: gr.Slider = gr.Slider(8, 50, value=defaults.flux.num_steps, step=1, label="FLUX steps")
+                            guidance: gr.Slider = gr.Slider(1, 60, value=defaults.flux.guidance, step=1, label="FLUX guidance")
                         gr.Examples(
                             examples=[[str(path)] for path in photos], inputs=[photo], examples_per_page=EXAMPLES_PER_PAGE, cache_examples=False, elem_id="examples"
                         )

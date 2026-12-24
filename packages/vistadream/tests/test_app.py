@@ -95,16 +95,18 @@ def test_a_run_uses_the_clis_config_and_offers_the_recording_and_the_splats(phot
     steps: list[app.RunYield] = list(start(photo))
     (config,) = QuickPipeline.seen
     assert (config.image_path, config.stage, config.n_frames, config.max_resolution) == (photo, "coarse", 6, 512)
-    assert (config.expansion_percent, config.num_steps, config.guidance) == (0.4, 12, 20.0)
+    assert (config.expansion_percent, config.flux.num_steps, config.flux.guidance) == (0.4, 12, 20.0)
 
     *_, done, play = steps
     assert any(isinstance(step[0], bytes) and step[0] for step in steps)
     assert status(done).startswith("Done in")
     assert "1,234" in str(done[2])
     assert isinstance(play[0], dict)  # after the finished layout: play the flight from its start
-    assert (play[0]["_command"]["timeline"], play[0]["_command"]["time"], play[0]["_command"]["play"]) == ("flight", "0", True)
+    command = play[0]["_command"]
+    assert isinstance(command, dict)
+    assert (command["timeline"], command["time"], command["play"]) == ("flight", "0", True)
     files = done[4]
-    assert isinstance(files, dict)
+    assert isinstance(files, dict) and isinstance(files["value"], list)
     saved, *splats = (Path(path) for path in files["value"])
     assert "/world/point" in {str(chunk.entity_path) for chunk in RrdReader(saved).stream().to_chunks()}
     assert [path.name for path in splats] == ["scene.sog", "scene.ply"]
@@ -152,6 +154,17 @@ def test_the_gpu_lock_is_held_around_a_run_only(photo: Path, tmp_path: Path, mon
     mine: int = os.open(lock, os.O_RDWR)
     fcntl.flock(mine, fcntl.LOCK_EX | fcntl.LOCK_NB)  # free again
     os.close(mine)
+
+
+def test_a_closed_page_leaves_a_complete_recording(photo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(QuickPipeline, "hold", True)
+    run = start(photo)
+    next(run)
+    run.close()  # what Gradio does when the page goes
+    assert app.SLOT.lock.acquire(timeout=5.0)  # the worker has ended
+    app.SLOT.lock.release()
+    (saved,) = app.RUNS_DIR.glob("*/*.rrd")
+    assert "/world/point" in str(RrdReader(saved).store().schema())  # only a complete file has the index this reads
 
 
 def test_stop_also_ends_the_wait_for_the_gpu(photo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

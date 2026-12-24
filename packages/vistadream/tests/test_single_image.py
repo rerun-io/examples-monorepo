@@ -11,10 +11,10 @@ from PIL import Image
 from plyfile import PlyData
 
 from vistadream.api.single_img_pipeline import candidate_colors, change_map, depth_edges, fill_backdrop, load_photo
-from vistadream.ops.connect import Smooth_Connect_Tool
+from vistadream.ops.connect import join_depth
 from vistadream.ops.flux import predicted_image_latents
-from vistadream.ops.gs.basic import Frame, Gaussian_Scene, save_ply
-from vistadream.resize_utils import process_image
+from vistadream.ops.gs.basic import Camera, Frame, Gaussian_Scene, save_ply
+from vistadream.resize_utils import Bordered, add_border, process_image
 
 
 def test_a_photo_keeps_its_exif_orientation_and_drops_alpha(tmp_path: Path) -> None:
@@ -40,6 +40,15 @@ def test_a_photo_keeps_its_exif_orientation_and_drops_alpha(tmp_path: Path) -> N
 )
 def test_the_working_image_never_grows_past_the_photo_or_the_longest_side(size: tuple[int, int], expected: tuple[int, int]) -> None:
     assert process_image(Image.new("RGB", size), max_dimension=512).size == expected
+
+
+def test_the_border_goes_around_an_uncut_photo() -> None:
+    photo: UInt8[ndarray, "64 96 3"] = np.random.default_rng(0).integers(1, 255, (64, 96, 3), dtype=np.uint8)
+    canvas: Bordered = add_border(photo, 0.1)
+    assert canvas.rgb.shape == (96, 128, 3) and (canvas.top, canvas.left) == (6, 9)
+    np.testing.assert_array_equal(canvas.rgb[6:70, 9:105], photo)
+    assert not canvas.border[6:70, 9:105].any() and canvas.border.sum() == 96 * 128 - 64 * 96
+    assert not canvas.rgb[canvas.border].any()
 
 
 def test_a_hole_search_without_any_usable_view_still_colours_its_cameras() -> None:
@@ -68,7 +77,7 @@ def test_a_painted_surface_that_the_fit_pushes_behind_the_camera_stays_in_front(
     rendered: Float32[ndarray, "40 60"] = 2.0 * predicted - 5.0  # what is known fits exactly: 3 to 7 units
     rendered[holes] = 0.0
     rendered[10, 10] = 0.0  # a pinhole outside the mask
-    joined = Smooth_Connect_Tool()._affine_dpt_to_GS(render_dpt=rendered, inpaint_dpt=predicted, inpaint_msk=holes)
+    joined = join_depth(rendered=rendered, predicted=predicted, holes=holes)
     np.testing.assert_allclose(joined[:, 40:50], (2.0 * predicted - 5.0)[:, 40:50], atol=0.05)
     assert (joined[:, 56:] > 0).all() and (joined[:, 56:] < rendered[~holes & (rendered > 0)].min()).all()
     assert abs(float(joined[10, 10]) - float(2.0 * predicted[10, 10] - 5.0)) < 0.05
@@ -97,13 +106,12 @@ def flat_scene(color: float = 0.25) -> Gaussian_Scene:
     scene: Gaussian_Scene = Gaussian_Scene()
     scene.device = "cpu"
     everywhere: Bool[ndarray, "4 4"] = np.ones((size, size), dtype=np.bool_)
-    scene._add_trainable_frame(
+    intrinsic: Float32[ndarray, "3 3"] = np.array([[4.0, 0.0, 2.0], [0.0, 4.0, 2.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+    scene.add_trainable_frame(
         Frame(
-            H=size,
-            W=size,
+            camera=Camera(H=size, W=size, intrinsic=intrinsic, cam_T_world=np.eye(4)),
             rgb=rgb,
             dpt=np.full((size, size), 2.0, dtype=np.float32),
-            intrinsic=np.array([[4.0, 0.0, 2.0], [0.0, 4.0, 2.0], [0.0, 0.0, 1.0]]),
             inpaint=everywhere,
             inpaint_wo_edge=everywhere,
         )
@@ -121,7 +129,9 @@ def test_the_scene_hands_rerun_activated_xyzw_splats() -> None:
     np.testing.assert_allclose(splats.scales, 2.0 / 4.0 / np.sqrt(2.0), rtol=1e-5)  # one pixel's footprint
     np.testing.assert_allclose(splats.quaternions_xyzw, np.tile([1.0, 0.0, 0.0, 0.0], (16, 1)))
     np.testing.assert_array_equal(splats.colors_rgba, np.tile([64, 64, 64, 204], (16, 1)))  # 0.25 and opacity 0.8
-    assert len(scene.stored().preview(max_rows=5).centers) == 4  # evenly thinned, never more than asked
+    thinned = scene.stored().preview(max_rows=4)
+    assert len(thinned.centers) == 4
+    np.testing.assert_allclose(thinned.scales, 2.0 * splats.scales[:4], rtol=1e-5)  # each covers the area of four
 
 
 @pytest.mark.parametrize("color", [0.0, 1.0])

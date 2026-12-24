@@ -50,6 +50,7 @@ class SplatRecorder:
         self.entity: str = entity
         self.recording: rr.RecordingStream | None = rr.get_data_recording()
         self._worker: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sog")
+        self._worker.submit(encoding_device)  # takes a second: have it ready for the first update
         self._updates: list[Future[None]] = []
         self._stop: threading.Event = threading.Event()
 

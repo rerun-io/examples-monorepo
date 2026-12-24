@@ -1,99 +1,79 @@
+"""Fits the newest Gaussians to the frames; older ones are frozen."""
+
 from collections.abc import Callable
+from dataclasses import dataclass
+from typing import TypeAlias
 
 import numpy as np
 import torch
 import torch.nn.functional as F
-import tqdm
+from jaxtyping import Float, Int64
 from torch import Tensor
-from torchmetrics.image import StructuralSimilarityIndexMeasure
+from torchmetrics.functional.image import structural_similarity_index_measure
 
-from vistadream.ops.gs.basic import Frame, Gaussian_Frame, Gaussian_Scene
+from vistadream.ops.gs.basic import Activated, Frame, Gaussian_Frame, Gaussian_Scene
 
-
-class RGB_Loss:
-    def __init__(self, device: str, w_lpips: int | float = 0.2, w_ssim: int | float = 0.2) -> None:
-        self.rgb_loss: Callable[..., Tensor] = F.smooth_l1_loss
-        self.ssim: StructuralSimilarityIndexMeasure = StructuralSimilarityIndexMeasure(data_range=1.0).to(device)
-        self.w_ssim: int | float = w_ssim
-        self.w_lpips: int | float = w_lpips
-
-    def __call__(self, pr, gt, valid_mask=None):
-        pr = torch.nan_to_num(pr)
-        gt = torch.nan_to_num(gt)
-        if len(pr.shape) < 3:
-            pr = pr[:, :, None].repeat(1, 1, 3)
-        if len(gt.shape) < 3:
-            gt = gt[:, :, None].repeat(1, 1, 3)
-        pr_valid = pr[valid_mask] if valid_mask is not None else pr.reshape(-1, pr.shape[-1])
-        gt_valid = gt[valid_mask] if valid_mask is not None else gt.reshape(-1, gt.shape[-1])
-        l_rgb = self.rgb_loss(pr_valid, gt_valid)
-        l_ssim = 1.0 - self.ssim(pr[None].permute(0, 3, 1, 2), gt[None].permute(0, 3, 1, 2))
-        return l_rgb + self.w_ssim * l_ssim
+OnIteration: TypeAlias = Callable[[int, Float[Tensor, ""]], None]
+"""Gets the number of finished iterations and the loss, still on the GPU: reading it costs a wait."""
+SSIM_WEIGHT: float = 0.2
 
 
-class GS_Train_Tool:
-    """
-    Frames and well-trained gaussians are kept, refine the trainable gaussians
-    The supervision comes from the Frames of GS_Scene
-    """
+@dataclass(frozen=True, slots=True)
+class Target:
+    """A frame on the GPU."""
 
-    def __init__(self, GS: Gaussian_Scene, iters: int = 100) -> None:
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        # hyperparameters for prune, densify, and update
-        self.lr_factor: float = 1.00
-        self.lr_update: float = 0.99
-        # learning rate
-        self.rgb_lr: float = 0.0005
-        self.xyz_lr: float = 0.0001
-        self.scale_lr: float = 0.005
-        self.opacity_lr: float = 0.05
-        self.rotation_lr: float = 0.001
-        # GSs for training
-        self.GS: Gaussian_Scene = GS
-        # hyperparameters for training
-        self.iters: int = iters
-        self._init_optimizer()
-        self.rgb_lossfunc = RGB_Loss(self.device, w_lpips=0)
+    rgb: Float[Tensor, "h w 3"]
+    compared: Int64[Tensor, " n_pixels"]
+    """The pixels of the colour loss, as indices into the flattened picture."""
+    intrinsic: Float[Tensor, "3 3"]
+    cam_T_world: Float[Tensor, "4 4"]
 
-    def _init_optimizer(self):
-        self.optimize_frames: list[Gaussian_Frame] = [gf for gf in self.GS.gaussian_frames if gf.rgb.requires_grad]
-        # following https://github.com/pointrix-project/msplat
-        self.optimizer = torch.optim.Adam(
-            [
-                {"params": [gf.xyz for gf in self.optimize_frames], "lr": self.xyz_lr},
-                {"params": [gf.rgb for gf in self.optimize_frames], "lr": self.rgb_lr},
-                {"params": [gf.scale for gf in self.optimize_frames], "lr": self.scale_lr},
-                {"params": [gf.opacity for gf in self.optimize_frames], "lr": self.opacity_lr},
-                {"params": [gf.rotation for gf in self.optimize_frames], "lr": self.rotation_lr},
-            ]
+    @classmethod
+    def from_frame(cls, frame: Frame, device: str) -> "Target":
+        return cls(
+            rgb=torch.from_numpy(frame.rgb).to(device).nan_to_num(),
+            compared=torch.from_numpy(np.flatnonzero(frame.inpaint)).to(device),
+            intrinsic=torch.from_numpy(frame.camera.intrinsic).to(device),
+            cam_T_world=torch.from_numpy(frame.camera.cam_T_world.astype(np.float32)).to(device),
         )
 
-    def _render(self, frame: Frame):
-        rgb, dpt, alpha = self.GS._render_RGBD(frame)
-        return rgb, dpt, alpha
 
-    def _to_cuda(self, tensor: np.ndarray) -> torch.Tensor:
-        tensor = torch.from_numpy(tensor.astype(np.float32)).to(self.device)
-        return tensor
+def rgb_loss(rendered: Float[Tensor, "h w 3"], target: Target) -> Float[Tensor, ""]:
+    """Colour distance on the compared pixels, plus the structural distance of the whole picture."""
+    rendered = rendered.nan_to_num()
+    colour: Float[Tensor, ""] = F.smooth_l1_loss(rendered.reshape(-1, 3)[target.compared], target.rgb.reshape(-1, 3)[target.compared])
+    similarity = structural_similarity_index_measure(rendered.permute(2, 0, 1)[None], target.rgb.permute(2, 0, 1)[None], data_range=1.0)
+    assert isinstance(similarity, Tensor)
+    return colour + SSIM_WEIGHT * (1.0 - similarity)
 
-    def __call__(self, target_frames: list[Frame] | None = None, on_iteration: Callable[[int, float], None] | None = None) -> Gaussian_Scene:
-        """Fit the trainable Gaussians; ``on_iteration`` gets the number of finished iterations and the loss."""
-        target_frames: list[Frame] = self.GS.frames if target_frames is None else target_frames
-        for it in tqdm.tqdm(range(self.iters)):
-            frame_idx: int = np.random.randint(0, len(target_frames))
-            frame: Frame = target_frames[frame_idx]
-            render_rgb, _, _ = self._render(frame)
-            loss_rgb = self.rgb_lossfunc(render_rgb, self._to_cuda(frame.rgb), valid_mask=frame.inpaint)
-            # optimization
-            loss = loss_rgb
-            loss.backward()
-            self.optimizer.step()
-            self.optimizer.zero_grad()
 
-            if on_iteration is not None:
-                on_iteration(it + 1, float(loss))
-
-        refined_scene: Gaussian_Scene = self.GS
-        for gf in refined_scene.gaussian_frames:
-            gf._require_grad(False)
-        return refined_scene
+def fit(scene: Gaussian_Scene, iterations: int, on_iteration: OnIteration) -> None:
+    """Fit the Gaussians that are not frozen yet to every frame, one random frame per iteration, then freeze them."""
+    trained: list[Gaussian_Frame] = [gf for gf in scene.gaussian_frames if gf.xyz.requires_grad]
+    with torch.no_grad():
+        frozen: list[Activated] = [gf.activated() for gf in scene.gaussian_frames if not gf.xyz.requires_grad]
+        if frozen:
+            frozen = [Activated.joined(frozen)]
+    targets: list[Target] = [Target.from_frame(frame, scene.device) for frame in scene.frames]
+    # following https://github.com/pointrix-project/msplat
+    optimizer: torch.optim.Adam = torch.optim.Adam(
+        [
+            {"params": [gf.xyz for gf in trained], "lr": 0.0001},
+            {"params": [gf.rgb for gf in trained], "lr": 0.0005},
+            {"params": [gf.scale for gf in trained], "lr": 0.005},
+            {"params": [gf.opacity for gf in trained], "lr": 0.05},
+            {"params": [gf.rotation for gf in trained], "lr": 0.001},
+        ]
+    )
+    for iteration in range(1, iterations + 1):
+        target: Target = targets[np.random.randint(0, len(targets))]
+        height, width, _ = target.rgb.shape
+        splats: Activated = Activated.joined([*frozen, *(gf.activated() for gf in trained)])
+        rendered: Float[Tensor, "h w 3"] = splats.render(target.intrinsic, target.cam_T_world, width, height, "RGB")[0]
+        loss: Float[Tensor, ""] = rgb_loss(rendered, target)
+        loss.backward()
+        optimizer.step()
+        optimizer.zero_grad()
+        on_iteration(iteration, loss.detach())
+    for gf in trained:
+        gf.freeze()

@@ -1601,7 +1601,7 @@ omegaconf = "*"
 
 [feature.vistadream.activation.env]
 PACKAGE_DIR = "packages/vistadream"
-PYREFLY_TARGET = "src/vistadream/api src/vistadream/gradio_ui src/vistadream/resize_utils.py src/vistadream/__init__.py tools"
+PYREFLY_TARGET = "src/vistadream tools tests"
 CUDA_HOME = "${CONDA_PREFIX}/targets/x86_64-linux"
 CPATH = "${CONDA_PREFIX}/targets/x86_64-linux/include:${CPATH}"
 PATH = "${CONDA_PREFIX}/nvvm/bin:${PATH}"

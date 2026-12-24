@@ -1,10 +1,12 @@
 import numpy as np
 
+from vistadream.ops.gs.basic import Gaussian_Scene
+
 from .basic import Traj_Base
 
 
 class Wobble(Traj_Base):
-    def __init__(self, scene=None, nframe=100) -> None:
+    def __init__(self, scene: Gaussian_Scene, nframe: int = 100) -> None:
         super().__init__(scene, nframe)
         # special parameters for wobble
         self.rot_ratio = 0.3

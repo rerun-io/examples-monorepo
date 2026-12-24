@@ -43,6 +43,7 @@ sort_by_size = true
 # VistaDream exposes experimental Gaussian scene helpers and Tyro config fields
 # that Vulture reports at 60% despite being runtime/public surfaces.
 min_confidence = 80
+ignore_names = ["exc"]  # __exit__(*exc)
 
 [tool.pytest.ini_options]
 # pytest-beartype: beartype checks vistadream only while pytest runs (AGENTS.md, Beartype).
