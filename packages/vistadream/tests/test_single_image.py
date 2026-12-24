@@ -115,19 +115,20 @@ def test_the_scene_hands_rerun_activated_xyzw_splats() -> None:
     scene: Gaussian_Scene = flat_scene()
     with torch.no_grad():
         scene.gaussian_frames[0].rotation[:] = torch.tensor([0.0, 2.0, 0.0, 0.0])  # wxyz, not unit length
-    splats = scene.splats()
+    splats = scene.stored().preview(max_rows=16)
     assert splats.centers.shape == (16, 3)
     np.testing.assert_allclose(splats.centers[:, 2], 2.0)
     np.testing.assert_allclose(splats.scales, 2.0 / 4.0 / np.sqrt(2.0), rtol=1e-5)  # one pixel's footprint
     np.testing.assert_allclose(splats.quaternions_xyzw, np.tile([1.0, 0.0, 0.0, 0.0], (16, 1)))
     np.testing.assert_array_equal(splats.colors_rgba, np.tile([64, 64, 64, 204], (16, 1)))  # 0.25 and opacity 0.8
+    assert len(scene.stored().preview(max_rows=5).centers) == 4  # evenly thinned, never more than asked
 
 
 @pytest.mark.parametrize("color", [0.0, 1.0])
 def test_a_black_or_white_pixel_becomes_a_splat_that_can_be_trained(color: float) -> None:
     scene: Gaussian_Scene = flat_scene(color)
     assert torch.isfinite(scene.gaussian_frames[0].rgb).all()  # an infinite parameter has no gradient
-    np.testing.assert_array_equal(scene.splats().colors_rgba[:, :3], round(color * 255))
+    np.testing.assert_array_equal(scene.stored().preview(max_rows=16).colors_rgba[:, :3], round(color * 255))
 
 
 def test_a_preview_shows_where_the_sampler_is_heading() -> None:
@@ -150,7 +151,7 @@ def test_the_change_map_is_dark_where_the_prediction_stands_still() -> None:
 
 
 def test_the_saved_ply_holds_standard_3dgs_parameters(tmp_path: Path) -> None:
-    save_ply(flat_scene(), tmp_path / "scene.ply")
+    save_ply(flat_scene().stored(), tmp_path / "scene.ply")
     vertices = PlyData.read(tmp_path / "scene.ply")["vertex"]
     assert len(vertices.data) == 16
     np.testing.assert_allclose(vertices["z"], 2.0)
@@ -158,4 +159,3 @@ def test_the_saved_ply_holds_standard_3dgs_parameters(tmp_path: Path) -> None:
     np.testing.assert_allclose(1.0 / (1.0 + np.exp(-vertices["opacity"])), 0.8, atol=1e-6)
     np.testing.assert_allclose(np.exp(vertices["scale_0"]), 0.5 / np.sqrt(2.0), rtol=1e-5)
     np.testing.assert_allclose(vertices["rot_0"], 1.0)  # wxyz, as in every 3DGS PLY
-    assert (tmp_path / "scene.compressed.ply").stat().st_size > 0

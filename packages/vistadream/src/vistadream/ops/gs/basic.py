@@ -7,6 +7,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from gsplat_rust_renderer.gaussians3d import SH_C0
 from jaxtyping import Bool, Float, Float32, UInt8
 from numpy import ndarray
 from torch import Tensor
@@ -177,7 +178,7 @@ class Gaussian_Frame:
 
 @dataclass(frozen=True, slots=True)
 class Splats:
-    """The whole scene in Rerun's conventions (``rr.GaussianSplats3D``)."""
+    """Splats in Rerun's conventions (``rr.GaussianSplats3D``)."""
 
     centers: Float32[ndarray, "n_splats 3"]
     scales: Float32[ndarray, "n_splats 3"]
@@ -186,6 +187,32 @@ class Splats:
     """Unit length; gsplat stores wxyz."""
     colors_rgba: UInt8[ndarray, "n_splats 4"]
     """Alpha is the splat's opacity."""
+
+
+@dataclass(frozen=True, slots=True)
+class StoredSplats:
+    """The whole scene on the CPU, in the form a 3DGS PLY stores. One set: a viewer sorts splats within an entity only."""
+
+    means: Float[Tensor, "n_splats 3"]
+    log_scales: Float[Tensor, "n_splats 3"]
+    quaternions_wxyz: Float[Tensor, "n_splats 4"]
+    logit_opacities: Float[Tensor, " n_splats"]
+    rgb: Float[Tensor, "n_splats 3"]
+    """In 0-1; the PLY holds it as a spherical-harmonics coefficient."""
+
+    def __len__(self) -> int:
+        return len(self.means)
+
+    def preview(self, max_rows: int) -> Splats:
+        """At most ``max_rows`` of the splats, evenly picked, in Rerun's conventions."""
+        step: int = max(1, -(-len(self) // max_rows))
+        rgba: Float[Tensor, "n_rows 4"] = torch.cat([self.rgb[::step], torch.sigmoid(self.logit_opacities[::step, None])], dim=1)
+        return Splats(
+            centers=self.means[::step].numpy(),
+            scales=self.log_scales[::step].exp().numpy(),
+            quaternions_xyzw=torch.roll(self.quaternions_wxyz[::step], shifts=-1, dims=1).numpy(),
+            colors_rgba=(rgba * 255.0 + 0.5).to(torch.uint8).numpy(),
+        )
 
 
 class Gaussian_Scene:
@@ -206,18 +233,16 @@ class Gaussian_Scene:
         self.traj_backward_ratio: float = 0.4
 
     @torch.no_grad()
-    def splats(self) -> Splats:
-        """Every frame's Gaussians as one set: a viewer sorts splats within an entity only."""
-        opacity: Float[Tensor, "n_splats 1"] = torch.cat([gf.opacity.reshape(-1, 1) for gf in self.gaussian_frames])
-        rgb: Float[Tensor, "n_splats 3"] = torch.cat([gf.rgb.reshape(-1, 3) for gf in self.gaussian_frames])
-        rgba: Float[Tensor, "n_splats 4"] = torch.cat([self.rgbs_act(rgb), self.opacity_act(opacity)], dim=1)
-        rotation_wxyz: Float[Tensor, "n_splats 4"] = torch.cat([gf.rotation.reshape(-1, 4) for gf in self.gaussian_frames])
-        scale: Float[Tensor, "n_splats 3"] = torch.cat([gf.scale.reshape(-1, 3) for gf in self.gaussian_frames])
-        return Splats(
-            centers=torch.cat([gf.xyz.reshape(-1, 3) for gf in self.gaussian_frames]).cpu().numpy(),
-            scales=self.scales_act(scale).cpu().numpy(),
-            quaternions_xyzw=torch.roll(F.normalize(rotation_wxyz, dim=1), shifts=-1, dims=1).cpu().numpy(),
-            colors_rgba=(rgba * 255.0 + 0.5).to(torch.uint8).cpu().numpy(),
+    def stored(self) -> StoredSplats:
+        """A copy of every frame's Gaussians on the CPU, as one set."""
+        frames: list[Gaussian_Frame] = self.gaussian_frames
+        rgb: Float[Tensor, "n_splats 3"] = self.rgbs_act(torch.cat([gf.rgb.reshape(-1, 3) for gf in frames]))
+        return StoredSplats(
+            means=torch.cat([gf.xyz.reshape(-1, 3) for gf in frames]).cpu(),
+            log_scales=torch.cat([gf.scale.reshape(-1, 3) for gf in frames]).cpu(),
+            quaternions_wxyz=F.normalize(torch.cat([gf.rotation.reshape(-1, 4) for gf in frames]), dim=1).cpu(),
+            logit_opacities=torch.cat([gf.opacity.reshape(-1) for gf in frames]).cpu(),
+            rgb=rgb.cpu(),
         )
 
     # basic operations
@@ -293,22 +318,15 @@ class Gaussian_Scene:
         self.gaussian_frames.append(gf)
 
 
-SH_C0: float = 0.28209479177387814
-"""Degree-0 spherical-harmonics constant: a stored coefficient is ``(rgb - 0.5) / SH_C0``."""
-
-
-@torch.no_grad()
-def save_ply(scene: Gaussian_Scene, path: Path) -> None:
-    """Write the scene as a standard 3DGS PLY (colour in the DC term only) and as ``<stem>.compressed.ply`` beside it."""
-    frames: list[Gaussian_Frame] = scene.gaussian_frames
-    rgb: Float[Tensor, "n_splats 3"] = scene.rgbs_act(torch.cat([gf.rgb.reshape(-1, 3) for gf in frames])).cpu()
-    parameters: dict[str, Tensor] = {
-        "means": torch.cat([gf.xyz.reshape(-1, 3) for gf in frames]).cpu(),
-        "scales": torch.cat([gf.scale.reshape(-1, 3) for gf in frames]).cpu(),
-        "quats": F.normalize(torch.cat([gf.rotation.reshape(-1, 4) for gf in frames]), dim=1).cpu(),
-        "opacities": torch.cat([gf.opacity.reshape(-1) for gf in frames]).cpu(),
-        "sh0": ((rgb - 0.5) / SH_C0)[:, None],
-        "shN": torch.zeros(len(rgb), 0, 3),
-    }
-    gs.export_splats(**parameters, format="ply", save_to=str(path))
-    gs.export_splats(**parameters, format="ply_compressed", save_to=str(path.with_suffix(".compressed.ply")))
+def save_ply(splats: StoredSplats, path: Path) -> None:
+    """Write a standard 3DGS PLY (colour in the DC term only)."""
+    gs.export_splats(
+        means=splats.means,
+        scales=splats.log_scales,
+        quats=splats.quaternions_wxyz,
+        opacities=splats.logit_opacities,
+        sh0=((splats.rgb - 0.5) / SH_C0)[:, None],
+        shN=torch.zeros(len(splats), 0, 3),
+        format="ply",
+        save_to=str(path),
+    )

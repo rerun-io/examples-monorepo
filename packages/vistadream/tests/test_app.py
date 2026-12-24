@@ -55,7 +55,9 @@ class QuickPipeline:
             time.sleep(0.01)
         ply: Path = self.config.output_dir / "scene.ply"
         ply.write_bytes(b"ply")
-        return SceneResult(ply=ply, num_splats=1234, num_filled=2, seconds={"depth": 0.1})
+        sog: Path = ply.with_suffix(".sog")
+        sog.write_bytes(b"sog")
+        return SceneResult(ply=ply, sog=sog, num_splats=1234, num_filled=2, seconds={"depth": 0.1})
 
 
 @pytest.fixture
@@ -103,9 +105,9 @@ def test_a_run_uses_the_clis_config_and_offers_the_recording_and_the_splats(phot
     assert (play[0]["_command"]["timeline"], play[0]["_command"]["time"], play[0]["_command"]["play"]) == ("flight", "0", True)
     files = done[4]
     assert isinstance(files, dict)
-    saved, ply = (Path(path) for path in files["value"])
+    saved, *splats = (Path(path) for path in files["value"])
     assert "/world/point" in {str(chunk.entity_path) for chunk in RrdReader(saved).stream().to_chunks()}
-    assert ply.name == "scene.ply"
+    assert [path.name for path in splats] == ["scene.sog", "scene.ply"]
 
 
 def test_stop_ends_the_run_and_frees_the_slot(photo: Path, monkeypatch: pytest.MonkeyPatch) -> None:

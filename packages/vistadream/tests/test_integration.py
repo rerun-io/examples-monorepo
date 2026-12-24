@@ -38,7 +38,9 @@ def test_the_photos_splats_show_the_photo_from_its_camera(tmp_path: Path) -> Non
     entities: set[str] = {str(chunk.entity_path) for chunk in chunks}
     assert {SPLATS_ENTITY, "/photo", "/start/training", "/loss", "/world/flight/pinhole/rgb"} <= entities
     splats = [chunk for chunk in chunks if str(chunk.entity_path) == SPLATS_ENTITY]
-    assert sum(chunk.num_rows for chunk in splats) == 2  # when they appear, and when they are trained
+    full: list[int] = [chunk.num_rows for chunk in splats if any("SogSplats3D" in name for name in chunk.to_record_batch().schema.names)]
+    assert sum(full) == 2  # when they appear, and when they are trained
+    assert result.sog.stat().st_size < 0.2 * result.ply.stat().st_size
     assert "flight" in {name for chunk in splats for name in chunk.timeline_names}  # the finished layout's clock shows them
 
     with torch.no_grad():

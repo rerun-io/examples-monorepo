@@ -10,12 +10,14 @@ dependencies = [
     # vistadream feature: diffusers, timm, accelerate, roma, peft, omegaconf,
     #                     plyfile, torchsde, imageio, imageio-ffmpeg, gsplat, einops
     "einops>=0.8.1,<0.9",
+    "gsplat-rust-renderer>=0.1.0",
     "monopriors>=0.3.2",
 ]
 
 # Workspace siblings named above resolve to their in-repo path (never to a PyPI
 # namesake); the root manifest installs the same paths editable.
 [tool.uv.sources]
+gsplat-rust-renderer = { path = "../gsplat-rust-renderer", editable = true }
 monopriors = { path = "../monoprior", editable = true }
 
 [build-system]

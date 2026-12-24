@@ -30,7 +30,8 @@ from simplecv.rerun_log_utils import RerunTyroConfig, log_pinhole
 
 from vistadream.ops.connect import Smooth_Connect_Tool
 from vistadream.ops.flux import DenoisingStep, FluxInpainting, FluxInpaintingConfig
-from vistadream.ops.gs.basic import Frame, Gaussian_Scene, Splats, save_ply
+from vistadream.ops.gs.basic import Frame, Gaussian_Scene, StoredSplats, save_ply
+from vistadream.ops.gs.sog import SplatRecorder
 from vistadream.ops.gs.train import GS_Train_Tool
 from vistadream.ops.trajs import _generate_trajectory
 from vistadream.resize_utils import add_border_and_mask, process_image
@@ -129,7 +130,7 @@ class SceneConfig:
     image_path: Path
     """The photo."""
     output_dir: Path = Path("data/outputs")
-    """Gets the scene as ``scene.ply`` and ``scene.compressed.ply``."""
+    """Gets the scene as ``scene.ply`` and ``scene.sog``."""
     stage: Stage = "no-outpaint"
     """How far to go: the photo's own splats, plus an outpainted border, plus filled holes."""
     max_resolution: Resolution = 512
@@ -158,6 +159,8 @@ class SceneResult:
     """A finished run."""
 
     ply: Path
+    sog: Path
+    """The same scene, compressed: about a seventh of the size."""
     num_splats: int
     num_filled: int
     """Views whose holes were filled."""
@@ -334,11 +337,17 @@ class SingleImagePipeline:
         yield
         self.seconds[stage] = self.seconds.get(stage, 0.0) + timer() - start
 
-    def _now(self) -> None:
-        """Move the recording's clock to this moment."""
-        rr.set_time(ELAPSED_TIMELINE, duration=timer() - self.started)
+    def _now(self) -> float:
+        """Move the recording's clock to this moment, and return it."""
+        elapsed: float = timer() - self.started
+        rr.set_time(ELAPSED_TIMELINE, duration=elapsed)
+        return elapsed
 
     def __call__(self) -> SceneResult:
+        with SplatRecorder(SPLATS_ENTITY) as self.recorder:  # leaving early, by Stop or an error, drops what it still encodes
+            return self._run()
+
+    def _run(self) -> SceneResult:
         photo: Image.Image = process_image(load_photo(self.config.image_path), max_dimension=self.config.max_resolution)
         self.started = timer()
         rr.log("/", rr.ViewCoordinates.RDF, static=True)
@@ -355,16 +364,19 @@ class SingleImagePipeline:
         self._initialize(photo)
         if self.config.stage == "coarse":
             self._coarse()
+        self.config.output_dir.mkdir(exist_ok=True, parents=True)
+        ply: Path = self.config.output_dir / "scene.ply"
+        sog: Path = self.config.output_dir / "scene.sog"
+        splats: StoredSplats = self.scene.stored()
+        self.recorder.log(splats, {ELAPSED_TIMELINE: self._now(), FLIGHT_TIMELINE: 0.0}, sog=sog)
         with self._timed("Flying through the scene"):
             self._fly()
         with self._timed("Saving the splats"):
-            self.config.output_dir.mkdir(exist_ok=True, parents=True)
-            ply: Path = self.config.output_dir / "scene.ply"
-            save_ply(self.scene, ply)
+            save_ply(splats, ply)
+            self.recorder.finish(self.check_stop)
+        rr.send_blueprint(finished_blueprint(self.config.stage, self.distance))
         num_initial: int = 1 if self.config.stage == "no-outpaint" else 2
-        return SceneResult(
-            ply=ply, num_splats=len(self.scene.splats().centers), num_filled=len(self.scene.frames) - num_initial, seconds=self.seconds
-        )
+        return SceneResult(ply=ply, sog=sog, num_splats=len(splats), num_filled=len(self.scene.frames) - num_initial, seconds=self.seconds)
 
     def _inpaint(self, part: Part, stage: str, message: str, rgb: UInt8[ndarray, "h w 3"], mask: Bool[ndarray, "h w"]) -> UInt8[ndarray, "h w 3"]:
         """Fill ``mask`` with FLUX, reporting and showing every denoising step."""
@@ -411,8 +423,7 @@ class SingleImagePipeline:
 
     def _train(self, part: Part, iters: int) -> None:
         """Fit the newest frames' splats and show them: in 3D as soon as they exist, then their render as it sharpens."""
-        self._now()
-        self._log_splats()
+        self.recorder.log(self.scene.stored(), {ELAPSED_TIMELINE: self._now()})
         newest: Frame = self.scene.frames[-1]
 
         def on_iteration(iteration: int, loss: float) -> None:
@@ -428,13 +439,6 @@ class SingleImagePipeline:
 
         with self._timed("Training splats"):
             GS_Train_Tool(self.scene, iters=iters)(self.scene.frames, on_iteration=on_iteration)
-
-    def _log_splats(self) -> None:
-        splats: Splats = self.scene.splats()
-        rr.log(
-            SPLATS_ENTITY,
-            rr.GaussianSplats3D(splats.centers, scales=splats.scales, quaternions=splats.quaternions_xyzw, colors=splats.colors_rgba),
-        )
 
     def _initialize(self, photo: Image.Image) -> None:
         """Splats from the photo and, unless the stage is ``no-outpaint``, from a border painted around it."""
@@ -551,11 +555,8 @@ class SingleImagePipeline:
         log_camera("view", frame, self.frustum)
 
     def _fly(self) -> None:
-        """Log the finished splats and a camera flight through them, rendered at the photo's size, on the flight's own clock."""
+        """Log a camera flight through the finished scene, rendered at the photo's size, on the flight's own clock."""
         photo: Frame = self.photo_frame
-        self._now()
-        rr.set_time(FLIGHT_TIMELINE, duration=0.0)
-        self._log_splats()
         for index, cam_T_world in enumerate(_generate_trajectory(self.scene, nframes=FLIGHT_FRAMES)):
             self.check_stop()
             if index % 30 == 0:
@@ -564,7 +565,6 @@ class SingleImagePipeline:
             rr.set_time(FLIGHT_TIMELINE, duration=index / FLIGHT_FPS)
             frame: Frame = self.scene._render_for_inpaint(Frame(H=photo.H, W=photo.W, intrinsic=photo.intrinsic, cam_T_world=cam_T_world))
             log_camera("flight", frame, self.frustum, with_depth=False)
-        rr.send_blueprint(finished_blueprint(self.config.stage, self.distance))
 
 
 def free_gpu() -> None:

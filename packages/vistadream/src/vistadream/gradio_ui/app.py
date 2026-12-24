@@ -240,7 +240,7 @@ def run_app(
         if not results:
             yield rest, f"Stopped after {wall_s:.0f} s.", "Stopped.", log_text(), skip
             return
-        files: dict[str, object] = gr.update(value=[str(saved), str(results[0].ply)], visible=True)
+        files: dict[str, object] = gr.update(value=[str(saved), str(results[0].sog), str(results[0].ply)], visible=True)
         yield rest, f"Done in {wall_s:.0f} s: {results[0].num_splats:,} splats.", summary_table(results[0], wall_s), log_text(), files
         # A separate step: the finished layout, with its paused clock, must reach the viewer before the command to play.
         yield dict(set_time(FLIGHT_TIMELINE, duration=0.0, play=True)), skip, skip, skip, skip
@@ -288,7 +288,7 @@ def build(examples: list[Path] | None = None) -> gr.Blocks:
                         )
                     with gr.Tab("Outputs", id="outputs"):
                         summary: gr.Markdown = gr.Markdown("No run yet.", elem_id="run-summary")
-                        files: gr.File = gr.File(label="Recording (.rrd) and splats (.ply)", file_count="multiple", interactive=False, visible=False)
+                        files: gr.File = gr.File(label="Recording (.rrd) and splats (.sog, .ply)", file_count="multiple", interactive=False, visible=False)
                         run_log: gr.Textbox = gr.Textbox(
                             label="Run log (newest first)", lines=3, max_lines=3, autoscroll=False, interactive=False, elem_id="run-log"
                         )

@@ -1588,6 +1588,8 @@ splat-transform = "*"
 vistadream = { path = "packages/vistadream", editable = true }
 monopriors = { path = "packages/monoprior", editable = true }
 sam3 = { path = "packages/sam3", editable = true }
+# Logs SOG splats (SogSplats3D); splat-transform encodes them.
+gsplat-rust-renderer = { path = "packages/gsplat-rust-renderer", editable = true }
 accelerate = "*"
 plyfile = "*"
 timm = "*"
