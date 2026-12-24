@@ -51141,6 +51141,7 @@ environments:
       - pypi: ./packages/simplecv
       - pypi: ./packages/trtkit
       - pypi: git+https://github.com/facebookresearch/loopmap.git?rev=7f1723b2d8b5a0f3895d989c10513406e456e738#7f1723b2d8b5a0f3895d989c10513406e456e738
+      - pypi: git+https://github.com/facebookresearch/memor.git?rev=48ce18ee97c96221959aabed68606dbe81d00c8e#48ce18ee97c96221959aabed68606dbe81d00c8e
       - pypi: git+https://github.com/pablovela5620/vggt.git?rev=5ed6ec88a951f27959f73bc72eb4b6dc7a028b0c#5ed6ec88a951f27959f73bc72eb4b6dc7a028b0c
       - pypi: https://files.pythonhosted.org/packages/10/94/050e35c9febf6dd2fce4a76be587ae4a323964865700467d9d7b082f7133/botocore-1.43.117-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/10/a1/510b0a7fadc6f43a6ce50152e69dbd86415240835868bb0bd9b5b88b1e06/aioitertools-0.13.0-py3-none-any.whl
@@ -51828,6 +51829,7 @@ environments:
       - pypi: ./packages/simplecv
       - pypi: ./packages/trtkit
       - pypi: git+https://github.com/facebookresearch/loopmap.git?rev=7f1723b2d8b5a0f3895d989c10513406e456e738#7f1723b2d8b5a0f3895d989c10513406e456e738
+      - pypi: git+https://github.com/facebookresearch/memor.git?rev=48ce18ee97c96221959aabed68606dbe81d00c8e#48ce18ee97c96221959aabed68606dbe81d00c8e
       - pypi: git+https://github.com/pablovela5620/vggt.git?rev=5ed6ec88a951f27959f73bc72eb4b6dc7a028b0c#5ed6ec88a951f27959f73bc72eb4b6dc7a028b0c
       - pypi: https://files.pythonhosted.org/packages/10/94/050e35c9febf6dd2fce4a76be587ae4a323964865700467d9d7b082f7133/botocore-1.43.117-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/10/a1/510b0a7fadc6f43a6ce50152e69dbd86415240835868bb0bd9b5b88b1e06/aioitertools-0.13.0-py3-none-any.whl
@@ -52528,6 +52530,7 @@ environments:
       - pypi: ./packages/simplecv
       - pypi: ./packages/trtkit
       - pypi: git+https://github.com/facebookresearch/loopmap.git?rev=7f1723b2d8b5a0f3895d989c10513406e456e738#7f1723b2d8b5a0f3895d989c10513406e456e738
+      - pypi: git+https://github.com/facebookresearch/memor.git?rev=48ce18ee97c96221959aabed68606dbe81d00c8e#48ce18ee97c96221959aabed68606dbe81d00c8e
       - pypi: git+https://github.com/pablovela5620/vggt.git?rev=5ed6ec88a951f27959f73bc72eb4b6dc7a028b0c#5ed6ec88a951f27959f73bc72eb4b6dc7a028b0c
       - pypi: https://files.pythonhosted.org/packages/10/94/050e35c9febf6dd2fce4a76be587ae4a323964865700467d9d7b082f7133/botocore-1.43.117-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/10/a1/510b0a7fadc6f43a6ce50152e69dbd86415240835868bb0bd9b5b88b1e06/aioitertools-0.13.0-py3-none-any.whl
@@ -53219,6 +53222,7 @@ environments:
       - pypi: ./packages/simplecv
       - pypi: ./packages/trtkit
       - pypi: git+https://github.com/facebookresearch/loopmap.git?rev=7f1723b2d8b5a0f3895d989c10513406e456e738#7f1723b2d8b5a0f3895d989c10513406e456e738
+      - pypi: git+https://github.com/facebookresearch/memor.git?rev=48ce18ee97c96221959aabed68606dbe81d00c8e#48ce18ee97c96221959aabed68606dbe81d00c8e
       - pypi: git+https://github.com/pablovela5620/vggt.git?rev=5ed6ec88a951f27959f73bc72eb4b6dc7a028b0c#5ed6ec88a951f27959f73bc72eb4b6dc7a028b0c
       - pypi: https://files.pythonhosted.org/packages/10/94/050e35c9febf6dd2fce4a76be587ae4a323964865700467d9d7b082f7133/botocore-1.43.117-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/10/a1/510b0a7fadc6f43a6ce50152e69dbd86415240835868bb0bd9b5b88b1e06/aioitertools-0.13.0-py3-none-any.whl
@@ -53928,6 +53932,7 @@ environments:
       - pypi: ./packages/simplecv
       - pypi: ./packages/trtkit
       - pypi: git+https://github.com/facebookresearch/loopmap.git?rev=7f1723b2d8b5a0f3895d989c10513406e456e738#7f1723b2d8b5a0f3895d989c10513406e456e738
+      - pypi: git+https://github.com/facebookresearch/memor.git?rev=48ce18ee97c96221959aabed68606dbe81d00c8e#48ce18ee97c96221959aabed68606dbe81d00c8e
       - pypi: git+https://github.com/pablovela5620/vggt.git?rev=5ed6ec88a951f27959f73bc72eb4b6dc7a028b0c#5ed6ec88a951f27959f73bc72eb4b6dc7a028b0c
       - pypi: https://files.pythonhosted.org/packages/10/94/050e35c9febf6dd2fce4a76be587ae4a323964865700467d9d7b082f7133/botocore-1.43.117-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/10/a1/510b0a7fadc6f43a6ce50152e69dbd86415240835868bb0bd9b5b88b1e06/aioitertools-0.13.0-py3-none-any.whl
@@ -54629,6 +54634,7 @@ environments:
       - pypi: ./packages/simplecv
       - pypi: ./packages/trtkit
       - pypi: git+https://github.com/facebookresearch/loopmap.git?rev=7f1723b2d8b5a0f3895d989c10513406e456e738#7f1723b2d8b5a0f3895d989c10513406e456e738
+      - pypi: git+https://github.com/facebookresearch/memor.git?rev=48ce18ee97c96221959aabed68606dbe81d00c8e#48ce18ee97c96221959aabed68606dbe81d00c8e
       - pypi: git+https://github.com/pablovela5620/vggt.git?rev=5ed6ec88a951f27959f73bc72eb4b6dc7a028b0c#5ed6ec88a951f27959f73bc72eb4b6dc7a028b0c
       - pypi: https://files.pythonhosted.org/packages/10/94/050e35c9febf6dd2fce4a76be587ae4a323964865700467d9d7b082f7133/botocore-1.43.117-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/10/a1/510b0a7fadc6f43a6ce50152e69dbd86415240835868bb0bd9b5b88b1e06/aioitertools-0.13.0-py3-none-any.whl
@@ -55335,6 +55341,7 @@ environments:
       - pypi: ./packages/simplecv
       - pypi: ./packages/trtkit
       - pypi: git+https://github.com/facebookresearch/loopmap.git?rev=7f1723b2d8b5a0f3895d989c10513406e456e738#7f1723b2d8b5a0f3895d989c10513406e456e738
+      - pypi: git+https://github.com/facebookresearch/memor.git?rev=48ce18ee97c96221959aabed68606dbe81d00c8e#48ce18ee97c96221959aabed68606dbe81d00c8e
       - pypi: git+https://github.com/pablovela5620/vggt.git?rev=5ed6ec88a951f27959f73bc72eb4b6dc7a028b0c#5ed6ec88a951f27959f73bc72eb4b6dc7a028b0c
       - pypi: https://files.pythonhosted.org/packages/10/94/050e35c9febf6dd2fce4a76be587ae4a323964865700467d9d7b082f7133/botocore-1.43.117-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/10/a1/510b0a7fadc6f43a6ce50152e69dbd86415240835868bb0bd9b5b88b1e06/aioitertools-0.13.0-py3-none-any.whl
@@ -56032,6 +56039,7 @@ environments:
       - pypi: ./packages/simplecv
       - pypi: ./packages/trtkit
       - pypi: git+https://github.com/facebookresearch/loopmap.git?rev=7f1723b2d8b5a0f3895d989c10513406e456e738#7f1723b2d8b5a0f3895d989c10513406e456e738
+      - pypi: git+https://github.com/facebookresearch/memor.git?rev=48ce18ee97c96221959aabed68606dbe81d00c8e#48ce18ee97c96221959aabed68606dbe81d00c8e
       - pypi: git+https://github.com/pablovela5620/vggt.git?rev=5ed6ec88a951f27959f73bc72eb4b6dc7a028b0c#5ed6ec88a951f27959f73bc72eb4b6dc7a028b0c
       - pypi: https://files.pythonhosted.org/packages/10/94/050e35c9febf6dd2fce4a76be587ae4a323964865700467d9d7b082f7133/botocore-1.43.117-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/10/a1/510b0a7fadc6f43a6ce50152e69dbd86415240835868bb0bd9b5b88b1e06/aioitertools-0.13.0-py3-none-any.whl
@@ -203243,6 +203251,27 @@ packages:
   - trimesh ; extra == 'dev'
   - pycolmap>=3.12 ; extra == 'colmap-test'
   - mlx>=0.20 ; extra == 'mlx'
+  requires_python: '>=3.10'
+- pypi: git+https://github.com/facebookresearch/memor.git?rev=48ce18ee97c96221959aabed68606dbe81d00c8e#48ce18ee97c96221959aabed68606dbe81d00c8e
+  name: memor
+  version: 0.1.0
+  requires_dist:
+  - torch>=2.4
+  - numpy
+  - pillow
+  - safetensors
+  - scipy
+  - huggingface-hub
+  - onnxruntime ; extra == 'sky'
+  - gradio>=5 ; extra == 'demo'
+  - trimesh ; extra == 'demo'
+  - opencv-python-headless ; extra == 'demo'
+  - onnxruntime ; extra == 'demo'
+  - pytest ; extra == 'dev'
+  - pre-commit ; extra == 'dev'
+  - ruff==0.15.21 ; extra == 'dev'
+  - trimesh ; extra == 'dev'
+  - pycolmap>=3.10 ; extra == 'colmap-test'
   requires_python: '>=3.10'
 - pypi: git+https://github.com/pablovela5620/rtmlib.git?rev=98bca2193c39b349034b280803b54c9ee58f7c68#98bca2193c39b349034b280803b54c9ee58f7c68
   name: rtmlib

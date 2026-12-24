@@ -57,6 +57,29 @@ The multi-view tools and both Gradio apps default to LoopMap
 pick another backend with `--predictor-config.model-name vggt` (or `g3t`, which predicts gravity). Code and
 weights are under the FAIR Noncommercial Research License.
 
+### Memor streaming
+
+LoopMap remains the default for the shared multi-view tools and both Gradio apps.
+To select Memor for batch inference, pass `--predictor-config.model-name memor`.
+
+The [facebook/memor weights](https://huggingface.co/facebook/memor) are gated under the
+FAIR Noncommercial Research License. Sign in to Hugging Face, review the terms and
+submit the access request on the model page. Approval is manual. After approval,
+run `hf auth login` with a token from the approved account.
+
+Run the Memor demo from the repository root with a directory of JPG, JPEG or PNG frames.
+Use zero-padded names so lexicographic order matches capture order.
+
+```bash
+pixi run -e monoprior python packages/monoprior/tools/demos/memor_streaming.py \
+  --image-dir /path/to/frames --initial-chunk 4 --stream-chunk 2
+```
+
+The demo loads and preprocesses the selected frames together. It builds scene memory
+from the first four views, then appends two at a time. Scrub `frame_index` in Rerun
+to inspect each camera pose, pinhole, RGB image and depth map. Use `--max-frames 20`
+to limit input or `--rr-config.save memor.rrd` to save a recording without opening the viewer.
+
 ## Removed Models
 
 ### Metric3D
