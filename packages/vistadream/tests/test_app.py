@@ -97,8 +97,9 @@ def test_stop_ends_the_run_and_frees_the_slot(photo: Path, monkeypatch: pytest.M
     monkeypatch.setattr(QuickPipeline, "hold", True)
     run = start(photo)
     next(run)
-    assert list(app.stop_status())[-1] == "Stopped."
-    assert status(list(run)[-1]).startswith("Stopped after")
+    app.request_stop()
+    said: list[str] = [status(step) for step in run]  # the run alone writes the status: a second writer would race it
+    assert said[-1].startswith("Stopped after") and set(said[:-1]) <= {"Stopping…"}
     assert app.SLOT.lock.acquire(blocking=False)
     app.SLOT.lock.release()
 
@@ -123,3 +124,17 @@ def test_the_gpu_lock_is_held_around_a_run_only(photo: Path, tmp_path: Path, mon
     mine: int = os.open(lock, os.O_RDWR)
     fcntl.flock(mine, fcntl.LOCK_EX | fcntl.LOCK_NB)  # free again
     os.close(mine)
+
+
+def test_stop_also_ends_the_wait_for_the_gpu(photo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lock: Path = tmp_path / "gpu.lock"
+    monkeypatch.setattr(app.SLOT, "gpu_lock", lock)
+    other: int = os.open(lock, os.O_RDWR | os.O_CREAT)
+    fcntl.flock(other, fcntl.LOCK_EX)
+    run = start(photo)
+    next(run)
+    app.request_stop()
+    assert status(list(run)[-1]) == "Stopped."
+    assert QuickPipeline.seen == [] and app.SLOT.lock.acquire(blocking=False)
+    app.SLOT.lock.release()
+    os.close(other)

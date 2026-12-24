@@ -16,7 +16,7 @@ the office photo:
 |---|---|---|---|
 | `no-outpaint` | the photo's own splats | 6 s | 3 GB |
 | `outpaint` | a painted border | about 25 s | 25 GB |
-| `coarse` | filled holes, up to `--n-frames` views | about 95 s | 25 GB |
+| `coarse` | filled holes, up to `--n-frames` views | about 95 s for 4 views, 15 s for each more | 25 GB |
 
 `black-forest-labs/FLUX.1-Fill-dev` is gated: accept its terms on Hugging Face and log in before you use a stage that paints.
 

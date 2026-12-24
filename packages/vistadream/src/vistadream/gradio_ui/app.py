@@ -13,7 +13,7 @@ import time
 import traceback
 import uuid
 from collections import deque
-from collections.abc import Generator, Iterator
+from collections.abc import Generator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeAlias
@@ -75,7 +75,6 @@ class _RunSlot:
 
     def __init__(self) -> None:
         self.lock: threading.Lock = threading.Lock()
-        self.worker: threading.Thread | None = None
         self.stop: threading.Event = threading.Event()
         """The latest run's stop event."""
         self.gpu_lock: Path | None = None
@@ -150,6 +149,9 @@ def run_app(
                 except StopIteration as acquired:
                     gpu_lock = acquired.value
                 else:
+                    if stop.is_set():
+                        waiting.close()
+                        raise RunStopped
                     yield b"", "Waiting for the GPU (another job holds it)…", skip, skip, skip
         run_dir: Path = RUNS_DIR / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
         run_dir.mkdir(parents=True)
@@ -189,9 +191,12 @@ def run_app(
                 release()
 
         worker: threading.Thread = threading.Thread(target=work, name=f"vistadream-{run_dir.name}", daemon=True)
-        SLOT.worker = worker
         started = time.perf_counter()
         worker.start()
+    except RunStopped:
+        release()
+        yield b"", "Stopped.", skip, skip, skip
+        return
     except BaseException:
         release()
         raise
@@ -211,7 +216,8 @@ def run_app(
         while worker.is_alive():
             worker.join(PUMP_SECONDS)
             latest: str = messages[-1][1] if messages else "Starting"
-            yield viewer_bytes.read(), f"{latest} ({time.perf_counter() - started:.0f} s)", skip, log_text(), skip
+            line: str = "Stopping…" if stop.is_set() else f"{latest} ({time.perf_counter() - started:.0f} s)"
+            yield viewer_bytes.read(), line, skip, log_text(), skip
         wall_s: float = time.perf_counter() - started
         rest: bytes | None = viewer_bytes.read()
         recording.disconnect()  # completes the file
@@ -230,14 +236,9 @@ def run_app(
         stop.set()  # a closed page ends this generator: its worker stops at the next step and frees the slot
 
 
-def stop_status() -> Iterator[str]:
-    """Stop the latest run; the status says "Stopping…" until its worker has ended."""
+def request_stop() -> None:
+    """Ask the latest run to stop. The run itself reports "Stopping…" and "Stopped", at its next step."""
     SLOT.stop.set()
-    worker: threading.Thread | None = SLOT.worker
-    while worker is not None and worker.is_alive():
-        yield "Stopping…"
-        worker.join(PUMP_SECONDS)
-    yield "Stopped."
 
 
 def build(examples: list[Path] | None = None) -> gr.Blocks:
@@ -287,12 +288,12 @@ def build(examples: list[Path] | None = None) -> gr.Blocks:
                 viewer: Rerun = Rerun(
                     streaming=True, panel_states={"time": "collapsed", "blueprint": "hidden", "selection": "hidden"}, height="100%", elem_id="viewer"
                 )
-        run_event = run_button.click(lambda: gr.Tabs(selected="outputs"), outputs=[tabs]).then(
+        run_button.click(lambda: gr.Tabs(selected="outputs"), outputs=[tabs]).then(
             run_app,
             inputs=[photo, stage, expansion, n_frames, resolution, num_steps, guidance],
             outputs=[viewer, status, summary, run_log, files],
         )
-        stop_button.click(stop_status, outputs=[status], cancels=[run_event])
+        stop_button.click(request_stop)  # no `cancels`: the cancelled run would write its last status over ours
     return demo
 
 
