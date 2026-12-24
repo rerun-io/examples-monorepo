@@ -7,15 +7,17 @@ dependencies = [
     # common: numpy, scipy, jaxtyping, rerun-sdk, gradio, gradio-rerun,
     #         huggingface_hub, hf-transfer, tqdm, pyserde, av, opencv, transformers
     # cuda: pytorch-gpu, torchvision
-    # vistadream feature: diffusers, timm, accelerate, open3d, roma, peft, omegaconf,
+    # vistadream feature: diffusers, timm, accelerate, roma, peft, omegaconf,
     #                     plyfile, torchsde, imageio, imageio-ffmpeg, gsplat, einops
     "einops>=0.8.1,<0.9",
+    "gsplat-rust-renderer>=0.1.0",
     "monopriors>=0.3.2",
 ]
 
 # Workspace siblings named above resolve to their in-repo path (never to a PyPI
 # namesake); the root manifest installs the same paths editable.
 [tool.uv.sources]
+gsplat-rust-renderer = { path = "../gsplat-rust-renderer", editable = true }
 monopriors = { path = "../monoprior", editable = true }
 
 [build-system]
@@ -41,6 +43,7 @@ sort_by_size = true
 # VistaDream exposes experimental Gaussian scene helpers and Tyro config fields
 # that Vulture reports at 60% despite being runtime/public surfaces.
 min_confidence = 80
+ignore_names = ["exc"]  # __exit__(*exc)
 
 [tool.pytest.ini_options]
 # pytest-beartype: beartype checks vistadream only while pytest runs (AGENTS.md, Beartype).

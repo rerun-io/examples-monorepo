@@ -5,34 +5,30 @@ from jaxtyping import Float
 
 from vistadream.ops.gs.basic import Gaussian_Scene
 
-from .interp import Interp
+from .basic import Traj_Base
 from .rot import Rot
 from .spiral import Spiral
 from .wobble import Wobble
 
 
-def _generate_trajectory(scene: Gaussian_Scene, nframes: int) -> Float[np.ndarray, "n_frames 4 4"]:
+def generate_trajectory(scene: Gaussian_Scene, nframes: int) -> Float[np.ndarray, "n_frames 4 4"]:
     """
     Generate camera trajectory for rendering.
 
     Args:
-        cfg: Configuration object containing trajectory parameters
         scene: Gaussian scene containing trajectory type and parameters
-        nframes: Number of frames to generate (optional)
+        nframes: Number of frames to generate
 
     Returns:
         Float[np.ndarray, "n_frames 4 4"]: Camera trajectory as transformation matrices
             in cam_T_world format (world-to-camera transformations).
     """
-    method: Literal["rot", "wobble", "spiral", "interp"] = scene.traj_type
+    method: Literal["rot", "wobble", "spiral"] = scene.traj_type
+    runner: Traj_Base
     if method == "rot":
         runner = Rot(scene, nframes)
     elif method == "wobble":
         runner = Wobble(scene, nframes)
-    elif method == "spiral":
-        runner = Spiral(scene, nframes)
-    elif method == "interp":
-        runner = Interp(scene, nframes)
     else:
-        raise TypeError("method = rot / spiral / wobble / interp")
+        runner = Spiral(scene, nframes)
     return runner()

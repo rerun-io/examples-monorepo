@@ -2,7 +2,7 @@ import numpy as np
 from jaxtyping import Float
 from numpy import ndarray
 
-from vistadream.ops.gs.basic import Frame, Gaussian_Scene
+from vistadream.ops.gs.basic import Camera, Gaussian_Scene
 
 from .basic import Traj_Base
 
@@ -83,9 +83,9 @@ class Spiral(Traj_Base):
         The damping factors multiply the calculated x,y positions, effectively scaling
         the camera movement amplitude in each axis.
         """
-        first_frame: Frame = self.scene.frames[0]
-        height: int = first_frame.H
-        width: int = first_frame.W
+        first: Camera = self.scene.frames[0].camera
+        height: int = first.H
+        width: int = first.W
 
         aspect_ratio = width / height
         if aspect_ratio > 1.0:  # Landscape
