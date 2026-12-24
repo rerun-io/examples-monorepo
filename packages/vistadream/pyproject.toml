@@ -7,7 +7,7 @@ dependencies = [
     # common: numpy, scipy, jaxtyping, rerun-sdk, gradio, gradio-rerun,
     #         huggingface_hub, hf-transfer, tqdm, pyserde, av, opencv, transformers
     # cuda: pytorch-gpu, torchvision
-    # vistadream feature: diffusers, timm, accelerate, open3d, roma, peft, omegaconf,
+    # vistadream feature: diffusers, timm, accelerate, roma, peft, omegaconf,
     #                     plyfile, torchsde, imageio, imageio-ffmpeg, gsplat, einops
     "einops>=0.8.1,<0.9",
     "monopriors>=0.3.2",
