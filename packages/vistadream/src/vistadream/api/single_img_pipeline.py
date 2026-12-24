@@ -541,10 +541,9 @@ class SingleImagePipeline:
         rendered: UInt8[ndarray, "h w 3"] = (rendered_rgb.clip(0.0, 1.0) * 255).astype(np.uint8)
         painted: UInt8[ndarray, "h w 3"] = self._inpaint("view", "Filling holes", f"Filling view {number}", rendered, holes)
         depth, _ = self._predict_depth(painted)
-        aligned: Float[ndarray, "h w"] = self.smooth_connector._affine_dpt_to_GS(
+        joined: Float32[ndarray, "h w"] = self.smooth_connector._affine_dpt_to_GS(
             render_dpt=_require(frame.dpt, "frame.dpt"), inpaint_dpt=depth, inpaint_msk=holes
-        )
-        joined: Float32[ndarray, "h w"] = fill_backdrop(aligned.astype(np.float32), np.ones_like(holes))
+        ).astype(np.float32)
         frame.rgb = painted.astype(np.float32) / 255.0
         frame.dpt = joined
         frame.inpaint_wo_edge = holes & ~depth_edges(joined)

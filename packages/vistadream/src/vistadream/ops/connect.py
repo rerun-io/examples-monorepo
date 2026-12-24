@@ -1,7 +1,9 @@
-
 import cv2
 import numpy as np
 from jaxtyping import Bool, Float
+
+NEAREST_RATIO: float = 0.5
+"""How close a painted surface may come: this many times the nearest rendered depth."""
 
 
 class Connect_Tool:
@@ -147,15 +149,16 @@ class Smooth_Connect_Tool:
         H, W = ipaint_msk.shape[0:2]
 
         # Compute depth adjustments in non-inpainted (known) areas
-        keep_render_dpt = render_dpt[~ipaint_msk]  # Known rendered depths
-        keep_ipaint_dpt = ipaint_dpt[~ipaint_msk]  # Known inpainted depths
+        known = ~ipaint_msk & (render_dpt > 0)  # a pinhole too small for the mask renders no depth
+        keep_render_dpt = render_dpt[known]  # Known rendered depths
+        keep_ipaint_dpt = ipaint_dpt[known]  # Known inpainted depths
         keep_adjust_dpt = keep_render_dpt - keep_ipaint_dpt  # Required corrections
 
         # Iterative diffusion refinement to smooth transitions
         complete_adjust = np.zeros_like(ipaint_dpt)
         for _i in range(100):  # 100 iterations for stable convergence
             # Reset known corrections (boundary conditions)
-            complete_adjust[~ipaint_msk] = keep_adjust_dpt
+            complete_adjust[known] = keep_adjust_dpt
             # Diffuse corrections spatially using Gaussian blur
             complete_adjust = cv2.blur(complete_adjust, (15, 15))  # 15x15 kernel
 
@@ -185,4 +188,7 @@ class Smooth_Connect_Tool:
         # Two-stage alignment process
         inpaint_dpt = self._coarse_alignment(render_dpt, inpaint_dpt, inpaint_msk)
         inpaint_dpt = self._refine_movements(render_dpt, inpaint_dpt, inpaint_msk)
-        return inpaint_dpt
+        # The fit's shift can push the closest surfaces to the camera or behind it: they stay the closest ones.
+        known = ~inpaint_msk & (render_dpt > 0)
+        nearest: float = float(render_dpt[known].min()) if known.any() else 0.0
+        return np.maximum(inpaint_dpt, max(NEAREST_RATIO * nearest, 1e-3))

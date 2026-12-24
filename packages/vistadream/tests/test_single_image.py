@@ -11,6 +11,7 @@ from PIL import Image
 from plyfile import PlyData
 
 from vistadream.api.single_img_pipeline import candidate_colors, change_map, depth_edges, fill_backdrop, load_photo
+from vistadream.ops.connect import Smooth_Connect_Tool
 from vistadream.ops.flux import predicted_image_latents
 from vistadream.ops.gs.basic import Frame, Gaussian_Scene, save_ply
 from vistadream.resize_utils import process_image
@@ -56,6 +57,21 @@ def test_sky_becomes_a_finite_backdrop_behind_the_scene() -> None:
     assert np.isfinite(filled).all() and filled.dtype == np.float32
     assert (filled[0, :2] > 5.0).all()
     np.testing.assert_array_equal(filled[valid], depth[valid])
+
+
+def test_a_painted_surface_that_the_fit_pushes_behind_the_camera_stays_in_front() -> None:
+    """The shift that joins a far wall can make a close object's depth negative; it must not land behind the scene."""
+    holes: Bool[ndarray, "40 60"] = np.zeros((40, 60), dtype=np.bool_)
+    holes[:, 40:] = True
+    predicted: Float32[ndarray, "40 60"] = np.repeat(np.linspace(4.0, 6.0, 60, dtype=np.float32)[None], 40, axis=0)
+    predicted[:, 55:] = 0.5  # a close object in the hole
+    rendered: Float32[ndarray, "40 60"] = 2.0 * predicted - 5.0  # what is known fits exactly: 3 to 7 units
+    rendered[holes] = 0.0
+    rendered[10, 10] = 0.0  # a pinhole outside the mask
+    joined = Smooth_Connect_Tool()._affine_dpt_to_GS(render_dpt=rendered, inpaint_dpt=predicted, inpaint_msk=holes)
+    np.testing.assert_allclose(joined[:, 40:50], (2.0 * predicted - 5.0)[:, 40:50], atol=0.05)
+    assert (joined[:, 56:] > 0).all() and (joined[:, 56:] < rendered[~holes & (rendered > 0)].min()).all()
+    assert abs(float(joined[10, 10]) - float(2.0 * predicted[10, 10] - 5.0)) < 0.05
 
 
 def test_a_photo_without_any_depth_is_refused() -> None:
