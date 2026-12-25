@@ -41,13 +41,13 @@ from monopriors.gradio_ui._multiview_common import (
     parse_preprocessing_mode,
 )
 from monopriors.gradio_ui._multiview_runtime import PREDICTOR_CACHE
-from monopriors.models.multiview.multiview_model import unrefined_cameras_note
 from monopriors.models.multiview.multiview_predictor import (
     IMAGE_PREPROCESSING_MODES,
     MULTIVIEW_MODEL_NAMES,
     CheckpointUnavailableError,
     MultiviewPredictorConfig,
     UnsupportedPhotosError,
+    unrefined_cameras_note,
 )
 
 EXAMPLE_DATA_DIR: Final[Path] = Path(__file__).resolve().parents[2] / "data" / "examples" / "multiview"

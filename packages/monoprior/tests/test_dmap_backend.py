@@ -3,16 +3,32 @@
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import ClassVar
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
+import torch
 from conftest import integration, requires_cuda
 
 pytest.importorskip("dmap", reason="DMap is installed only in the monoprior environments")
 pytest.importorskip("loopmap", reason="LoopMap is installed only in the monoprior environments")
 
-from monopriors.models.multiview.dmap_refinement import RefinedCameras, SceneGeometry, checkpoint_files, combine, dmap_settings  # noqa: E402
+from dmap.pipeline.presets import PipelinePreset  # noqa: E402
+from dmap.pipeline.scene import FrontEnd  # noqa: E402
+
+from monopriors.models.multiview import dmap_refinement  # noqa: E402
+from monopriors.models.multiview.dmap_refinement import (  # noqa: E402
+    CheckpointFiles,
+    DMapRefiner,
+    LoopMapWithStart,
+    RefinedCameras,
+    SceneGeometry,
+    checkpoint_files,
+    combine,
+    dmap_config,
+)
 from monopriors.models.multiview.multiview_predictor import (  # noqa: E402
     CheckpointUnavailableError,
     DMapBackend,
@@ -44,11 +60,12 @@ def _start(x: list[float]) -> SceneGeometry:
     )
 
 
-def test_refined_photos_get_dmaps_camera_and_loopmaps_depth_at_dmaps_scale() -> None:
+def test_refined_photos_get_dmaps_camera_and_loopmaps_depth_at_each_photos_own_scale() -> None:
     start = _start([0.0, 1.0])
-    # DMap's world is 3 times larger; it solved a quarter of the pixels, and the rest of its grid is empty (0).
+    # DMap's cameras are 3 times farther apart, but its depths are 4 and 5 times LoopMap's; half of its grid is empty (0).
     depth = np.zeros((2, 6, 8), np.float32)
-    depth[:, :3] = 6.0
+    depth[0, :3] = 8.0
+    depth[1, :3] = 10.0
     cameras = RefinedCameras(views=np.array([0, 1]), world_T_cam=_poses([0.0, 3.0]), intrinsics=_intrinsics([110.0, 110.0]), depth=depth)
 
     scene = combine(start, cameras)
@@ -56,7 +73,9 @@ def test_refined_photos_get_dmaps_camera_and_loopmaps_depth_at_dmaps_scale() -> 
     np.testing.assert_allclose(scene.world_T_cam[:, 0, 3], [0.0, 3.0])
     np.testing.assert_allclose(scene.intrinsics[:, 0, 0], [110.0, 110.0])
     assert scene.depth.shape == (2, 24, 32)
-    np.testing.assert_allclose(scene.depth, 6.0, rtol=1e-6)
+    np.testing.assert_allclose(scene.depth[0], 8.0, rtol=1e-6)
+    np.testing.assert_allclose(scene.depth[1], 10.0, rtol=1e-6)
+    assert scene.refined.all()
 
 
 def test_a_photo_dmap_leaves_out_keeps_loopmaps_camera_in_the_refined_world() -> None:
@@ -119,6 +138,13 @@ def test_the_backend_returns_one_prediction_per_photo_in_photo_pixels(predictor:
     assert np.linalg.norm(centres[0] - centres[1]) == pytest.approx(3.0, abs=1e-5)
 
 
+def test_the_photos_keep_their_own_colours(predictor: MultiviewPredictor) -> None:
+    photos = list(np.random.default_rng(0).integers(100, 120, size=(2, 96, 128, 3), dtype=np.uint8))
+
+    for photo, prediction in zip(photos, predictor(photos), strict=True):
+        np.testing.assert_array_equal(prediction.rgb_image, photo)
+
+
 def test_a_photo_without_links_is_named_on_every_call(
     predictor: MultiviewPredictor, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -146,19 +172,115 @@ def test_the_focal_length_choice_is_per_call_and_keeps_the_loaded_models(predict
 
 
 @pytest.mark.parametrize(("focal", "cameras"), [("shared", 1), ("per-photo", 3)])
-def test_dmap_solves_one_focal_length_per_camera_or_one_for_all(focal: DMapFocal, cameras: int, tmp_path: Path) -> None:
-    from dmap.config import load
-    from dmap.pipeline.reconstruct import photo_headers
+def test_dmap_solves_one_focal_length_per_camera_or_one_for_all(focal: DMapFocal, cameras: int) -> None:
+    from dmap.pipeline.image_source import PhotoInfo
     from dmap.pipeline.resolution import resolve_scene
-    from PIL import Image
 
-    (tmp_path / "photos").mkdir()
-    for index in range(3):
-        Image.new("RGB", (128, 96)).save(tmp_path / "photos" / f"{index}.bmp")
+    photos = {f"{index}.bmp": PhotoInfo((128, 96), ("", 0.0, 0.0, 0.0)) for index in range(3)}
 
-    scene = resolve_scene(load((), overrides=dmap_settings(focal)), photo_headers(tmp_path / "photos"), out=tmp_path)
+    scene = resolve_scene(dmap_config(focal), photos)
 
     assert len(set(scene.photos.labels)) == cameras
+
+
+class SmallCard:
+    """A GPU with 3.5 GiB free, of which the loaded models take 2 GiB: the real memory plan, without models or kernels.
+
+    DMap plans 3 photos of this shape with the models on the GPU and 60 with offloading, and it refuses 120.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        self.loads: list[tuple[str, ...]] = []
+        self.trunk: LoopMapWithStart = object.__new__(LoopMapWithStart)
+        torch.nn.Module.__init__(self.trunk)
+        self.trunk.weights = torch.nn.Parameter(torch.empty(2 << 30, dtype=torch.uint8, device="meta"), requires_grad=False)
+        self.error = ValueError("No overlap")
+        self.free_disk = 1 << 40
+        checkpoint = tmp_path / "checkpoint"
+        checkpoint.touch()
+        monkeypatch.setattr(dmap_refinement, "checkpoint_files", lambda **_: CheckpointFiles(checkpoint, checkpoint, checkpoint))
+        monkeypatch.setattr(dmap_refinement, "cuda_arch", lambda _device: None)
+        monkeypatch.setattr(dmap_refinement, "prepare_lowering", lambda _arch: None)
+        monkeypatch.setattr(dmap_refinement, "load_front_end", self.load_front_end)
+        monkeypatch.setattr(dmap_refinement, "matched_inputs", self.matched_inputs)
+        monkeypatch.setattr("dmap.pipeline.scene.device_free_bytes", lambda _device: int(3.5 * 2**30) - (2 << 30) * len(self.refiner._models))
+        monkeypatch.setattr("dmap.pipeline.scene.shutil.disk_usage", lambda _path: SimpleNamespace(free=self.free_disk))
+        self.refiner = DMapRefiner(local_files_only=True)
+
+    def load_front_end(self, pipeline: PipelinePreset, *, trunk_weights: Path, held: dict[object, object], **_: object) -> FrontEnd:
+        assert trunk_weights.exists()
+        if pipeline.trunk_numerics not in held:
+            held.clear()
+            held[pipeline.trunk_numerics] = self.trunk
+            self.loads.append(pipeline.trunk_numerics)
+        return FrontEnd(self.trunk, matcher=Mock(), refiner=Mock())
+
+    def matched_inputs(self, *_: object) -> None:
+        self.trunk.start = _start([0.0, 1.0])
+        raise self.error
+
+    def reconstruct(self, photos: int) -> SceneGeometry:
+        return self.refiner([np.zeros((96, 128, 3), np.uint8)] * photos, focal="per-photo")
+
+
+@pytest.fixture
+def small_card(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SmallCard:
+    return SmallCard(monkeypatch, tmp_path)
+
+
+def test_loaded_models_do_not_count_against_the_memory_that_dmap_plans_for_them(small_card: SmallCard) -> None:
+    small_card.reconstruct(photos=3)
+    small_card.reconstruct(photos=3)
+    assert small_card.loads == [("asap3r", "lean")]
+
+    small_card.reconstruct(photos=60)
+    small_card.reconstruct(photos=60)
+    assert small_card.loads[1:] == [("asap3r", "lean", "offload")]
+
+
+def test_the_backend_needs_no_disk_for_the_files_that_only_dmaps_cli_writes(small_card: SmallCard) -> None:
+    small_card.free_disk = 0
+
+    small_card.reconstruct(photos=3)
+
+
+def test_too_many_photos_for_the_gpu_are_refused_with_the_way_out(small_card: SmallCard) -> None:
+    for _ in range(2):
+        with pytest.raises(UnsupportedPhotosError, match="120 photos need about .* use fewer photos"):
+            small_card.reconstruct(photos=120)
+        small_card.reconstruct(photos=3)
+
+
+def test_unloaded_models_come_back_on_the_next_call(small_card: SmallCard) -> None:
+    small_card.reconstruct(photos=3)
+    small_card.refiner.unload()
+    assert not small_card.refiner._models
+
+    small_card.reconstruct(photos=3)
+    assert len(small_card.loads) == 2
+
+
+def test_loopmaps_geometry_does_not_outlive_a_failed_call(small_card: SmallCard) -> None:
+    small_card.error = ValueError("out of memory")
+
+    with pytest.raises(ValueError, match="out of memory"):
+        small_card.reconstruct(photos=3)
+
+    assert small_card.trunk.start is None
+
+
+def test_the_trunk_keeps_loopmaps_geometry_off_the_gpu(small_card: SmallCard, monkeypatch: pytest.MonkeyPatch) -> None:
+    from dmap.matcher.backends.loopmap import LoopMap
+    from dmap.pipeline.frontend import InitGeometry, TrunkTokens
+
+    geometry = InitGeometry(torch.eye(4).tile(2, 1, 1), torch.eye(3).tile(2, 1, 1), torch.ones(2, 24, 32), torch.ones(2, 24, 32))
+    monkeypatch.setattr(LoopMap, "run", lambda *_args, **_kwargs: (object.__new__(TrunkTokens), geometry))
+
+    small_card.trunk.run(torch.zeros(2, 3, 24, 32))
+
+    start = small_card.trunk.start
+    assert start is not None
+    assert start.depth.shape == (2, 24, 32) and not start.refined.any()
 
 
 def test_one_photo_has_nothing_to_match(predictor: MultiviewPredictor) -> None:
@@ -259,9 +381,24 @@ def test_photos_with_nothing_in_common_all_keep_loopmaps_cameras(cuda_predictor:
 
 @integration
 @requires_cuda
+def test_the_backend_gives_its_gpu_memory_back_and_can_be_used_again(cuda_predictor: MultiviewPredictor) -> None:
+    views = [np.ascontiguousarray(_texture(0)[:, x : x + 640]) for x in (0, 40)]
+    first = cuda_predictor(views)
+    loaded = torch.cuda.memory_allocated()
+    backend = cuda_predictor.backend
+    assert isinstance(backend, DMapBackend)
+
+    backend.refiner.unload()
+
+    assert loaded - torch.cuda.memory_allocated() > 5 * 2**30
+    for before, after in zip(first, cuda_predictor(views), strict=True):
+        np.testing.assert_allclose(after.depth_map, before.depth_map, rtol=1e-2)
+
+
+@integration
+@requires_cuda
 def test_the_solver_measures_the_cublas_workspace_that_torch_2_12_does_not_report() -> None:
     """Recipe patch 0002; only sets above about 73 photos reach it."""
-    import torch
     from dsolve.runtime.extern.internals import cublas_call_bytes, cublas_workspace_bytes
 
     torch.cuda.init()

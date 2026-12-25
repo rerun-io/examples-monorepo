@@ -1,8 +1,8 @@
 diff --git a/dsolve/src/dsolve/runtime/extern/internals.py b/dsolve/src/dsolve/runtime/extern/internals.py
-index dcbc578..fb1e52b 100644
+index dcbc578..986425e 100644
 --- a/dsolve/src/dsolve/runtime/extern/internals.py
 +++ b/dsolve/src/dsolve/runtime/extern/internals.py
-@@ -167,18 +167,25 @@ def potrf_workspace_bytes(
+@@ -167,18 +167,29 @@ def potrf_workspace_bytes(
  
  def cublas_workspace_bytes() -> int:
      """The bytes of torch's cuBLAS workspace a stream's first cuBLAS call makes (torch's
@@ -24,11 +24,15 @@ index dcbc578..fb1e52b 100644
 +def _first_cublas_call_bytes(index: int) -> int:
 +    """The workspace size measured, for torch < 2.13: what the first call on a new stream allocates."""
 +    with SWITCHES, torch.cuda.device(index), _cublas_probe(index):
-+        a = torch.eye(2, dtype=torch.float64, device=index)
-+        out = torch.empty_like(a)
-+        before = torch.cuda.memory_stats(index)["requested_bytes.all.allocated"]
-+        torch.mm(a, a, out=out)
-+        after = torch.cuda.memory_stats(index)["requested_bytes.all.allocated"]
++        a = out = None
++        try:
++            a = torch.eye(2, dtype=torch.float64, device=index)
++            out = torch.empty_like(a)
++            before = torch.cuda.memory_stats(index)["requested_bytes.all.allocated"]
++            torch.mm(a, a, out=out)
++            after = torch.cuda.memory_stats(index)["requested_bytes.all.allocated"]
++        finally:
++            del a, out  # before the probe drops their pool
 +    return after - before
 +
 +

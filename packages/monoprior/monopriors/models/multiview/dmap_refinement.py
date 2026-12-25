@@ -8,6 +8,7 @@ moved into the refined world.
 Imported only by the ``dmap`` backend: ``recipes/dmap-src`` is installed in the monoprior environments alone.
 """
 
+import gc
 import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -15,30 +16,29 @@ from pathlib import Path
 import cv2
 import numpy as np
 import torch
-from dmap.config import load
+from dmap.config import Camera, Config
 from dmap.matcher.backends.loopmap import LoopMap
 from dmap.matcher.weights import REGISTRY, Weights
 from dmap.pipeline.frontend import InitGeometry, TrunkTokens
+from dmap.pipeline.presets import PipelinePreset
 from dmap.pipeline.reconstruct import aligned_start, camera_rows, matched_inputs, photo_headers, register
 from dmap.pipeline.resolution import resolve_scene
-from dmap.pipeline.scene import FrontEnd, load_front_end
+from dmap.pipeline.scene import FrontEnd, fit_photos, load_front_end
 from dmap.pipeline.solve import pose_rows
 from dsolve.compiler.kernel.backend import cuda_arch, prepare_lowering
+from dsolve.geometry import matrix_from_se3_rows, se3_rows_from_matrix
 from huggingface_hub import hf_hub_download
 from jaxtyping import Bool, Float32, Float64, Int64, UInt8
 from numpy import ndarray
 from PIL import Image
 from torch import Tensor
 
-from monopriors.models.multiview.multiview_predictor import LOOPMAP_CHECKPOINT_REVISION, LOOPMAP_REPO_ID, DMapFocal
-
-DMAP_SHARING: dict[DMapFocal, str] = {"per-photo": "per-image", "shared": "auto"}
-"""DMap's ``camera.sharing`` for each choice of focal lengths."""
+from monopriors.models.multiview.multiview_predictor import LOOPMAP_CHECKPOINT_REVISION, LOOPMAP_REPO_ID, DMapFocal, UnsupportedPhotosError
 
 
-def dmap_settings(focal: DMapFocal) -> dict[str, object]:
-    """Changes to DMap's defaults: our cameras are pinholes, and a free principal point drifts when there are few photos."""
-    return {"camera.model": "PINHOLE", "camera.principal_point": "held", "camera.turn": "off", "camera.sharing": DMAP_SHARING[focal]}
+def dmap_config(focal: DMapFocal) -> Config:
+    """DMap's defaults, except that our cameras are pinholes and a free principal point drifts when there are few photos."""
+    return Config(camera=Camera(model="PINHOLE", principal_point="held", turn="off", sharing="per-image" if focal == "per-photo" else "auto"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,15 +69,9 @@ class RefinedCameras:
     """Solved depth on the match grid; 0 where there is none."""
 
 
-def _to_rows(world_T_cam: Float64[ndarray, "n 4 4"]) -> Float64[ndarray, "n 12"]:
-    """DMap's pose rows: the rotation row by row, then the camera centre."""
-    return np.concatenate([world_T_cam[:, :3, :3].reshape(-1, 9), world_T_cam[:, :3, 3]], axis=1)
-
-
 def _from_rows(rows: Float64[ndarray, "n 12"]) -> Float64[ndarray, "n 4 4"]:
     world_T_cam: Float64[ndarray, "n 4 4"] = np.tile(np.eye(4), (len(rows), 1, 1))
-    world_T_cam[:, :3, :3] = rows[:, :9].reshape(-1, 3, 3)
-    world_T_cam[:, :3, 3] = rows[:, 9:]
+    world_T_cam[:, :3] = matrix_from_se3_rows(rows)
     return world_T_cam
 
 
@@ -85,9 +79,9 @@ def combine(start: SceneGeometry, cameras: RefinedCameras) -> SceneGeometry:
     """Put the refined cameras and LoopMap's depth, at the refined scale, into one scene with every photo."""
     kept: Bool[ndarray, "n"] = np.zeros(len(start.world_T_cam), dtype=bool)
     kept[cameras.views] = True
-    start_rows: Float64[ndarray, "n 12"] = _to_rows(start.world_T_cam)
+    start_rows: Float64[ndarray, "n 12"] = se3_rows_from_matrix(start.world_T_cam)
     refined_rows: Float64[ndarray, "n 12"] = start_rows.copy()
-    refined_rows[cameras.views] = _to_rows(cameras.world_T_cam)
+    refined_rows[cameras.views] = se3_rows_from_matrix(cameras.world_T_cam)
     aligned: tuple[Float64[ndarray, "n 12"], float] = aligned_start(start_rows, refined_rows, kept)
 
     world_T_cam: Float64[ndarray, "n 4 4"] = _from_rows(aligned[0])
@@ -106,25 +100,20 @@ def combine(start: SceneGeometry, cameras: RefinedCameras) -> SceneGeometry:
 class LoopMapWithStart(LoopMap):
     """DMap's LoopMap trunk that also keeps its cameras and depth: DMap itself drops those of the photos it leaves out."""
 
-    _start: InitGeometry | None = None
+    start: SceneGeometry | None = None
+    """LoopMap's result for the photos of the current call."""
 
     def run(self, images: Tensor, *, geometry_device: str | None = None) -> tuple[TrunkTokens, InitGeometry]:
-        """Run DMap's trunk and remember its geometry."""
+        """Run DMap's trunk and keep a copy of its geometry off the GPU, where the solver needs the memory."""
         output: tuple[TrunkTokens, InitGeometry] = super().run(images, geometry_device=geometry_device)
-        self._start = output[1]
-        return output
-
-    def take_start(self) -> SceneGeometry:
-        """LoopMap's cameras and depth from the last run, moved off the GPU."""
-        start: InitGeometry | None = self._start
-        assert start is not None
-        self._start = None
-        return SceneGeometry(
-            world_T_cam=start.world_from_cam.double().numpy(force=True),
-            intrinsics=start.K.double().numpy(force=True),
-            depth=start.depth.float().numpy(force=True),
-            refined=np.zeros(len(start.depth), dtype=bool),
+        geometry: InitGeometry = output[1]
+        self.start = SceneGeometry(
+            world_T_cam=geometry.world_from_cam.double().numpy(force=True),
+            intrinsics=geometry.K.double().numpy(force=True),
+            depth=geometry.depth.float().numpy(force=True),
+            refined=np.zeros(len(geometry.depth), dtype=bool),
         )
+        return output
 
 
 def _roma_refiner(local_files_only: bool) -> Path:
@@ -178,7 +167,7 @@ class DMapRefiner:
         trunk.symlink_to(files.trunk.resolve())
         self._files: CheckpointFiles = replace(files, trunk=trunk)
         # Loaded in the first call, not here: DMap picks the memory settings from the photos and the free GPU memory.
-        self._models: dict[object, object] = {}
+        self._models: dict[object, torch.nn.Module] = {}
         # DMap asks for this before any Triton kernel of the process is built, so that its kernel cache is found again.
         prepare_lowering(cuda_arch(torch.device("cuda")))
 
@@ -190,9 +179,18 @@ class DMapRefiner:
             names: list[str] = [f"{index:06d}.bmp" for index in range(len(rgb_list))]
             for name, rgb in zip(names, rgb_list, strict=True):
                 Image.fromarray(rgb).save(photos_dir / name)
-            scene = resolve_scene(load((), overrides=dmap_settings(focal)), photo_headers(photos_dir), out=Path(folder))
+            scene = resolve_scene(dmap_config(focal), photo_headers(photos_dir))
+            canvas_wh: tuple[int, int] = scene.photos.frame.details()["canvas_wh"]
+            # DMap plans the memory as if it had yet to load the models, so those already on the GPU count as free.
+            held_bytes: int = sum(tensor.nbytes for model in self._models.values() for tensor in (*model.parameters(), *model.buffers()))
+            try:
+                pipeline: PipelinePreset = fit_photos(
+                    scene.pipeline, LoopMapWithStart, [(len(names), canvas_wh)], None, "cuda", held_bytes=held_bytes
+                )
+            except ValueError as error:
+                raise UnsupportedPhotosError(str(error)) from error
             front_end: FrontEnd = load_front_end(
-                scene.pipeline,
+                pipeline,
                 trunk_weights=self._files.trunk,
                 matcher_weights=self._files.matcher,
                 refiner_weights=self._files.refiner,
@@ -203,31 +201,40 @@ class DMapRefiner:
             trunk = front_end.trunk
             assert isinstance(trunk, LoopMapWithStart)
             try:
-                inputs, _, _ = matched_inputs(front_end, scene.pipeline, photos_dir, scene.photos, Path(folder), scene.known)
-                result, _, kept, _ = register(inputs, scene.pipeline.ba, scene.photos.sizes, print)
+                inputs, _, _ = matched_inputs(front_end, pipeline, photos_dir, scene.photos, Path(folder), scene.known)
+                result, _, kept, _ = register(inputs, pipeline.ba, scene.photos.sizes, print)
             except ValueError as error:
                 if not str(error).startswith("No overlap"):
                     raise
-                return trunk.take_start()
+                assert trunk.start is not None
+                return trunk.start
+            else:
+                assert trunk.start is not None
+                start: SceneGeometry = trunk.start
+            finally:
+                trunk.start = None
 
-        start: SceneGeometry = trunk.take_start()
         grid_h, grid_w = start.depth.shape[1:]
         params: Float64[ndarray, "m 4"] = camera_rows(inputs, result).params[inputs.camera_of_view]
-        photo_wh: Float64[ndarray, "m 2"] = np.array([scene.photos.sizes[name] for name in inputs.names], dtype=np.float64)
         intrinsics: Float64[ndarray, "m 3 3"] = np.tile(np.eye(3), (len(params), 1, 1))
-        intrinsics[:, (0, 1, 0, 1), (0, 1, 2, 2)] = params * np.tile((grid_w, grid_h) / photo_wh, 2)
-        inverse_depth: Float32[Tensor, "pixels"] = result.solution["depth"].flatten().float()
-        depth: Float32[Tensor, "m match_h match_w"] = inverse_depth.new_zeros((inputs.n_views, *inputs.grid_hw))
-        depth[inputs.host_of_pixel, *inputs.pixel_rc.T] = torch.where(inverse_depth > 0, 1 / inverse_depth, 0.0)
+        intrinsics[:, (0, 1, 0, 1), (0, 1, 2, 2)] = params * np.tile((grid_w, grid_h) / inputs.image_size(), 2)
+        solved: Float32[Tensor, "pixels"] = 1 / result.solution["depth"].flatten().float()
+        depth: Float32[ndarray, "m match_h match_w"] = np.zeros((inputs.n_views, *inputs.grid_hw), dtype=np.float32)
+        depth[inputs.host_of_pixel, *inputs.pixel_rc.T] = torch.where(torch.isfinite(solved) & (solved > 0), solved, 0.0).numpy(force=True)
         cameras: RefinedCameras = RefinedCameras(
             views=np.array([names.index(name) for name in inputs.names], dtype=np.int64)[kept],
             world_T_cam=_from_rows(pose_rows(inputs, result)[1][kept]),
             intrinsics=intrinsics[kept],
-            depth=depth.numpy(force=True)[kept],
+            depth=depth[kept],
         )
         return combine(start, cameras)
 
+    def unload(self) -> None:
+        """Free the GPU memory; the next call loads the models again."""
+        self._models.clear()
+        gc.collect()  # DMap's models hold references to themselves
+
     def close(self) -> None:
         """Drop the models and the folder with the checkpoint link."""
-        self._models.clear()
+        self.unload()
         self._links.cleanup()

@@ -1,0 +1,26 @@
+diff --git a/src/dmap/pipeline/scene.py b/src/dmap/pipeline/scene.py
+index 539ca92..07871bc 100644
+--- a/src/dmap/pipeline/scene.py
++++ b/src/dmap/pipeline/scene.py
+@@ -113,15 +113,18 @@ class FrontEndRecord:
+     colors: list[np.ndarray] | None = None
+ 
+ 
+-def fit_photos(p, trunk, sizes, explicit, device, progress=print, *, outputs=None):
++def fit_photos(
++    p, trunk, sizes, explicit, device, progress=print, *, outputs=None, held_bytes=0
++):
+     """Estimate one forward before loading weights. Count patches at the actual
+     input aspect ratio. One GiB of margin for fragmentation and CUDA workspaces.
+     The default slope includes the resident refiner features. Lean holds the
+-    residual stream and QKV, offload keeps K and V and the decode caches."""
++    residual stream and QKV, offload keeps K and V and the decode caches.
++    `held_bytes`: loaded models the run will use, whose memory the estimate includes."""
+     if p.video or not sizes or not hasattr(trunk, "dim"):
+         return p
+     gib = 1 << 30
+-    free = device_free_bytes(device)
++    free = device_free_bytes(device) + held_bytes
+ 
+     def workload(n, wh):
+         hw, canvas = refiner_canvas(p, trunk, *reversed(wh))

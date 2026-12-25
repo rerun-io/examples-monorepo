@@ -12,7 +12,6 @@ from threading import Lock
 from timeit import default_timer as timer
 from typing import ClassVar, Literal, TypeAlias, TypeGuard, get_args
 
-import cv2
 import numpy as np
 import torch
 from einops import rearrange
@@ -32,7 +31,6 @@ from monopriors.models.multiview.multiview_model import (
     amp_autocast,
     generate_multiview_pred,
     preprocess_images,
-    unrefined_cameras_note,
 )
 from monopriors.third_party.g3t.models.g3t import G3T
 from monopriors.third_party.g3t.utils.pose_enc import pose_encoding_to_extri_intri as decode_g3t_pose_encoding
@@ -226,7 +224,7 @@ class ResizedBatchBackend(MultiviewBackend):
         images: Float32[Tensor, "num_cams 3 H W"] = preprocess_results.images.to(config.device)
         return generate_multiview_pred(
             self._canonicalize(self._run_and_decode(images, config), center_method=center_method),
-            img_tensors=images,
+            img_tensors=preprocess_results.images,
             rgb_list=rgb_list,
             metadata_list=preprocess_results.metadata if preprocessing_mode == "pad" else None,
         )
@@ -246,6 +244,8 @@ def _edge_free_mask(
     """LoopMap's mask of the pixels that lie on no depth edge; its loop over the cameras takes 40 ms each, so run them in threads."""
     from loopmap.utils.edges import non_edge_masks
 
+    if len(points) == 1:
+        return non_edge_masks(points, world_T_cam)
     with ThreadPoolExecutor(max_workers=min(8, len(points))) as pool:
         return np.concatenate(list(pool.map(lambda index: non_edge_masks(points[index : index + 1], world_T_cam[index : index + 1]), range(len(points)))))
 
@@ -558,6 +558,12 @@ class LoopMapBackend(ResizedBatchBackend):
         self.mapper.model.cpu()
 
 
+def unrefined_cameras_note(camera_refined: list[bool | None]) -> str:
+    """A sentence that names the cameras DMap left out, for a log or a status line; empty when there are none."""
+    left_out: list[str] = [f"camera_{index} (photo {index + 1})" for index, refined in enumerate(camera_refined) if refined is False]
+    return f"DMap could not link {', '.join(left_out)} to the other photos: not refined, LoopMap's camera is kept." if left_out else ""
+
+
 class DMapBackend(MultiviewBackend):
     """LoopMap's cameras refined by DMap, with LoopMap's depth at the refined scale.
 
@@ -606,7 +612,6 @@ class DMapBackend(MultiviewBackend):
             )
 
         scene: SceneGeometry = self.refiner(rgb_list, focal=config.dmap.focal)
-        height, width = scene.depth.shape[1:]
         intrinsics: Float32[ndarray, "num_cams 3 3"] = scene.intrinsics.astype(np.float32)
         world_T_cam: Float32[ndarray, "num_cams 4 4"] = scene.world_T_cam.astype(np.float32)
         depth: Float32[ndarray, "num_cams h w 1"] = rearrange(scene.depth, "num_cams h w -> num_cams h w 1")
@@ -617,11 +622,8 @@ class DMapBackend(MultiviewBackend):
             cam_T_world_b34=np.linalg.inv(world_T_cam)[None, :, :3, :],
             valid_mask=_edge_free_mask(multidepth_to_points(depth, world_T_cam, intrinsics), world_T_cam)[None],
         )
-        # The shared adapter takes the photos' colours on the depth grid, where the other backends have their input batch.
-        resized: list[UInt8[ndarray, "h w 3"]] = [cv2.resize(rgb, (width, height), interpolation=cv2.INTER_AREA) for rgb in rgb_list]
-        images: Float32[Tensor, "num_cams 3 h w"] = rearrange(torch.from_numpy(np.stack(resized)).float() / 255.0, "n h w c -> n c h w")
         mv_pred_list: list[MultiviewPred] = generate_multiview_pred(
-            self._canonicalize(decoded, center_method=center_method), img_tensors=images, rgb_list=rgb_list
+            self._canonicalize(decoded, center_method=center_method), img_tensors=None, rgb_list=rgb_list
         )
         for mv_pred, refined in zip(mv_pred_list, scene.refined, strict=True):
             mv_pred.camera_refined = bool(refined)

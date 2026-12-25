@@ -10,6 +10,8 @@
 #   0002 torch 2.12: above 512 camera unknowns (about 73 photos) the solver asks torch for its cuBLAS workspace size,
 #        which only torch >= 2.13 reports. The patch measures it with dsolve's own probe instead. Drop it when the
 #        workspace is on torch 2.13.
+#   0003 memory plan: `fit_photos` takes the bytes of models that are loaded already. It plans for models that are not, so
+#        a second call on a small card would count them twice and be refused or load them again.
 package:
   name: dmap-src
   version: "0.1.0.0892180"
@@ -20,6 +22,7 @@ source:
   patches:
     - patches/0001-write-the-init-model-as-text.patch
     - patches/0002-measure-the-cublas-workspace-on-torch-2.12.patch
+    - patches/0003-count-the-loaded-models-as-free-memory.patch
 
 build:
   number: 0
