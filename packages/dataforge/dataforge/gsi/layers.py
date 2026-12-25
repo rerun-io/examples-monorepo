@@ -64,10 +64,16 @@ def coco133(joints: Float32[ndarray, "f 2 21 d"]) -> Float32[ndarray, "f 133 d"]
     return hands.coco133_from_coco_hands_batch(joints)
 
 
+def usable_confidence(episode: Episode) -> Float32[ndarray, "f 133"]:
+    """Per-joint confidence from GSI's per-hand is_usable: 1.0 on every joint of a usable hand, 0.0 on an unusable one (GSI ships no
+    keypoint score, and Pablo chose not to invent one)."""
+    return hands.coco133_scores_from_hands(episode.usable.astype(np.float32))
+
+
 def write_pose_layer(recording: rr.RecordingStream, episode: Episode) -> None:
     """The ``pose`` layer: COCO-133 hand keypoints and both wrists in the world, each hand's confidence and GSI's MANO record."""
     world_keypoints: Float32[ndarray, "f 2 21 3"] = to_world(episode.world_T_rig, episode.rig_keypoints.reshape(len(episode.frames), -1, 3)).reshape(-1, 2, 21, 3)
-    hands.log_keypoints3d(recording, times_ns=episode.times_ns, frame_indices=episode.frames, positions=coco133(world_keypoints), confidence=None)
+    hands.log_keypoints3d(recording, times_ns=episode.times_ns, frame_indices=episode.frames, positions=coco133(world_keypoints), confidence=usable_confidence(episode))
     indexes: list[rr.TimeColumn] = [time_column(episode.times_ns), frame_index_column(episode.frames)]
     for side_index, side in enumerate(SIDES):
         hands.log_hand_confidence(recording, side, times_ns=episode.times_ns, frame_indices=episode.frames, confidence=episode.usable[:, side_index].astype(np.float64))
@@ -86,7 +92,7 @@ def write_pose_layer(recording: rr.RecordingStream, episode: Episode) -> None:
         POSE_LAYER,
         rr.AnyValues(
             keypoints="GSI's 21 joints per hand in COCO-133 slots 91-132 (GSI ships them in COCO-WholeBody hand order); no derived slots",
-            keypoint_confidence="1.0 for every finite joint: GSI ships no keypoint score",
+            keypoint_confidence="GSI's per-hand is_usable on every joint: 1.0 usable, 0.0 not (GSI ships no keypoint score)",
             hand_confidence="GSI's is_usable flag",
             wrist="translation = joint 0 in the world, rotation = world_R_rig · MANO global_orient",
             mano_frame="as shipped: global_orient and transl in GSI's rig frame (left_front, FLU), not the world",
@@ -116,7 +122,7 @@ def write_projections_layer(recording: rr.RecordingStream, episode: Episode) -> 
         rig_coco,
         times_ns=episode.times_ns,
         frame_indices=episode.frames,
-        confidence=None,
+        confidence=usable_confidence(episode),
     )
 
 
