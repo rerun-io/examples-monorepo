@@ -165,6 +165,7 @@ monopriors/
     depth_anything_v2/            # DepthAnything V2 model code
     dsine/                        # DSINE surface normal code
     promptda/                     # PromptDA + DINOv2 backbone
+    unidepth/                     # UniDepthV2, inference only
     video_depth_anything/         # Video DepthAnything temporal module
 ```
 
