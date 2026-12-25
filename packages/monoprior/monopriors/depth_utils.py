@@ -125,3 +125,20 @@ def clip_disparity(disparity):
     )
     clipped_disparity = (clipped_disparity * 255).astype(np.uint8)
     return clipped_disparity
+
+
+def inverse_depth_edges_mask(depth: Float32[ndarray, "h w"], threshold: float = 0.04) -> Bool[ndarray, "h w"]:
+    """Mark pixels at depth steps, where a network smears points between two surfaces.
+
+    Inverse depth is linear in the image on every plane, so its second difference is zero there, also at a grazing
+    angle and at any distance; ``depth_edges_mask`` instead cuts far floors away.
+
+    Args:
+        depth: Depth map; pixels without depth (``inf``) count as infinitely far.
+        threshold: Second difference, relative to the inverse depth itself, above which a pixel is an edge.
+    """
+    inverse: Float32[ndarray, "h w"] = 1.0 / depth
+    padded: Float32[ndarray, "h2 w2"] = np.pad(inverse, 1, mode="edge")
+    bend_x: Float32[ndarray, "h w"] = np.abs(padded[1:-1, 2:] + padded[1:-1, :-2] - 2.0 * inverse)
+    bend_y: Float32[ndarray, "h w"] = np.abs(padded[2:, 1:-1] + padded[:-2, 1:-1] - 2.0 * inverse)
+    return np.maximum(bend_x, bend_y) > threshold * inverse

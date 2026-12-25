@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import NamedTuple
+from weakref import WeakValueDictionary
 
 import cv2
 import numpy as np
@@ -191,6 +192,30 @@ def test_trt_predictor_builds_exact_fixed_network_size(monkeypatch: pytest.Monke
     # CUDA graphs replay fixed addresses: the dynamic runtime then copies into max-shape buffers and memory.
     expected_kwargs: dict[str, bool] = {} if profile == "static" else {"direct_binding": False, "per_shape_activation_memory": False}
     assert predictor.runtimes[key].kwargs == expected_kwargs
+
+
+def test_torch_predictors_of_one_encoder_share_one_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    from monopriors.models.moge_v2 import MoGeV2TorchPredictor
+    from monopriors.models.moge_v2 import predictor as moge_v2_predictor
+    from monopriors.third_party.moge.model.v2 import MoGeModel
+
+    loads: list[str] = []
+
+    def load(encoder: Encoder, resolution_level: int) -> tuple[MoGeModel, int]:
+        loads.append(encoder)
+        return object.__new__(MoGeModel), 0
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(moge_v2_predictor, "load_pinned_moge_v2", load)
+    monkeypatch.setattr(moge_v2_predictor, "_shared_models", WeakValueDictionary())
+    geometry: MoGeV2TorchPredictor = MoGeV2TorchPredictor(encoder="vitl", heads="geometry")
+    normal: MoGeV2TorchPredictor = MoGeV2TorchPredictor(encoder="vitl", heads="normal", resolution_level=5)
+    assert geometry.model is normal.model and geometry.num_tokens != normal.num_tokens
+    MoGeV2TorchPredictor(encoder="vits")
+    assert loads == ["vitl", "vits"]
+    del geometry, normal
+    MoGeV2TorchPredictor(encoder="vitl")
+    assert loads == ["vitl", "vits", "vitl"]
 
 
 def test_torch_typed_entry_points_reject_wrong_heads() -> None:

@@ -4,9 +4,9 @@ import numpy as np
 import rerun as rr
 import rerun.blueprint as rrb
 from einops import rearrange
-from jaxtyping import Bool, Float32, Float64, UInt8
+from jaxtyping import Bool, Float32, Float64, Int64, UInt8
 
-from monopriors.depth_utils import clip_disparity, depth_edges_mask, depth_to_disparity, depth_to_points
+from monopriors.depth_utils import clip_disparity, depth_edges_mask, depth_to_disparity, depth_to_points, inverse_depth_edges_mask
 from monopriors.models.metric_depth import MetricDepthPrediction
 from monopriors.models.relative_depth import RelativeDepthPrediction
 from monopriors.models.stereo_depth import StereoDepthPrediction
@@ -124,6 +124,84 @@ def log_relative_pred(
             colors=rgb_hw3.reshape(-1, 3),
         ),
     )
+
+
+def start_eye(median_depth: float) -> rrb.EyeControls3D:
+    """First viewpoint of a single-photo scene: from behind and above the camera, towards the middle of the scene."""
+    return rrb.EyeControls3D(
+        position=(0.35 * median_depth, -0.35 * median_depth, -0.6 * median_depth),
+        look_target=(0.0, 0.0, median_depth),
+        eye_up=(0.0, -1.0, 0.0),
+    )
+
+
+def log_depth_map(entity_path: Path, depth: Float32[np.ndarray, "h w"], depth_range: tuple[float, float] | None = None) -> None:
+    """Log a static depth picture; pixels without a finite depth stay empty. The default colours span its 2nd to 98th percentile."""
+    surface: Bool[np.ndarray, "h w"] = np.isfinite(depth) & (depth > 0.0)
+    if depth_range is None and surface.any():
+        near, far = np.percentile(depth[surface], (2.0, 98.0))
+        depth_range = (float(near), float(far))
+    rr.log(f"{entity_path}", rr.DepthImage(np.where(surface, depth, np.float32(0.0)), meter=1.0, depth_range=depth_range), static=True)
+
+
+def normals_to_rgb(normal_hw3: Float32[np.ndarray, "h w 3"]) -> UInt8[np.ndarray, "h w 3"]:
+    """Unit normals as colours: [-1, 1] becomes [0, 255]."""
+    return ((normal_hw3 + 1.0) / 2.0 * 255.0).astype(np.uint8)
+
+
+def surface_mask(depth: Float32[np.ndarray, "h w"], edge_threshold: float | None = 0.04) -> Bool[np.ndarray, "h w"]:
+    """The pixels that show a surface: finite, positive depth, and no flying pixel at a depth step.
+
+    Args:
+        depth: Depth map.
+        edge_threshold: ``inverse_depth_edges_mask`` threshold that removes flying pixels; None keeps them.
+    """
+    surface: Bool[np.ndarray, "h w"] = np.isfinite(depth) & (depth > 0.0)
+    if edge_threshold is None:
+        return surface
+    return surface & ~inverse_depth_edges_mask(np.where(surface, depth, np.float32(1e6)), threshold=edge_threshold)
+
+
+def sample_grid(height: int, width: int, max_side: int) -> tuple[Int64[np.ndarray, "sh sw"], Int64[np.ndarray, "sh sw"], float]:
+    """Rows and columns of a regular grid of pixels, at most ``max_side`` along the longer side, and the step between them."""
+    step: float = max(1.0, max(height, width) / max_side)
+    # Whole pixels, never averages: a mean across an edge would lie on no surface.
+    rows, columns = (np.arange(0.0, side, step).astype(np.int64) for side in (height, width))
+    v, u = np.meshgrid(rows, columns, indexing="ij")
+    return v, u, step
+
+
+def unproject(
+    u: Int64[np.ndarray, "n"], v: Int64[np.ndarray, "n"], z: Float32[np.ndarray, "n"], K_33: Float32[np.ndarray, "3 3"]
+) -> Float32[np.ndarray, "n 3"]:
+    """Camera-space points of the pixels ``(u, v)`` at depth ``z``."""
+    return np.stack([(u - K_33[0, 2]) / K_33[0, 0] * z, (v - K_33[1, 2]) / K_33[1, 1] * z, z], axis=-1).astype(np.float32)
+
+
+def surface_cloud(
+    depth: Float32[np.ndarray, "h w"],
+    K_33: Float32[np.ndarray, "3 3"],
+    rgb_hw3: UInt8[np.ndarray, "h w 3"],
+    keep: Bool[np.ndarray, "h w"],
+    max_side: int = 1024,
+    radius: float = 1.5,
+) -> rr.Points3D:
+    """A regular subset of a depth map's pixels as coloured points.
+
+    Args:
+        depth: Depth map.
+        K_33: Camera in pixels.
+        rgb_hw3: Photo of the same size.
+        keep: The pixels that may give a point (:func:`surface_mask`).
+        max_side: At most this many points along the photo's longer side, to keep the recording small.
+        radius: Radius of a point in steps between neighbours. A wall seen from its front closes at 0.71; smaller points let the
+            background shine through.
+    """
+    v, u, step = sample_grid(depth.shape[0], depth.shape[1], max_side)
+    kept: Bool[np.ndarray, "sh sw"] = keep[v, u]
+    v, u = v[kept], u[kept]
+    z: Float32[np.ndarray, "n"] = depth[v, u]
+    return rr.Points3D(positions=unproject(u, v, z, K_33), colors=rgb_hw3[v, u], radii=radius * step * z / K_33[0, 0])
 
 
 def create_compare_depth_blueprint(
@@ -274,10 +352,7 @@ def log_normal_pred(
         )
     rr.log(f"{pinhole_path}/image", rr.Image(rgb_hw3).compress(jpeg_quality=jpeg_quality))
 
-    # normals are in [-1, 1] range, convert to [0, 255] for visualization
-    normal_hw3: Float32[np.ndarray, "h w 3"] = normal_pred.normal_hw3
-    normal_uint8: UInt8[np.ndarray, "h w 3"] = ((normal_hw3 + 1) / 2 * 255).astype(np.uint8)
-    rr.log(f"{pinhole_path}/normals", rr.Image(normal_uint8).compress(jpeg_quality=jpeg_quality))
+    rr.log(f"{pinhole_path}/normals", rr.Image(normals_to_rgb(normal_pred.normal_hw3)).compress(jpeg_quality=jpeg_quality))
 
     confidence_hw1: Float32[np.ndarray, "h w 1"] = normal_pred.confidence_hw1
     rr.log(f"{pinhole_path}/confidence", rr.Image((confidence_hw1 * 255).astype(np.uint8)))

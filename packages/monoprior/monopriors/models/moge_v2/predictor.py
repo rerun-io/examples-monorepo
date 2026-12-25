@@ -2,7 +2,9 @@
 
 from abc import ABC, abstractmethod
 from pathlib import Path
+from threading import Lock
 from typing import TYPE_CHECKING, Literal, NamedTuple, TypeAlias
+from weakref import WeakValueDictionary
 
 import torch
 import torch.nn.functional as F
@@ -252,6 +254,20 @@ class _MoGeV2Predictor(ABC):
         return postprocess_moge_v2_geometry(self.forward_geometry(rgb_bhw3), (rgb_bhw3.shape[1], rgb_bhw3.shape[2]), fov_x=fov_x)
 
 
+_shared_models: WeakValueDictionary[Encoder, MoGeModel] = WeakValueDictionary()
+_shared_models_lock: Lock = Lock()
+
+
+def _shared_model(encoder: Encoder) -> MoGeModel:
+    """This process's one copy of a checkpoint (1.2 GiB for ViT-L), which holds all heads; it goes with its last predictor."""
+    with _shared_models_lock:
+        model: MoGeModel | None = _shared_models.get(encoder)
+        if model is None:
+            model = load_pinned_moge_v2(encoder, resolution_level=9)[0]  # the level is no part of the network
+            _shared_models[encoder] = model
+        return model
+
+
 class MoGeV2TorchPredictor(_MoGeV2Predictor):
     """One plain-Torch core for normal-only or full-geometry prediction."""
 
@@ -282,9 +298,9 @@ class MoGeV2TorchPredictor(_MoGeV2Predictor):
                 raise ValueError("network_hw_options must contain at least one size when provided.")
             if any(height < 1 or width < 1 for height, width in network_hw_options):
                 raise ValueError(f"MoGe v2 network dimensions must be positive, got {network_hw_options}.")
-        loaded: tuple[MoGeModel, int] = load_pinned_moge_v2(encoder, resolution_level)
-        self.model: MoGeModel = loaded[0]
-        self.num_tokens: int = loaded[1]
+        self.model: MoGeModel = _shared_model(encoder)
+        """The network, shared by all torch predictors of one encoder in this process: moving it moves it for all."""
+        self.num_tokens: int = resolve_num_tokens(resolution_level)
         self.encoder: Encoder = encoder
         self.heads: HeadSet = heads
         self.network_hw_options: tuple[tuple[int, int], ...] | None = network_hw_options

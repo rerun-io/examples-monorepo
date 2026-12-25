@@ -8,7 +8,7 @@ from monopriors.models.surface_normal import dsine_model as dsine_model_module
 
 
 def test_normal_predictor_defaults() -> None:
-    assert set(normal_predictor_defaults) == {"dsine-normal", "moge-v2-normal", "omni-normal"}
+    assert set(normal_predictor_defaults) == {"dsine-normal", "marigold-v2-normal", "moge-v2-normal", "omni-normal"}
 
 
 def test_omni_normal_missing_weights_explains_how_to_fetch(tmp_path: Path) -> None:

@@ -1,5 +1,7 @@
 """Contracts for MoGe v2 single-image NumPy adapters."""
 
+import subprocess
+import sys
 from pathlib import Path
 
 import cv2
@@ -158,3 +160,11 @@ def test_all_single_image_adapters_match_vendored_infer_on_room() -> None:
     )
     assert np.mean(paired_prediction.metric_pred.confidence == reference_confidence_hw) > 0.99
     assert np.mean(paired_prediction.normal_pred.confidence_hw1[..., 0] == reference_confidence_hw) > 0.99
+
+
+@pytest.mark.parametrize("module", ["monopriors.models.moge_v2.adapters", "monopriors.models.surface_normal.moge_v2", "monopriors.models.relative_depth.moge_v2"])
+def test_each_moge_v2_module_can_be_imported_first(module: str) -> None:
+    """The adapters and the metric-depth package import each other's contents; no order may fail."""
+    script: str = f"import {module}, monopriors.models.moge_v2.adapters"
+    result: subprocess.CompletedProcess[str] = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
