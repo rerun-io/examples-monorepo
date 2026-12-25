@@ -17,12 +17,11 @@ from pathlib import Path
 from typing import Final
 
 import numpy as np
-from jaxtyping import Float32, UInt8
+from jaxtyping import UInt8
 from numpy import ndarray
 from simplecv.rerun_log_utils import RerunTyroConfig
 
 from monopriors.models.multiview.multiview_model import MultiviewPred, robust_filter_confidences
-from monopriors.models.multiview.multiview_pointcloud import mv_pred_to_filtered_pointcloud
 from monopriors.models.multiview.multiview_predictor import (
     CenterMethod,
     ImagePreprocessingMode,
@@ -31,6 +30,9 @@ from monopriors.models.multiview.multiview_predictor import (
 )
 
 MAX_POINT_CLOUD_POINTS: Final[int] = 150_000
+"""Points of the calibration's cloud, from which it also takes the bounds of its mesh."""
+MAX_SCENE_POINTS: Final[int] = 1_000_000
+"""Points of the scene that the viewer shows. It copies them to the GPU on every frame, so their number sets the frame rate."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +59,11 @@ class MultiviewGeometryConfig:
     def point_cloud_budget(self) -> int:
         """Maximum point count after confidence filtering."""
         return max(1, round(MAX_POINT_CLOUD_POINTS * float(self.keep_top_percent) / 100.0))
+
+    @property
+    def scene_point_budget(self) -> int:
+        """Points of the scene in the viewer."""
+        return max(1, round(MAX_SCENE_POINTS * float(self.keep_top_percent) / 100.0))
 
 
 @dataclass
@@ -139,13 +146,13 @@ def main(config: MultiviewGeometryCLIConfig) -> None:
     """CLI entry point for multi-view geometry prediction with Rerun visualization."""
     import rerun as rr
     import rerun.blueprint as rrb
-    from simplecv.rerun_log_utils import log_pinhole
 
     from monopriors.apis.multiview_calibration import (
         PARENT_LOG_PATH,
         SUPPORTED_IMAGE_EXTENSIONS,
         load_rgb_images,
     )
+    from monopriors.rr_logging_utils import log_multiview_scene
 
     # Load images
     image_paths: list[Path] = []
@@ -173,31 +180,10 @@ def main(config: MultiviewGeometryCLIConfig) -> None:
     rr.send_blueprint(blueprint=blueprint)
     rr.log(f"{PARENT_LOG_PATH}", rr.ViewCoordinates.RFU, static=True)
 
-    # Log per-camera results
-    for mv_pred, depth_conf in zip(result.mv_pred_list, result.depth_confidences, strict=True):
-        cam_log_path: Path = PARENT_LOG_PATH / mv_pred.cam_name
-        pinhole_log_path: Path = cam_log_path / "pinhole"
-        log_pinhole(mv_pred.pinhole_param, cam_log_path=cam_log_path, image_plane_distance=0.05, static=True)
-        rr.log(
-            f"{pinhole_log_path}/image",
-            rr.Image(mv_pred.rgb_image, color_model=rr.ColorModel.RGB).compress(),
-            static=True,
-        )
-        rr.log(
-            f"{pinhole_log_path}/confidence", rr.Image(depth_conf, color_model=rr.ColorModel.L).compress(), static=True
-        )
-        filtered_depth: Float32[ndarray, "H W"] = np.where(depth_conf > 0, mv_pred.depth_map, 0)
-        rr.log(f"{pinhole_log_path}/filtered_depth", rr.DepthImage(filtered_depth, meter=1), static=True)
-        rr.log(f"{pinhole_log_path}/depth", rr.DepthImage(mv_pred.depth_map, meter=1), static=True)
-
-    # Log point cloud
-    pointcloud, point_colors = mv_pred_to_filtered_pointcloud(
+    log_multiview_scene(
+        PARENT_LOG_PATH,
         result.mv_pred_list,
         result.depth_confidences,
-        target_points=config.geometry_config.point_cloud_budget,
-    )
-    rr.log(
-        f"{PARENT_LOG_PATH}/point_cloud",
-        rr.Points3D(pointcloud, colors=point_colors),
-        static=True,
+        point_budget=config.geometry_config.scene_point_budget,
+        pictures=True,
     )

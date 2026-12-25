@@ -17,17 +17,14 @@ from pathlib import Path
 from typing import Final, Literal
 
 import gradio as gr
-import numpy as np
 import rerun as rr
 import rerun.blueprint as rrb
 from gradio_rerun import Rerun
-from jaxtyping import Float32, UInt8
+from jaxtyping import UInt8
 from numpy import ndarray
-from simplecv.rerun_log_utils import log_pinhole
 
 from monopriors.apis.multiview_calibration import (
     PARENT_LOG_PATH,
-    TIMELINE,
     load_rgb_images,
 )
 from monopriors.apis.multiview_geometry import (
@@ -40,7 +37,7 @@ from monopriors.gradio_ui._multiview_common import (
     parse_multiview_model,
     parse_preprocessing_mode,
 )
-from monopriors.gradio_ui._multiview_runtime import PREDICTOR_CACHE
+from monopriors.gradio_ui._multiview_runtime import PREDICTOR_CACHE, load_with_status
 from monopriors.models.multiview.multiview_predictor import (
     IMAGE_PREPROCESSING_MODES,
     MULTIVIEW_MODEL_NAMES,
@@ -49,6 +46,7 @@ from monopriors.models.multiview.multiview_predictor import (
     UnsupportedPhotosError,
     unrefined_cameras_note,
 )
+from monopriors.rr_logging_utils import log_multiview_scene
 
 EXAMPLE_DATA_DIR: Final[Path] = Path(__file__).resolve().parents[2] / "data" / "examples" / "multiview"
 """Path to bundled example image sets."""
@@ -103,15 +101,14 @@ def create_multiview_blueprint(parent_log_path: Path, num_images: int) -> rrb.Co
         origin=f"{parent_log_path}",
         contents=[
             "+ $origin/**",
-            # Exclude raw depth and confidence from 3D (noisy). Keep filtered_depth — Rerun
-            # auto-unprojects DepthImage under a pinhole into a 3D point cloud.
-            *[f"- /{parent_log_path}/camera_{i}/pinhole/depth" for i in range(num_images)],
-            *[f"- /{parent_log_path}/camera_{i}/pinhole/confidence" for i in range(num_images)],
+            # The viewer would unproject a depth picture into points of its own.
+            *[f"- /{parent_log_path}/camera_{i}/pinhole/{name}" for i in range(num_images) for name in ("depth", "filtered_depth", "confidence")],
         ],
         line_grid=rrb.archetypes.LineGrid3D(visible=False),
     )
     view_2d: rrb.Tabs = rrb.Tabs(contents=tabs, name="Depths Tab")
     return rrb.Horizontal(contents=[view_3d, view_2d], column_shares=[3, 2])
+
 
 gr.set_static_paths([str(EXAMPLE_DATA_DIR)])
 
@@ -194,7 +191,7 @@ def _parse_and_load_images(
 def multiview_geometry_fn(
     recording_id: uuid.UUID,
     request: MultiviewGeometryRequest,
-) -> Generator[tuple[bytes | None, str], None, None]:
+) -> Generator[tuple[bytes | dict[str, object] | None, str], None, None]:
     """Gradio streaming callback that runs multi-view geometry prediction.
 
     Args:
@@ -204,57 +201,32 @@ def multiview_geometry_fn(
     Yields:
         Tuple of (Rerun binary stream bytes, status message string).
     """
+    yield from load_with_status(request.predictor_config, num_photos=len(request.rgb_list))
+    try:
+        with PREDICTOR_CACHE.acquire(request.predictor_config) as multiview_predictor:
+            result: MultiviewGeometryResult = run_multiview_geometry(
+                rgb_list=request.rgb_list,
+                multiview_predictor=multiview_predictor,
+                config=request.geometry_config,
+            )
+    except (CheckpointUnavailableError, UnsupportedPhotosError) as error:
+        # Gradio shows only a gr.Error's message; any other exception becomes a bare "Error" toast.
+        raise gr.Error(str(error)) from error
+
     recording: rr.RecordingStream = _get_recording(recording_id)
     stream: rr.BinaryStream = recording.binary_stream()
-
     with recording:
         # Set up the geometry-only blueprint (no MoGe depth tab).
-        final_view: rrb.ContainerLike = create_multiview_blueprint(
-            parent_log_path=PARENT_LOG_PATH, num_images=len(request.rgb_list)
-        )
-        blueprint: rrb.Blueprint = rrb.Blueprint(final_view, collapse_panels=True)
-        rr.send_blueprint(blueprint=blueprint)
+        final_view: rrb.ContainerLike = create_multiview_blueprint(parent_log_path=PARENT_LOG_PATH, num_images=len(request.rgb_list))
+        rr.send_blueprint(blueprint=rrb.Blueprint(final_view, collapse_panels=True))
         rr.log(f"{PARENT_LOG_PATH}", rr.ViewCoordinates.RFU, static=True)
-        rr.set_time(TIMELINE, duration=0)
-
-        # Run the exact backend captured in this request.
-        try:
-            with PREDICTOR_CACHE.acquire(request.predictor_config) as multiview_predictor:
-                result: MultiviewGeometryResult = run_multiview_geometry(
-                    rgb_list=request.rgb_list,
-                    multiview_predictor=multiview_predictor,
-                    config=request.geometry_config,
-                )
-        except (CheckpointUnavailableError, UnsupportedPhotosError) as error:
-            # Gradio shows only a gr.Error's message; any other exception becomes a bare "Error" toast.
-            raise gr.Error(str(error)) from error
-
-        # Log per-camera results: pinhole + filtered depth (auto-unprojected to 3D by Rerun)
-        for mv_pred, depth_conf in zip(result.mv_pred_list, result.depth_confidences, strict=True):
-            cam_log_path: Path = PARENT_LOG_PATH / mv_pred.cam_name
-            pinhole_log_path: Path = cam_log_path / "pinhole"
-            log_pinhole(
-                mv_pred.pinhole_param,
-                cam_log_path=cam_log_path,
-                image_plane_distance=0.05,
-                static=True,
-            )
-            # Filtered depth under the pinhole — Rerun auto-unprojects this into 3D
-            filtered_depth_map: Float32[ndarray, "H W"] = np.where(depth_conf > 0, mv_pred.depth_map, 0)
-            rr.log(f"{pinhole_log_path}/filtered_depth", rr.DepthImage(filtered_depth_map, meter=1), static=True)
-
-            if request.geometry_config.verbose:
-                rr.log(
-                    f"{pinhole_log_path}/image",
-                    rr.Image(mv_pred.rgb_image, color_model=rr.ColorModel.RGB).compress(),
-                    static=True,
-                )
-                rr.log(
-                    f"{pinhole_log_path}/confidence",
-                    rr.Image(depth_conf, color_model=rr.ColorModel.L).compress(),
-                    static=True,
-                )
-                rr.log(f"{pinhole_log_path}/depth", rr.DepthImage(mv_pred.depth_map, meter=1), static=True)
+        log_multiview_scene(
+            PARENT_LOG_PATH,
+            result.mv_pred_list,
+            result.depth_confidences,
+            point_budget=request.geometry_config.scene_point_budget,
+            pictures=request.geometry_config.verbose,
+        )
 
     yield stream.read(), " · ".join(filter(None, ("Multiview geometry complete", unrefined_cameras_note([mv_pred.camera_refined for mv_pred in result.mv_pred_list]))))
 

@@ -32,6 +32,7 @@ from monopriors.models.relative_depth import (
     RelativeDepthPrediction,
 )
 from monopriors.models.relative_depth.base_relative_depth import BaseRelativePredictor
+from monopriors.rr_logging_utils import log_multiview_depth, log_multiview_scene, picture_pinhole
 
 np.set_printoptions(suppress=True)
 
@@ -172,7 +173,8 @@ def create_final_view(parent_log_path: Path, num_images: int, show_videos: bool 
             *[f"- /{parent_log_path}/camera_{i}/pinhole/filtered_depth" for i in range(num_images)],
             *[f"- /{parent_log_path}/camera_{i}/pinhole/refined_depth" for i in range(num_images)],
             *[f"- /{parent_log_path}/camera_{i}/pinhole/confidence" for i in range(num_images)],
-            # *[f"- /{parent_log_path}/camera_{i}/pinhole/image" for i in range(num_images)],
+            # With videos the cameras have the videos' size, which the photos do not fill.
+            *[f"- /{parent_log_path}/camera_{i}/pinhole/image" for i in range(num_images) if show_videos],
         ],
         line_grid=rrb.archetypes.LineGrid3D(visible=False),
     )
@@ -343,61 +345,22 @@ class MultiViewCalibrationPostprocessor:
                 refined_depths_list.append(alignment_result.aligned_depth)
 
                 if self.config.geometry_config.verbose:
-                    cam_log_path: Path = self.parent_log_path / mv_pred.cam_name
-                    pinhole_log_path: Path = cam_log_path / "pinhole"
-                    rr.log(
-                        f"{pinhole_log_path}/refined_depth",
-                        rr.DepthImage(alignment_result.aligned_depth, meter=1),
-                        static=True,
-                    )
+                    log_multiview_depth(self.parent_log_path / mv_pred.cam_name / "pinhole" / "refined_depth", alignment_result.aligned_depth)
 
-        # Verbose logging: per-camera detail
+        pointcloud_depths: list[Float32[ndarray, "H W"]] | None = refined_depths_list if self.config.refine_depth_maps else None
+        # Verbose logging: each camera's pictures and its points, which the 3D view shows beside the fused mesh.
         if self.config.geometry_config.verbose:
-            for idx, mv_pred in enumerate(mv_pred_list):
-                depth_conf = depth_confidences[idx]
-                filtered_depth_map = np.where(depth_conf > 0, mv_pred.depth_map, 0)
-                cam_log_path = self.parent_log_path / mv_pred.cam_name
-                pinhole_log_path = cam_log_path / "pinhole"
-                log_pinhole(mv_pred.pinhole_param, cam_log_path=cam_log_path, image_plane_distance=0.05, static=True)
-                # Log RAW images, NOT .compress(). The Rerun 0.33 native viewer
-                # locks up (needs a force-quit) when rendering encoded images.
-                # Root cause (traced through the Rerun source): `.compress()` turns
-                # the image into an `EncodedImage` (PIL JPEG, media_type image/jpeg).
-                # In 0.33 the viewer no longer uploads encoded images straight to a
-                # texture — `EncodedImageVisualizer` routes them through the VIDEO
-                # decode pipeline as `VideoCodec::ImageSequence` (re_view_spatial
-                # visualizers/video/encoded_image.rs -> execute_video_stream_like ->
-                # video_stream_cache + SyncImageDecoder + bounded re_quota_channel),
-                # and that pipeline deadlocks. Reliably reproduced (compressed = hang,
-                # raw = render, every trial) on BOTH Linux x86_64 and macOS arm64 with
-                # `rerun file.rrd --screenshot-to`. The deadlock needs multiple encoded
-                # images shown in a multi-view blueprint (a 3D view that includes them
-                # + per-camera 2D views — exactly create_final_view); a single image or
-                # a flat 2D grid does not reliably trigger it. Raw rr.Image and
-                # DepthImage (which skip the video pipeline) always render. Format-
-                # agnostic (PNG EncodedImage hangs too), not PIL-specific. Pre-0.32
-                # didn't route encoded images through the video pipeline, so this "did
-                # not used to happen". Only `--mv-calibrator-config.geometry-config.verbose` breaks
-                # because it is the calibrator's sole source of encoded images. Raw is
-                # larger on the wire but renders reliably.
-                rr.log(
-                    f"{pinhole_log_path}/image",
-                    rr.Image(mv_pred.rgb_image, color_model=rr.ColorModel.RGB),
-                    static=True,
-                )
-                rr.log(
-                    f"{pinhole_log_path}/confidence",
-                    rr.Image(depth_conf, color_model=rr.ColorModel.L),
-                    static=True,
-                )
-                rr.log(f"{pinhole_log_path}/filtered_depth", rr.DepthImage(filtered_depth_map, meter=1), static=True)
-                rr.log(f"{pinhole_log_path}/depth", rr.DepthImage(mv_pred.depth_map, meter=1), static=True)
+            log_multiview_scene(
+                self.parent_log_path,
+                mv_pred_list,
+                depth_confidences,
+                point_budget=self.config.geometry_config.scene_point_budget,
+                pictures=True,
+                depths=pointcloud_depths,
+            )
 
         # Keep the cloud density responsive to the confidence control while
         # preserving the 150k viewer ceiling. Raw and refined depths share this path.
-        pointcloud_depths: list[Float32[ndarray, "H W"]] | None = (
-            refined_depths_list if self.config.refine_depth_maps else None
-        )
         filtered_output: tuple[
             Float32[ndarray, "sampled_points 3"], UInt8[ndarray, "sampled_points 3"]
         ] = mv_pred_to_filtered_pointcloud(
@@ -527,7 +490,7 @@ def log_calibration_results(
     for cam_idx, pinhole_param in enumerate(output.pinhole_param_list):
         cam_log_path: Path = parent_log_path / f"camera_{cam_idx}"
         log_pinhole(
-            pinhole_param,
+            pinhole_param if show_videos else picture_pinhole(pinhole_param),
             cam_log_path=cam_log_path,
             image_plane_distance=0.05,
             static=True,

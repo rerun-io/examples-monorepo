@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import cv2
@@ -7,9 +7,12 @@ import rerun as rr
 import rerun.blueprint as rrb
 from einops import rearrange
 from jaxtyping import Bool, Float32, Float64, Int64, UInt8
+from simplecv.camera_parameters import PinholeParameters, rescale_intri
+from simplecv.rerun_log_utils import log_pinhole
 
 from monopriors.depth_utils import clip_disparity, depth_edges_mask, depth_to_disparity, depth_to_points, inverse_depth_edges_mask
 from monopriors.models.metric_depth import MetricDepthPrediction
+from monopriors.models.multiview.multiview_model import MultiviewPred
 from monopriors.models.relative_depth import RelativeDepthPrediction
 from monopriors.models.stereo_depth import StereoDepthPrediction
 from monopriors.models.surface_normal.base_normal_model import SurfaceNormalPrediction
@@ -235,6 +238,69 @@ def photo_texture(rgb_hw3: UInt8[np.ndarray, "h w 3"]) -> UInt8[np.ndarray, "th 
     if shrink == 1.0:
         return rgb_hw3
     return np.asarray(cv2.resize(rgb_hw3, (round(width * shrink), round(height * shrink)), interpolation=cv2.INTER_AREA), dtype=np.uint8)
+
+
+MAX_DEPTH_SIDE: int = 640
+"""Longest side of a multi-view depth picture. The models predict 518 pixels or fewer; a photo-sized map only repeats them."""
+
+
+def picture_pinhole(pinhole: PinholeParameters) -> PinholeParameters:
+    """The camera of the photo as ``photo_texture`` reduces it, so that the picture fills its image plane in 3D."""
+    height, width = pinhole.intrinsics.height, pinhole.intrinsics.width
+    assert height is not None and width is not None
+    shrink: float = min(1.0, MAX_TEXTURE_SIDE / max(height, width))
+    return replace(pinhole, intrinsics=rescale_intri(pinhole.intrinsics, target_width=round(width * shrink), target_height=round(height * shrink)))
+
+
+def log_multiview_depth(entity_path: Path, depth: Float32[np.ndarray, "h w"]) -> None:
+    """Log one view's photo-sized depth as a picture of ``MAX_DEPTH_SIDE``, in half precision."""
+    v, u, _ = sample_grid(depth.shape[0], depth.shape[1], MAX_DEPTH_SIDE)
+    log_depth_map(entity_path, depth[v, u], half_precision=True)
+
+
+def log_multiview_pictures(camera_path: Path, mv_pred: MultiviewPred, keep: UInt8[np.ndarray, "h w"]) -> None:
+    """Log one view's camera, photo, depth, and the mask (0 or 255) of the pixels kept for geometry."""
+    log_pinhole(picture_pinhole(mv_pred.pinhole_param), cam_log_path=camera_path, image_plane_distance=0.05, static=True)
+    v, u, _ = sample_grid(keep.shape[0], keep.shape[1], MAX_DEPTH_SIDE)
+    rr.log(f"{camera_path}/pinhole/image", rr.Image(photo_texture(mv_pred.rgb_image)).compress(jpeg_quality=90), static=True)
+    rr.log(f"{camera_path}/pinhole/confidence", rr.Image(keep[v, u], color_model=rr.ColorModel.L), static=True)
+    log_multiview_depth(camera_path / "pinhole" / "depth", mv_pred.depth_map)
+    log_multiview_depth(camera_path / "pinhole" / "filtered_depth", np.where(keep > 0, mv_pred.depth_map, np.float32(0.0)))
+
+
+def log_multiview_scene(
+    parent_log_path: Path,
+    mv_preds: list[MultiviewPred],
+    keep: list[UInt8[np.ndarray, "h w"]],
+    *,
+    point_budget: int,
+    pictures: bool,
+    depths: list[Float32[np.ndarray, "h w"]] | None = None,
+) -> None:
+    """Log every camera of a multi-view prediction with its part of the scene as points in the photo's colours.
+
+    The points are logged and not left to the viewer: it would unproject every pixel of the photo-sized depth maps (16 million
+    for 8 photos of 1920 x 1080), of which the model predicted a tenth, and colour them by depth.
+
+    Args:
+        parent_log_path: Root entity of the scene.
+        mv_preds: One prediction per photo.
+        keep: Mask (0 or 255) of the pixels of each view that may give a point.
+        point_budget: About this many points in total, evenly spread over the kept pixels of all views.
+        pictures: Also log each view's photo, depth and mask.
+        depths: Depth of the points, one per photo; None takes the predicted depth.
+    """
+    step: float = max(1.0, float(np.sqrt(sum(np.count_nonzero(mask) for mask in keep) / point_budget)))
+    for mv_pred, mask, depth in zip(mv_preds, keep, depths or [mv_pred.depth_map for mv_pred in mv_preds], strict=True):
+        camera_path: Path = parent_log_path / mv_pred.cam_name
+        if pictures:
+            log_multiview_pictures(camera_path, mv_pred, mask)
+        else:
+            log_pinhole(mv_pred.pinhole_param, cam_log_path=camera_path, image_plane_distance=0.05, static=True)
+        K_33 = np.asarray(mv_pred.pinhole_param.intrinsics.k_matrix, dtype=np.float32)
+        surface: Bool[np.ndarray, "h w"] = (mask > 0) & np.isfinite(depth) & (depth > 0.0)
+        cloud: rr.Points3D = surface_cloud(depth, K_33, mv_pred.rgb_image, surface, max_side=max(1, round(max(depth.shape) / step)), radius=0.75)
+        rr.log(f"{camera_path}/points", cloud, static=True)
 
 
 def surface_mesh(
