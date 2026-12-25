@@ -323,14 +323,20 @@ class MultiviewPred:
     pinhole_param: PinholeParameters
     valid_mask: Bool[ndarray, "H W"] | None = None
     """Pixels the backend vouches for; None keeps every pixel."""
+    camera_refined: bool | None = None
+    """Whether the backend's refinement step reached this camera (``dmap``); None for a backend without such a step."""
 
 
 def generate_multiview_pred(
     pred_class: MultiviewModelPredictions,
-    img_tensors: Float32[Tensor, "num_img 3 resized_h resized_w"],
+    img_tensors: Float32[Tensor, "num_img 3 resized_h resized_w"] | None,
     rgb_list: list[UInt8[ndarray, "original_h original_w 3"]],
     metadata_list: list[PreprocessingMetadata] | None = None,
 ) -> list[MultiviewPred]:
+    """Split one scene into a prediction per photo, in photo pixels.
+
+    ``img_tensors`` is the model's input batch, which gives ``rgb_image`` its colours; without it the photos keep theirs.
+    """
     batch_size: int = pred_class.depth.shape[0]
     if batch_size != 1:
         raise ValueError(f"generate_multiview_pred supports a batch of one scene, got {batch_size}.")
@@ -345,14 +351,6 @@ def generate_multiview_pred(
     intrinsics: Float32[ndarray, "num_cams 3 3"] = pred_class.intrinsic[0]
     cam_T_world: Float32[ndarray, "num_cams 3 4"] = pred_class.cam_T_world_b34[0]
 
-    # Get colors from original images and reshape them to match points
-    processed_img_batch: Float32[ndarray, "num_cams 3 resized_h resized_w"] = img_tensors.numpy(force=True)
-    # Rearrange to match point shape expectation
-    processed_img_batch: Float32[ndarray, "num_cams resized_h resized_w 3"] = rearrange(
-        processed_img_batch,
-        "num_cams C resized_h resized_w -> num_cams resized_h resized_w C",
-    )
-
     def per_camera(batch: Shaped[ndarray, "num_cams ..."]) -> list[Shaped[ndarray, "..."]]:
         """Split a per-camera batch into views, without the padding preprocessing added."""
         if not metadata_list:
@@ -360,7 +358,9 @@ def generate_multiview_pred(
         return [remove_padding_from_prediction(view, metadata) for view, metadata in zip(batch, metadata_list, strict=True)]
 
     depth_maps: list[Float32[ndarray, "H W 1"]] = per_camera(depth_map_batch)
-    processed_imgs: list[Float32[ndarray, "H W 3"]] = per_camera(processed_img_batch)
+    processed_imgs: list[Float32[ndarray, "H W 3"]] | None = (
+        None if img_tensors is None else per_camera(rearrange(img_tensors.numpy(force=True), "num_cams c h w -> num_cams h w c"))
+    )
     depth_confs: list[Float32[ndarray, "H W"]] | None = None if depth_conf_batch is None else per_camera(depth_conf_batch)
     valid_masks: list[Bool[ndarray, "H W"]] | None = None if valid_mask_batch is None else per_camera(valid_mask_batch)
     if metadata_list:
@@ -381,7 +381,6 @@ def generate_multiview_pred(
     def materialize_prediction(idx: int) -> MultiviewPred:
         intri = intrinsics[idx]
         extri = cam_T_world[idx]
-        processed_img = processed_imgs[idx]
         original_img = rgb_list[idx]
         depth_map = depth_maps[idx]
         cam_name: str = f"camera_{idx}"
@@ -391,27 +390,30 @@ def generate_multiview_pred(
             fl_y=float(intri[1, 1]),
             cx=float(intri[0, 2]),
             cy=float(intri[1, 2]),
-            width=processed_img.shape[1],
-            height=processed_img.shape[0],
+            width=depth_map.shape[1],
+            height=depth_map.shape[0],
         )
         extri_param: Extrinsics = Extrinsics(cam_R_world=extri[:, :3], cam_t_world=extri[:, 3])
 
         pinhole_param = PinholeParameters(name=cam_name, intrinsics=intri_param, extrinsics=extri_param)
 
         depth_map = depth_map.squeeze()
-        processed_min: float = float(processed_img.min())
-        processed_range: float = float(processed_img.max()) - processed_min
-        normalized: Float32[ndarray, "resized_h resized_w 3"] = (
-            (processed_img - processed_min) / processed_range
-            if processed_range > 0.0
-            else np.clip(processed_img, 0.0, 1.0)
-        )
-        lowres_rgb: UInt8[ndarray, "resized_h resized_w 3"] = (normalized * 255).clip(0, 255).astype(np.uint8)
-        rgb_image: UInt8[ndarray, "orig_h orig_w 3"] = cv2.resize(
-            lowres_rgb,
-            (original_img.shape[1], original_img.shape[0]),
-            interpolation=cv2.INTER_LINEAR,
-        )
+        rgb_image: UInt8[ndarray, "orig_h orig_w 3"] = original_img
+        if processed_imgs is not None:
+            processed_img: Float32[ndarray, "resized_h resized_w 3"] = processed_imgs[idx]
+            processed_min: float = float(processed_img.min())
+            processed_range: float = float(processed_img.max()) - processed_min
+            normalized: Float32[ndarray, "resized_h resized_w 3"] = (
+                (processed_img - processed_min) / processed_range
+                if processed_range > 0.0
+                else np.clip(processed_img, 0.0, 1.0)
+            )
+            lowres_rgb: UInt8[ndarray, "resized_h resized_w 3"] = (normalized * 255).clip(0, 255).astype(np.uint8)
+            rgb_image = cv2.resize(
+                lowres_rgb,
+                (original_img.shape[1], original_img.shape[0]),
+                interpolation=cv2.INTER_LINEAR,
+            )
 
         original_wh: tuple[int, int] = (original_img.shape[1], original_img.shape[0])
         # INTER_NEAREST keeps confidence and mask values from blending across depth edges.

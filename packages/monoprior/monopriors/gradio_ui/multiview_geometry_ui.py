@@ -1,7 +1,7 @@
 """Gradio UI for multi-view geometry prediction.
 
 Provides an interactive web interface for running a multi-view geometry
-predictor (VGGT, G3T or LoopMap) on multiple images to produce oriented camera
+predictor (VGGT, G3T, LoopMap or DMap) on multiple images to produce oriented camera
 poses, depth maps, and confidence masks. The left panel holds image inputs,
 a run button, and a config accordion; the right panel streams results into
 an embedded Rerun viewer.
@@ -46,6 +46,8 @@ from monopriors.models.multiview.multiview_predictor import (
     MULTIVIEW_MODEL_NAMES,
     CheckpointUnavailableError,
     MultiviewPredictorConfig,
+    UnsupportedPhotosError,
+    unrefined_cameras_note,
 )
 
 EXAMPLE_DATA_DIR: Final[Path] = Path(__file__).resolve().parents[2] / "data" / "examples" / "multiview"
@@ -137,9 +139,9 @@ def _prepare_request(
 
     Args:
         img_files: Uploaded image paths.
-        model_name: Multi-view model backend (``loopmap``, ``vggt`` or ``g3t``).
+        model_name: Multi-view model backend (``loopmap``, ``vggt``, ``g3t`` or ``dmap``).
         keep_top_percent: Percentage of highest-confidence pixels retained (1-100), and the share of the
-            point budget. LoopMap has no confidence: it keeps every non-edge pixel and this sets only the budget.
+            point budget. LoopMap and DMap have no confidence: they keep every non-edge pixel and this sets only the budget.
         preprocessing_mode: Image preprocessing strategy ('crop' or 'pad').
         verbose: Whether to log per-camera detail.
     """
@@ -223,7 +225,7 @@ def multiview_geometry_fn(
                     multiview_predictor=multiview_predictor,
                     config=request.geometry_config,
                 )
-        except CheckpointUnavailableError as error:
+        except (CheckpointUnavailableError, UnsupportedPhotosError) as error:
             # Gradio shows only a gr.Error's message; any other exception becomes a bare "Error" toast.
             raise gr.Error(str(error)) from error
 
@@ -254,7 +256,7 @@ def multiview_geometry_fn(
                 )
                 rr.log(f"{pinhole_log_path}/depth", rr.DepthImage(mv_pred.depth_map, meter=1), static=True)
 
-    yield stream.read(), "Multiview geometry complete"
+    yield stream.read(), " · ".join(filter(None, ("Multiview geometry complete", unrefined_cameras_note([mv_pred.camera_refined for mv_pred in result.mv_pred_list]))))
 
 
 def _switch_to_outputs():
@@ -307,12 +309,13 @@ def main() -> gr.Blocks:
                         with gr.Accordion("Config", open=False):
                             model_dropdown = gr.Dropdown(
                                 label="Model",
+                                info="dmap refines LoopMap's cameras; the depth stays LoopMap's, so doubled surfaces stay.",
                                 choices=MULTIVIEW_MODEL_NAMES,
                                 value=DEFAULT_PREDICTOR_CONFIG.model_name,
                             )
                             keep_top_percent_slider = gr.Slider(
                                 label="Keep Top Percent (confidence and point density)",
-                                info="LoopMap has no confidence: it keeps all non-edge pixels, and this sets only the point density.",
+                                info="LoopMap and DMap have no confidence: they keep all non-edge pixels, and this sets only the point density.",
                                 minimum=1.0,
                                 maximum=100.0,
                                 step=1.0,
@@ -320,6 +323,7 @@ def main() -> gr.Blocks:
                             )
                             preprocessing_radio = gr.Radio(
                                 label="Preprocessing Mode",
+                                info="No effect with dmap: it reads the photos themselves.",
                                 choices=IMAGE_PREPROCESSING_MODES,
                                 value=DEFAULT_GEOMETRY_CONFIG.preprocessing_mode,
                             )

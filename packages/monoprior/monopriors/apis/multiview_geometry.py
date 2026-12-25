@@ -1,7 +1,7 @@
 """Multi-view geometry prediction node.
 
 Provides a self-contained API for running a multi-view geometry predictor
-(VGGT, gravity-aligned G3T, or looped LoopMap) to produce oriented camera
+(VGGT, gravity-aligned G3T, looped LoopMap, or DMap) to produce oriented camera
 poses, depths, confidences, and intrinsics from a list of RGB images.
 This is the first node in the multi-view calibration pipeline.
 
@@ -40,10 +40,10 @@ class MultiviewGeometryConfig:
     keep_top_percent: int | float = 30.0
     """Percentage of high-confidence pixels retained after filtering.
     Value in [1, 100]; e.g. 30 keeps the top 30% and uses up to 30% of the
-    bounded point-cloud budget. A backend without confidence (LoopMap) keeps
+    bounded point-cloud budget. A backend without confidence (LoopMap, DMap) keeps
     its valid pixels and only the point-cloud budget changes."""
     preprocessing_mode: ImagePreprocessingMode = "pad"
-    """Image preprocessing strategy for this inference run."""
+    """Image preprocessing strategy for this inference run; no effect with dmap, which reads the photos themselves."""
     center_method: CenterMethod = "none"
     """How to center canonicalized camera poses after backend inference."""
     verbose: bool = False
@@ -67,7 +67,7 @@ class MultiviewGeometryResult:
     """Oriented multi-view predictions (poses, depths, confidences, intrinsics)."""
     depth_confidences: list[UInt8[ndarray, "H W"]]
     """Binary masks (0 or 255) of the pixels kept for geometry (``depth_keep_mask``): the top confidence
-    percentile within the backend's valid pixels, or, for a backend without confidence (LoopMap), every
+    percentile within the backend's valid pixels, or, for a backend without confidence (LoopMap, DMap), every
     valid pixel."""
 
 

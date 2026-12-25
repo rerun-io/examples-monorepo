@@ -77,13 +77,15 @@ Recovers camera poses and dense depth from unposed image collections. The common
 
 | Predictor class | Model | Source |
 |---|---|---|
-| `MultiviewPredictor` | LoopMap (default), VGGT, or gravity-aligned G3T | Selected by `MultiviewPredictorConfig.model_name` |
+| `MultiviewPredictor` | LoopMap (default), VGGT, gravity-aligned G3T, or DMap (LoopMap with refined cameras) | Selected by `MultiviewPredictorConfig.model_name` |
 
 Output: one `MultiviewPred` per camera containing RGB, depth, confidence, and calibrated intrinsics/extrinsics. Point clouds are materialized separately from these predictions.
 
 Each backend declares its input grid (`input_size`, `patch_size`): VGGT and G3T take 518 px on patch 14, LoopMap 512 px on patch 16.
 
 **LoopMap** ([facebookresearch/loopmap](https://github.com/facebookresearch/loopmap), weights `facebook/loopmap` pinned to a revision, FAIR noncommercial licence, gated) is a post-trained VGGT-Ω that runs its aggregator several times. It is the default backend of `MultiviewPredictorConfig`, the CLIs and both Gradio apps; without access to the gated weights, loading fails with a message that names the repo and says how to pick `vggt` instead. `MultiviewPredictorConfig.loopmap` sets the pass count (default 4, exactly 4 passes) and opt-in adaptive stopping (stops early once the latent tokens settle; `loops` is then the upper bound); both are read per call, so changing them reuses the loaded model. LoopMap's `accelerate` / `memory_efficient` presets are fixed at load, and a change reloads the predictor (each backend names its load-time settings in `load_settings`). LoopMap has no confidence head: its predictions carry `confidence_mask=None` and a `valid_mask` that drops depth edges, and `run_multiview_geometry` keeps every valid pixel instead of a confidence percentile. Like VGGT it predicts no gravity, so up is estimated from the cameras (the base-class default; only G3T keeps its predicted gravity). Where gravity from the model is required, use G3T: `calibrate_synced_videos --gravity model` accepts only `g3t`, and exo-calib uses G3T on purpose. LoopMap's Triton kernels find `ptxas` through the activated pixi environment: run it with `pixi run` (or direnv), since the env's Python started without activation fails Triton's probe on Blackwell and falls back to slower PyTorch kernels. At load the backend prints which kernel backend `accelerate` resolved to, and warns on CUDA when it is not Triton.
+
+**DMap** (`recipes/dmap-src`, `dmap_refinement.py`) reads the photos themselves, so its backend derives from `MultiviewBackend` directly; the other three derive from `ResizedBatchBackend`, which resizes the photos to the model's grid. One LoopMap run (four passes, full-precision weights; `config.loopmap` does not apply) gives the starting cameras, the depth and the features that DMap's matcher reads. `matched_inputs` matches the photos and `register` solves poses, focal lengths and a depth per matched pixel; the principal point stays at the image centre. `combine` keeps LoopMap's depth, scaled per photo by the median ratio to DMap's: it has more pixels and is about as accurate within a photo. DMap's own depth agrees better between photos, but is not returned. `MultiviewPredictorConfig.dmap.focal` is read per call: a focal length per photo (default) is better on camera rigs, a shared one is slightly better for one fixed-zoom camera. DMap solves only the photos it can link (a 16th of a photo matched with confidence); the others keep LoopMap's camera, moved into the refined world by the similarity between the two solutions, and have `camera_refined=False`.
 
 ### Depth completion
 
@@ -170,7 +172,7 @@ monopriors/
     marigold_v2.py                # Marigold V2 backbone behind three families
     marigold_v2_engine.py         # Its TensorRT engine: export, quantization, build, runtime
     moge_v2/                      # MoGe V2 torch and TensorRT predictors
-    multiview/                    # LoopMap/VGGT/G3T multi-view geometry
+    multiview/                    # LoopMap/VGGT/G3T/DMap multi-view geometry
     depth_completion/             # PromptDA depth completion
     monoprior/                    # Composite model (depth + normals)
       monoprior_models.py         # MonoPriorModel / DsineAndUnidepth

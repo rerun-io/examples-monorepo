@@ -46,6 +46,8 @@ from monopriors.models.multiview.multiview_predictor import (
     MULTIVIEW_MODEL_NAMES,
     CheckpointUnavailableError,
     MultiviewPredictorConfig,
+    UnsupportedPhotosError,
+    unrefined_cameras_note,
 )
 
 EXAMPLE_DATA_DIR: Final[Path] = Path(__file__).resolve().parents[2] / "data" / "examples" / "multiview"
@@ -81,9 +83,9 @@ def _prepare_request(
 
     Args:
         img_files: Uploaded image paths.
-        model_name: Multi-view model backend (``loopmap``, ``vggt`` or ``g3t``).
+        model_name: Multi-view model backend (``loopmap``, ``vggt``, ``g3t`` or ``dmap``).
         keep_top_percent: Percentage of highest-confidence pixels retained (1-100), and the share of the
-            point budget. LoopMap has no confidence: it keeps every non-edge pixel and this sets only the budget.
+            point budget. LoopMap and DMap have no confidence: they keep every non-edge pixel and this sets only the budget.
         refine_depth_maps: Whether to run MoGe depth refinement.
         segment_people: Whether to run SAM3 person segmentation.
         preprocessing_mode: Image preprocessing strategy ("crop" or "pad").
@@ -186,7 +188,7 @@ def multiview_calibration_fn(
                     seg_predictor=auxiliary_models.seg_predictor,
                     moge_predictor=auxiliary_models.moge_predictor,
                 )
-        except CheckpointUnavailableError as error:
+        except (CheckpointUnavailableError, UnsupportedPhotosError) as error:
             # Gradio shows only a gr.Error's message; any other exception becomes a bare "Error" toast.
             raise gr.Error(str(error)) from error
         log_calibration_results(
@@ -196,7 +198,7 @@ def multiview_calibration_fn(
             timeline=TIMELINE,
         )
     point_count: int = len(calibration_result.pcd.points)
-    yield stream.read(), f"Calibration complete · {point_count:,} points"
+    yield stream.read(), " · ".join(filter(None, (f"Calibration complete · {point_count:,} points", unrefined_cameras_note(calibration_result.camera_refined))))
 
 
 def _switch_to_outputs():
@@ -253,12 +255,13 @@ def main() -> gr.Blocks:
                         with gr.Accordion("Config", open=False):
                             model_dropdown = gr.Dropdown(
                                 label="Multi-view Model",
+                                info="dmap refines LoopMap's cameras; the depth stays LoopMap's, so doubled surfaces stay.",
                                 choices=MULTIVIEW_MODEL_NAMES,
                                 value=DEFAULT_CALIBRATOR_CONFIG.predictor_config.model_name,
                             )
                             keep_top_percent_slider = gr.Slider(
                                 label="Keep Top Percent (confidence and point density)",
-                                info="LoopMap has no confidence: it keeps all non-edge pixels, and this sets only the point density.",
+                                info="LoopMap and DMap have no confidence: they keep all non-edge pixels, and this sets only the point density.",
                                 minimum=1.0,
                                 maximum=100.0,
                                 step=1.0,
@@ -274,6 +277,7 @@ def main() -> gr.Blocks:
                             )
                             preprocessing_radio = gr.Radio(
                                 label="Preprocessing Mode",
+                                info="No effect with dmap: it reads the photos themselves.",
                                 choices=IMAGE_PREPROCESSING_MODES,
                                 value=DEFAULT_CALIBRATOR_CONFIG.geometry_config.preprocessing_mode,
                             )

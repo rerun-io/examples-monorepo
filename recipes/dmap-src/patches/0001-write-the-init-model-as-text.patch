@@ -1,0 +1,34 @@
+diff --git a/src/dmap/pipeline/init.py b/src/dmap/pipeline/init.py
+index 7bc1b03..cab1a9a 100644
+--- a/src/dmap/pipeline/init.py
++++ b/src/dmap/pipeline/init.py
+@@ -294,27 +294,10 @@ def write_sparse(
+     per_image: bool,
+     labels=None,
+ ) -> Path:
+-    """COLMAP init: per-image K or one shared median K and size (id 1), binary.
++    """COLMAP init: per-image K or one shared median K and size (id 1), as text.
+     `labels`: one camera per label, each its own views' median (`pinhole_cameras`)."""
+     cams, ids = pinhole_cameras(K, size_wh, per_image=per_image, labels=labels)
+-    import pycolmap as pc
+-
+-    model = pc.Reconstruction()
+-    for cid, w, h, *params in cams:
+-        rounded = [float(f"{x:.6f}") for x in params]
+-        cam = pc.Camera(
+-            camera_id=cid, model="PINHOLE", width=w, height=h, params=rounded
+-        )
+-        model.add_camera_with_trivial_rig(cam)
+-    for i, (name, T, cid) in enumerate(zip(names, cam_from_world, ids), 1):
+-        q = quaternion_from_rotation(T[:3, :3])
+-        rotation = pc.Rotation3d(np.array([float(f"{x:.9f}") for x in np.roll(q, -1)]))
+-        pose = pc.Rigid3d(rotation, np.array([float(f"{x:.9f}") for x in T[:3, 3]]))
+-        image = pc.Image(image_id=i, camera_id=cid, name=name)
+-        model.add_image_with_trivial_frame(image, pose)
+-    out.mkdir(parents=True, exist_ok=True)
+-    model.write_binary(str(out))
+-    return out
++    return write_text_model(out, names, cam_from_world, cams, ids, points=False)
+ 
+ 
+ def square_pixels(K: np.ndarray) -> np.ndarray:
