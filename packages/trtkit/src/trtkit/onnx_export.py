@@ -201,6 +201,7 @@ def export_onnx(
     rewrite: Callable[[Any], object] | None = None,
     opset_version: int | None = None,
     custom_translation_table: Mapping[Any, Callable[..., object]] | None = None,
+    keep_weights: bool = False,
 ) -> None:
     """Export a model to ONNX with the strongly-typed-TRT recipe.
 
@@ -235,11 +236,15 @@ def export_onnx(
             need a newer operator (ONNX ``DeformConv`` is opset 19+).
         custom_translation_table: Dynamo ONNX lowerings for ops the exporter does not translate itself
             (``torch.onnx.export``'s ``custom_translation_table``).
+        keep_weights: Keep every weight as the module holds it, under its own name. By default the dynamo exporter folds the
+            ``Transpose`` of a linear layer into a weight that is already in the compute dtype and drops the name, which
+            :func:`trtkit.onnx_qdq.quantize_qdq` needs. For a model that is exported in its own low-precision dtype and
+            quantized next.
 
     Raises:
         ValueError: If ``compute_dtype`` is not fp16/bf16/None, both
             ``dynamic_batch_max`` and ``dynamic_dims`` are given, or
-            ``dynamic_dims`` is given to the torchscript exporter.
+            ``dynamic_dims`` or ``keep_weights`` is given to the torchscript exporter.
     """
     if compute_dtype not in (None, torch.float16, torch.bfloat16):
         raise ValueError(f"compute_dtype must be float16, bfloat16, or None, got {compute_dtype}.")
@@ -249,6 +254,8 @@ def export_onnx(
         raise ValueError("dynamic_dims needs the dynamo exporter (torch.export Dims); the torchscript exporter takes dynamic_batch_max only.")
     if exporter == "torchscript" and (opset_version is not None or custom_translation_table is not None):
         raise ValueError("opset_version and custom_translation_table are dynamo exporter options.")
+    if exporter == "torchscript" and keep_weights:
+        raise ValueError("keep_weights is a dynamo exporter option.")
     # bf16 Conv/ConvTranspose only exist in ONNX from opset 22; below that,
     # TRT parsers accept the invalid graph and silently miscompile it. 18 is
     # the dynamo baseline for everything else; TRT 11 parses up to 24.
@@ -259,6 +266,8 @@ def export_onnx(
     export_model: torch.nn.Module = _AutocastWrapper(inner, compute_dtype).eval() if compute_dtype is not None else model
 
     kwargs: dict[str, object] = {}
+    if keep_weights:
+        kwargs["optimize"] = False  # done below, without the folding
     if custom_translation_table is not None:
         kwargs["custom_translation_table"] = dict(custom_translation_table)
     if exporter == "torchscript":
@@ -290,16 +299,22 @@ def export_onnx(
     tmp_path: Path = tmp_dir / out_path.name
     try:
         with torch.inference_mode():
-            export_fn(
+            program: Any = export_fn(
                 export_model,
                 example_inputs,
-                str(tmp_path),
+                None if keep_weights else str(tmp_path),
                 input_names=input_names,
                 output_names=output_names,
                 opset_version=opset_version,
                 dynamo=exporter == "dynamo",
                 **kwargs,
             )
+        if keep_weights:
+            from onnxscript.optimizer import optimize_ir
+
+            # None leaves the choice to the optimizer.
+            optimize_ir(program.model, should_fold=lambda node: False if node.op_type == "Transpose" else None)
+            program.save(str(tmp_path), external_data=True)
         if rewrite is not None:
             import onnx
 

@@ -3,10 +3,11 @@ name = "viewnext-rerun"
 version = "0.1.0"
 description = "Generate novel views with ViewNeXt and inspect them in Rerun"
 requires-python = ">=3.12"
-dependencies = ["simplecv"]
+dependencies = ["simplecv", "trtkit"]
 
 [tool.uv.sources]
 simplecv = { path = "../simplecv", editable = true }
+trtkit = { path = "../trtkit", editable = true }
 
 [build-system]
 requires = ["hatchling"]

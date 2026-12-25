@@ -10,6 +10,8 @@ ONNX exports) zero-pad up to their baked batch.
 """
 
 import math
+import mmap
+import platform
 from pathlib import Path
 from typing import Any, Self, cast
 
@@ -17,6 +19,14 @@ import torch
 from torch import Tensor
 
 from trtkit.base import RuntimeSpec, TensorSpec, validate_runtime_inputs
+
+
+def _read_plan(path: Path) -> bytes | mmap.mmap:
+    """The engine file, which can be 13 GB, without a copy in host RAM. On aarch64 a copy is much faster: memory-mapped transfers to the GPU crawl."""
+    if platform.machine() == "aarch64":
+        return path.read_bytes()
+    with path.open("rb") as plan:
+        return mmap.mmap(plan.fileno(), 0, access=mmap.ACCESS_READ)
 
 
 class _TrtEngine:
@@ -35,7 +45,7 @@ class _TrtEngine:
         import tensorrt
 
         self._trt: Any = cast(Any, tensorrt)  # the compiled bindings have incomplete stubs
-        engine: Any = self._trt.Runtime(self._trt.Logger(self._trt.Logger.WARNING)).deserialize_cuda_engine(engine_path.expanduser().read_bytes())
+        engine: Any = self._trt.Runtime(self._trt.Logger(self._trt.Logger.WARNING)).deserialize_cuda_engine(_read_plan(engine_path.expanduser()))
         strategy: Any = (
             self._trt.ExecutionContextAllocationStrategy.USER_MANAGED if user_managed_memory else self._trt.ExecutionContextAllocationStrategy.STATIC
         )
