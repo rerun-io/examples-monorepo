@@ -1,0 +1,47 @@
+# DMap (cvg/dmap @ 0892180): dense matching on a feed-forward model's features and dense bundle adjustment, installed
+# as the `dmap` and `dsolve` packages without pip. Pure Python: the Triton kernels are generated and compiled at first
+# use and cached per machine (DMAP_CACHE_DIR, TRITON_CACHE_DIR). Consumer: monopriors' `dmap` multi-view backend.
+# Upstream declares torch >= 2.13; the workspace is on 2.12, where the backend's integration tests cover the GPU path.
+# DMap checks LoopMap's sources by hash: bump it together with the `loopmap` pin in pixi.toml.
+# Patches:
+#   0001 dependency swap: `write_sparse` writes the starting cameras as COLMAP text instead of through pycolmap (dmap
+#        reads both formats with its own reader). conda-forge's pycolmap would sit beside ai-demos' colmap-caspar in the
+#        "stages" solve group. dmap's own CLI (`dmap reconstruct`) still exports through pycolmap, which is not installed.
+#   0002 torch 2.12: above 512 camera unknowns (about 73 photos) the solver asks torch for its cuBLAS workspace size,
+#        which only torch >= 2.13 reports. The patch measures it with dsolve's own probe instead. Drop it when the
+#        workspace is on torch 2.13.
+package:
+  name: dmap-src
+  version: "0.1.0.0892180"
+
+source:
+  url: https://github.com/cvg/dmap/archive/0892180871eaa7649a23ee60dcfd4cb47fda86af.tar.gz
+  sha256: 280b7a176e607b972c729ede468fe86d73846c60f4af47a95a0ecae8bf835824
+  patches:
+    - patches/0001-write-the-init-model-as-text.patch
+    - patches/0002-measure-the-cublas-workspace-on-torch-2.12.patch
+
+build:
+  number: 0
+  noarch: python
+  script:
+    # pixi-build reuses the host prefix between rebuilds: clear the targets or cp nests a second copy.
+    - rm -rf "$SP_DIR/dmap" "$SP_DIR/dsolve"
+    - mkdir -p "$SP_DIR"
+    - cp -r src/dmap "$SP_DIR/dmap"
+    - cp -r dsolve/src/dsolve "$SP_DIR/dsolve"
+
+requirements:
+  host:
+    - python 3.12.*
+  # Imports torch, triton, numpy, scipy, opencv, pillow, pyyaml and (LoopMap backend) loopmap; the consuming feature
+  # supplies them.
+  run:
+    - python >=3.12
+
+about:
+  homepage: https://github.com/cvg/dmap
+  license_file:
+    - LICENSE
+    - NOTICE
+  summary: DMap dense matching and bundle adjustment (0892180), import names `dmap` and `dsolve`

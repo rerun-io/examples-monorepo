@@ -323,6 +323,14 @@ class MultiviewPred:
     pinhole_param: PinholeParameters
     valid_mask: Bool[ndarray, "H W"] | None = None
     """Pixels the backend vouches for; None keeps every pixel."""
+    camera_refined: bool | None = None
+    """Whether the backend's refinement step reached this camera (``dmap``); None for a backend without such a step."""
+
+
+def unrefined_cameras_note(camera_refined: list[bool | None]) -> str:
+    """A sentence that names the cameras DMap left out, for a log or a status line; empty when there are none."""
+    left_out: list[str] = [f"camera_{index} (photo {index + 1})" for index, refined in enumerate(camera_refined) if refined is False]
+    return f"DMap could not link {', '.join(left_out)} to the other photos: not refined, LoopMap's camera is kept." if left_out else ""
 
 
 def generate_multiview_pred(

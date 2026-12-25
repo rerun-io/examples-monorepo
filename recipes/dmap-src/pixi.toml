@@ -1,0 +1,6 @@
+[package]
+name = "dmap-src"
+version = "0.1.0.0892180"
+
+[package.build]
+backend = { name = "pixi-build-rattler-build", version = "*" }

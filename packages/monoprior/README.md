@@ -58,6 +58,19 @@ The multi-view tools and both Gradio apps default to LoopMap
 pick another backend with `--predictor-config.model-name vggt` (or `g3t`, which predicts gravity). Code and
 weights are under the FAIR Noncommercial Research License.
 
+`--predictor-config.model-name dmap` refines LoopMap's cameras with [DMap](https://github.com/cvg/dmap): dense matches
+from LoopMap's own features, then dense bundle adjustment. It needs a CUDA GPU and two photos or more. It helps when
+the photos overlap well; when they share little, LoopMap alone is often better.
+
+- **Use it when you need better cameras; the point cloud is not cleaner than LoopMap's.** The depth stays LoopMap's:
+  DMap changes one scale per photo, not the shape. Where two photos disagree about a surface, you still see it twice.
+- **Focal lengths.** Each photo gets its own, as a camera rig needs. For photos from one camera with a fixed zoom,
+  `--predictor-config.dmap.focal shared` is a little more accurate.
+- **Photos that DMap cannot link** to the others keep LoopMap's camera. The run names them (`camera_0` is photo 1),
+  both apps show them in the status line, and `MultiviewPred.camera_refined` is False.
+- **All photos need one shape** (width-to-height ratio); the backend refuses a mix.
+- **The first run on a machine** compiles DMap's kernels, which takes about a minute.
+
 ### Marigold V2
 [Marigold V2](https://github.com/huawei-bayerlab/marigold-v2) gives depth, see-through depth (the scene behind glass),
 normals and albedo, one model step each, from one shared backbone. Choose it as `marigold-v2`,
