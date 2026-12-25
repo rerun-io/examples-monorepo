@@ -509,3 +509,9 @@ def test_dataset_camera_sources_skip_estimated_environment_logging(
     assert "/world/gt/coco133_xyz" in stats_result.stdout
     assert "/world/exo/cam0/pinhole/gt/coco133_uv" in stats_result.stdout
     assert "/world/ego/hololens_kv5h72/pinhole/pred/coco133_uv/projected" in stats_result.stdout
+
+
+def test_the_calibrator_stays_on_loopmap() -> None:
+    """monopriors' default, DMap, is not installed here, and it cannot use the stretched calibration frames."""
+    assert MultiViewCalibratorConfig().predictor_config.model_name == "dmap"
+    assert RRDPipelineConfig.__dataclass_fields__["calib_config"].default_factory().predictor_config.model_name == "loopmap"

@@ -51,7 +51,7 @@ Translates between Gradio widgets and the API layer. Manages model caches and st
 
 **What lives here:**
 - `MultiviewCalibrationRequest` -- immutable snapshot of uploaded images and every widget value for one run
-- `PREDICTOR_CACHE` -- atomic, single-resident LoopMap/VGGT/G3T predictor cache keyed by the backend's load-time settings (per-call settings such as LoopMap's pass count do not reload)
+- `PREDICTOR_CACHE` -- atomic, single-resident DMap/LoopMap/VGGT/G3T predictor cache keyed by the backend's load-time settings (per-call settings such as LoopMap's pass count do not reload)
 - `AUXILIARY_MODEL_CACHE` -- lazy per-device SAM3 and MoGe cache
 - `_prepare_request()` -- validates widget values and converts `gr.File` paths to the pipeline's `list[RGB]` contract
 - `multiview_calibration_fn()` -- streaming callback that creates a `BinaryStream`, runs the pipeline inside a recording context, and yields bytes to the Rerun viewer

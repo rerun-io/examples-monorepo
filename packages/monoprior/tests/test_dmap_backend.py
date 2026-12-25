@@ -4,7 +4,7 @@ from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import ClassVar
+from typing import ClassVar, Literal
 from unittest.mock import Mock
 
 import numpy as np
@@ -29,14 +29,18 @@ from monopriors.models.multiview.dmap_refinement import (  # noqa: E402
     combine,
     dmap_config,
 )
+from monopriors.models.multiview.multiview_model import MultiviewModelPredictions  # noqa: E402
 from monopriors.models.multiview.multiview_predictor import (  # noqa: E402
+    BackendUnavailableError,
     CheckpointUnavailableError,
     DMapBackend,
     DMapConfig,
     DMapFocal,
+    LoopMapBackend,
     MultiviewPredictor,
     MultiviewPredictorConfig,
     UnsupportedPhotosError,
+    refinement_note,
 )
 
 
@@ -94,6 +98,18 @@ def test_a_photo_dmap_leaves_out_keeps_loopmaps_camera_in_the_refined_world() ->
     assert scene.refined.tolist() == [True, True, False, True]
 
 
+def test_photos_from_one_spot_keep_loopmaps_own_result() -> None:
+    """No parallax ties the depth scale of one photo to the next, so DMap's scales are arbitrary."""
+    start = _start([0.0, 0.002])
+    depth = np.stack([np.full((6, 8), 0.1, np.float32), np.full((6, 8), 25.0, np.float32)])
+
+    scene = combine(start, RefinedCameras(np.array([0, 1]), _poses([0.0, 0.002]), _intrinsics([110.0] * 2), depth))
+
+    assert scene.loopmap_only is not None and "one spot" in scene.loopmap_only
+    assert not scene.refined.any()
+    np.testing.assert_array_equal(scene.depth, start.depth)
+
+
 class FakeRefiner:
     """Two 128 x 96 photos, 3 units apart, 6 units from a plane, with a focal length of 110 px (27.5 on the depth grid)."""
 
@@ -102,9 +118,13 @@ class FakeRefiner:
     def __init__(self, *, local_files_only: bool) -> None:
         assert local_files_only
         self.focals: list[DMapFocal] = []
+        self.error: Exception | None = None
+        self.unloads: int = 0
 
     def __call__(self, rgb_list: list[np.ndarray], *, focal: DMapFocal) -> SceneGeometry:
         self.focals.append(focal)
+        if self.error is not None:
+            raise self.error
         return SceneGeometry(
             world_T_cam=_poses([0.0, 3.0]),
             intrinsics=_intrinsics([27.5, 27.5]),
@@ -112,14 +132,45 @@ class FakeRefiner:
             refined=np.array(self.refined),
         )
 
+    def unload(self) -> None:
+        self.unloads += 1
+
     def close(self) -> None:
         pass
 
 
+class FakeLoopMap(LoopMapBackend):
+    """LoopMap alone: every photo at depth 1, one unit apart."""
+
+    loads: ClassVar[int] = 0
+
+    def __init__(self, config: MultiviewPredictorConfig) -> None:
+        type(self).loads += 1
+
+    def _run_and_decode(self, images: torch.Tensor, config: MultiviewPredictorConfig) -> MultiviewModelPredictions:
+        n, _, h, w = images.shape
+        poses = np.linalg.inv(_poses([float(index) for index in range(n)])).astype(np.float32)
+        return MultiviewModelPredictions(
+            depth=np.ones((1, n, h, w, 1), np.float32),
+            depth_conf=None,
+            intrinsic=np.tile(np.array([[400.0, 0.0, w / 2], [0.0, 400.0, h / 2], [0.0, 0.0, 1.0]], np.float32), (1, n, 1, 1)),
+            cam_T_world_b34=poses[None, :, :3],
+        )
+
+
 @pytest.fixture
 def predictor(monkeypatch: pytest.MonkeyPatch) -> MultiviewPredictor:
+    monkeypatch.setattr("torch.cuda.is_available", lambda: True)
+    monkeypatch.setattr("torch.Tensor.to", lambda tensor, *_args, **_kwargs: tensor)
+    monkeypatch.setattr("monopriors.models.multiview.multiview_predictor.LoopMapBackend", FakeLoopMap)
+    monkeypatch.setattr(FakeLoopMap, "loads", 0)
     monkeypatch.setattr("monopriors.models.multiview.dmap_refinement.DMapRefiner", FakeRefiner)
     return MultiviewPredictor(MultiviewPredictorConfig(model_name="dmap", device="cuda", local_files_only=True))
+
+
+def _refiner(predictor: MultiviewPredictor) -> FakeRefiner:
+    assert isinstance(predictor.backend, DMapBackend) and isinstance(predictor.backend.refiner, FakeRefiner)
+    return predictor.backend.refiner
 
 
 def test_the_backend_returns_one_prediction_per_photo_in_photo_pixels(predictor: MultiviewPredictor) -> None:
@@ -166,9 +217,7 @@ def test_the_focal_length_choice_is_per_call_and_keeps_the_loaded_models(predict
         assert predictor.config.cache_key == loaded.cache_key
         predictor(photos)
 
-    backend = predictor.backend
-    assert isinstance(backend, DMapBackend) and isinstance(backend.refiner, FakeRefiner)
-    assert backend.refiner.focals == ["shared", "per-photo"]
+    assert _refiner(predictor).focals == ["shared", "per-photo"]
 
 
 @pytest.mark.parametrize(("focal", "cameras"), [("shared", 1), ("per-photo", 3)])
@@ -283,15 +332,56 @@ def test_the_trunk_keeps_loopmaps_geometry_off_the_gpu(small_card: SmallCard, mo
     assert start.depth.shape == (2, 24, 32) and not start.refined.any()
 
 
-def test_one_photo_has_nothing_to_match(predictor: MultiviewPredictor) -> None:
-    with pytest.raises(UnsupportedPhotosError, match="at least two photos"):
-        predictor([np.zeros((96, 128, 3), np.uint8)])
+@pytest.mark.parametrize(
+    ("shapes", "error", "reason"),
+    [
+        ([(96, 128)], None, "at least two photos"),
+        ([(96, 128), (128, 96)], None, "different shapes"),
+        ([(96, 128), (72, 128)], None, "different shapes"),
+        ([(96, 128)] * 2, UnsupportedPhotosError("60 photos need about 3.3 GiB GPU"), "60 photos need about 3.3 GiB GPU"),
+        ([(96, 128)] * 2, torch.OutOfMemoryError("CUDA out of memory"), "too little free memory"),
+    ],
+)
+def test_a_set_that_dmap_cannot_refine_gets_loopmaps_own_result_and_the_reason(
+    predictor: MultiviewPredictor, capsys: pytest.CaptureFixture[str], shapes: list[tuple[int, int]], error: Exception | None, reason: str
+) -> None:
+    refiner = _refiner(predictor)
+    refiner.error = error
+
+    predictions = predictor([np.zeros((*shape, 3), np.uint8) for shape in shapes])
+
+    assert [prediction.depth_map.shape for prediction in predictions] == shapes
+    assert all((prediction.depth_map == 1.0).all() for prediction in predictions)
+    assert [prediction.camera_refined for prediction in predictions] == [False] * len(shapes)
+    note = refinement_note(predictions)
+    assert note.startswith("LoopMap only: ") and reason in note
+    assert note in capsys.readouterr().out
+    assert refiner.unloads == 1  # LoopMap must fit where DMap did not
 
 
-@pytest.mark.parametrize("other_hw", [(128, 96), (72, 128)])
-def test_photos_of_different_shapes_are_refused(predictor: MultiviewPredictor, other_hw: tuple[int, int]) -> None:
-    with pytest.raises(UnsupportedPhotosError, match="photos of one shape"):
-        predictor([np.zeros((96, 128, 3), np.uint8), np.zeros((*other_hw, 3), np.uint8)])
+def test_after_a_set_for_loopmap_the_next_one_is_refined_again(predictor: MultiviewPredictor) -> None:
+    photo = np.zeros((96, 128, 3), np.uint8)
+
+    predictor([photo])
+    predictor([photo])
+    assert FakeLoopMap.loads == 1
+
+    predictions = predictor([photo, photo])
+    assert [prediction.camera_refined for prediction in predictions] == [True, True]
+    assert refinement_note(predictions) == ""
+    assert isinstance(predictor.backend, DMapBackend) and predictor.backend._loopmap is None
+
+
+def test_no_photos_are_an_error_as_with_loopmap(predictor: MultiviewPredictor) -> None:
+    with pytest.raises(ValueError):
+        predictor([])
+
+
+def test_another_error_is_not_hidden(predictor: MultiviewPredictor) -> None:
+    _refiner(predictor).error = ValueError("a bug")
+
+    with pytest.raises(ValueError, match="a bug"):
+        predictor([np.zeros((96, 128, 3), np.uint8)] * 2)
 
 
 def test_dmaps_no_overlap_error_starts_with_the_words_the_backend_looks_for() -> None:
@@ -301,9 +391,12 @@ def test_dmaps_no_overlap_error_starts_with_the_words_the_backend_looks_for() ->
         connected(["a", "b"], np.array([[0, 1]]), np.array([False]), print, "weak matches")
 
 
-def test_dmap_needs_a_gpu() -> None:
-    with pytest.raises(ValueError, match="CUDA"):
-        MultiviewPredictor(MultiviewPredictorConfig(model_name="dmap", device="cpu"))
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_a_machine_without_a_gpu_is_told_to_use_loopmap(monkeypatch: pytest.MonkeyPatch, device: Literal["cpu", "cuda"]) -> None:
+    monkeypatch.setattr("torch.cuda.is_available", lambda: False)
+
+    with pytest.raises(BackendUnavailableError, match="CUDA.*model-name loopmap"):
+        MultiviewPredictor(MultiviewPredictorConfig(device=device))
 
 
 def test_missing_weights_name_the_way_out(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -312,15 +405,17 @@ def test_missing_weights_name_the_way_out(monkeypatch: pytest.MonkeyPatch) -> No
     def missing(repo_id: str, *_args: object, **_kwargs: object) -> str:
         raise LocalEntryNotFoundError(f"{repo_id} is not in the local cache")
 
+    monkeypatch.setattr("torch.cuda.is_available", lambda: True)
     monkeypatch.setattr("monopriors.models.multiview.dmap_refinement.hf_hub_download", missing)
 
-    with pytest.raises(CheckpointUnavailableError, match="facebook/loopmap is not in the local cache.*model-name vggt"):
+    with pytest.raises(CheckpointUnavailableError, match="facebook/loopmap is not in the local cache.*model-name loopmap.*model-name vggt"):
         MultiviewPredictor(MultiviewPredictorConfig(model_name="dmap", device="cuda", local_files_only=True))
 
 
 def test_a_missing_matching_refiner_is_named_too(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr("monopriors.models.multiview.dmap_refinement.hf_hub_download", lambda *_args, **_kwargs: str(tmp_path / "checkpoint"))
     monkeypatch.setattr("torch.hub.get_dir", lambda: str(tmp_path))
+    monkeypatch.setattr("torch.cuda.is_available", lambda: True)
 
     with pytest.raises(CheckpointUnavailableError, match="romaomega.pth is missing"):
         MultiviewPredictor(MultiviewPredictorConfig(model_name="dmap", device="cuda", local_files_only=True))
@@ -373,10 +468,16 @@ def test_dmap_refines_overlapping_views_and_names_the_photo_without_links(
 
 @integration
 @requires_cuda
-def test_photos_with_nothing_in_common_all_keep_loopmaps_cameras(cuda_predictor: MultiviewPredictor) -> None:
-    predictions = cuda_predictor([np.ascontiguousarray(_texture(seed)[:, :640]) for seed in (0, 1)])
+def test_photos_that_dmap_cannot_refine_keep_loopmaps_result(cuda_predictor: MultiviewPredictor) -> None:
+    photo, other = (np.ascontiguousarray(_texture(seed)[:, :640]) for seed in (0, 1))
+    sets = {"no two photos overlap": [photo, other], "one spot": [photo, photo], "different shapes": [photo, other[:, :480]], "two photos": [photo]}
 
-    assert [prediction.camera_refined for prediction in predictions] == [False, False]
+    for reason, photos in sets.items():
+        predictions = cuda_predictor(photos)
+        assert reason in refinement_note(predictions)
+        assert [prediction.camera_refined for prediction in predictions] == [False] * len(photos)
+        medians = [float(np.median(prediction.depth_map)) for prediction in predictions]
+        assert max(medians) < 3.0 * min(medians)
 
 
 @integration

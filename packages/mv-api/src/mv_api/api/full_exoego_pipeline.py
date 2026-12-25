@@ -13,7 +13,7 @@ import tyro
 from einops import rearrange
 from jaxtyping import Bool, Float, Float32, Int, UInt8
 from monopriors.apis.multiview_calibration import MultiViewCalibratorConfig, MVCalibResults, run_multiview_calibration
-from monopriors.models.multiview.multiview_predictor import MultiviewPredictor
+from monopriors.models.multiview.multiview_predictor import MultiviewPredictor, MultiviewPredictorConfig
 from numpy import ndarray
 from simplecv.apis.view_exoego import LogPaths, SceneSetupResult, create_container
 from simplecv.camera_parameters import Intrinsics, PinholeParameters
@@ -105,8 +105,12 @@ class RRDPipelineConfig:
     """Rerun logging configuration."""
     dataset: AnnotatedMVAPIDatasetUnion = field(default_factory=HocapConfig)
     """Dataset factory capable of producing an annotated exo/ego sequence."""
-    calib_config: MultiViewCalibratorConfig = field(default_factory=MultiViewCalibratorConfig)
-    """Parameters forwarded to the multi-view calibrator."""
+    calib_config: MultiViewCalibratorConfig = field(
+        default_factory=lambda: MultiViewCalibratorConfig(predictor_config=MultiviewPredictorConfig(model_name="loopmap"))
+    )
+    """Parameters forwarded to the multi-view calibrator. LoopMap and not monopriors' default DMap: this environment has no
+    DMap, the frames are stretched to one size while DMap solves one focal length for both axes, and the predictor stays on
+    the GPU beside the trackers."""
     tracker_config: MultiviewBodyTrackerConfig = field(default_factory=MultiviewBodyTrackerConfig)
     """Configuration for the multiview body tracker."""
     camera_source: CameraSource = "auto"

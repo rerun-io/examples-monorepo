@@ -69,17 +69,21 @@ def is_image_preprocessing_mode(value: str) -> TypeGuard[ImagePreprocessingMode]
     return value in IMAGE_PREPROCESSING_MODES
 
 
-class CheckpointUnavailableError(RuntimeError):
+class BackendUnavailableError(RuntimeError):
+    """This machine cannot run the selected backend; the message names one that it can."""
+
+
+class CheckpointUnavailableError(BackendUnavailableError):
     """A backend's checkpoint cannot be loaded: no access to a gated repo, or not in the local cache."""
 
 
 class UnsupportedPhotosError(ValueError):
-    """The selected backend cannot use this set of photos; the message says what to change."""
+    """DMap cannot refine this set of photos; the message says why. The ``dmap`` backend then returns LoopMap's own result."""
 
 
 @dataclass(frozen=True, slots=True)
 class LoopMapConfig:
-    """LoopMap settings; only the ``loopmap`` backend reads them."""
+    """LoopMap settings; the ``dmap`` backend reads them only where it returns LoopMap's own result."""
 
     loops: int = 4
     """Aggregator passes; with adaptive stopping, the most passes it may run. Read per call: no reload."""
@@ -97,7 +101,7 @@ class LoopMapConfig:
 
 @dataclass(frozen=True, slots=True)
 class DMapConfig:
-    """DMap settings; only the ``dmap`` backend reads them. It runs LoopMap with four passes at full precision: ``loopmap`` has no effect."""
+    """DMap settings; only the ``dmap`` backend reads them. It runs LoopMap with four passes at full precision, whatever ``loopmap`` says."""
 
     focal: DMapFocal = "per-photo"
     """Focal lengths to solve: "per-photo" for a rig, where each photo has its own camera, or "shared" for photos from one
@@ -114,10 +118,11 @@ class MultiviewPredictorConfig:
     with the same ``cache_key``.
     """
 
-    model_name: MultiviewModelName = "loopmap"
-    """Model backend: looped LoopMap (default; gated weights), standard VGGT, gravity-aligned G3T, or DMap, which refines
-    LoopMap's cameras with dense matches and bundle adjustment (CUDA only, two photos or more). DMap returns LoopMap's
-    depth, so the point cloud is not cleaner than LoopMap's: a surface that two photos place differently stays doubled."""
+    model_name: MultiviewModelName = "dmap"
+    """Model backend: DMap (default; CUDA only, LoopMap's gated weights), which refines LoopMap's cameras with dense
+    matches and bundle adjustment; looped LoopMap alone; standard VGGT; or gravity-aligned G3T. Where DMap cannot refine a
+    set of photos, it returns LoopMap's own result and says why. DMap returns LoopMap's depth, so the point cloud is not
+    cleaner than LoopMap's: a surface that two photos place differently stays doubled."""
     device: Literal["cuda", "cpu"] = "cuda"
     """Torch execution device."""
     local_files_only: bool = False
@@ -125,7 +130,7 @@ class MultiviewPredictorConfig:
     g3t_compile: bool = False
     """Compile G3T for fixed-shape CUDA workloads; ignored by VGGT and CPU runs."""
     loopmap: LoopMapConfig = field(default_factory=LoopMapConfig)
-    """LoopMap settings; ignored by the other backends."""
+    """LoopMap settings (``LoopMapConfig``); ignored by VGGT and G3T."""
     dmap: DMapConfig = field(default_factory=DMapConfig)
     """DMap settings; ignored by the other backends."""
 
@@ -558,9 +563,11 @@ class LoopMapBackend(ResizedBatchBackend):
         self.mapper.model.cpu()
 
 
-def unrefined_cameras_note(camera_refined: list[bool | None]) -> str:
-    """A sentence that names the cameras DMap left out, for a log or a status line; empty when there are none."""
-    left_out: list[str] = [f"camera_{index} (photo {index + 1})" for index, refined in enumerate(camera_refined) if refined is False]
+def refinement_note(mv_preds: list[MultiviewPred]) -> str:
+    """What DMap could not refine, as a sentence for a log or a status line; empty when there is nothing to say."""
+    if mv_preds and mv_preds[0].loopmap_only is not None:
+        return f"LoopMap only: {mv_preds[0].loopmap_only}."
+    left_out: list[str] = [f"camera_{index} (photo {index + 1})" for index, mv_pred in enumerate(mv_preds) if mv_pred.camera_refined is False]
     return f"DMap could not link {', '.join(left_out)} to the other photos: not refined, LoopMap's camera is kept." if left_out else ""
 
 
@@ -568,14 +575,25 @@ class DMapBackend(MultiviewBackend):
     """LoopMap's cameras refined by DMap, with LoopMap's depth at the refined scale.
 
     DMap reads the photos themselves: it matches them at a higher resolution than LoopMap's input, and the white border
-    of our "pad" preprocessing would match itself. So ``preprocessing_mode`` has no effect here.
+    of our "pad" preprocessing would match itself. So ``preprocessing_mode`` has no effect on a refined result.
+
+    A set that DMap cannot refine gets LoopMap's own result, so that every set which LoopMap handles works here too. One of
+    the two is loaded at a time: a GPU that is too small for DMap must still hold LoopMap.
     """
+
+    @classmethod
+    def load_settings(cls, config: "MultiviewPredictorConfig") -> Hashable:
+        """LoopMap's own, for the sets that DMap cannot refine."""
+        return LoopMapBackend.load_settings(config)
 
     def __init__(self, config: MultiviewPredictorConfig) -> None:
         from huggingface_hub.errors import RepositoryNotFoundError
 
-        if config.device != "cuda":
-            raise ValueError("The dmap backend needs CUDA: DMap's matcher exists only as Triton kernels.")
+        if config.device != "cuda" or not torch.cuda.is_available():
+            raise BackendUnavailableError(
+                "The dmap backend needs a CUDA GPU: DMap's matcher exists only as Triton kernels. "
+                "Use loopmap: --predictor-config.model-name loopmap."
+            )
         try:
             from monopriors.models.multiview import dmap_refinement
         except ModuleNotFoundError as error:
@@ -587,9 +605,12 @@ class DMapBackend(MultiviewBackend):
         except (RepositoryNotFoundError, FileNotFoundError) as error:  # as in LoopMapBackend; LocalEntryNotFoundError is a FileNotFoundError
             raise CheckpointUnavailableError(
                 f"Could not load the checkpoints of the dmap backend: {error} "
+                "If it is one of DMap's, loopmap works without it: --predictor-config.model-name loopmap. "
                 f"If it is LoopMap's ({LOOPMAP_REPO_ID}), it is gated: request access on Hugging Face and run `hf auth login`. "
                 f"{OTHER_BACKEND_HINT}"
             ) from error
+        self._loopmap: LoopMapBackend | None = None
+        """LoopMap alone, while the last set was one that DMap could not refine."""
 
     def predict_photos(
         self,
@@ -600,17 +621,49 @@ class DMapBackend(MultiviewBackend):
         config: MultiviewPredictorConfig,
     ) -> list[MultiviewPred]:
         """Refine the photos' cameras together; ``camera_refined`` tells which ones DMap could link."""
+        reason: str
+        mv_preds: list[MultiviewPred]
+        try:
+            mv_preds = self._refine(rgb_list, center_method=center_method, config=config)
+        except UnsupportedPhotosError as error:
+            reason = str(error)
+        except torch.OutOfMemoryError:
+            reason = "the GPU has too little free memory for DMap with these photos"
+        else:
+            if note := refinement_note(mv_preds):
+                print(note)
+            return mv_preds
+
+        # After the except blocks, because an error's traceback keeps DMap's tensors on the GPU.
+        self.refiner.unload()
+        torch.cuda.empty_cache()
+        if self._loopmap is None:
+            self._loopmap = LoopMapBackend(config)
+        mv_preds = self._loopmap.predict_photos(rgb_list, preprocessing_mode=preprocessing_mode, center_method=center_method, config=config)
+        for mv_pred in mv_preds:
+            mv_pred.camera_refined = False
+            mv_pred.loopmap_only = reason
+        print(refinement_note(mv_preds))
+        return mv_preds
+
+    def _refine(
+        self, rgb_list: list[UInt8[ndarray, "H W 3"]], *, center_method: CenterMethod, config: MultiviewPredictorConfig
+    ) -> list[MultiviewPred]:
+        """DMap's result, or an ``UnsupportedPhotosError``."""
         from monopriors.models.multiview.dmap_refinement import SceneGeometry
 
         if len(rgb_list) < 2:
-            raise UnsupportedPhotosError("The dmap backend needs at least two photos: it matches them with each other.")
+            raise UnsupportedPhotosError("DMap needs at least two photos")
         aspects: list[float] = [rgb.shape[1] / rgb.shape[0] for rgb in rgb_list]
-        if max(aspects) > 1.01 * min(aspects):
-            raise UnsupportedPhotosError(
-                "The dmap backend needs photos of one shape, because it would stretch the others to fit the first. "
-                "Turn or crop them to the same width-to-height ratio, or use loopmap."
-            )
+        if max(aspects) > 1.01 * min(aspects):  # DMap would stretch the others to fit the first
+            raise UnsupportedPhotosError("the photos have different shapes")
+        if self._loopmap is not None:
+            self._loopmap = None
+            gc.collect()
+            torch.cuda.empty_cache()
 
+        if (config.loopmap.loops, config.loopmap.adaptive_stopping) != (4, False):
+            print("DMap runs LoopMap with four passes: the loopmap settings count with --predictor-config.model-name loopmap.")
         scene: SceneGeometry = self.refiner(rgb_list, focal=config.dmap.focal)
         intrinsics: Float32[ndarray, "num_cams 3 3"] = scene.intrinsics.astype(np.float32)
         world_T_cam: Float32[ndarray, "num_cams 4 4"] = scene.world_T_cam.astype(np.float32)
@@ -622,16 +675,16 @@ class DMapBackend(MultiviewBackend):
             cam_T_world_b34=np.linalg.inv(world_T_cam)[None, :, :3, :],
             valid_mask=_edge_free_mask(multidepth_to_points(depth, world_T_cam, intrinsics), world_T_cam)[None],
         )
-        mv_pred_list: list[MultiviewPred] = generate_multiview_pred(
+        mv_preds: list[MultiviewPred] = generate_multiview_pred(
             self._canonicalize(decoded, center_method=center_method), img_tensors=None, rgb_list=rgb_list
         )
-        for mv_pred, refined in zip(mv_pred_list, scene.refined, strict=True):
+        for mv_pred, refined in zip(mv_preds, scene.refined, strict=True):
             mv_pred.camera_refined = bool(refined)
-        if note := unrefined_cameras_note([mv_pred.camera_refined for mv_pred in mv_pred_list]):
-            print(note)
-        return mv_pred_list
+            mv_pred.loopmap_only = scene.loopmap_only
+        return mv_preds
 
     def close(self) -> None:
+        self._loopmap = None
         self.refiner.close()
 
 

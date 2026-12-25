@@ -26,6 +26,7 @@ from monopriors.models.multiview.multiview_pointcloud import mv_pred_to_filtered
 from monopriors.models.multiview.multiview_predictor import (
     MultiviewPredictor,
     MultiviewPredictorConfig,
+    refinement_note,
 )
 from monopriors.models.relative_depth import (
     MoGeV1Config,
@@ -241,8 +242,8 @@ class MVCalibResults:
     depth_list: list[Float32[ndarray, "H W"]]
     pinhole_param_list: list[PinholeParameters]
     pcd: o3d.geometry.PointCloud
-    camera_refined: list[bool | None] = field(default_factory=list)
-    """``MultiviewPred.camera_refined`` of each camera."""
+    refinement_note: str = ""
+    """What DMap could not refine (``refinement_note``); empty when there is nothing to say."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -381,7 +382,7 @@ class MultiViewCalibrationPostprocessor:
             depth_list=refined_depths_list
             if self.config.refine_depth_maps
             else [mv_pred.depth_map for mv_pred in mv_pred_list],
-            camera_refined=[mv_pred.camera_refined for mv_pred in mv_pred_list],
+            refinement_note=refinement_note(mv_pred_list),
         )
         return mv_calib_results
 

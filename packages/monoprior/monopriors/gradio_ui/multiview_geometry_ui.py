@@ -41,10 +41,9 @@ from monopriors.gradio_ui._multiview_runtime import PREDICTOR_CACHE, load_with_s
 from monopriors.models.multiview.multiview_predictor import (
     IMAGE_PREPROCESSING_MODES,
     MULTIVIEW_MODEL_NAMES,
-    CheckpointUnavailableError,
+    BackendUnavailableError,
     MultiviewPredictorConfig,
-    UnsupportedPhotosError,
-    unrefined_cameras_note,
+    refinement_note,
 )
 from monopriors.rr_logging_utils import log_multiview_scene
 
@@ -112,7 +111,7 @@ def create_multiview_blueprint(parent_log_path: Path, num_images: int) -> rrb.Co
 
 gr.set_static_paths([str(EXAMPLE_DATA_DIR)])
 
-DEFAULT_PREDICTOR_CONFIG: Final[MultiviewPredictorConfig] = MultiviewPredictorConfig(model_name="loopmap", device="cuda")
+DEFAULT_PREDICTOR_CONFIG: Final[MultiviewPredictorConfig] = MultiviewPredictorConfig()
 DEFAULT_GEOMETRY_CONFIG: Final[MultiviewGeometryConfig] = MultiviewGeometryConfig(verbose=True)
 
 
@@ -209,7 +208,7 @@ def multiview_geometry_fn(
                 multiview_predictor=multiview_predictor,
                 config=request.geometry_config,
             )
-    except (CheckpointUnavailableError, UnsupportedPhotosError) as error:
+    except BackendUnavailableError as error:
         # Gradio shows only a gr.Error's message; any other exception becomes a bare "Error" toast.
         raise gr.Error(str(error)) from error
 
@@ -228,7 +227,7 @@ def multiview_geometry_fn(
             pictures=request.geometry_config.verbose,
         )
 
-    yield stream.read(), " · ".join(filter(None, ("Multiview geometry complete", unrefined_cameras_note([mv_pred.camera_refined for mv_pred in result.mv_pred_list]))))
+    yield stream.read(), " · ".join(filter(None, ("Multiview geometry complete", refinement_note(result.mv_pred_list))))
 
 
 def _switch_to_outputs():
@@ -281,7 +280,7 @@ def main() -> gr.Blocks:
                         with gr.Accordion("Config", open=False):
                             model_dropdown = gr.Dropdown(
                                 label="Model",
-                                info="dmap refines LoopMap's cameras; the depth stays LoopMap's, so doubled surfaces stay.",
+                                info="dmap: LoopMap with refined cameras, or LoopMap alone where it cannot refine. loopmap: faster, less GPU memory.",
                                 choices=MULTIVIEW_MODEL_NAMES,
                                 value=DEFAULT_PREDICTOR_CONFIG.model_name,
                             )
@@ -295,7 +294,7 @@ def main() -> gr.Blocks:
                             )
                             preprocessing_radio = gr.Radio(
                                 label="Preprocessing Mode",
-                                info="No effect with dmap: it reads the photos themselves.",
+                                info="dmap reads the photos themselves; this counts only where it returns LoopMap's result.",
                                 choices=IMAGE_PREPROCESSING_MODES,
                                 value=DEFAULT_GEOMETRY_CONFIG.preprocessing_mode,
                             )

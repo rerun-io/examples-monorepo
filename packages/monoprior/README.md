@@ -21,7 +21,7 @@ Hosted Demos can be found on huggingface spaces
 ### CLI demos (auto-download example data from HuggingFace)
 ```bash
 pixi run -e monoprior monoprior-relative-depth          # Single-image relative depth
-pixi run -e monoprior monoprior-multiview-depth          # LoopMap multi-view depth (default backend)
+pixi run -e monoprior monoprior-multiview-depth          # multi-view depth (DMap by default)
 pixi run -e monoprior monoprior-multiview-calibration    # Multi-view calibration
 pixi run -e monoprior monoprior-video-depth              # Video depth estimation
 pixi run -e monoprior monoprior-polycam-inference        # Polycam dataset inference
@@ -45,31 +45,39 @@ pixi task list -e monoprior
 ## Features
 
 ### Multi-view Depth Estimation
-Use a multi-view model (LoopMap by default) for multi-view consistent depth estimation and camera pose recovery:
+Use a multi-view model (DMap by default) for multi-view consistent depth estimation and camera pose recovery:
 
 ```bash
 pixi run -e monoprior monoprior-multiview-depth
 ```
 
-The multi-view tools and both Gradio apps default to LoopMap
-([facebookresearch/loopmap](https://github.com/facebookresearch/loopmap)), which runs 4 aggregator passes
-(`--predictor-config.loopmap.loops`, `--predictor-config.loopmap.adaptive-stopping`). Its weights
-(`facebook/loopmap`) are gated: request access on Hugging Face and run `hf auth login` first. Without access,
-pick another backend with `--predictor-config.model-name vggt` (or `g3t`, which predicts gravity). Code and
-weights are under the FAIR Noncommercial Research License.
+The multi-view tools and both Gradio apps default to DMap (`dmap`):
+[LoopMap](https://github.com/facebookresearch/loopmap) gives cameras and depth, then
+[DMap](https://github.com/cvg/dmap) refines the cameras with dense matches from LoopMap's own features and dense
+bundle adjustment. LoopMap's weights (`facebook/loopmap`) are gated: request access on Hugging Face and run `hf auth
+login` first. Pick another backend with `--predictor-config.model-name`:
 
-`--predictor-config.model-name dmap` refines LoopMap's cameras with [DMap](https://github.com/cvg/dmap): dense matches
-from LoopMap's own features, then dense bundle adjustment. It needs a CUDA GPU and two photos or more. It helps when
-the photos overlap well; when they share little, LoopMap alone is often better.
+- `loopmap`: LoopMap alone. Faster, about 4 GiB less GPU memory, and it runs without CUDA. It takes
+  `--predictor-config.loopmap.loops` (4 passes by default) and `--predictor-config.loopmap.adaptive-stopping`.
+- `vggt`: no gated weights. `g3t`: no gated weights, and it predicts gravity.
 
-- **Use it when you need better cameras; the point cloud is not cleaner than LoopMap's.** The depth stays LoopMap's:
-  DMap changes one scale per photo, not the shape. Where two photos disagree about a surface, you still see it twice.
-- **Focal lengths.** Each photo gets its own, as a camera rig needs. For photos from one camera with a fixed zoom,
-  `--predictor-config.dmap.focal shared` is a little more accurate.
+What to know about `dmap`:
+
+- **It improves the cameras; the point cloud is not cleaner than LoopMap's.** The depth stays LoopMap's: DMap changes
+  one scale per photo, not the shape. Where two photos disagree about a surface, you still see it twice.
+- **Weak case: video frames from a tablet.** On ARKitScenes, LoopMap alone was closer to the true cameras on 15 of 19
+  sets. On ETH3D photos DMap was closer on 26 of 28, and on all 8 recordings from camera rigs. When photos share
+  little, try `loopmap` too.
+- **Sets that DMap cannot refine get LoopMap's own result**, and the status line and the log say why ("LoopMap only:
+  the photos have different shapes"): one photo, photos of different shapes, no two photos that overlap enough, photos
+  all taken from one spot, or too little GPU memory. `MultiviewPred.camera_refined` is then False and `loopmap_only`
+  holds the reason.
 - **Photos that DMap cannot link** to the others keep LoopMap's camera. The run names them (`camera_0` is photo 1),
   both apps show them in the status line, and `MultiviewPred.camera_refined` is False.
-- **All photos need one shape** (width-to-height ratio); the backend refuses a mix.
-- **The first run on a machine** compiles DMap's kernels, which takes about a minute.
+- **Focal lengths.** Each photo gets its own, as a camera rig needs. For photos from one camera with a fixed zoom,
+  `--predictor-config.dmap.focal shared` is a little more accurate.
+- **The first run on a machine** compiles DMap's kernels, which takes about a minute. DMap needs a CUDA GPU; without
+  one, the message says to use `loopmap`.
 
 ### Marigold V2
 [Marigold V2](https://github.com/huawei-bayerlab/marigold-v2) gives depth, see-through depth (the scene behind glass),

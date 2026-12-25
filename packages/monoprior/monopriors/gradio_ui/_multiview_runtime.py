@@ -6,7 +6,7 @@ import gradio as gr
 from simplecv.app_theme import DARK_HEAD
 from simplecv.rerun_web_assets import rerun_web_assets_kwargs
 
-from monopriors.models.multiview.multiview_predictor import CheckpointUnavailableError, MultiviewPredictorCache, MultiviewPredictorConfig
+from monopriors.models.multiview.multiview_predictor import BackendUnavailableError, MultiviewPredictorCache, MultiviewPredictorConfig
 
 PREDICTOR_CACHE = MultiviewPredictorCache()
 """One atomic, single-resident predictor cache shared by both multi-view apps."""
@@ -23,7 +23,7 @@ def load_with_status(config: MultiviewPredictorConfig, *, num_photos: int) -> Ge
         try:
             with PREDICTOR_CACHE.acquire(config):
                 pass
-        except CheckpointUnavailableError as error:
+        except BackendUnavailableError as error:
             raise gr.Error(str(error)) from error
     yield gr.skip(), f"Running {config.model_name} on {num_photos} photos…"
 

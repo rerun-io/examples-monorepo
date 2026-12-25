@@ -54,12 +54,12 @@ def _prediction() -> MultiviewPred:
     )
 
 
-def test_loopmap_is_the_default_backend_of_the_config_and_both_gradio_apps() -> None:
-    assert MultiviewPredictorConfig().model_name == "loopmap"
-    assert DEFAULT_CALIBRATOR_CONFIG.predictor_config.model_name == "loopmap"
+def test_dmap_is_the_default_backend_of_the_config_and_both_gradio_apps() -> None:
+    assert MultiviewPredictorConfig().model_name == "dmap"
+    assert DEFAULT_CALIBRATOR_CONFIG.predictor_config == MultiviewPredictorConfig()
     assert DEFAULT_CALIBRATOR_CONFIG.refine_depth_maps is False
     assert DEFAULT_CALIBRATOR_CONFIG.segment_people is False
-    assert DEFAULT_PREDICTOR_CONFIG.model_name == "loopmap"
+    assert MultiviewPredictorConfig() == DEFAULT_PREDICTOR_CONFIG
 
 
 def test_synced_video_calibration_takes_model_gravity_only_from_g3t(tmp_path: Path) -> None:
@@ -452,13 +452,15 @@ def test_geometry_app_shows_the_unavailable_checkpoint_message(monkeypatch: pyte
 
     import gradio as gr
 
-    from monopriors.gradio_ui import multiview_geometry_ui
+    from monopriors.gradio_ui import _multiview_runtime, multiview_geometry_ui
     from monopriors.models.multiview.multiview_predictor import CheckpointUnavailableError
 
     def unavailable(_config: MultiviewPredictorConfig) -> MultiviewPredictor:
         raise CheckpointUnavailableError("facebook/loopmap is gated; pick vggt")
 
-    monkeypatch.setattr(multiview_geometry_ui, "PREDICTOR_CACHE", MultiviewPredictorCache(factory=unavailable))
+    cache = MultiviewPredictorCache(factory=unavailable)
+    monkeypatch.setattr(_multiview_runtime, "PREDICTOR_CACHE", cache)
+    monkeypatch.setattr(multiview_geometry_ui, "PREDICTOR_CACHE", cache)
     request = multiview_geometry_ui.MultiviewGeometryRequest(
         rgb_list=[np.zeros((2, 2, 3), dtype=np.uint8)],
         predictor_config=MultiviewPredictorConfig(device="cpu"),
