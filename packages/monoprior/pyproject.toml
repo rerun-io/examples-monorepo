@@ -25,6 +25,7 @@ include = ["monopriors*", "tools*"]
 
 [tool.setuptools.package-data]
 monopriors = [
+    "models/marigold_v2_ranges.rrd",
     "third_party/fast_foundationstereo/LICENSE.txt",
     "third_party/g3t/LICENSE.txt",
     "third_party/g3t/README.md",

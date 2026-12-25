@@ -71,16 +71,31 @@ It downloads 46 GB once. It predicts log depth without a scale, a range or a cam
 `monopriors/models/relative_depth/marigold_v2.py`. Only the monoprior environments install its extra packages (`peft`,
 `bitsandbytes`).
 
-The transformer runs in 8 bits (`precision` `fp8`, for Blackwell GPUs) or in the authors' 4-bit form (`nf4`, for
-other GPUs too); nothing switches by itself. Measured on an RTX 5090 at 1152x1536:
+The transformer runs in a TensorRT engine by default, or in PyTorch (`backend`). Both start from the 4-bit weights that
+the adapters were trained on. Measured on an RTX 5090 at 1152x1536:
 
-| `precision` | One output | Load | GPU memory in use, at rest / peak |
-|---|---|---|---|
-| `fp8` (default) | 0.77 s | 23 s (34 s on the first start) | 20 / 23 GiB |
-| `nf4` | 0.97 s | 21 s | 14 / 17 GiB |
+| `backend` | `precision` | One output | Load | GPU memory in use, at rest / peak |
+|---|---|---|---|---|
+| `tensorrt` (default) | `fp8` | 0.65 s | 21 s | 22 / 24 GiB |
+| `torch` | `fp8` | 0.77 s | 23 s (34 s on the first start) | 20 / 23 GiB |
+| `torch` | `nf4` | 0.97 s | 21 s | 14 / 17 GiB |
 
-The load compiles the networks once for every photo size, so a new size does not wait. On ground-truth photos both give
-the same accuracy, but not the same pixels: `fp8` turns the normals by about 2 degrees on average.
+**The first use on a machine builds the engine.** That takes about 10 minutes, the GPU, 70 GiB of host RAM and 55 GiB of
+disk, of which 13 stay in use. The build checks these first and stops with a message if one is short. To build it ahead:
+
+```bash
+pixi run -e monoprior monoprior-marigold-v2-build-engine
+```
+
+`torch` starts without a build: `monoprior-marigold-v2 --backend torch`. Its `fp8` needs a Blackwell GPU, `nf4` runs on
+any that fits it, and nothing switches by itself. `model.backend` and `model.precision` say what runs. A new photo size
+does not wait with any of them. On ground-truth photos all three give the same accuracy, but not the same pixels: in 8 bits
+the normals turn by 2 to 4 degrees on average.
+
+The engine's 8-bit scales come from activation ranges measured once and committed (`marigold_v2_ranges.rrd`), so a build
+does not measure them. `monoprior-marigold-v2-calibrate` measures them again: it downloads the same nine photos from the
+authors' Space at a fixed revision, makes the same 24 images (plain, dark, overexposed, low contrast, sketch, odd shapes),
+and runs all four outputs in PyTorch. Add `--ranges-path <file>.rrd` to compare before you replace the committed file.
 
 ## Removed Models
 

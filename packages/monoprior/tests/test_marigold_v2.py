@@ -2,14 +2,16 @@
 
 import copy
 import gc
+import importlib.util
 import subprocess
 import sys
 import weakref
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+import onnx
 import pytest
 import torch
 from jaxtyping import Float32, UInt8
@@ -18,9 +20,23 @@ from numpy import ndarray
 from PIL import Image
 from safetensors.torch import load_file, save_file
 from torch import Tensor
+from trtkit.calibration_rrd import read_calibration_rrd
+from trtkit.onnx_qdq import quantize_qdq
 
+from monopriors.apis import build_marigold_v2_engine
 from monopriors.models import marigold_v2 as marigold_v2_module
+from monopriors.models import marigold_v2_engine
 from monopriors.models.marigold_v2 import MARIGOLD_V2_OUTPUTS, SEED, MarigoldV2, MarigoldV2Output, MarigoldV2Precision, shared_marigold_v2
+from monopriors.models.marigold_v2_engine import (
+    MAIN_INPUTS,
+    OUTPUTS,
+    ActivationRanges,
+    BlocksForExport,
+    block_adapters,
+    export_blocks,
+    load_ranges,
+    precision_plan,
+)
 
 if TYPE_CHECKING:
     from diffusers.models.autoencoders.autoencoder_kl_qwenimage import AutoencoderKLQwenImage
@@ -198,12 +214,12 @@ def test_a_checkpoint_with_foreign_keys_is_rejected(pair: tuple[MarigoldV2, Any]
 
 
 @pytest.fixture
-def loads(monkeypatch: pytest.MonkeyPatch) -> list[MarigoldV2Precision]:
-    """Replace the loading of weights; the list records the precision of every load."""
-    loads: list[MarigoldV2Precision] = []
+def loads(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    """Replace the loading of weights; the list records the backend and precision of every load."""
+    loads: list[tuple[str, str]] = []
 
-    def load(precision: MarigoldV2Precision) -> MarigoldV2:
-        loads.append(precision)
+    def load(backend: str, precision: str) -> MarigoldV2:
+        loads.append((backend, precision))
         return object.__new__(MarigoldV2)
 
     monkeypatch.setattr(MarigoldV2, "from_pretrained", load)
@@ -211,22 +227,24 @@ def loads(monkeypatch: pytest.MonkeyPatch) -> list[MarigoldV2Precision]:
     return loads
 
 
-def test_predictors_share_one_backbone_while_one_of_them_lives(loads: list[MarigoldV2Precision]) -> None:
+def test_predictors_share_one_backbone_while_one_of_them_lives(loads: list[tuple[str, str]]) -> None:
     first: MarigoldV2 = shared_marigold_v2("cuda")
-    assert shared_marigold_v2("cuda", "fp8") is first
-    assert loads == ["fp8"]
-    other: MarigoldV2 = shared_marigold_v2("cuda", "nf4")
-    assert other is not first and loads == ["fp8", "nf4"]
+    assert shared_marigold_v2("cuda", "tensorrt", "fp8") is first
+    assert loads == [("tensorrt", "fp8")]
+    other: MarigoldV2 = shared_marigold_v2("cuda", "torch")
+    assert other is not first and loads[1:] == [("torch", "fp8")]
     del first
     shared_marigold_v2("cuda")
-    assert loads == ["fp8", "nf4", "fp8"]
+    assert loads[2:] == [("tensorrt", "fp8")]
 
 
-def test_a_gpu_without_fp8_products_is_told_to_use_nf4(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_what_cannot_run_fails_and_names_what_can(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("trtkit.mxfp8.mxfp8_works", lambda: False)
     marigold_v2_module._shared_models.clear()
     with pytest.raises(RuntimeError, match="precision='nf4'"):
-        shared_marigold_v2("cuda")
+        shared_marigold_v2("cuda", "torch", "fp8")
+    with pytest.raises(ValueError, match="backend='torch'"):
+        shared_marigold_v2("cuda", "tensorrt", "nf4")
 
 
 def test_cpu_is_rejected() -> None:
@@ -249,3 +267,143 @@ assert set(albedo_predictor_defaults) == {"marigold-v2-albedo"}
 """
     result: subprocess.CompletedProcess[str] = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
+
+
+class BlocksInTorch:
+    """Stands in for the engine: the module that is exported, run by PyTorch."""
+
+    def __init__(self, blocks: torch.nn.ModuleList) -> None:
+        self.module: BlocksForExport = BlocksForExport(blocks)
+        self.input_names: list[str] = [*MAIN_INPUTS, *block_adapters(blocks)]
+
+    def __call__(self, inputs: dict[str, Tensor]) -> dict[str, Tensor]:
+        assert list(inputs) == self.input_names
+        tables: set[str] = {name for name in MAIN_INPUTS if "_" in name}
+        with torch.autocast("cpu", enabled=False):
+            outputs = self.module(*(value if name in tables else value.to(torch.bfloat16) for name, value in inputs.items()))
+        return dict(zip(OUTPUTS, outputs, strict=True))
+
+
+def test_the_engine_takes_the_place_of_the_blocks_for_every_output(pair: tuple[MarigoldV2, Any], upstream: ModuleType) -> None:
+    vae, transformer = tiny_networks(upstream)
+    runtime: BlocksInTorch = BlocksInTorch(pair[0].transformer.transformer_blocks)
+    model: MarigoldV2 = MarigoldV2(
+        vae=vae, transformer=transformer, checkpoints=pair[0].checkpoints, prompts=pair[0].prompts, precision="nf4"
+    )
+    model.use_engine(lambda: runtime)
+    assert (model.backend, model.precision) == ("tensorrt", "fp8")
+    for image_hw in ((48, 64), (70, 45)):
+        rgb: UInt8[ndarray, "h w 3"] = photo(*image_hw)
+        expected: dict[MarigoldV2Output, Float32[Tensor, "3 h w"]] = pair[0].predict_pixels(rgb, MARIGOLD_V2_OUTPUTS)
+        for output, pixels in model.predict_pixels(rgb, MARIGOLD_V2_OUTPUTS).items():
+            # Rotation tables in real numbers round differently; another output's adapter is 0.05 and more away.
+            assert float((pixels - expected[output]).abs().mean()) < 0.01, (output, image_hw)
+
+
+def test_an_engine_does_not_leave_the_gpu(pair: tuple[MarigoldV2, Any], upstream: ModuleType) -> None:
+    model: MarigoldV2 = fresh_model(pair, upstream, "nf4")
+    model.use_engine(lambda: BlocksInTorch(pair[0].transformer.transformer_blocks))
+    with pytest.raises(RuntimeError, match="cannot move to the CPU.*backend='torch'"):
+        model.to("cpu")
+
+
+def test_8_bit_weights_are_not_taken_for_an_export(pair: tuple[MarigoldV2, Any], upstream: ModuleType) -> None:
+    with pytest.raises(ValueError, match="precision='nf4'"):
+        BlocksForExport(fresh_model(pair, upstream, "fp8").transformer.transformer_blocks)
+
+
+def test_the_export_is_quantized_by_the_plan(pair: tuple[MarigoldV2, Any], tmp_path: Path) -> None:
+    blocks: torch.nn.ModuleList = pair[0].transformer.transformer_blocks
+    export_blocks(blocks, tmp_path / "blocks.onnx")
+    exported = onnx.load(tmp_path / "blocks.onnx")
+    assert [value.name for value in exported.graph.input] == [*MAIN_INPUTS, *block_adapters(blocks)]
+    ranges: ActivationRanges = load_ranges()
+    first_block: ActivationRanges = ActivationRanges(
+        {name: amax for name, amax in ranges.input_amax.items() if name.startswith("0.")},
+        {name: amax for name, amax in ranges.attention_amax.items() if name.startswith("0.")},
+    )
+    for unquantized, fp8_tensors in ((1, 0), (0, 3)):
+        quantized = quantize_qdq(copy.deepcopy(exported), precision_plan(first_block, unquantized))
+        names: set[str] = {tensor.name for tensor in quantized.graph.initializer}
+        assert {f"blocks.{name}.base.w_fp8" for name in first_block.input_amax} <= names
+        assert len([name for name in names if name.startswith("blocks.0.attn.") and name.endswith((".q.a_s8", ".k.a_s8", ".v.a_s8"))]) == fp8_tensors
+
+
+def test_the_committed_ranges_cover_every_layer() -> None:
+    ranges: ActivationRanges = load_ranges()
+    assert len(ranges.input_amax) == 60 * 12 and len(ranges.attention_amax) == 60 * 3
+    assert all(0.0 < amax < 1e6 for amax in (*ranges.input_amax.values(), *ranges.attention_amax.values()))
+
+
+def test_calibration_makes_the_images_of_the_committed_ranges_and_starts_no_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rng: np.random.Generator = np.random.default_rng(0)
+    for index in range(9):
+        Image.fromarray(rng.integers(0, 256, (90, 120, 3), dtype=np.uint8)).save(tmp_path / f"{index}.png")
+    measured: dict[str, UInt8[ndarray, "h w 3"]] = {}
+
+    def measure_ranges(model: Any, photos: dict[str, UInt8[ndarray, "h w 3"]]) -> ActivationRanges:
+        measured.update(photos)
+        return ActivationRanges({"0.attn.to_q": 2.0}, {"0.attn.q": 3.0})
+
+    def no_build() -> Path:
+        raise AssertionError("a calibration must not start the 10-minute build")
+
+    monkeypatch.setattr(build_marigold_v2_engine.MarigoldV2, "from_pretrained", lambda *args, **kwargs: None)
+    monkeypatch.setattr(build_marigold_v2_engine, "measure_ranges", measure_ranges)
+    monkeypatch.setattr(build_marigold_v2_engine, "ensure_marigold_v2_engine", no_build)
+    ranges_path: Path = tmp_path / "out" / "ranges.rrd"
+    build_marigold_v2_engine.main(build_marigold_v2_engine.Config(calibration_dir=tmp_path, ranges_path=ranges_path))
+    assert load_ranges(ranges_path).input_amax == {"0.attn.to_q": 2.0}
+    committed = read_calibration_rrd(marigold_v2_engine.RANGES_PATH, marigold_v2_engine.CALIBRATION_MODEL)
+    assert sorted(measured) == committed.tables["/split/calibration"]["source"]
+    assert [measured[name].shape[:2] for name in ("plain0", "over1", "sketch3", "shape320x240")] == [(1152, 1536), (576, 768), (864, 1152), (240, 320)]
+
+
+def test_a_machine_without_tensorrt_is_told_to_use_pytorch(monkeypatch: pytest.MonkeyPatch) -> None:
+    find_spec = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *args: None if name == "tensorrt" else find_spec(name, *args))
+    marigold_v2_module._shared_models.clear()
+    with pytest.raises(RuntimeError, match="not installed.*backend='torch'"):
+        shared_marigold_v2("cuda")
+    with pytest.raises(RuntimeError, match="not installed.*backend='torch'"):
+        build_marigold_v2_engine.main(build_marigold_v2_engine.Config())
+
+
+def test_a_calibration_without_fp8_products_says_so_before_it_loads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for index in range(6):
+        Image.fromarray(photo(20, 30)).save(tmp_path / f"{index}.png")
+    monkeypatch.setattr("trtkit.mxfp8.mxfp8_works", lambda: False)
+    monkeypatch.setattr("diffusers.AutoencoderKLQwenImage.from_pretrained", lambda *args, **options: pytest.fail("the weights load"))
+    with pytest.raises(RuntimeError, match="no working FP8 product"):
+        build_marigold_v2_engine.main(build_marigold_v2_engine.Config(calibration_dir=tmp_path))
+
+
+@pytest.mark.parametrize("short", ["host RAM", "disk", "GPU memory"])
+def test_the_build_is_refused_before_it_starts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, short: str) -> None:
+    gib: int = 2**30
+    monkeypatch.setattr(marigold_v2_engine, "_available_ram_gib", lambda: 8.0 if short == "host RAM" else 500.0)
+    monkeypatch.setattr(marigold_v2_engine.shutil, "disk_usage", lambda path: SimpleNamespace(free=(3 if short == "disk" else 500) * gib))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: ((3 if short == "GPU memory" else 500) * gib, 500 * gib))
+    monkeypatch.setattr(marigold_v2_engine.subprocess, "run", lambda *args, **options: pytest.fail("a build step started"))
+    with pytest.raises(RuntimeError, match=f"{short}.* needed.*backend='torch'"):
+        marigold_v2_engine._build(tmp_path / "cache" / "blocks.engine")
+
+
+def test_a_build_says_what_it_does_and_leaves_only_the_engine(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    steps: list[str] = []
+
+    def run(command: list[str], **options: Any) -> None:
+        step, source, target = command[-3], Path(command[-2]), Path(command[-1])
+        assert step == "export" or source.exists()
+        steps.append(step)
+        target.write_text(step)
+
+    monkeypatch.setattr(marigold_v2_engine, "check_build_resources", lambda directory: None)
+    monkeypatch.setattr(marigold_v2_engine.subprocess, "run", run)
+    engine: Path = tmp_path / "cache" / "blocks.engine"
+    marigold_v2_engine._build(engine)
+    assert steps == ["export", "quantize", "build"] and list(engine.parent.iterdir()) == [engine]
+    printed: str = capsys.readouterr().out
+    assert "10 minutes" in printed and "GiB of host RAM" in printed and "backend='torch'" in printed

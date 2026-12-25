@@ -130,7 +130,7 @@ def fake_backbone(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     backbone._moge = None
     backbone.predict_pixels = lambda rgb, outputs: {output: pixels[output] for output in outputs}
 
-    def load(precision: str) -> marigold_v2_module.MarigoldV2:
+    def load(backend: str, precision: str) -> marigold_v2_module.MarigoldV2:
         seen.loads += 1
         return backbone
 

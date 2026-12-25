@@ -12,7 +12,7 @@ from einops import rearrange
 from jaxtyping import Float, Float32, UInt8
 from torch import Tensor
 
-from monopriors.models.marigold_v2 import DEFAULT_PRECISION, MarigoldV2, MarigoldV2Precision, shared_marigold_v2
+from monopriors.models.marigold_v2 import DEFAULT_BACKEND, DEFAULT_PRECISION, MarigoldV2, MarigoldV2Backend, MarigoldV2Precision, shared_marigold_v2
 from monopriors.models.surface_normal.base_normal_model import BaseNormalPredictor, BaseNormalPredictorConfig, SurfaceNormalPrediction
 
 
@@ -20,21 +20,25 @@ from monopriors.models.surface_normal.base_normal_model import BaseNormalPredict
 class MarigoldV2NormalConfig(BaseNormalPredictorConfig):
     """Configuration for Marigold V2 normals; needs a monoprior environment (diffusers, peft, bitsandbytes)."""
 
+    backend: MarigoldV2Backend = DEFAULT_BACKEND
+    """``tensorrt`` is the fastest; its first use on a machine builds an engine for about 10 minutes. ``torch`` starts at once."""
     precision: MarigoldV2Precision = DEFAULT_PRECISION
-    """``fp8`` is the faster one, ``nf4`` the arithmetic of the authors and the smaller one."""
+    """``fp8`` is the faster one, ``nf4`` the arithmetic of the authors and the smaller one (``torch`` only)."""
 
     def setup(self, device: Literal["cpu", "cuda"]) -> MarigoldV2NormalPredictor:
         """Build the predictor on the backbone shared by all Marigold V2 predictors."""
-        return MarigoldV2NormalPredictor(device=device, precision=self.precision)
+        return MarigoldV2NormalPredictor(device=device, backend=self.backend, precision=self.precision)
 
 
 class MarigoldV2NormalPredictor(BaseNormalPredictor[MarigoldV2]):
     """Marigold V2 normals in the axes of MoGe-2's: x right, y down, z forward."""
 
-    def __init__(self, device: Literal["cpu", "cuda"], precision: MarigoldV2Precision = DEFAULT_PRECISION) -> None:
+    def __init__(
+        self, device: Literal["cpu", "cuda"], backend: MarigoldV2Backend = DEFAULT_BACKEND, precision: MarigoldV2Precision = DEFAULT_PRECISION
+    ) -> None:
         """Take the shared backbone, loading it if no other predictor holds it."""
         super().__init__()
-        self.model: MarigoldV2 = shared_marigold_v2(device, precision)
+        self.model: MarigoldV2 = shared_marigold_v2(device, backend, precision)
 
     def __call__(self, rgb: UInt8[np.ndarray, "h w 3"], K_33: Float[np.ndarray, "3 3"] | None = None) -> SurfaceNormalPrediction:
         """Predict unit normals; ``K_33`` is ignored. The model has no validity mask, so confidence is one everywhere."""

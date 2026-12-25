@@ -31,7 +31,16 @@ from jaxtyping import Bool, Float32, Int64, UInt8
 from torch import Tensor
 
 from monopriors.depth_utils import depth_to_disparity
-from monopriors.models.marigold_v2 import DEFAULT_PRECISION, SEED, MarigoldV2, MarigoldV2Output, MarigoldV2Precision, shared_marigold_v2
+from monopriors.models.marigold_v2 import (
+    DEFAULT_BACKEND,
+    DEFAULT_PRECISION,
+    SEED,
+    MarigoldV2,
+    MarigoldV2Backend,
+    MarigoldV2Output,
+    MarigoldV2Precision,
+    shared_marigold_v2,
+)
 from monopriors.models.metric_depth.base_metric_depth import MetricDepthPrediction
 from monopriors.models.relative_depth.base_relative_depth import BaseRelativePredictor, BaseRelativePredictorConfig, RelativeDepthPrediction
 from monopriors.models.relative_depth.moge_v2 import moge_v2_geometry
@@ -52,29 +61,36 @@ class MarigoldV2RelativeConfig(BaseRelativePredictorConfig):
 
     output: MarigoldV2DepthOutput = "depth"
     """``depth`` stops at glass, ``see_through_depth`` gives the scene behind it and takes twice the time."""
+    backend: MarigoldV2Backend = DEFAULT_BACKEND
+    """``tensorrt`` is the fastest; its first use on a machine builds an engine for about 10 minutes. ``torch`` starts at once."""
     precision: MarigoldV2Precision = DEFAULT_PRECISION
-    """``fp8`` is the faster one, ``nf4`` the arithmetic of the authors and the smaller one."""
+    """``fp8`` is the faster one, ``nf4`` the arithmetic of the authors and the smaller one (``torch`` only)."""
 
     def setup(self, device: Literal["cpu", "cuda"]) -> MarigoldV2RelativePredictor:
         """Build the predictor on the backbone shared by all Marigold V2 predictors."""
-        return MarigoldV2RelativePredictor(device=device, output=self.output, precision=self.precision)
+        return MarigoldV2RelativePredictor(device=device, output=self.output, backend=self.backend, precision=self.precision)
 
 
 class MarigoldV2RelativePredictor(BaseRelativePredictor[MarigoldV2]):
     """One Marigold V2 depth output, with MoGe-2's log range and the caller's or MoGe-2's camera."""
 
     def __init__(
-        self, device: Literal["cpu", "cuda"], output: MarigoldV2DepthOutput = "depth", precision: MarigoldV2Precision = DEFAULT_PRECISION
+        self,
+        device: Literal["cpu", "cuda"],
+        output: MarigoldV2DepthOutput = "depth",
+        backend: MarigoldV2Backend = DEFAULT_BACKEND,
+        precision: MarigoldV2Precision = DEFAULT_PRECISION,
     ) -> None:
         """Take the shared backbone, loading it if no other predictor holds it.
 
         Args:
             device: Must be ``"cuda"``.
             output: Depth output to predict.
-            precision: Arithmetic of the transformer.
+            backend: What runs the transformer blocks.
+            precision: Their arithmetic.
         """
         super().__init__()
-        self.model: MarigoldV2 = shared_marigold_v2(device, precision)
+        self.model: MarigoldV2 = shared_marigold_v2(device, backend, precision)
         self.output: MarigoldV2DepthOutput = output
 
     def __call__(self, rgb: UInt8[np.ndarray, "h w 3"], K_33: Float32[np.ndarray, "3 3"] | None = None) -> RelativeDepthPrediction:
