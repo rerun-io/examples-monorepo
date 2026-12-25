@@ -65,7 +65,10 @@ Two models serve several families, so their predictors share one network per pro
 
 - **Marigold V2** (`models/marigold_v2.py`): one Qwen backbone of 14 to 20 GiB for depth, see-through depth, normals and
   albedo. `shared_marigold_v2()` returns it, `predict_pixels()` gives raw pixels, and each family's `marigold_v2.py` says what
-  they mean. Depth takes its range, camera and sky from MoGe V2.
+  they mean. The transformer blocks run in a TensorRT engine or in PyTorch (`backend`). Depth takes its range, camera and sky from MoGe V2.
+  `models/marigold_v2_engine.py` exports the blocks, quantizes them to FP8 with the committed activation ranges
+  (`marigold_v2_ranges.rrd`) and builds the engine once per machine. `apis/build_marigold_v2_engine.py` builds it ahead of the
+  first use, or measures the ranges again.
 - **MoGe V2** (`models/moge_v2/predictor.py`): every `MoGeV2TorchPredictor` of one encoder uses the same `MoGeModel`.
 
 ### Multi-view geometry (LoopMap / VGGT / G3T)
@@ -165,6 +168,7 @@ monopriors/
     surface_normal/               # Normal predictors + factory
     albedo/                       # Albedo predictors + factory
     marigold_v2.py                # Marigold V2 backbone behind three families
+    marigold_v2_engine.py         # Its TensorRT engine: export, quantization, build, runtime
     moge_v2/                      # MoGe V2 torch and TensorRT predictors
     multiview/                    # LoopMap/VGGT/G3T multi-view geometry
     depth_completion/             # PromptDA depth completion

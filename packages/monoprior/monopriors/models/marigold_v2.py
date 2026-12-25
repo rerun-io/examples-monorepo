@@ -18,7 +18,7 @@ import math
 import os
 import platform
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from timeit import default_timer as timer
 from types import MethodType
@@ -50,15 +50,24 @@ MarigoldV2Output: TypeAlias = Literal["depth", "see_through_depth", "normals", "
 """``see_through_depth`` is the depth of the scene behind glass."""
 MARIGOLD_V2_OUTPUTS: tuple[MarigoldV2Output, ...] = get_args(MarigoldV2Output)
 
+MarigoldV2Backend: TypeAlias = Literal["tensorrt", "torch"]
+"""What runs the transformer blocks.
+
+- ``tensorrt``: an FP8 TensorRT engine, the fastest. The first use on a machine builds it, in about 10 minutes.
+- ``torch``: PyTorch. It starts without a build and runs both precisions.
+"""
+DEFAULT_BACKEND: MarigoldV2Backend = "tensorrt"
 MarigoldV2Precision: TypeAlias = Literal["fp8", "nf4"]
 """How the transformer's weights are stored and multiplied. Both start from the 4-bit NF4 weights, because the adapters
 were trained on them.
 
-- ``fp8``: 8-bit products on a Blackwell GPU, the faster one. Against ground truth no measurable loss, but not the
-  same: normals move by about 2 deg on average, four times as much as with another encoder seed.
-- ``nf4``: unpacked for each bfloat16 product, as the authors do. Needs the least memory.
+- ``fp8``: 8-bit products, the faster one. Against ground truth no measurable loss, but not the same: normals move by about
+  2 deg on average, four times as much as with another encoder seed. In PyTorch it needs a Blackwell GPU.
+- ``nf4``: unpacked for each bfloat16 product, as the authors do. Needs the least memory. PyTorch only.
 """
 DEFAULT_PRECISION: MarigoldV2Precision = "fp8"
+BlockRuntime: TypeAlias = Callable[[dict[str, Tensor]], dict[str, Tensor]]
+"""An engine: tensors by name in and out."""
 
 BASE_REPO_ID: str = "Qwen/Qwen-Image-Edit-2509"
 BASE_REVISION: str = "d3968ef930e841f4c73640fb8afa3b306a78167e"
@@ -126,6 +135,9 @@ class MarigoldV2:
             prompts: bfloat16 prompt embeddings of each output, without padding.
             precision: Arithmetic of the transformer blocks.
         """
+        self.backend: MarigoldV2Backend = "torch"
+        """What runs the transformer blocks; :meth:`use_engine` changes it."""
+        self.precision: MarigoldV2Precision = precision
         self.vae: AutoencoderKLQwenImage = vae
         self.transformer: QwenImageTransformer2DModel = transformer
         self.checkpoints: dict[MarigoldV2Output, Path] = dict(checkpoints)
@@ -148,13 +160,18 @@ class MarigoldV2:
         self._lock: threading.RLock = threading.RLock()
 
     @classmethod
-    def from_pretrained(cls, precision: MarigoldV2Precision) -> MarigoldV2:
-        """Download (once, 46 GB) the released weights, load them on the GPU, and compile the networks.
+    def from_pretrained(cls, backend: MarigoldV2Backend, precision: MarigoldV2Precision, compiled: bool = True) -> MarigoldV2:
+        """Download (once, 46 GB) the released weights and load them on the GPU, and build the engine if the machine has none.
+
+        Args:
+            backend: What runs the transformer blocks.
+            precision: Their arithmetic.
+            compiled: Compile the networks now, which pays off after a few photos.
 
         Raises:
-            RuntimeError: If this GPU cannot run ``precision``; the message names what it can run.
+            RuntimeError: If this machine cannot run what is asked for; the message names what it can run.
         """
-        if precision == "fp8":
+        if (backend, precision) == ("torch", "fp8"):
             from trtkit.mxfp8 import mxfp8_works
 
             if not mxfp8_works():
@@ -164,7 +181,12 @@ class MarigoldV2:
         from diffusers.models.transformers.transformer_qwenimage import QwenImageTransformer2DModel
         from peft import LoraConfig, prepare_model_for_kbit_training
 
-        print(f"Loading Marigold V2 ({precision})...")
+        engine: Path | None = None
+        if backend == "tensorrt":
+            from monopriors.models import marigold_v2_engine
+
+            engine = marigold_v2_engine.ensure_marigold_v2_engine()  # first: a build needs the GPU for itself
+        print(f"Loading Marigold V2 (backend {backend}, precision {precision})...")
         start: float = timer()
         # The outputs and photo sizes need blocks of many sizes. PyTorch's usual cache keeps up to 6 GiB of misfits, and with a
         # second model beside this one that fills a 32 GB card; segments that grow in place keep it near what is in use.
@@ -213,13 +235,26 @@ class MarigoldV2:
             transformer=transformer,
             checkpoints={output: fetch(filename) for output, filename in CHECKPOINT_FILES.items()},
             prompts={output: load_prompt(name) for output, name in PROMPT_NAMES.items()},
-            precision=precision,
+            precision=precision if engine is None else "nf4",  # an 8-bit conversion would be thrown away
         )
+        if engine is not None:
+            model.use_engine(lambda: marigold_v2_engine.load_engine(engine))
         torch.cuda.empty_cache()  # what the conversion left
-        if os.environ.get("PIXI_DEV_MODE") != "1":  # beartype is on: compiled code cannot run under it
+        if compiled and os.environ.get("PIXI_DEV_MODE") != "1":  # beartype is on: compiled code cannot run under it
             model.compile()
         print(f"Marigold V2 loaded. Time: {timer() - start:.2f}s")
         return model
+
+    def use_engine(self, load: Callable[[], BlockRuntime]) -> None:
+        """Let an engine run the transformer blocks, and free their weights before it loads."""
+        from monopriors.models.marigold_v2_engine import EngineBlocks, block_adapters
+
+        adapters: dict[str, Tensor] = block_adapters(self.transformer.transformer_blocks)
+        self.transformer.transformer_blocks = torch.nn.ModuleList()
+        gc.collect()
+        torch.cuda.empty_cache()
+        self.transformer.transformer_blocks = torch.nn.ModuleList([EngineBlocks(adapters, load())])
+        self.backend, self.precision = "tensorrt", "fp8"
 
     def compile(self) -> None:
         """Compile the transformer blocks and the VAE's residual blocks, and warm them up for every photo size.
@@ -228,11 +263,13 @@ class MarigoldV2:
         ``torch.compile`` keeps its kernels on disk, so the first start on a machine takes longest.
         """
         from diffusers.models.autoencoders.autoencoder_kl_qwenimage import QwenImageResidualBlock
+        from diffusers.models.transformers.transformer_qwenimage import QwenImageTransformerBlock
 
         os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", str(COMPILE_CACHE_DIR))
         print("Compiling Marigold V2 (once per start; longest on the first start of a machine)...")
         for block in self.transformer.transformer_blocks:
-            block.compile(dynamic=True, recompile_limit=RECOMPILE_LIMIT)
+            if isinstance(block, QwenImageTransformerBlock):  # not an engine
+                block.compile(dynamic=True, recompile_limit=RECOMPILE_LIMIT)
         for module in self.vae.modules():
             if isinstance(module, QwenImageResidualBlock):
                 module.compile(dynamic=True, recompile_limit=RECOMPILE_LIMIT)
@@ -248,7 +285,13 @@ class MarigoldV2:
             return self._moge
 
     def to(self, device: Literal["cpu", "cuda"], /) -> MarigoldV2:
-        """Move all networks, for every predictor that shares them. Prediction needs CUDA."""
+        """Move all networks, for every predictor that shares them. Prediction needs CUDA.
+
+        Raises:
+            RuntimeError: If a TensorRT engine is to leave the GPU, which it cannot.
+        """
+        if self.backend == "tensorrt" and device == "cpu":
+            raise RuntimeError("Marigold V2: a TensorRT engine cannot move to the CPU. Drop its predictors to free the GPU, or choose backend='torch'.")
         with self._lock:
             # pyrefly reads diffusers' wrapped ``to`` as unbound.
             self.vae.to(device)  # pyrefly: ignore[bad-argument-type]
@@ -304,24 +347,30 @@ class MarigoldV2:
         return pixels
 
 
-_shared_models: WeakValueDictionary[MarigoldV2Precision, MarigoldV2] = WeakValueDictionary()
+_shared_models: WeakValueDictionary[tuple[MarigoldV2Backend, MarigoldV2Precision], MarigoldV2] = WeakValueDictionary()
 _shared_lock: threading.Lock = threading.Lock()
 
 
-def shared_marigold_v2(device: Literal["cpu", "cuda"], precision: MarigoldV2Precision = DEFAULT_PRECISION) -> MarigoldV2:
+def shared_marigold_v2(
+    device: Literal["cpu", "cuda"], backend: MarigoldV2Backend = DEFAULT_BACKEND, precision: MarigoldV2Precision = DEFAULT_PRECISION
+) -> MarigoldV2:
     """Return this process's one loaded backbone; its memory is free again when the last predictor drops it.
 
+    ``backend`` and ``precision`` of the result say what runs.
+
     Raises:
-        ValueError: If CPU is requested.
-        RuntimeError: If this GPU cannot run ``precision``; the message names what it can run.
+        ValueError: If CPU is requested, or ``nf4`` with TensorRT.
+        RuntimeError: If this machine cannot run what is asked for; the message names what it can run.
     """
     if device != "cuda":
         raise ValueError(f"Marigold V2 predictors require CUDA; device={device!r} is unsupported.")
+    if backend == "tensorrt" and precision == "nf4":
+        raise ValueError("Marigold V2: precision 'nf4' runs in PyTorch only; choose backend='torch' with it.")
     with _shared_lock:
-        model: MarigoldV2 | None = _shared_models.get(precision)
+        model: MarigoldV2 | None = _shared_models.get((backend, precision))
         if model is None:
-            model = MarigoldV2.from_pretrained(precision)
-            _shared_models[precision] = model
+            model = MarigoldV2.from_pretrained(backend, precision)
+            _shared_models[backend, precision] = model
         return model
 
 
@@ -421,6 +470,15 @@ class _UnpackedNf4(torch.nn.Module):
         super().__init__()
         self.layer: Any = layer
 
+    @property
+    def weight(self) -> Tensor:
+        """The 4-bit weights, for :func:`dense_weight`."""
+        return self.layer.weight
+
+    @property
+    def bias(self) -> Tensor | None:
+        return self.layer.bias
+
     def forward(self, x: Float[Tensor, "*batch in"]) -> Float[Tensor, "*batch out"]:
         bias: Tensor | None = None if self.layer.bias is None else self.layer.bias.to(torch.bfloat16)
         return F.linear(x.to(torch.bfloat16), dense_weight(self.layer), bias)
@@ -440,8 +498,14 @@ class AdaptedLinear(torch.nn.Module):
 
 
 def dense_weight(layer: Any) -> Float[Tensor, "out in"]:
-    """The bfloat16 weights of a linear layer, unpacked if bitsandbytes stores them in 4 bits."""
+    """The bfloat16 weights of a linear layer, unpacked if bitsandbytes stores them in 4 bits.
+
+    Raises:
+        ValueError: If the layer has 8-bit weights: those are rounded, and mean nothing without their scales.
+    """
     weight: Any = layer.weight
+    if weight.dtype == torch.float8_e4m3fn:
+        raise ValueError("Marigold V2: 8-bit weights cannot be unpacked; load precision='nf4'.")
     quant_state: Any = getattr(weight, "quant_state", None)
     if quant_state is None:
         return weight.to(torch.bfloat16)

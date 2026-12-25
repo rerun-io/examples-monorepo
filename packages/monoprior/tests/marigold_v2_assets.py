@@ -16,9 +16,11 @@ from monopriors.models.marigold_v2 import (
     CHECKPOINT_FILES,
     MODEL_REPO_ID,
     MODEL_REVISION,
+    MarigoldV2Backend,
     MarigoldV2Output,
     MarigoldV2Precision,
 )
+from monopriors.models.marigold_v2_engine import engine_path
 
 PHOTO_PATH: Path = Path(__file__).parents[1] / "data/examples/single-image/room.jpg"
 UPSTREAM_NAMES: dict[MarigoldV2Output, str] = {
@@ -42,8 +44,8 @@ def load_upstream() -> ModuleType:
     return module
 
 
-def skip_unless_it_can_run(precision: MarigoldV2Precision) -> None:
-    """Skip instead of downloading 46 GB, running out of GPU memory, or failing on a GPU without the product."""
+def skip_unless_it_can_run(backend: MarigoldV2Backend, precision: MarigoldV2Precision) -> None:
+    """Skip instead of downloading 46 GB, building an engine for 10 minutes, running out of GPU memory, or failing on a GPU without the product."""
     for name in ("diffusers", "peft", "bitsandbytes"):
         pytest.importorskip(name, reason=f"Marigold V2 needs {name} (monoprior environments only)")
     if not torch.cuda.is_available():
@@ -53,7 +55,11 @@ def skip_unless_it_can_run(precision: MarigoldV2Precision) -> None:
     for repo_id, filename, revision in files:
         if not isinstance(try_to_load_from_cache(repo_id, filename, revision=revision), str):
             pytest.skip(f"{repo_id}/{filename} is not in the Hugging Face cache (run monoprior-marigold-v2 once)")
-    if precision == "fp8" and not mxfp8_works():
+    if backend == "tensorrt":
+        pytest.importorskip("tensorrt", reason="needs TensorRT")
+        if not engine_path().exists():
+            pytest.skip("needs Marigold V2's TensorRT engine (run monoprior-marigold-v2-build-engine)")
+    elif precision == "fp8" and not mxfp8_works():
         pytest.skip("needs a GPU that multiplies MXFP8 (Blackwell)")
     gc.collect()
     torch.cuda.empty_cache()

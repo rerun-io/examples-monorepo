@@ -529,6 +529,21 @@ depends-on = ["_monoprior-download-single-image"]
 cwd = "packages/monoprior"
 description = "Run Marigold V2 (depth, see-through depth, normals, albedo, point clouds) on a photo; the first run downloads 46 GB"
 
+[feature.monoprior.tasks.monoprior-marigold-v2-build-engine]
+cmd = "python tools/apps/build_marigold_v2_engine.py"
+cwd = "packages/monoprior"
+description = "Build Marigold V2's TensorRT engine ahead of its first use: once per machine, about 10 minutes, needs the GPU free"
+
+[feature.monoprior.tasks.monoprior-marigold-v2-calibrate]
+cmd = "python tools/apps/build_marigold_v2_engine.py --calibration-dir data/calibration/marigold-v2/example_images"
+cwd = "packages/monoprior"
+depends-on = ["_monoprior-download-marigold-v2-calibration"]
+description = "Measure the activation ranges of Marigold V2's engine again and overwrite marigold_v2_ranges.rrd (or --ranges-path); needs the GPU free"
+
+[feature.monoprior.tasks._monoprior-download-marigold-v2-calibration]
+cmd = "test -f data/calibration/marigold-v2/example_images/39_penguins.jpg || hf download toshas/Marigold-V2 --repo-type space --revision e28f59a262db2bcd7ba45bb594ca9e08a9ef4d48 --include example_images/00_lobby.jpg --include example_images/05_forest_stump.jpg --include example_images/09_cat_garden.jpg --include example_images/16_hallway.jpg --include example_images/21_lion.jpg --include example_images/26_bull.jpg --include example_images/31_lilies.jpg --include example_images/35_garden_palms.jpg --include example_images/39_penguins.jpg --local-dir data/calibration/marigold-v2"
+cwd = "packages/monoprior"
+
 [feature.monoprior.tasks.monoprior]
 cmd = "python tools/demos/monoprior.py --image-path data/examples/single-image/room.jpg"
 depends-on = ["_monoprior-download-single-image"]

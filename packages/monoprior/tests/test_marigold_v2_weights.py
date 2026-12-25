@@ -17,7 +17,15 @@ from PIL import Image
 from torch import Tensor
 
 from monopriors.depth_utils import depth_to_points
-from monopriors.models.marigold_v2 import MARIGOLD_V2_OUTPUTS, MarigoldV2Output, MarigoldV2Precision, shared_marigold_v2
+from monopriors.models.marigold_v2 import (
+    DEFAULT_BACKEND,
+    DEFAULT_PRECISION,
+    MARIGOLD_V2_OUTPUTS,
+    MarigoldV2Backend,
+    MarigoldV2Output,
+    MarigoldV2Precision,
+    shared_marigold_v2,
+)
 from monopriors.models.relative_depth import MarigoldV2RelativeConfig, RelativeDepthPrediction
 from monopriors.models.surface_normal import MarigoldV2NormalConfig, SurfaceNormalPrediction
 
@@ -35,11 +43,11 @@ def photo() -> UInt8[ndarray, "h w 3"]:
 
 
 @pytest.mark.golden
-@pytest.mark.parametrize("precision", ["nf4", "fp8"])
+@pytest.mark.parametrize(("backend", "precision"), [(DEFAULT_BACKEND, DEFAULT_PRECISION), ("torch", "fp8"), ("torch", "nf4")])
 def test_all_outputs_match_the_authors_code(
-    photo: UInt8[ndarray, "h w 3"], precision: MarigoldV2Precision, monkeypatch: pytest.MonkeyPatch
+    photo: UInt8[ndarray, "h w 3"], backend: MarigoldV2Backend, precision: MarigoldV2Precision, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    skip_unless_it_can_run(precision)
+    skip_unless_it_can_run(backend, precision)
     upstream: ModuleType = load_upstream()
     monkeypatch.setattr(upstream, "visualize_all", lambda pixels: pixels)
     theirs: Any = upstream.MarigoldV2(upstream.BASE_MODEL_URI, upstream.MODEL_URI, torch.device("cuda"))
@@ -48,14 +56,14 @@ def test_all_outputs_match_the_authors_code(
     gc.collect()
     torch.cuda.empty_cache()
 
-    actual: dict[MarigoldV2Output, Float32[Tensor, "3 h w"]] = shared_marigold_v2("cuda", precision).predict_pixels(photo, MARIGOLD_V2_OUTPUTS)
+    actual: dict[MarigoldV2Output, Float32[Tensor, "3 h w"]] = shared_marigold_v2("cuda", backend, precision).predict_pixels(photo, MARIGOLD_V2_OUTPUTS)
     for output, pixels in actual.items():
         assert float((pixels.cpu() - expected[UPSTREAM_NAMES[output]]).abs().mean()) < MAX_MEAN_DIFFERENCE[precision], output
 
 
 @pytest.mark.integration
 def test_depth_and_normals_share_one_backbone_and_describe_one_scene(photo: UInt8[ndarray, "h w 3"]) -> None:
-    skip_unless_it_can_run("fp8")
+    skip_unless_it_can_run(DEFAULT_BACKEND, DEFAULT_PRECISION)
     depth_predictor = MarigoldV2RelativeConfig().setup(device="cuda")
     allocated: int = torch.cuda.memory_allocated()
     normal_predictor = MarigoldV2NormalConfig().setup(device="cuda")
@@ -75,9 +83,12 @@ def test_depth_and_normals_share_one_backbone_and_describe_one_scene(photo: UInt
 
 
 @pytest.mark.integration
-def test_after_loading_no_photo_size_compiles_again_and_the_gpu_memory_stays_free(photo: UInt8[ndarray, "h w 3"]) -> None:
+@pytest.mark.parametrize("backend", ["tensorrt", "torch"])
+def test_after_loading_no_photo_size_compiles_again_and_the_gpu_memory_stays_free(
+    photo: UInt8[ndarray, "h w 3"], backend: MarigoldV2Backend
+) -> None:
     """In a process of its own, because compiled code does not run under pytest's beartype."""
-    skip_unless_it_can_run("fp8")
+    skip_unless_it_can_run(backend, "fp8")
     script: str = """
 import gc
 import sys
@@ -86,7 +97,10 @@ import torch
 from PIL import Image
 from monopriors.models.marigold_v2 import shared_marigold_v2
 
-model = shared_marigold_v2("cuda")
+torch.cuda.init()
+free = torch.cuda.mem_get_info()[0]
+model = shared_marigold_v2("cuda", sys.argv[2])
+assert model.backend == sys.argv[2]
 for size in ((900, 1200), (1080, 1920), (1500, 400), (300, 300)):
     rgb = np.array(Image.open(sys.argv[1]).convert("RGB").resize(size[::-1]))
     with torch.compiler.set_stance("fail_on_recompile"):
@@ -105,9 +119,10 @@ assert unused < 3 * 2**30, f"PyTorch's cache kept {unused / 2**30:.1f} GiB that 
 del model, compiled, eager, nudged, pixels
 gc.collect()
 torch.cuda.empty_cache()
-assert torch.cuda.memory_reserved() < 2 * 2**30, torch.cuda.memory_reserved()
+assert free - torch.cuda.mem_get_info()[0] < 2 * 2**30, (free, torch.cuda.mem_get_info()[0])
 """
     environment: dict[str, str] = {**os.environ, "PIXI_DEV_MODE": "0"}
-    result: subprocess.CompletedProcess[str] = subprocess.run([sys.executable, "-c", script, str(PHOTO_PATH)], capture_output=True, text=True, check=False, env=environment)
+    command: list[str] = [sys.executable, "-c", script, str(PHOTO_PATH), backend]
+    result: subprocess.CompletedProcess[str] = subprocess.run(command, capture_output=True, text=True, check=False, env=environment)
     assert result.returncode == 0, result.stderr[-3000:]
     assert "recompile_limit" not in result.stderr

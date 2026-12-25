@@ -14,9 +14,11 @@ from torch import Tensor
 from monopriors.models.albedo import AlbedoPrediction, linear_to_srgb
 from monopriors.models.albedo.marigold_v2 import pixels_to_albedo
 from monopriors.models.marigold_v2 import (
+    DEFAULT_BACKEND,
     DEFAULT_PRECISION,
     MARIGOLD_V2_OUTPUTS,
     MarigoldV2,
+    MarigoldV2Backend,
     MarigoldV2Output,
     MarigoldV2Precision,
     shared_marigold_v2,
@@ -37,8 +39,10 @@ class MarigoldV2Config:
     """Rerun logging configuration."""
     image_path: Path = Path("data/examples/single-image/room.jpg")
     """Path to the input photo."""
+    backend: MarigoldV2Backend = DEFAULT_BACKEND
+    """``tensorrt`` is the fastest; its first use on a machine builds an engine for about 10 minutes. ``torch`` starts at once."""
     precision: MarigoldV2Precision = DEFAULT_PRECISION
-    """``fp8`` is the faster one, ``nf4`` the arithmetic of the authors and the smaller one."""
+    """``fp8`` is the faster one, ``nf4`` the arithmetic of the authors and the smaller one (``torch`` only)."""
 
 
 @dataclass(slots=True)
@@ -136,5 +140,5 @@ def marigold_v2_from_img(config: MarigoldV2Config) -> None:
     if bgr_hw3 is None:
         raise FileNotFoundError(f"Failed to read image {config.image_path}")
     rgb_hw3: UInt8[np.ndarray, "h w 3"] = cv2.cvtColor(bgr_hw3, cv2.COLOR_BGR2RGB)
-    model: MarigoldV2 = shared_marigold_v2("cuda", config.precision)
+    model: MarigoldV2 = shared_marigold_v2("cuda", config.backend, config.precision)
     log_marigold_v2_pred(Path("world"), predict_marigold_v2(model, rgb_hw3), rgb_hw3)
