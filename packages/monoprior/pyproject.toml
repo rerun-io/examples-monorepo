@@ -29,6 +29,7 @@ monopriors = [
     "third_party/g3t/LICENSE.txt",
     "third_party/g3t/README.md",
     "third_party/liteanystereo/LICENSE",
+    "third_party/unidepth/LICENSE",
     "third_party/xlens/LICENSE",
     "third_party/xlens/xlens_vits.yaml",
     "third_party/zipdepth/LICENSE",
