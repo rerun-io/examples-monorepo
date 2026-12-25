@@ -40,7 +40,7 @@ from monopriors.gradio_ui._multiview_common import (
     parse_multiview_model,
     parse_preprocessing_mode,
 )
-from monopriors.gradio_ui._multiview_runtime import PREDICTOR_CACHE
+from monopriors.gradio_ui._multiview_runtime import PREDICTOR_CACHE, load_with_status
 from monopriors.models.multiview.multiview_predictor import (
     IMAGE_PREPROCESSING_MODES,
     MULTIVIEW_MODEL_NAMES,
@@ -156,7 +156,7 @@ def _parse_and_load_images(
 def multiview_calibration_fn(
     recording_id: uuid.UUID,
     request: MultiviewCalibrationRequest,
-) -> Generator[tuple[bytes | None, str], None, None]:
+) -> Generator[tuple[bytes | dict[str, object] | None, str], None, None]:
     """Gradio streaming callback that runs the calibration pipeline.
 
     Runs the shared calibration function inside the predictor-cache lease and a
@@ -169,6 +169,7 @@ def multiview_calibration_fn(
     Yields:
         Tuple of (Rerun binary stream bytes, status message string).
     """
+    yield from load_with_status(request.config.predictor_config, num_photos=len(request.rgb_list))
     recording: rr.RecordingStream = get_recording(recording_id)
     stream: rr.BinaryStream = recording.binary_stream()
 

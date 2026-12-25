@@ -682,6 +682,10 @@ class MultiviewPredictorCache:
         self._key: MultiviewPredictorKey | None = None
         self._predictor: MultiviewPredictor | None = None
 
+    def holds(self, config: MultiviewPredictorConfig) -> bool:
+        """Whether this model is loaded, so that ``acquire`` returns it at once when no other run uses it."""
+        return self._key == config.cache_key
+
     @contextmanager
     def acquire(self, config: MultiviewPredictorConfig) -> Generator[MultiviewPredictor, None, None]:
         """Yield the exact requested predictor while preventing concurrent replacement."""
