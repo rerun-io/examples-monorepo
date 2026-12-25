@@ -1,12 +1,13 @@
-"""Gradio depth-comparison app: side-by-side relative/metric depth models in an embedded Rerun viewer."""
+"""Gradio depth-comparison app: two depth models side by side in an embedded Rerun viewer."""
 
 from dataclasses import dataclass
 from pathlib import Path
 
 import gradio as gr
+from simplecv.app_theme import DARK_HEAD
+from simplecv.rerun_web_assets import rerun_web_assets_kwargs
 
-from monopriors.gradio_ui.depth_compare_ui import EXAMPLE_DATA_DIR, relative_compare_block
-from monopriors.gradio_ui.depth_inference_ui import depth_inference_block
+from monopriors.gradio_ui.depth_compare_ui import DEVICE, EXAMPLES_ROOT, PAGE_CSS, build_demo, load_default_models
 
 
 @dataclass
@@ -23,37 +24,27 @@ class DepthCompareAppConfig:
     """Root path for reverse-proxy deployments that mount the app under a sub-path (e.g. ``/depth-compare``).
     Leave empty when the proxy forwards ``/`` unchanged, as ``tailscale serve --https=<port>`` does."""
 
+    preload: bool = True
+    """Load the default models before the page opens: about 30 s on a GPU that ran Marigold V2 before. Needs CUDA."""
+
     allowed_paths: tuple[Path, ...] = ()
     """Extra directories Gradio may serve files from; the example-image directory is always allowed."""
 
 
-def build_demo() -> gr.Blocks:
-    """Assemble the two-tab app (comparison + single-model inference)."""
-    with gr.Blocks(title="Depth Comparison") as demo:
-        gr.Markdown("# Depth Comparison")
-        gr.Markdown("Demo to help compare different depth models. Including both Scale | Shift Invariant and Metric Depth types.")
-        gr.Markdown(
-            "Invariant models mean they have no true scale and are only relative, "
-            "where as Metric models have a true scale and are absolute (meters)."
-        )
-        gr.Markdown(
-            "Checkout the [Github Repo](https://github.com/pablovela5620/monoprior) "
-            "[![GitHub Repo stars](https://img.shields.io/github/stars/pablovela5620/monoprior)](https://github.com/pablovela5620/monoprior)"
-        )
-        gr.Markdown("### Depth Prediction demo")
-        with gr.Tab(label="Depth Comparison"):
-            relative_compare_block.render()
-        with gr.Tab(label="Depth Inference"):
-            depth_inference_block.render()
-    return demo
-
-
 def main(config: DepthCompareAppConfig) -> None:
-    demo = build_demo()
-    demo.queue().launch(
+    """Serve the app, one run at a time."""
+    if config.preload and DEVICE == "cuda":
+        load_default_models()
+    demo: gr.Blocks = build_demo()
+    demo.queue(max_size=4, default_concurrency_limit=1)
+    demo.launch(
         server_name=config.server_name,
         server_port=config.port,
         root_path=config.root_path or None,
-        allowed_paths=[str(EXAMPLE_DATA_DIR), *(str(p) for p in config.allowed_paths)],
+        allowed_paths=[str(EXAMPLES_ROOT), *(str(p) for p in config.allowed_paths)],
         ssr_mode=False,
+        css=PAGE_CSS,
+        head=DARK_HEAD,
+        show_error=True,
+        app_kwargs=rerun_web_assets_kwargs(),
     )

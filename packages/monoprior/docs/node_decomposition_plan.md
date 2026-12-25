@@ -268,7 +268,7 @@ Plus `rr.AnnotationContext` at `/` for class colors. Already working.
 **Config accordion** (maps 1:1 to `MetricDepthNodeConfig` fields):
 - `predictor_name` → `gr.Dropdown(choices=list(get_args(METRIC_PREDICTORS)), value="MoGeV2MetricPredictor")`
 
-Similar to how `depth_inference_ui.py` has a model dropdown for relative predictors. The existing `depth_inference_ui.py` even has a `"Metric (TODO)"` radio — this fulfills that TODO.
+Same model dropdown idea as `depth_compare_ui.py`, for one metric model.
 
 **Rerun log paths** (single image):
 ```
