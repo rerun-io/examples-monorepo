@@ -17,6 +17,7 @@ from urllib.parse import unquote, urlparse
 import pyarrow as pa
 import rerun.blueprint as rrb
 from rerun.catalog import CatalogClient, DatasetEntry
+from simplecv.catalog_video_reader import dataset_clock
 
 from dataforge import paths, preview, schema, tiers
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, select_recordings
@@ -61,15 +62,17 @@ def main(config: Config) -> None:
     card: rrb.Blueprint | rrb.table.TableBlueprint = published_layouts(entry, dataset)[1]
     if not isinstance(card, rrb.Blueprint):
         raise TypeError(f"{dataset_config.name} publishes its own table blueprint; a preview needs its card views")
+    # A dataset whose videos are pointers (GSI in place) has its samples on the clock the pointers name.
+    clock: str = dataset_clock(entry, schema.TIMELINE)
     table: pa.Table = entry.segment_table().select(
-        "rerun_segment_id", "rerun_layer_names", "rerun_storage_urls", f"{schema.TIMELINE}:start", f"{schema.TIMELINE}:end"
+        "rerun_segment_id", "rerun_layer_names", "rerun_storage_urls", f"{clock}:start", f"{clock}:end"
     ).to_arrow_table()
     spans: dict[str, tuple[int, int]] = {
         segment: (int(start), int(end))
         for segment, start, end in zip(
             table["rerun_segment_id"].to_pylist(),
-            table[f"{schema.TIMELINE}:start"].cast(pa.int64()).to_pylist(),
-            table[f"{schema.TIMELINE}:end"].cast(pa.int64()).to_pylist(),
+            table[f"{clock}:start"].cast(pa.int64()).to_pylist(),
+            table[f"{clock}:end"].cast(pa.int64()).to_pylist(),
             strict=True,
         )
     }
@@ -85,7 +88,7 @@ def main(config: Config) -> None:
             print(f"preview skip {segment}: built already (--force builds a new version)", flush=True)
             return True
         try:
-            result: preview.PreviewResult = preview.build_preview(entry, segment, spans[segment], target, card, camera)
+            result: preview.PreviewResult = preview.build_preview(entry, segment, spans[segment], target, card, camera, clock=clock)
         except BeartypeException:
             raise
         except Exception as error:
