@@ -19,6 +19,10 @@ implementation, split in two layers:
   introspection in `trtkit.onnx_graph` (`onnx_static_batch_size`).
   Model-family graph surgery (e.g. detector NMS stripping) stays model-side.
 
+Beside them, `trtkit.mxfp8` is the FP8 path that stays in PyTorch: an MXFP8 linear layer for Blackwell GPUs
+(`Mxfp8Linear`, `mxfp8_works`) and the Triton tile that a model's own kernel can end in (`store_mxfp8_tile`).
+`import trtkit` does not load it, and it imports without Triton. Marigold V2 and viewnext-rerun use it.
+
 ONNX files are the portable artifacts. Engines are **machine-locked**
 (TensorRT version + GPU compute capability), never committed, and rebuilt from
 ONNX on each machine. Model-specific concerns — export wrappers, checkpoint

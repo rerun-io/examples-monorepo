@@ -1,11 +1,18 @@
 """The plan-driven Q/DQ rewrite replaces exactly the planned weights."""
 
+from pathlib import Path
+
 import numpy as np
 import onnx
 import pytest
+import torch
+from jaxtyping import Float
 from onnx import TensorProto, helper, numpy_helper
+from torch import Tensor
 
+from trtkit.onnx_export import export_onnx
 from trtkit.onnx_qdq import Fp8Conv, Fp8Linear, Nvfp4Linear, QdqPlan, quantize_qdq, save_with_external_data
+from trtkit.trt_builder import TrtBuildConfig, parse_network
 
 
 def exported_graph() -> onnx.ModelProto:
@@ -143,3 +150,57 @@ def test_softmax_attention_gets_fp8_q_k_probabilities_and_v() -> None:
     onnx.checker.check_model(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21)]))
     with pytest.raises(ValueError, match="Not the Softmax output"):
         quantize_softmax_attention(graph, {"logits0": Fp8Attention("block0", (1.0, 1.0, 1.0))})
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_a_model_exported_in_its_own_dtype_is_quantized_like_its_weights(tmp_path: Path, dtype: torch.dtype) -> None:
+    """By default the exporter folds ``Transpose`` into such weights and drops their names."""
+
+    class Model(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc1 = torch.nn.Linear(32, 64)
+            self.fc2 = torch.nn.Linear(32, 32)
+
+        def forward(self, x: Float[Tensor, "1 n 32"]) -> Float[Tensor, "1 n 32"]:
+            shift, scale = self.fc1(x).chunk(2, dim=-1)
+            return self.fc2(shift * scale)
+
+    model = Model().to(dtype).eval()
+    path: Path = tmp_path / "model.onnx"
+    export_onnx(model, (torch.zeros(1, 4, 32, dtype=dtype),), path, input_names=["x"], output_names=["y"], opset_version=23, keep_weights=True)
+    # The rest of the graph is still optimized: TensorRT takes no sequences, which chunk() is before that.
+    assert not [node.op_type for node in onnx.load(path).graph.node if "Sequence" in node.op_type]
+    quantized = quantize_qdq(onnx.load(path), QdqPlan({"fc1": Fp8Linear(2.0), "fc2": Fp8Linear(3.0)}, ()))
+    stored: dict[str, onnx.TensorProto] = {tensor.name: tensor for tensor in quantized.graph.initializer}
+    for module, layer in (("fc1", model.fc1), ("fc2", model.fc2)):
+        codes = torch.frombuffer(bytearray(stored[f"{module}.w_fp8"].raw_data), dtype=torch.float8_e4m3fn).view(layer.weight.shape)
+        scales = torch.frombuffer(bytearray(stored[f"{module}.w_s8"].raw_data), dtype=torch.bfloat16)
+        restored = codes.float() * scales.float()[:, None]
+        assert float((restored - layer.weight.float()).norm() / layer.weight.float().norm()) < 0.04
+
+
+@pytest.mark.integration
+def test_the_softmax_is_quantized_only_behind_fp8_inputs(tmp_path: Path) -> None:
+    """``fp8_attention`` on a graph that keeps its first attention in bfloat16."""
+    trt = pytest.importorskip("tensorrt", reason="needs TensorRT")
+    from trtkit.onnx_qdq import Fp8Attention, KeepPrecision
+
+    class Model(torch.nn.Module):
+        def forward(self, x: Float[Tensor, "1 4 64 32"]) -> Float[Tensor, "1 4 64 32"]:
+            for _ in range(2):
+                x = x + torch.nn.functional.scaled_dot_product_attention(x, x, x)
+            return x
+
+    path: Path = tmp_path / "model.onnx"
+    export_onnx(Model().eval(), (torch.zeros(1, 4, 64, 32, dtype=torch.bfloat16),), path, input_names=["x"], output_names=["y"], opset_version=23)
+    plan = QdqPlan({}, (KeepPrecision(), Fp8Attention("second", (4.0, 4.0, 4.0))))
+    save_with_external_data(quantize_qdq(onnx.load(path), plan), tmp_path / "mixed.onnx")
+    network, _builder = parse_network(tmp_path / "mixed.onnx", TrtBuildConfig(fp8_attention=True))
+    quantized: list[bool] = []
+    for index in range(network.num_layers):
+        layer = network.get_layer(index)
+        if layer.type == trt.LayerType.ATTENTION_INPUT:
+            layer.__class__ = trt.IAttentionInputLayer
+            quantized.append(layer.attention.normalization_quantize_scale is not None)
+    assert quantized == [False, True]

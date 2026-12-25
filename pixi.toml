@@ -4869,6 +4869,8 @@ sageattention = { version = "==2.2.0.d1a57a5", build = "py312_torch212_cuda130_*
 
 [feature.viewnext-rerun.pypi-dependencies]
 simplecv = { path = "packages/simplecv", editable = true }
+# The MXFP8 layer and kernel (trtkit.mxfp8).
+trtkit = { path = "packages/trtkit", editable = true }
 viewnext-rerun = { path = "packages/viewnext-rerun", editable = true }
 
 [feature.viewnext-rerun.activation.env]

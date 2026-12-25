@@ -16,8 +16,9 @@ from diffsynth.models.minimax_h3_video_vae import (
     apply_rotary_pos_emb,
     create_token_ids,
 )
+from trtkit.mxfp8 import Mxfp8Linear
 
-from viewnext_rerun.kernels.quant_blackwell import Mxfp8Linear, swiglu_quant_mxfp8_triton
+from viewnext_rerun.kernels.quant_blackwell import swiglu_quant_mxfp8_triton
 
 try:
     import triton

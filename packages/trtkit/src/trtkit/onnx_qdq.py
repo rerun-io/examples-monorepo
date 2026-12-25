@@ -140,6 +140,14 @@ def _bf16_scalar(name: str, value: float, dtype: ScaleDtype = "bfloat16") -> Ten
     return helper.make_tensor(name, proto_dtype, [], vals=bits.numpy().tobytes(), raw=True)
 
 
+def _dense_weight(stored: TensorProto) -> Float[Tensor, "out *rest"]:
+    """A weight initializer in float32."""
+    if stored.data_type == TensorProto.BFLOAT16:  # numpy has no such type
+        bits: Tensor = torch.from_numpy(numpy_helper.to_array(stored).view("uint16").copy())
+        return bits.view(torch.bfloat16).float()
+    return torch.from_numpy(numpy_helper.to_array(stored).astype("float32"))
+
+
 def _raw_tensor(name: str, data_type: int, dims: list[int], data: Tensor) -> TensorProto:
     return helper.make_tensor(name, data_type, dims, vals=data.contiguous().cpu().view(torch.uint8).numpy().tobytes(), raw=True)
 
@@ -455,7 +463,7 @@ def quantize_qdq(model: onnx.ModelProto, plan: QdqPlan) -> onnx.ModelProto:
         if isinstance(precision, KeepPrecision):
             applied.add(module)
             continue
-        weight: Tensor = torch.from_numpy(numpy_helper.to_array(initializers[weight_name]).copy()).to(plan.weight_device)
+        weight: Tensor = _dense_weight(initializers[weight_name]).to(plan.weight_device)
         _rewrite_module(index, node, module, chain, weight, precision, edits, plan.scale_dtype)
         applied.add(module)
     missing: set[str] = set(plan.modules) - applied

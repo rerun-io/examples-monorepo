@@ -71,7 +71,8 @@ class TrtBuildConfig:
     hardware_compatibility: HardwareCompatibility = "none"
     """Plan portability: device-specific, or portable across GPUs with the same compute capability."""
     fp8_attention: bool = False
-    """Quantize native attention normalization output to FP8 with scale 1/448."""
+    """Quantize the normalization output of each native attention with FP8 inputs to FP8 with scale 1/448; attentions that
+    keep their precision are left alone."""
     extra_output_patterns: tuple[str, ...] = ()
     """Mark every intermediate tensor whose name contains one of these substrings as
     an additional engine output. Materializing a tensor bars TensorRT from fusing it
@@ -144,6 +145,68 @@ def cached_engine_path(onnx_path: Path, config: TrtBuildConfig, *, cache_dir: Pa
     return cache_dir / name
 
 
+@lru_cache(maxsize=1)
+def _logger() -> Any:
+    """One logger for the life of the process: networks and builders keep a bare pointer to theirs."""
+    import tensorrt
+
+    trt: Any = tensorrt
+    return trt.Logger(trt.Logger.WARNING)
+
+
+def parse_network(onnx_path: Path, config: TrtBuildConfig) -> tuple[Any, Any]:
+    """Parse an ONNX file into a TensorRT network, with the network changes that ``config`` asks for.
+
+    Returns:
+        The network and the builder that owns it.
+
+    Raises:
+        RuntimeError: If ONNX parsing fails or an extra output pattern matches nothing.
+    """
+    import tensorrt
+
+    trt: Any = tensorrt  # the compiled bindings have incomplete stubs
+    logger: Any = _logger()
+    builder: Any = trt.Builder(logger)
+    # TensorRT 11 removed weak typing (and the EXPLICIT_BATCH flag with it):
+    # every network is strongly typed and compute dtypes come from the graph.
+    network_flags: int = 1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED)
+    network: Any = builder.create_network(network_flags)
+    parser: Any = trt.OnnxParser(network, logger)
+    # parse_from_file (not parse(bytes)) so ONNX external weight data resolves
+    # relative to the model file (dynamo exports of large models use it).
+    if not parser.parse_from_file(str(onnx_path.expanduser())):
+        errors: str = "\n".join(str(parser.get_error(i)) for i in range(parser.num_errors))
+        raise RuntimeError(f"ONNX parse failed for {onnx_path}:\n{errors}")
+    if config.fp8_attention:
+        layers: list[Any] = [network.get_layer(index) for index in range(int(network.num_layers))]
+        producers: dict[str, Any] = {str(layer.get_output(0).name): layer for layer in layers if int(layer.num_outputs) == 1}
+        for layer in layers:
+            if layer.type != trt.LayerType.ATTENTION_INPUT:
+                continue
+            source: Any = producers.get(str(layer.get_input(0).name))
+            # The parser multiplies the attention's scale into the query, behind its Q/DQ.
+            if source is not None and source.type == trt.LayerType.ELEMENTWISE:
+                source = producers.get(str(source.get_input(0).name))
+            if source is not None and source.type == trt.LayerType.DEQUANTIZE:
+                layer.__class__ = trt.IAttentionInputLayer
+                layer.attention.normalization_quantize_to_type = trt.DataType.FP8
+                scale: Any = network.add_constant((), trt.Weights(np.array(1.0 / 448.0, dtype=np.float32)))
+                layer.attention.normalization_quantize_scale = scale.get_output(0)
+    for pattern in config.extra_output_patterns:
+        matched: bool = False
+        for layer_index in range(int(network.num_layers)):
+            layer: Any = network.get_layer(layer_index)
+            for output_index in range(int(layer.num_outputs)):
+                candidate: Any = layer.get_output(output_index)
+                if pattern in candidate.name and not candidate.is_network_output:
+                    network.mark_output(candidate)
+                    matched = True
+        if not matched:
+            raise RuntimeError(f"extra_output_patterns entry {pattern!r} matched no network tensor in {onnx_path}.")
+    return network, builder
+
+
 def build_engine(onnx_path: Path, engine_path: Path, config: TrtBuildConfig, *, onnx_sha256: str | None = None) -> None:
     """Build a TensorRT engine from ONNX and write it plus a manifest.
 
@@ -162,37 +225,7 @@ def build_engine(onnx_path: Path, engine_path: Path, config: TrtBuildConfig, *, 
     import tensorrt
 
     trt: Any = tensorrt  # the compiled bindings have incomplete stubs
-    logger: Any = trt.Logger(trt.Logger.WARNING)
-    builder: Any = trt.Builder(logger)
-    # TensorRT 11 removed weak typing (and the EXPLICIT_BATCH flag with it):
-    # every network is strongly typed and compute dtypes come from the graph.
-    network_flags: int = 1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED)
-    network: Any = builder.create_network(network_flags)
-    parser: Any = trt.OnnxParser(network, logger)
-    # parse_from_file (not parse(bytes)) so ONNX external weight data resolves
-    # relative to the model file (dynamo exports of large models use it).
-    if not parser.parse_from_file(str(onnx_path.expanduser())):
-        errors: str = "\n".join(str(parser.get_error(i)) for i in range(parser.num_errors))
-        raise RuntimeError(f"ONNX parse failed for {onnx_path}:\n{errors}")
-    if config.fp8_attention:
-        for layer_index in range(int(network.num_layers)):
-            layer: Any = network.get_layer(layer_index)
-            if layer.type == trt.LayerType.ATTENTION_INPUT:
-                layer.__class__ = trt.IAttentionInputLayer
-                layer.attention.normalization_quantize_to_type = trt.DataType.FP8
-                scale: Any = network.add_constant((), trt.Weights(np.array(1.0 / 448.0, dtype=np.float32)))
-                layer.attention.normalization_quantize_scale = scale.get_output(0)
-    for pattern in config.extra_output_patterns:
-        matched: bool = False
-        for layer_index in range(int(network.num_layers)):
-            layer: Any = network.get_layer(layer_index)
-            for output_index in range(int(layer.num_outputs)):
-                candidate: Any = layer.get_output(output_index)
-                if pattern in candidate.name and not candidate.is_network_output:
-                    network.mark_output(candidate)
-                    matched = True
-        if not matched:
-            raise RuntimeError(f"extra_output_patterns entry {pattern!r} matched no network tensor in {onnx_path}.")
+    network, builder = parse_network(onnx_path, config)
     builder_config: Any = builder.create_builder_config()
     builder_config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, int(config.workspace_gib * (1 << 30)))
     if config.fp8_attention:
@@ -246,7 +279,7 @@ def build_engine(onnx_path: Path, engine_path: Path, config: TrtBuildConfig, *, 
     # Publish atomically: ensure_engine trusts the cache path by existence, so a
     # killed build must never leave a truncated engine there.
     tmp_path: Path = engine_path.with_name(f"{engine_path.name}.tmp-{os.getpid()}")
-    tmp_path.write_bytes(bytes(serialized))
+    tmp_path.write_bytes(memoryview(serialized))  # no copy: a plan can be 13 GB
     manifest: dict[str, Any] = {
         "onnx_path": str(onnx_path),
         "onnx_sha256": onnx_sha256 or onnx_content_hash(onnx_path),
