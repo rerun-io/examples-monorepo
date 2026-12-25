@@ -429,6 +429,10 @@ PYREFLY_TARGET = "monopriors/apis monopriors/data monopriors/gradio_ui monoprior
 cmd = "test -d data/examples/single-image || hf download pablovela5620/monoprior-example --include 'single-image/*' --repo-type dataset --local-dir data/examples/"
 cwd = "packages/monoprior"
 
+[feature.monoprior.tasks._monoprior-download-compare-examples]
+cmd = "test -f data/examples/marigold-v2/example_images/45_portrait_curls.jpg || hf download toshas/Marigold-V2 --repo-type space --revision e28f59a262db2bcd7ba45bb594ca9e08a9ef4d48 --include 'example_images/12_*' --include 'example_images/13_*' --include 'example_images/19_*' --include 'example_images/45_*' --local-dir data/examples/marigold-v2"
+cwd = "packages/monoprior"
+
 [feature.monoprior.tasks._monoprior-download-multiview]
 cmd = "test -f data/examples/multiview/car_landscape_12/IMG_2944.jpg || hf download pablovela5620/monoprior-example --include 'multiview/*' --repo-type dataset --local-dir data/examples/"
 cwd = "packages/monoprior"
@@ -559,7 +563,7 @@ description = "Benchmark batched full MoGe v2 torch and TensorRT predictors"
 # ── App tasks (Gradio UIs) ──────────────────────────────────────────────
 [feature.monoprior.tasks.monoprior-depth-compare-app]
 cmd = "python tools/apps/depth_compare_app.py"
-depends-on = ["_monoprior-download-single-image"]
+depends-on = ["_monoprior-download-single-image", "_monoprior-download-compare-examples"]
 cwd = "packages/monoprior"
 description = "Launch Gradio depth comparison UI (binds 127.0.0.1:7861; pass --port/--root-path to override)"
 

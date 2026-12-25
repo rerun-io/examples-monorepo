@@ -61,7 +61,8 @@ weights are under the FAIR Noncommercial Research License.
 ### Marigold V2
 [Marigold V2](https://github.com/huawei-bayerlab/marigold-v2) gives depth, see-through depth (the scene behind glass),
 normals and albedo, one model step each, from one shared backbone. Choose it as `marigold-v2`,
-`marigold-v2-see-through` or `marigold-v2-normal` in the demos, or log everything for one photo:
+`marigold-v2-see-through` or `marigold-v2-normal` in the demos and the depth-compare app (its default pair is Marigold V2
+against MoGe V2), or log everything for one photo:
 
 ```bash
 pixi run -e monoprior monoprior-marigold-v2 --image-path <photo>

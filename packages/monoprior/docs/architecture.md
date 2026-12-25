@@ -185,7 +185,6 @@ monopriors/
 
   gradio_ui/                      # Gradio web UI components
     depth_compare_ui.py           # Side-by-side model comparison
-    depth_inference_ui.py         # Single-model depth inference
     multiview_calibration_ui.py   # Multi-view calibration UI
 
   data/                           # Dataset loaders
@@ -269,10 +268,10 @@ Image set [N images]
 ### Depth comparison (Gradio)
 
 ```
-Upload image → select 2 models (metric or relative)
-  → run both predictors
-  → log side-by-side to Rerun with compare blueprint
-  → stream binary RRD to Gradio Rerun viewer
+Pick a photo and two models (relative or metric), press Run
+  → a worker thread predicts, the quick model first, then the normals
+  → each result is logged under its slot (left, right) at median depth 1, as a surface and as sparse points
+  → the bytes stream to the Gradio Rerun viewer as soon as each model is ready
 ```
 
 ## Rerun integration
@@ -280,8 +279,11 @@ Upload image → select 2 models (metric or relative)
 `rr_logging_utils.py` provides:
 - `log_relative_pred()` / `log_metric_pred()` — log camera transform, pinhole, RGB, depth, confidence, and back-projected point cloud
 - `create_compare_depth_blueprint()` — side-by-side 3D + 2D views for model comparison
+- `surface_mesh()` / `surface_cloud()` — a depth map for a web page. Rerun 0.46 copies every `Points3D` to the GPU on each
+  frame, so a full-resolution cloud (1.4 M points) turns at 35 fps on an M4; the same surface as a mesh turns at 150+
 
-Gradio callbacks use `@rr.thread_local_stream()` + `rr.binary_stream()` to stream incremental RRD bytes to the `gradio-rerun` viewer component.
+The depth-comparison app logs into an `rr.RecordingStream` on a worker thread and yields the bytes of its `binary_stream()` to the
+`gradio-rerun` viewer; the other Gradio callbacks use `@rr.thread_local_stream()` + `rr.binary_stream()`.
 
 Multi-view inference creates tabbed blueprints grouping cameras 4 per tab, with depth/filtered-depth/MoGe-depth sub-tabs per camera.
 

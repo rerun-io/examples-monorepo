@@ -1,5 +1,7 @@
+from dataclasses import dataclass
 from pathlib import Path
 
+import cv2
 import numpy as np
 import rerun as rr
 import rerun.blueprint as rrb
@@ -135,13 +137,21 @@ def start_eye(median_depth: float) -> rrb.EyeControls3D:
     )
 
 
-def log_depth_map(entity_path: Path, depth: Float32[np.ndarray, "h w"], depth_range: tuple[float, float] | None = None) -> None:
-    """Log a static depth picture; pixels without a finite depth stay empty. The default colours span its 2nd to 98th percentile."""
+def log_depth_map(
+    entity_path: Path, depth: Float32[np.ndarray, "h w"], depth_range: tuple[float, float] | None = None, half_precision: bool = False
+) -> None:
+    """Log a static depth picture; pixels without a finite depth stay empty. The default colours span its 2nd to 98th percentile.
+
+    ``half_precision`` halves the bytes and keeps the depth to 0.1 %; depths beyond 65504 then count as none.
+    """
     surface: Bool[np.ndarray, "h w"] = np.isfinite(depth) & (depth > 0.0)
+    if half_precision:
+        surface &= depth <= np.finfo(np.float16).max
     if depth_range is None and surface.any():
         near, far = np.percentile(depth[surface], (2.0, 98.0))
         depth_range = (float(near), float(far))
-    rr.log(f"{entity_path}", rr.DepthImage(np.where(surface, depth, np.float32(0.0)), meter=1.0, depth_range=depth_range), static=True)
+    filled: Float32[np.ndarray, "h w"] = np.where(surface, depth, np.float32(0.0))
+    rr.log(f"{entity_path}", rr.DepthImage(filled.astype(np.float16) if half_precision else filled, meter=1.0, depth_range=depth_range), static=True)
 
 
 def normals_to_rgb(normal_hw3: Float32[np.ndarray, "h w 3"]) -> UInt8[np.ndarray, "h w 3"]:
@@ -185,8 +195,11 @@ def surface_cloud(
     keep: Bool[np.ndarray, "h w"],
     max_side: int = 1024,
     radius: float = 1.5,
+    scale: float = 1.0,
 ) -> rr.Points3D:
     """A regular subset of a depth map's pixels as coloured points.
+
+    It shows what a surface hides: on hair or ironwork a mesh joins or drops what lies between two samples.
 
     Args:
         depth: Depth map.
@@ -196,54 +209,220 @@ def surface_cloud(
         max_side: At most this many points along the photo's longer side, to keep the recording small.
         radius: Radius of a point in steps between neighbours. A wall seen from its front closes at 0.71; smaller points let the
             background shine through.
+        scale: Factor on the positions.
     """
     v, u, step = sample_grid(depth.shape[0], depth.shape[1], max_side)
     kept: Bool[np.ndarray, "sh sw"] = keep[v, u]
     v, u = v[kept], u[kept]
-    z: Float32[np.ndarray, "n"] = depth[v, u]
+    z: Float32[np.ndarray, "n"] = depth[v, u] * np.float32(scale)
     return rr.Points3D(positions=unproject(u, v, z, K_33), colors=rgb_hw3[v, u], radii=radius * step * z / K_33[0, 0])
 
 
-def create_compare_depth_blueprint(
-    display_labels: list[str],
-) -> rrb.Blueprint:
-    """Build a comparison layout from UI labels, not predictor selectors."""
-    contents = [
-        # disparity has no pinhole, so the 3D view can't back-project it; keep it out of the 3D view to avoid the warning badge
-        rrb.Spatial3DView(origin=f"{display_labels[0]}", contents=["$origin/**", "- $origin/camera/disparity"]),
-        rrb.Vertical(
-            rrb.Spatial2DView(
-                origin=f"{display_labels[0]}/camera/pinhole/image",
-            ),
-            rrb.Spatial2DView(
-                origin=f"{display_labels[0]}/camera/pinhole/depth",
-            ),
-            rrb.Spatial2DView(
-                origin=f"{display_labels[0]}/camera/disparity",
-            ),
-        ),
-        # disparity has no pinhole, so the 3D view can't back-project it; keep it out of the 3D view to avoid the warning badge
-        rrb.Spatial3DView(origin=f"{display_labels[1]}", contents=["$origin/**", "- $origin/camera/disparity"]),
-        rrb.Vertical(
-            rrb.Spatial2DView(
-                origin=f"{display_labels[1]}/camera/pinhole/image",
-            ),
-            rrb.Spatial2DView(
-                origin=f"{display_labels[1]}/camera/pinhole/depth",
-            ),
-            rrb.Spatial2DView(
-                origin=f"{display_labels[1]}/camera/disparity",
-            ),
-        ),
-    ]
-    blueprint = rrb.Blueprint(
-        rrb.Horizontal(
-            contents=contents,
-            column_shares=(3, 1, 3, 1),
-        ),
+MAX_MESH_SIDE: int = 640
+"""``surface_mesh`` takes at most this many vertices along a photo's longer side; the photo on it keeps more detail."""
+MAX_TEXTURE_SIDE: int = 1024
+"""Longest side of a photo that travels uncompressed. A scene is about this wide on a laptop."""
+COMPARE_GAP: float = 0.1
+"""Space between the two models of a comparison, in median depths."""
+MAX_POINTS_SIDE: int = 512
+"""Points along a photo's longer side in a comparison: two clouds, 350,000 points, turn at 124 fps on an M4."""
+
+
+def photo_texture(rgb_hw3: UInt8[np.ndarray, "h w 3"]) -> UInt8[np.ndarray, "th tw 3"]:
+    """The photo, reduced to ``MAX_TEXTURE_SIDE``."""
+    height, width, _ = rgb_hw3.shape
+    shrink: float = min(1.0, MAX_TEXTURE_SIDE / max(height, width))
+    if shrink == 1.0:
+        return rgb_hw3
+    return np.asarray(cv2.resize(rgb_hw3, (round(width * shrink), round(height * shrink)), interpolation=cv2.INTER_AREA), dtype=np.uint8)
+
+
+def surface_mesh(
+    depth: Float32[np.ndarray, "h w"],
+    K_33: Float32[np.ndarray, "3 3"],
+    rgb_hw3: UInt8[np.ndarray, "h w 3"],
+    keep: Bool[np.ndarray, "h w"],
+    across_gaps: bool = False,
+    scale: float = 1.0,
+) -> rr.Mesh3D | None:
+    """The surface of a depth map as a triangle mesh with the photo on it; None when no triangle has depth.
+
+    A mesh and not a point cloud, for the viewer's sake: Rerun 0.46 copies every ``Points3D`` to the GPU again on each
+    frame (1.4 million points: 35 frames per second on an M4) but uploads a mesh once (the same surface: 154).
+
+    Args:
+        depth: Depth map.
+        K_33: Camera in pixels.
+        rgb_hw3: Photo of the same size.
+        keep: The pixels that may carry the surface (:func:`surface_mask`).
+        across_gaps: Join vertices also across a pixel that is not kept, as for a mask without an edge threshold.
+        scale: Factor on the vertex positions.
+    """
+    height, width = depth.shape
+    grid_v, grid_u, step = sample_grid(height, width, MAX_MESH_SIDE)
+    kept: Bool[np.ndarray, "sh sw"] = keep[grid_v, grid_u]
+    index: Int64[np.ndarray, "sh sw"] = np.cumsum(kept).reshape(kept.shape) - 1
+    index[~kept] = -1
+    top_left, top_right = index[:-1, :-1], index[:-1, 1:]
+    bottom_left, bottom_right = index[1:, :-1], index[1:, 1:]
+    triangles: Int64[np.ndarray, "t 3"] = np.concatenate(
+        [
+            np.stack([top_left, bottom_left, top_right], axis=-1).reshape(-1, 3),
+            np.stack([top_right, bottom_left, bottom_right], axis=-1).reshape(-1, 3),
+        ]
+    )
+    drawn: Bool[np.ndarray, "t"] = (triangles >= 0).all(axis=1)
+    if not across_gaps:
+        # An edge can also run between the vertices: no triangle may lie across a pixel that was cut.
+        reach: int = int(np.ceil(step)) + 1
+        cut: UInt8[np.ndarray, "h w"] = np.asarray(cv2.dilate((~keep).astype(np.uint8), np.ones((reach, reach), np.uint8), anchor=(0, 0)), dtype=np.uint8)
+        drawn &= np.tile(cut[grid_v, grid_u][:-1, :-1].reshape(-1) == 0, 2)
+    triangles = triangles[drawn]
+    if len(triangles) == 0:
+        return None
+    v, u = grid_v[kept], grid_u[kept]
+    z: Float32[np.ndarray, "n"] = depth[v, u] * np.float32(scale)
+    return rr.Mesh3D(
+        vertex_positions=unproject(u, v, z, K_33),
+        vertex_texcoords=np.stack([(u + 0.5) / width, (v + 0.5) / height], axis=-1).astype(np.float32),
+        triangle_indices=triangles.astype(np.uint32),
+        albedo_texture=photo_texture(rgb_hw3),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class SceneExtent:
+    """How much room one model's scene takes. Lengths are in median depths, so that models with other units compare."""
+
+    median: float
+    """Median depth, in the model's own units."""
+    left: float
+    """Left end of the scene (2nd percentile of x)."""
+    right: float
+    """Right end of the scene (98th percentile of x)."""
+    height: float
+    """Height of the photo at the median depth."""
+
+
+def scene_extent(depth: Float32[np.ndarray, "h w"], K_33: Float32[np.ndarray, "3 3"]) -> SceneExtent:
+    """Measure one model's scene; a depth map without any surface counts as one flat plane at depth 1."""
+    surface: Bool[np.ndarray, "h w"] = np.isfinite(depth) & (depth > 0.0)
+    flat: Float32[np.ndarray, "h w"] = depth if surface.any() else np.ones_like(depth)
+    if not surface.any():
+        surface = np.ones_like(surface)
+    median: float = float(np.median(flat[surface]))
+    rays_x: Float32[np.ndarray, "w"] = (np.arange(depth.shape[1], dtype=np.float32) - K_33[0, 2]) / K_33[0, 0]
+    x: Float32[np.ndarray, "n"] = np.broadcast_to(rays_x, depth.shape)[surface] * flat[surface]
+    left, right = np.percentile(x, (2.0, 98.0))
+    return SceneExtent(median=median, left=float(left) / median, right=float(right) / median, height=depth.shape[0] / float(K_33[1, 1]))
+
+
+def side_by_side_offset(left: SceneExtent, right: SceneExtent) -> float:
+    """Distance between the origins of two scenes that stand next to each other without overlap, in median depths."""
+    return left.right - right.left + COMPARE_GAP
+
+
+COMPARE_SLOTS: tuple[Path, Path] = (Path("left"), Path("right"))
+"""Root entities of the two models of a comparison. They do not name the model: the next run replaces what the last one logged."""
+
+
+def create_compare_depth_blueprint(names: tuple[str, str], extent: SceneExtent, with_normals: bool) -> rrb.Blueprint:
+    """Two models side by side: 3D above, pictures below.
+
+    The viewer cannot link the cameras of two views. So the first two tabs (surfaces, points) show both scenes in one
+    view, the right model beside the left one, and one camera moves both; the third has a view for each model, with equal
+    start viewpoints.
+
+    Args:
+        names: What to call the left and the right model.
+        extent: Scene of the model that is ready first. The other one sees the same photo, so it needs about the same room.
+        with_normals: Whether at least one model will log normals.
+    """
+
+    def pictures(name: str, entity: str) -> rrb.Horizontal:
+        views: list[rrb.Spatial2DView] = [
+            rrb.Spatial2DView(origin=f"{slot}/{entity}", name=f"{model} {name}") for slot, model in zip(COMPARE_SLOTS, names, strict=True)
+        ]
+        return rrb.Horizontal(*views, name=name)
+
+    # Near enough that the scene fills the view: its height, or the width of both models in a view twice as wide as high.
+    offset: float = side_by_side_offset(extent, extent)
+    distance: float = max(1.1 * extent.height, offset)
+    eye: rrb.EyeControls3D = rrb.EyeControls3D(
+        position=(offset / 2.0, -0.25 * distance, 1.0 - distance), look_target=(offset / 2.0, 0.0, 1.0), eye_up=(0.0, -1.0, 0.0)
+    )
+    surface, points = (
+        rrb.Spatial3DView(
+            origin="/", contents=[f"/{slot}/{entity}" for slot in COMPARE_SLOTS], name=title, eye_controls=eye
+        )
+        for title, entity in ((f"3D surface: {names[0]} | {names[1]}", "surface"), ("3D points", "points"))
+    )
+    apart: rrb.Horizontal = rrb.Horizontal(
+        *[
+            rrb.Spatial3DView(
+                origin=f"{slot}",
+                contents=[f"/{slot}/surface", f"/{slot}/camera/pinhole"],
+                name=f"3D {model}",
+                eye_controls=start_eye(1.0),
+            )
+            for slot, model in zip(COMPARE_SLOTS, names, strict=True)
+        ],
+        name="3D separate",
+    )
+    picture_tabs: list[rrb.Horizontal | rrb.Spatial2DView] = [pictures("depth", "camera/pinhole/depth")]
+    if with_normals:
+        picture_tabs.append(pictures("normals", "camera/pinhole/normals"))
+    picture_tabs.append(rrb.Spatial2DView(origin="/photo", name="photo"))
+    return rrb.Blueprint(
+        rrb.Vertical(rrb.Tabs(surface, points, apart, active_tab=0), rrb.Tabs(*picture_tabs, active_tab=0), row_shares=[2, 1]),
         collapse_panels=True,
     )
-    return blueprint
+
+
+def start_comparison(rgb_hw3: UInt8[np.ndarray, "h w 3"]) -> None:
+    """Show the photo, and hide what an earlier comparison logged, so that a new photo never stands beside an old result.
+
+    A comparison logs no JPEG: Rerun 0.46 takes the JPEGs of one entity for a video, so it still draws a cleared one, and fails
+    when the next one has another size.
+    """
+    rr.log("/", rr.ViewCoordinates.RDF, static=True)
+    rr.log("/photo", rr.Image(photo_texture(rgb_hw3)), static=True)
+    for slot in COMPARE_SLOTS:
+        for entity in ("surface", "points", "camera/pinhole/depth", "camera/pinhole/normals"):
+            rr.log(f"{slot}/{entity}", rr.Clear(recursive=False), static=True)
+        # Rerun 0.46 still draws a cleared static camera, so it shrinks to nothing instead.
+        rr.log(f"{slot}/camera/pinhole", rr.Pinhole.from_fields(image_plane_distance=0.0), static=True)
+
+
+def log_compare_pred(
+    slot: Path,
+    depth: Float32[np.ndarray, "h w"],
+    K_33: Float32[np.ndarray, "3 3"],
+    rgb_hw3: UInt8[np.ndarray, "h w 3"],
+    edge_threshold: float | None,
+    extent: SceneExtent,
+) -> None:
+    """Log one model of a comparison under its slot, at median depth 1 (matches ``create_compare_depth_blueprint``)."""
+    pinhole_path: Path = slot / "camera" / "pinhole"
+    height, width, _ = rgb_hw3.shape
+    rr.log(
+        f"{pinhole_path}",
+        rr.Pinhole(image_from_camera=K_33, width=width, height=height, camera_xyz=rr.ViewCoordinates.RDF, image_plane_distance=0.1),
+        static=True,
+    )
+    keep: Bool[np.ndarray, "h w"] = surface_mask(depth, edge_threshold)
+    scale: float = 1.0 / extent.median
+    mesh: rr.Mesh3D | None = surface_mesh(depth, K_33, rgb_hw3, keep, across_gaps=edge_threshold is None, scale=scale)
+    if mesh is not None:
+        rr.log(f"{slot}/surface", mesh, static=True)
+        # Half as wide again as the gap between neighbours, so that a wall seen from its front looks closed.
+        rr.log(f"{slot}/points", surface_cloud(depth, K_33, rgb_hw3, keep, max_side=MAX_POINTS_SIDE, radius=0.75, scale=scale), static=True)
+    log_depth_map(pinhole_path / "depth", depth, half_precision=True)
+
+
+def log_compare_normals(slot: Path, normal_pred: SurfaceNormalPrediction) -> None:
+    """Log one model's normals under its slot, as colours."""
+    rr.log(f"{slot}/camera/pinhole/normals", rr.Image(normals_to_rgb(normal_pred.normal_hw3)), static=True)
 
 
 def log_metric_pred(

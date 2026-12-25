@@ -26,11 +26,16 @@ DARK_HEAD: str = """<script>
     url.searchParams.set("__theme", "dark");
     history.replaceState(null, "", url);
     document.body.classList.add("dark");
+    const native = window.matchMedia.bind(window);
+    window.matchMedia = (query) => native(
+        /prefers-color-scheme:\\s*dark/.test(query) ? "all" : /prefers-color-scheme:\\s*light/.test(query) ? "not all" : query
+    );
 })();
 </script>"""
 """Forces Gradio's dark theme without a reload (navigating to a ``?__theme=dark`` URL would load the page twice).
 Gradio 6 inserts ``head`` after it has read its ``__theme`` URL switch, so the script also sets what that switch sets, the
-``dark`` class on the body; the URL keeps the switch for what reads it later (the Settings panel)."""
+``dark`` class on the body; the URL keeps the switch for what reads it later (the Settings panel). The embedded viewer takes
+its theme from the system, so the script also answers that question with dark: a light system would show a white viewer."""
 
 
 def app_title(name: str) -> str:
