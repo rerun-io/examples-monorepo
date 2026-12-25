@@ -27,6 +27,7 @@ pixi run -e monoprior monoprior-video-depth              # Video depth estimatio
 pixi run -e monoprior monoprior-polycam-inference        # Polycam dataset inference
 pixi run -e monoprior monoprior-promptda-polycam         # PromptDA depth completion
 pixi run -e monoprior monoprior-surface-normals          # Compare surface normal models
+pixi run -e monoprior monoprior-marigold-v2              # Marigold V2: depth, see-through depth, normals, albedo, 3D
 ```
 
 ### Gradio web UIs
@@ -56,6 +57,30 @@ The multi-view tools and both Gradio apps default to LoopMap
 (`facebook/loopmap`) are gated: request access on Hugging Face and run `hf auth login` first. Without access,
 pick another backend with `--predictor-config.model-name vggt` (or `g3t`, which predicts gravity). Code and
 weights are under the FAIR Noncommercial Research License.
+
+### Marigold V2
+[Marigold V2](https://github.com/huawei-bayerlab/marigold-v2) gives depth, see-through depth (the scene behind glass),
+normals and albedo, one model step each, from one shared backbone. Choose it as `marigold-v2`,
+`marigold-v2-see-through` or `marigold-v2-normal` in the demos, or log everything for one photo:
+
+```bash
+pixi run -e monoprior monoprior-marigold-v2 --image-path <photo>
+```
+
+It downloads 46 GB once. It predicts log depth without a scale, a range or a camera; MoGe V2 supplies those, see
+`monopriors/models/relative_depth/marigold_v2.py`. Only the monoprior environments install its extra packages (`peft`,
+`bitsandbytes`).
+
+The transformer runs in 8 bits (`precision` `fp8`, for Blackwell GPUs) or in the authors' 4-bit form (`nf4`, for
+other GPUs too); nothing switches by itself. Measured on an RTX 5090 at 1152x1536:
+
+| `precision` | One output | Load | GPU memory in use, at rest / peak |
+|---|---|---|---|
+| `fp8` (default) | 0.77 s | 23 s (34 s on the first start) | 20 / 23 GiB |
+| `nf4` | 0.97 s | 21 s | 14 / 17 GiB |
+
+The load compiles the networks once for every photo size, so a new size does not wait. On ground-truth photos both give
+the same accuracy, but not the same pixels: `fp8` turns the normals by about 2 degrees on average.
 
 ## Removed Models
 

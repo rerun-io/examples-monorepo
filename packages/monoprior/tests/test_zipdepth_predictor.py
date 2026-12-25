@@ -19,7 +19,10 @@ def test_registered() -> None:
     assert set(relative_predictor_defaults) == {
         "depth-anything-v1",
         "depth-anything-v2",
+        "marigold-v2",
+        "marigold-v2-see-through",
         "moge-v1",
+        "moge-v2",
         "unidepth-relative",
         "zipdepth",
     }

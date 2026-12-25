@@ -9,7 +9,6 @@ import numpy as np
 from jaxtyping import Float, UInt8
 
 from monopriors.models.metric_depth.base_metric_depth import BaseMetricPredictor, BaseMetricPredictorConfig, MetricDepthPrediction
-from monopriors.models.moge_v2.adapters import geometry_to_metric_prediction, rgb_to_cuda_batch
 from monopriors.models.moge_v2.export import Encoder
 from monopriors.models.moge_v2.predictor import MoGeV2GeometryOutput, MoGeV2TorchPredictor
 from monopriors.third_party.moge.model.v2 import MoGeModel
@@ -61,5 +60,8 @@ class MoGeV2MetricPredictor(BaseMetricPredictor[MoGeModel]):
         Returns:
             Float32 metric depth, binary confidence, and pixel intrinsics.
         """
+        # Here, not at the top: adapters imports this package, so whoever imports adapters first would meet a cycle.
+        from monopriors.models.moge_v2.adapters import geometry_to_metric_prediction, rgb_to_cuda_batch
+
         output: MoGeV2GeometryOutput = self.predictor.predict_geometry(rgb_to_cuda_batch(rgb))
         return geometry_to_metric_prediction(output)

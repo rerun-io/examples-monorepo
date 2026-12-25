@@ -25,6 +25,8 @@ Predict depth/disparity without absolute scale. Defined in `monopriors/models/re
 | `DepthAnythingV2Predictor` | Depth Anything V2 | [DepthAnything/Depth-Anything-V2](https://github.com/DepthAnything/Depth-Anything-V2) |
 | `MoGeV1Predictor` | MoGe V1 | [microsoft/MoGe](https://github.com/microsoft/MoGe) |
 | `UniDepthRelativePredictor` | UniDepth (relative mode) | [lpiccinelli-eth/UniDepth](https://github.com/lpiccinelli-eth/UniDepth) |
+| `MoGeV2RelativePredictor` | MoGe V2 | [microsoft/MoGe](https://github.com/microsoft/MoGe) |
+| `MarigoldV2RelativePredictor` | Marigold V2, depth or see-through depth | [huawei-bayerlab/marigold-v2](https://github.com/huawei-bayerlab/marigold-v2) |
 
 There is also a `BaseVideoRelativePredictor` for temporal video depth (`VideoDepthAnythingPredictor`), which takes `UInt8[ndarray, "T H W 3"]` frame sequences and returns per-frame predictions with temporal consistency.
 
@@ -40,9 +42,31 @@ Predict per-pixel surface normal direction. Defined in `monopriors/models/surfac
 | `DSineNormalPredictor` | DSINE | [baegmon/DSINE](https://github.com/baegmon/DSINE) |
 | `StableNormalPredictor` | Stable Normal Maps | [Stable-X/StableNormal](https://github.com/Stable-X/StableNormal) |
 | `OmniNormalPredictor` | OmniData | [EPFL-VILAB/omnidata](https://github.com/EPFL-VILAB/omnidata) |
+| `MoGeV2NormalPredictor` | MoGe V2 | [microsoft/MoGe](https://github.com/microsoft/MoGe) |
+| `MarigoldV2NormalPredictor` | Marigold V2 | [huawei-bayerlab/marigold-v2](https://github.com/huawei-bayerlab/marigold-v2) |
 
 Base class: `BaseNormalPredictor`
 Output: `SurfaceNormalPrediction(normal_hw3, confidence_hw1)`
+
+### Albedo
+
+Predict the colour of the surfaces without the light on them. Defined in `monopriors/models/albedo/`.
+
+| Predictor class | Model | Source |
+|---|---|---|
+| `MarigoldV2AlbedoPredictor` | Marigold V2 | [huawei-bayerlab/marigold-v2](https://github.com/huawei-bayerlab/marigold-v2) |
+
+Base class: `BaseAlbedoPredictor`
+Output: `AlbedoPrediction(albedo_hw3)`, linear RGB
+
+### Shared networks
+
+Two models serve several families, so their predictors share one network per process. It goes when the last of them goes.
+
+- **Marigold V2** (`models/marigold_v2.py`): one Qwen backbone of 14 to 20 GiB for depth, see-through depth, normals and
+  albedo. `shared_marigold_v2()` returns it, `predict_pixels()` gives raw pixels, and each family's `marigold_v2.py` says what
+  they mean. Depth takes its range, camera and sky from MoGe V2.
+- **MoGe V2** (`models/moge_v2/predictor.py`): every `MoGeV2TorchPredictor` of one encoder uses the same `MoGeModel`.
 
 ### Multi-view geometry (LoopMap / VGGT / G3T)
 
@@ -139,6 +163,9 @@ monopriors/
     metric_depth/                 # Metric depth predictors + factory
     relative_depth/               # Relative depth predictors + factory
     surface_normal/               # Normal predictors + factory
+    albedo/                       # Albedo predictors + factory
+    marigold_v2.py                # Marigold V2 backbone behind three families
+    moge_v2/                      # MoGe V2 torch and TensorRT predictors
     multiview/                    # LoopMap/VGGT/G3T multi-view geometry
     depth_completion/             # PromptDA depth completion
     monoprior/                    # Composite model (depth + normals)
