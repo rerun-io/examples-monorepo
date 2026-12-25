@@ -53,6 +53,8 @@ class SceneGeometry:
     """LoopMap's depth along the camera axis; the grid covers the whole photo."""
     refined: Bool[ndarray, "n"]
     """Whether DMap solved this camera; False where LoopMap's is kept."""
+    loopmap_only: str | None = None
+    """Why this is LoopMap's own result, when DMap refined no camera."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,8 +77,20 @@ def _from_rows(rows: Float64[ndarray, "n 12"]) -> Float64[ndarray, "n 4 4"]:
     return world_T_cam
 
 
+MIN_PARALLAX: float = 0.01
+"""Least distance between the outermost cameras, in median depths. Photos from one spot give LoopMap cameras at most 0.001 apart;
+the closest of 47 evaluation sets were 0.23 apart. Without parallax nothing ties DMap's depth scale of one photo to the next."""
+
+
 def combine(start: SceneGeometry, cameras: RefinedCameras) -> SceneGeometry:
-    """Put the refined cameras and LoopMap's depth, at the refined scale, into one scene with every photo."""
+    """Put the refined cameras and LoopMap's depth, at the refined scale, into one scene with every photo.
+
+    Photos taken from one spot keep LoopMap's own result.
+    """
+    centres: Float64[ndarray, "k 3"] = start.world_T_cam[cameras.views, :3, 3]
+    spread: float = float(np.linalg.norm(centres[:, None] - centres[None], axis=-1).max())
+    if spread < MIN_PARALLAX * float(np.median(start.depth[cameras.views])):
+        return replace(start, loopmap_only="the photos are all taken from one spot, so DMap has no parallax")
     kept: Bool[ndarray, "n"] = np.zeros(len(start.world_T_cam), dtype=bool)
     kept[cameras.views] = True
     start_rows: Float64[ndarray, "n 12"] = se3_rows_from_matrix(start.world_T_cam)
@@ -207,7 +221,7 @@ class DMapRefiner:
                 if not str(error).startswith("No overlap"):
                     raise
                 assert trunk.start is not None
-                return trunk.start
+                return replace(trunk.start, loopmap_only="no two photos overlap enough to match them")
             else:
                 assert trunk.start is not None
                 start: SceneGeometry = trunk.start

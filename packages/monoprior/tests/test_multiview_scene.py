@@ -164,5 +164,5 @@ def test_a_run_of_the_geometry_app_ends_with_the_scene(monkeypatch: pytest.Monke
 
     pieces, statuses = zip(*multiview_geometry_ui.multiview_geometry_fn(uuid.uuid4(), request), strict=True)
 
-    assert statuses == ("Loading the model: loopmap…", "Running loopmap on 2 photos…", "Multiview geometry complete")
+    assert statuses == ("Loading the model: dmap…", "Running dmap on 2 photos…", "Multiview geometry complete")
     assert isinstance(pieces[-1], bytes) and len(pieces[-1]) < 12_000_000

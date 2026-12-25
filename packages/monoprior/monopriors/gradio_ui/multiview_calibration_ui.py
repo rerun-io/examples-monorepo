@@ -44,10 +44,8 @@ from monopriors.gradio_ui._multiview_runtime import PREDICTOR_CACHE, load_with_s
 from monopriors.models.multiview.multiview_predictor import (
     IMAGE_PREPROCESSING_MODES,
     MULTIVIEW_MODEL_NAMES,
-    CheckpointUnavailableError,
+    BackendUnavailableError,
     MultiviewPredictorConfig,
-    UnsupportedPhotosError,
-    unrefined_cameras_note,
 )
 
 EXAMPLE_DATA_DIR: Final[Path] = Path(__file__).resolve().parents[2] / "data" / "examples" / "multiview"
@@ -56,7 +54,7 @@ EXAMPLE_DATA_DIR: Final[Path] = Path(__file__).resolve().parents[2] / "data" / "
 gr.set_static_paths([str(EXAMPLE_DATA_DIR)])
 
 DEFAULT_CALIBRATOR_CONFIG: Final[MultiViewCalibratorConfig] = MultiViewCalibratorConfig(
-    predictor_config=MultiviewPredictorConfig(model_name="loopmap", device="cuda"),
+    predictor_config=MultiviewPredictorConfig(),
     geometry_config=MultiviewGeometryConfig(verbose=True),
     refine_depth_maps=False,
     segment_people=False,
@@ -189,7 +187,7 @@ def multiview_calibration_fn(
                     seg_predictor=auxiliary_models.seg_predictor,
                     moge_predictor=auxiliary_models.moge_predictor,
                 )
-        except (CheckpointUnavailableError, UnsupportedPhotosError) as error:
+        except BackendUnavailableError as error:
             # Gradio shows only a gr.Error's message; any other exception becomes a bare "Error" toast.
             raise gr.Error(str(error)) from error
         log_calibration_results(
@@ -199,7 +197,7 @@ def multiview_calibration_fn(
             timeline=TIMELINE,
         )
     point_count: int = len(calibration_result.pcd.points)
-    yield stream.read(), " · ".join(filter(None, (f"Calibration complete · {point_count:,} points", unrefined_cameras_note(calibration_result.camera_refined))))
+    yield stream.read(), " · ".join(filter(None, (f"Calibration complete · {point_count:,} points", calibration_result.refinement_note)))
 
 
 def _switch_to_outputs():
@@ -256,7 +254,7 @@ def main() -> gr.Blocks:
                         with gr.Accordion("Config", open=False):
                             model_dropdown = gr.Dropdown(
                                 label="Multi-view Model",
-                                info="dmap refines LoopMap's cameras; the depth stays LoopMap's, so doubled surfaces stay.",
+                                info="dmap: LoopMap with refined cameras, or LoopMap alone where it cannot refine. loopmap: faster, less GPU memory.",
                                 choices=MULTIVIEW_MODEL_NAMES,
                                 value=DEFAULT_CALIBRATOR_CONFIG.predictor_config.model_name,
                             )
@@ -278,7 +276,7 @@ def main() -> gr.Blocks:
                             )
                             preprocessing_radio = gr.Radio(
                                 label="Preprocessing Mode",
-                                info="No effect with dmap: it reads the photos themselves.",
+                                info="dmap reads the photos themselves; this counts only where it returns LoopMap's result.",
                                 choices=IMAGE_PREPROCESSING_MODES,
                                 value=DEFAULT_CALIBRATOR_CONFIG.geometry_config.preprocessing_mode,
                             )

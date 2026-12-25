@@ -184,7 +184,7 @@ def test_missing_gated_checkpoint_names_the_repo_and_the_way_out(monkeypatch: py
     monkeypatch.setattr(LoopMapper, "from_pretrained", classmethod(missing))
 
     with pytest.raises(RuntimeError, match="gated") as raised:
-        MultiviewPredictor(MultiviewPredictorConfig(device="cpu", local_files_only=True))
+        MultiviewPredictor(MultiviewPredictorConfig(model_name="loopmap", device="cpu", local_files_only=True))
 
     message = str(raised.value)
     assert LOOPMAP_REPO_ID in message

@@ -325,6 +325,8 @@ class MultiviewPred:
     """Pixels the backend vouches for; None keeps every pixel."""
     camera_refined: bool | None = None
     """Whether the backend's refinement step reached this camera (``dmap``); None for a backend without such a step."""
+    loopmap_only: str | None = None
+    """Why the whole set has LoopMap's own result, when the ``dmap`` backend could not refine any camera."""
 
 
 def generate_multiview_pred(
