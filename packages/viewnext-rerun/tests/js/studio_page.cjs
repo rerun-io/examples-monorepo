@@ -63,6 +63,7 @@ async function openStudio({ views = [], keys = [], answer = async () => ({ ok: t
   async function serve(resource, init) {
     if (String(resource).startsWith("data:")) return fetch(resource);
     if (String(resource).endsWith("api/health")) return Response.json(health ?? { geometry: { default: "loopmap", models } });
+    if (String(resource).endsWith("templates.json")) return Response.json({ cache: init?.cache ?? "default" });
     requests.push({ path: String(resource), geometry: init.body.get("geometry") });
     const { ok } = await answer(init.body);
     return Response.json({ model: init.body.get("geometry") ?? "server default" }, { status: ok ? 200 : 500 });

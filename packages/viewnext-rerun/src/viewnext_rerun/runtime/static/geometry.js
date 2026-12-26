@@ -111,6 +111,8 @@
 
   window.fetch = async (resource, init) => {
     const path = String(resource), body = init?.body;
+    // VIEWNEXT_EXAMPLES changes this list, and a browser that has an older copy would show that one without asking.
+    if (path === "templates/templates.json") return nativeFetch(resource, { ...init, cache: "no-cache" });
     const geometry = chosen && body instanceof FormData ? geometryFor(path, window.pctool.views, chosen) : null;
     if (geometry) body.set("geometry", geometry);
     if (!geometry || !path.endsWith("api/lift_multi")) return nativeFetch(resource, init);

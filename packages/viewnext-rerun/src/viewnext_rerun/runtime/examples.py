@@ -11,10 +11,13 @@ from serde import SerdeError, coerce, serde
 from serde.toml import from_toml
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
-from starlette.responses import FileResponse, JSONResponse
+from starlette.responses import JSONResponse, Response
 from starlette.routing import BaseRoute, Route
+from starlette.staticfiles import StaticFiles
 
 LIST_NAME: str = "examples.toml"
+ASK_AGAIN: str = "no-cache"
+"""A browser may keep a copy, but asks whether it is still right: the list and the files change under the same names."""
 
 
 @serde(type_check=coerce, deny_unknown_fields=True)
@@ -46,10 +49,15 @@ class SceneList:
 
 
 def _file_route(path: str, file: Path) -> Route:
-    def send(_: Request) -> FileResponse:
+    files: StaticFiles = StaticFiles(directory=file.parent)
+
+    def send(request: Request) -> Response:
         if not file.is_file():
             raise HTTPException(404)
-        return FileResponse(file)
+        # StaticFiles answers 304 when the browser's copy is still right: a scene can have over 100 MB.
+        response: Response = files.file_response(file, file.stat(), request.scope)
+        response.headers["cache-control"] = ASK_AGAIN
+        return response
 
     return Route(path, send)
 
@@ -86,6 +94,6 @@ def example_routes(folder: Path, space_templates: Path) -> list[BaseRoute]:
     listed: list[dict[str, Any]] = [{key: value for key, value in asdict(scene).items() if value is not None} for scene in scenes]
 
     def templates(_: Request) -> JSONResponse:
-        return JSONResponse([*listed, *own])
+        return JSONResponse([*listed, *own], headers={"cache-control": ASK_AGAIN})
 
     return [Route("/studio/templates/templates.json", templates), *routes]
