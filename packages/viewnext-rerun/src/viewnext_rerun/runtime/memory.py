@@ -90,8 +90,6 @@ def pack_block_slabs(blocks_tensors: Sequence[list[torch.Tensor]]) -> PackedBloc
     Each block gets one contiguous 1D uint8 slice so streaming transfers the whole block in a single
     `copy_(..., non_blocking=True)` DMA call, while sharing power-of-two arenas avoids per-tensor pinned rounding waste.
     """
-    if not blocks_tensors:
-        return PackedBlockSlabs(slab_bytes=0, layout=(), slabs=[], views=[])
     first: list[torch.Tensor] = blocks_tensors[0]
     specs: list[SlabSlotSpec] = []
     offset: int = 0
@@ -107,14 +105,6 @@ def pack_block_slabs(blocks_tensors: Sequence[list[torch.Tensor]]) -> PackedBloc
             (t.nbytes, tuple(t.shape), t.dtype) != (s[1], s[2], s[3]) for t, s in zip(tensors, layout, strict=True)
         ):
             raise ValueError(f"block {block_idx} tensor layout differs from block 0")
-    if slab_bytes == 0:
-        empty_slabs: list[torch.Tensor] = [torch.empty(0, dtype=torch.uint8) for _ in blocks_tensors]
-        return PackedBlockSlabs(
-            slab_bytes=0,
-            layout=layout,
-            slabs=empty_slabs,
-            views=[slice_slab_views(s, layout) for s in empty_slabs],
-        )
     arena_cap: int = max(_BLOCK_ARENA_BYTES, _next_pow2(slab_bytes))
     blocks_per_arena: int = max(1, arena_cap // slab_bytes)
     pin: bool = torch.cuda.is_available()
@@ -423,19 +413,17 @@ class HostSwap:
 
     def restore(self) -> None:
         on_device: dict[_SlotKey, torch.Tensor] = {}
-        moved: list[tuple[torch.nn.Module, str, bool, _SlotKey]] = []
         try:
             for owner, name, is_p, canonical in self.released:
                 if canonical not in on_device:
                     on_device[canonical] = self.to_device(self.host[canonical])
                 point_slot(owner, name, is_p, on_device[canonical])
-                moved.append((owner, name, is_p, canonical))
             if any(t.is_cuda for t in on_device.values()):
                 # Copies from pinned memory are asynchronous: wait, so the caller's timing and free-memory readings are true.
                 torch.cuda.synchronize()
         except BaseException:
             # A failed load (e.g. CUDA OOM midway) must leave nothing on the device and keep `self.released` intact.
-            for owner, name, is_p, canonical in moved:
+            for owner, name, is_p, canonical in self.released:
                 point_slot(owner, name, is_p, self.host[canonical])
             on_device.clear()
             empty_cache(collect=False)
@@ -454,22 +442,16 @@ class OnDemandGpu:
         module: torch.nn.Module,
         *,
         device: torch.device | str = "cuda",
-        on_device: Callable[[torch.Tensor], bool] | None = None,
         to_device: Callable[[torch.Tensor], torch.Tensor] | None = None,
         on_offload: Callable[[], None] | None = None,
-        pack_pinned: bool = True,
     ) -> None:
         dev: torch.device = torch.device(device)
-        move_to_dev: Callable[[torch.Tensor], torch.Tensor] = (
-            to_device if to_device is not None else (lambda t: t.to(dev, non_blocking=True))
-        )
-        check_on_dev: Callable[[torch.Tensor], bool] = on_device if on_device is not None else (lambda _t: True)
         self._swap: HostSwap = HostSwap(
             module,
-            on_device=check_on_dev,
-            to_device=move_to_dev,
+            on_device=lambda _t: True,
+            to_device=to_device if to_device is not None else (lambda t: t.to(dev, non_blocking=True)),
             keep_host_copy=True,
-            pack_pinned=pack_pinned,
+            pack_pinned=True,
         )
         self._on_offload: Callable[[], None] | None = on_offload
         self._depth: int = 0

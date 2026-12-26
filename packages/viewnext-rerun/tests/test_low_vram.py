@@ -55,10 +55,8 @@ def test_on_demand_gpu_is_reentrant_and_runs_offload_callback() -> None:
 
     guard = OnDemandGpu(
         module,
-        on_device=lambda _t: True,
         to_device=to_device,
         on_offload=on_offload,
-        pack_pinned=True,
     )
     assert len(offload_callbacks) == 1
     with guard.on_gpu():
@@ -73,7 +71,7 @@ def test_on_demand_gpu_is_reentrant_and_runs_offload_callback() -> None:
 def test_on_demand_gpu_offloads_even_when_body_raises() -> None:
     module = torch.nn.Linear(4, 4, bias=False)
     offloads: list[int] = []
-    guard = OnDemandGpu(module, on_device=lambda _t: True, to_device=lambda t: t.clone(), on_offload=lambda: offloads.append(1))
+    guard = OnDemandGpu(module, to_device=lambda t: t.clone(), on_offload=lambda: offloads.append(1))
     assert len(offloads) == 1
     with pytest.raises(RuntimeError, match="boom"), guard.on_gpu():
         raise RuntimeError("boom")
@@ -96,7 +94,7 @@ def test_on_demand_gpu_rolls_back_partial_restore_and_recovers() -> None:
         device_ptrs.add(copy.data_ptr())
         return copy
 
-    guard = OnDemandGpu(module, on_device=lambda _t: True, to_device=to_device, on_offload=lambda: offloads.append(1))
+    guard = OnDemandGpu(module, to_device=to_device, on_offload=lambda: offloads.append(1))
     host_ptrs: set[int] = {p.data_ptr() for p in module.parameters()}
     assert len(offloads) == 1
 
