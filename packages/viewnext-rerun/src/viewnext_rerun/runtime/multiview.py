@@ -1,10 +1,12 @@
 """The studio's jobs for several photos, "Open photos…" and "Make all views agree", with any of monopriors' multi-view models.
 
-A model gives every photo's camera and depth. MoGe-2 lifts each photo at the model's field of view, and MoGe-2's depth is
-in metres. A model that is metric itself keeps its size. For any other model one scale turns the scene into metres: per
-photo the median over the pixels of MoGe-2 depth / model depth, then the median over the photos. MoGe-2 can be off by 10
-to 40 % on a single photo; the median keeps one such photo from changing the scene. Each photo's points then get their
-own `scale`, which puts them on the model's depth in metres, so the photos agree with each other.
+A model gives every photo's camera and depth, and the points are that depth: the same pixels as in monopriors' multi-view
+app at 100 %. MoGe-2's points are sharper, but it guesses from one photo how far an object stands from the wall, so the same
+object stood in several places; no scale or curve per photo repairs that.
+
+MoGe-2 still gives the metres and the sky. A model that is metric itself keeps its size. For any other model one scale
+turns the scene into metres: per photo the median over the pixels of MoGe-2 depth / model depth, then the median over the
+photos. MoGe-2 can be off by 10 to 40 % on a single photo; the median keeps one such photo from changing the scene.
 
 Views with known cameras go to the model with their cameras when it takes them, and its depths are used as they are.
 Otherwise the model's cameras are fitted to the given ones (one rotation, one scale, one shift) and the depths get that
@@ -18,8 +20,9 @@ from dataclasses import dataclass, replace
 from typing import Any, Final, Protocol, TypeAlias, runtime_checkable
 
 import numpy as np
-from jaxtyping import Bool, Float32, Float64, UInt8
+from jaxtyping import Bool, Float32, Float64, UInt8, UInt32
 from monopriors.models.multiview.multiview_model import MultiviewPred
+from monopriors.models.multiview.multiview_pointcloud import unproject_selected_pixels
 from monopriors.models.multiview.multiview_predictor import KnownCameras, refinement_note
 from numpy import ndarray
 from PIL import Image
@@ -87,6 +90,18 @@ def moge_over_model(lift: Lift, prediction: MultiviewPred) -> float | None:
     z: Float32[ndarray, "n"] = lift.points[:, 2]
     shared: Bool[ndarray, "n"] = (depth > 0) & (z > 0)
     return float(np.median(z[shared] / depth[shared])) if shared.sum() > MIN_SCALE_PIXELS else None
+
+
+def own_points(lift: Lift, prediction: MultiviewPred, scale: float) -> Lift:
+    """The lift with the model's own depth times `scale`, for the pixels where the model has one and MoGe-2 sees a surface and no sky."""
+    depth: Float32[ndarray, "h w"] = valid_depth(prediction) * np.float32(scale)
+    kept: Bool[ndarray, "n"] = depth.reshape(-1)[lift.index] > 0
+    index: UInt32[ndarray, "k"] = lift.index[kept]
+    y, x = np.divmod(index.astype(np.int64), depth.shape[1])
+    K_33: Float32[ndarray, "3 3"] = np.array(prediction.pinhole_param.intrinsics.k_matrix, dtype=np.float32)
+    K_33[:2, 2] -= 0.5  # `unproject_selected_pixels` puts a pixel's centre at its index, the model at the index + 0.5
+    points: Float32[ndarray, "k 3"] = unproject_selected_pixels(depth, K_33, np.eye(4, dtype=np.float32), y, x).astype(np.float32)
+    return Lift(header={**lift.header, "count": len(index)}, index=index, points=points, colors=lift.colors[kept])
 
 
 def field_of_view_deg(prediction: MultiviewPred) -> float:
@@ -173,11 +188,11 @@ class StudioMultiView:
             max_side: Longest side the photos are lifted at.
 
         Returns:
-            The `lift_multi` blob: per photo its MoGe-2 points, `c2w` (metres, the first photo's camera is the world)
-            and the `scale` for its points.
+            The `lift_multi` blob: per photo the model's points in metres (so the `scale` for them is 1) and `c2w`
+            (metres, the first photo's camera is the world).
 
         Raises:
-            ValueError: For an unreadable photo, or photos in which no metric scale is found.
+            ValueError: For an unreadable photo, one in which the model finds no depth, or photos without a metric scale.
         """
         photos: list[Photo] = [read_photo(blob, max_side) for blob in images]
         predictions: list[MultiviewPred] = self.predict(photos, None)
@@ -190,13 +205,16 @@ class StudioMultiView:
         scene_scale: float = 1.0 if self.metric else float(np.median(votes))
         first_T_world: Float64[ndarray, "4 4"] = np.linalg.inv(world_T_cam(predictions[0]))
         placed: list[Lift] = []
-        for lift, prediction, fov_x, ratio in zip(lifts, predictions, fovs_x_deg, ratios, strict=True):
+        for number, (lift, prediction, fov_x) in enumerate(zip(lifts, predictions, fovs_x_deg, strict=True), start=1):
+            own: Lift = own_points(lift, prediction, scene_scale)
+            if not len(own.index):
+                raise ValueError(f"{self.label} finds no depth in photo {number}")
             c2w: Float64[ndarray, "4 4"] = first_T_world @ world_T_cam(prediction)
             c2w[:3, 3] *= scene_scale
-            scale: float = 1.0 if ratio is None else scene_scale / ratio
             size: list[int] = [prediction.depth_map.shape[1], prediction.depth_map.shape[0]]
-            record = self.provenance(predictions, fov_x=fov_x, depth_ratio=scale, size=size, scene_scale=scene_scale)
-            placed.append(replace(lift, header={**lift.header, "c2w": c2w.tolist(), "scale": scale, **record}))
+            record = self.provenance(predictions, fov_x=fov_x, size=size, scene_scale=scene_scale)
+            # `K`, `width` and `height` stay as they are: with `c2w` they are what a render reads of the photo.
+            placed.append(replace(own, header={**own.header, "model": self.name, "c2w": c2w.tolist(), "scale": 1.0, **record}))
         return pack_lifts(placed)
 
     def reconstruct_posed(self, images: list[bytes], cameras: list[dict[str, Any]]) -> bytes:
