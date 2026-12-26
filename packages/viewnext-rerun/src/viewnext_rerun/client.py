@@ -13,8 +13,10 @@ import requests
 from serde import from_dict
 from serde.json import to_json
 
+from viewnext_rerun.lift_blob import Lift, unpack_lifts
+from viewnext_rerun.project import Project, image_media_type, made_by, project_from_photos, with_new_geometry
 from viewnext_rerun.records import GenerateResult, RenderSummary
-from viewnext_rerun.studio import Mode, StudioRequest, space_dir, studio_request
+from viewnext_rerun.studio import Mode, StudioRequest, photo_bytes, space_dir, studio_request
 from viewnext_rerun.watchdog import meminfo_kib
 
 POLL_INTERVAL_S: float = 0.25
@@ -114,12 +116,56 @@ class GpuSampler:
             self.peak_mib = smi_peak_mib(stdout)
 
 
-def render(base: str, example: Example, out: Path, seed: int, prompt: str | None, timeout_s: float, *, sample_memory: bool = False) -> GenerateResult:
+def lift_photos(base: str, names: list[str], photos: list[bytes], geometry: str | None) -> list[Lift]:
+    """Solve several photos with the running service; `geometry=None` takes the service's default model.
+
+    Raises:
+        RuntimeError: With the service's own message when the model fails.
+    """
+    files = [("images", (name, photo)) for name, photo in zip(names, photos, strict=True)]
+    with requests.Session() as http:
+        response = http.post(f"{base}/studio/api/lift_multi", files=files, data={"geometry": geometry} if geometry else {}, timeout=600)
+    if response.status_code != 200:
+        try:
+            detail: str = response.json()["detail"]
+        except (requests.JSONDecodeError, KeyError):
+            detail = f"HTTP {response.status_code}"
+        raise RuntimeError(f"no geometry for the {len(photos)} photos: {detail}")
+    return unpack_lifts(response.content)
+
+
+def template_project(template: str) -> Project:
+    return json.loads((templates_dir() / f"{template}.pctool.json").read_text())
+
+
+def photos_project(base: str, photos: list[Path], geometry: str | None) -> Project:
+    """A scene from photo files, with a camera path through the photos."""
+    names: list[str] = [photo.name for photo in photos]
+    blobs: list[bytes] = [photo.read_bytes() for photo in photos]
+    for photo, blob in zip(photos, blobs, strict=True):
+        try:
+            image_media_type(blob)
+        except ValueError as error:
+            raise ValueError(f"{photo}: {error}") from error
+    return project_from_photos(names, blobs, lift_photos(base, names, blobs, geometry))
+
+
+def recomputed_project(base: str, project: Project, geometry: str) -> Project:
+    """The project with its photos solved again by `geometry`; its path stays, because every model's scene is in metres."""
+    placed = [view for view in project["views"] if made_by(view) is not None]
+    if len(placed) < 2:
+        raise ValueError("this template starts from one photo, which uses MoGe-2 alone: a geometry model changes nothing there")
+    return with_new_geometry(project, lift_photos(base, [view["name"] for view in placed], [photo_bytes(view) for view in placed], geometry))
+
+
+def render(base: str, example: Example, out: Path, seed: int, prompt: str | None, timeout_s: float, *, sample_memory: bool = False, project: Project | None = None) -> GenerateResult:
     """Render `example` and save its views or video, inputs, `cameras.json` and `summary.json` in `out`.
 
     `sample_memory` also records the host MemAvailable low and the GPU memory peak (for benchmarks).
+    `project` replaces the example's template, and is saved as `scene.viewnext.json`, which the studio opens.
     """
-    req: StudioRequest = studio_request(json.loads((templates_dir() / f"{example.template}.pctool.json").read_text()), mode=example.mode, count=example.count)
+    scene: Project = template_project(example.template) if project is None else project
+    req: StudioRequest = studio_request(scene, mode=example.mode, count=example.count)
     nonce: str = str(time.time_ns())
     blobs: list[bytes] = [fresh(b, nonce) for b in req.images] if example.fresh_caption else req.images
     cameras_json: str = to_json(req.cameras)
@@ -157,9 +203,12 @@ def render(base: str, example: Example, out: Path, seed: int, prompt: str | None
     for i, b in enumerate(req.images):
         (out / f"input-{i:02d}.jpg").write_bytes(b)
     (out / "cameras.json").write_text(cameras_json)
+    if project is not None:
+        (out / "scene.viewnext.json").write_text(json.dumps(project))
     summary = RenderSummary(
         example=example.name, template=example.template, mode=example.mode, resolution=example.resolution, request_id=job.request_id,
         status=job.status, wall_s=round(wall, 1), prompt=job.prompt, error=job.error, timings=job.timings,
+        geometry=next((name for view in scene["views"] if (name := made_by(view)) is not None), None),
         min_mem_available_gib=None if mem is None else mem.min_available_gib(), gpu_used_peak_mib=None if gpu is None else gpu.peak_mib,
     )
     (out / "summary.json").write_text(to_json(summary))

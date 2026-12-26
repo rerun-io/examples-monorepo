@@ -14,8 +14,8 @@ from diffsynth.pipelines import minimax_h3_nvs
 from viewnext_rerun.studio import space_dir
 
 APP_NAMES: tuple[str, ...] = (
-    "_embedding", "_render_gpu", "_window_gpu", "_lift_gpu", "_cache_get", "_cache_put", "_caption_view",
-    "watermark", "NVS", "MULTIVIEW", "EMBEDDINGS", "DEFAULT_PROMPT", "ADAPTER_FILE", "PROFILE", "STARTUP", "app",
+    "_embedding", "_render_gpu", "_window_gpu", "_lift_gpu", "_lift_multi_gpu", "_lift_posed_gpu", "_cache_get", "_cache_put", "_caption_view",
+    "watermark", "NVS", "LIFTER", "MULTIVIEW", "MAX_PHOTOS", "MAX_POSED", "IMAGE_LIMIT_MB", "EMBEDDINGS", "DEFAULT_PROMPT", "ADAPTER_FILE", "PROFILE", "STARTUP", "app",
 )
 
 
@@ -26,7 +26,7 @@ def top_level_names(source: str) -> set[str]:
             names.add(node.name)
         elif isinstance(node, ast.Assign | ast.AnnAssign):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            names |= {t.id for t in targets if isinstance(t, ast.Name)}
+            names |= {name.id for target in targets for name in ast.walk(target) if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store)}
         elif isinstance(node, ast.ImportFrom):
             names |= {alias.asname or alias.name for alias in node.names}
     return names

@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI
 from fastapi.responses import Response
@@ -15,22 +15,22 @@ PAGE_SCRIPT: str = """addEventListener("DOMContentLoaded", () => {
   if (button && select && select.value !== "480p") button.click();
 });
 """
-PASTE_SCRIPT: str = (Path(__file__).parent / "static" / "paste.js").read_text()
+STUDIO_SCRIPTS: str = "".join((Path(__file__).parent / "static" / name).read_text() for name in ("paste.js", "geometry.js"))
 
 
 def local_device(gpu_name: str, route: str) -> str:
     return f"{gpu_name}, local (DiT route {route})"
 
 
-def replace_route(app: FastAPI, path: str, endpoint: Callable[..., Any]) -> None:
+def replace_route(app: FastAPI, path: str, endpoint: Callable[..., Any], method: Literal["GET", "POST"] = "GET") -> None:
     for i, route in enumerate(app.router.routes):
-        if isinstance(route, APIRoute) and route.path == path and route.methods is not None and "GET" in route.methods:
-            app.router.routes[i] = APIRoute(path, endpoint, methods=["GET"], include_in_schema=False)
+        if isinstance(route, APIRoute) and route.path == path and route.methods is not None and method in route.methods:
+            app.router.routes[i] = APIRoute(path, endpoint, methods=[method], include_in_schema=False)
             return
-    raise KeyError(f"app.py has no GET {path} route any more")
+    raise KeyError(f"app.py has no {method} {path} route any more")
 
 
-def _route_endpoint(app: FastAPI, path: str) -> Callable[..., Any]:
+def route_endpoint(app: FastAPI, path: str) -> Callable[..., Any]:
     for route in app.router.routes:
         if isinstance(route, APIRoute) and route.path == path:
             return route.endpoint
@@ -38,7 +38,7 @@ def _route_endpoint(app: FastAPI, path: str) -> Callable[..., Any]:
 
 
 def localize(app: FastAPI, device: str) -> None:
-    space_health: Callable[[], dict] = _route_endpoint(app, "/studio/api/health")
+    space_health: Callable[[], dict] = route_endpoint(app, "/studio/api/health")
     replace_route(app, "/studio/api/health", lambda: {**space_health(), "device": device})
     replace_route(app, "/demo/encoder_identity", lambda: dict(here="local (no ZeroGPU token)", encoder=LOCAL_ENCODER))
-    replace_route(app, "/static/zerogpu.js", lambda: Response(PAGE_SCRIPT + PASTE_SCRIPT, media_type="text/javascript"))
+    replace_route(app, "/static/zerogpu.js", lambda: Response(PAGE_SCRIPT + STUDIO_SCRIPTS, media_type="text/javascript"))

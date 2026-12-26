@@ -129,7 +129,7 @@ class RenderSummary:
     example: str
     """Example name."""
     template: str
-    """Studio template the cameras and inputs come from."""
+    """Studio template the cameras and inputs come from; `photos` for a scene made from photo files."""
     mode: Literal["image", "video"]
     """Render mode."""
     resolution: str
@@ -146,6 +146,8 @@ class RenderSummary:
     """Error message when status is ``FAILED``."""
     timings: dict[str, Any] | None
     """Per-stage timings reported by the server."""
+    geometry: str | None = None
+    """The model that placed the input photos; None for a single photo."""
     min_mem_available_gib: float | None = None
     """Lowest host MemAvailable during the run, when sampled."""
     gpu_used_peak_mib: int | None = None

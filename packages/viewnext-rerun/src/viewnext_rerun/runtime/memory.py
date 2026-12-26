@@ -1,10 +1,13 @@
 """Swappable model memory management for unified and discrete GPUs."""
 
+import ctypes
 import gc
+import os
 import threading
 import time
+import traceback
 from collections.abc import Callable, Generator, Iterable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Literal, Protocol, TypeAlias, runtime_checkable
 
@@ -59,6 +62,13 @@ class Swappable(Protocol):
     def restore(self) -> None: ...
 
 
+@runtime_checkable
+class Movable(Protocol):
+    """A torch module or a monopriors predictor, as far as a visit to the GPU needs one."""
+
+    def to(self, device: Literal["cuda", "cpu"]) -> object: ...
+
+
 def _cgroup_dir() -> Path | None:
     try:
         line: str = Path("/proc/self/cgroup").read_text().splitlines()[0]
@@ -85,6 +95,31 @@ def system_available_bytes() -> int:
 
 def cuda_free_bytes() -> int:
     return torch.cuda.mem_get_info()[0]
+
+
+def clear_error_frames(error: BaseException) -> None:
+    """Drop the locals of all frames of `error` and of the errors it was raised from: they hold a failed run's tensors."""
+    pending: list[BaseException | None] = [error]
+    seen: set[int] = set()
+    while pending:
+        link: BaseException | None = pending.pop()
+        if link is not None and id(link) not in seen:
+            seen.add(id(link))
+            traceback.clear_frames(link.__traceback__)
+            pending += [link.__cause__, link.__context__]
+
+
+def disable_huge_pages() -> None:
+    """Switch transparent huge pages off for this process and its threads.
+
+    The service pins about 100 GB of host memory, and pinned pages cannot move. numpy asks for huge pages for large
+    arrays, and the kernel then tries to move pages to make room, in vain, at every page fault: 8 large photos took 65 s
+    before a render instead of 0.5 s.
+    """
+    pr_set_thp_disable: int = 41
+    if ctypes.CDLL(None, use_errno=True).prctl(pr_set_thp_disable, 1, 0, 0, 0) != 0:
+        error: int = ctypes.get_errno()
+        raise OSError(error, f"prctl(PR_SET_THP_DISABLE): {os.strerror(error)}")
 
 
 def discrete_gpu_probe() -> Callable[[], int] | None:
@@ -140,6 +175,48 @@ class MemoryManager:
                     self._resident[name] = True
                     self._report("restored", name, t0)
             yield
+
+    @contextmanager
+    def visiting(self, what: str, weights: Movable | None, nbytes: int, *, beside: str = "dit") -> Generator[None]:
+        """Give the GPU to a model that borrows it, in the turn of `beside`; when the block ends, the GPU is as it was.
+
+        `beside` leaves the GPU for that time only when the visitor does not fit next to it. Whatever fails, the memory
+        of the failed run is free again before `beside` comes back.
+
+        Args:
+            what: The visitor's name, for the error.
+            weights: Host-parked weights to move in and out, or None for a model that stays on the GPU.
+            nbytes: Free GPU memory that the visit needs, weights included. Not used for a model that stays.
+            beside: The registered model whose turn the visit takes.
+
+        Raises:
+            MemoryError: When the visitor does not fit, even without `beside`. Its weights have not moved then.
+        """
+        with self.resident(beside):
+            fits: bool = weights is None or self.fits_on_gpu(nbytes)
+            with nullcontext() if fits else self.released(beside):
+                if not fits:
+                    self.require(nbytes, what, on="gpu")
+                try:
+                    if weights is not None:
+                        # Inside the try: a move that runs out of memory halfway has already put some weights on the GPU.
+                        weights.to("cuda")
+                    yield
+                except Exception as error:
+                    # The error's frames hold the tensors of the failed run, and `beside` needs that memory before the error is handled.
+                    clear_error_frames(error)
+                    raise
+                finally:
+                    if weights is not None:
+                        weights.to("cpu")
+                    empty_cache(collect=False)
+
+    def fits_on_gpu(self, nbytes: int) -> bool:
+        """Whether `nbytes` are free on a discrete GPU, once PyTorch gives back what it only caches."""
+        if self._gpu_available is None:
+            return True
+        empty_cache(collect=False)
+        return self._gpu_available() >= nbytes
 
     def require(self, nbytes: int, what: str, on: Literal["host", "gpu"] = "host") -> None:
         probe = self._gpu_available if on == "gpu" else None

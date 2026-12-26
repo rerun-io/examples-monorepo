@@ -1,5 +1,6 @@
 """Log ViewNeXt inputs, camera trajectories, rendered stills, and videos into Rerun."""
 
+import base64
 import functools
 import importlib.util
 import re
@@ -9,12 +10,13 @@ from types import ModuleType
 import numpy as np
 import rerun as rr
 import rerun.blueprint as rrb
-from jaxtyping import Float64, Int
+from jaxtyping import Float32, Float64, Int, UInt8
 from numpy import ndarray
 from PIL import Image
 from serde.json import from_json
 from simplecv.rerun_log_utils import log_video
 
+from viewnext_rerun.project import Project, image_media_type
 from viewnext_rerun.records import CamerasPayload
 from viewnext_rerun.studio import Mode, space_dir
 
@@ -77,15 +79,6 @@ def log_camera_pose(
     translation: Float64[ndarray, "3"] = world_T_cam[:3, 3]
     rr.log(entity_path, rr.Transform3D(translation=translation, mat3x3=rotation), static=static, recording=recording)
     rr.log(f"{entity_path}/pinhole", make_pinhole(intrinsics_33, width, height), static=static, recording=recording)
-
-
-def image_media_type(blob: bytes) -> rr.components.MediaType:
-    """PNG or JPEG from the magic bytes: the inputs keep the template's bytes under a `.jpg` name."""
-    if blob.startswith(b"\x89PNG\r\n\x1a\n"):
-        return rr.MediaType.PNG
-    if blob.startswith(b"\xff\xd8\xff"):
-        return rr.MediaType.JPEG
-    raise ValueError(f"neither PNG nor JPEG (first bytes {blob[:8]!r})")
 
 
 @functools.cache
@@ -209,15 +202,48 @@ def log_run(
     return count
 
 
-def logged_views(rrd: Path) -> list[bytes]:
-    """The encoded rendered views that `log_run` stored in `rrd`, in view order."""
+def log_points(project: Project, *, recording: rr.RecordingStream | None = None) -> None:
+    """Log the points of every visible photo of a project below the camera that `log_run` logged for it.
+
+    A photo that a geometry model placed also gets that model's camera and scale, bit for bit (the logged transform is float32)."""
+    visible = [view for view in project["views"] if view.get("visible", True)]
+    for idx, view in enumerate(visible):
+        points: Float32[ndarray, "n 3"] = np.frombuffer(base64.b64decode(view["points"]), np.float32).reshape(-1, 3)
+        colors: UInt8[ndarray, "n 3"] = np.frombuffer(base64.b64decode(view["colors"]), np.uint8).reshape(-1, 3)
+        rr.log(f"world/inputs/cam_{idx:02d}/points", rr.Points3D(points * view["scale"], colors=colors), static=True, recording=recording)
+        if "c2w" in (header := view["header"]):
+            placement = rr.AnyValues(c2w=np.asarray(header["c2w"], np.float64).reshape(-1), scale=np.float64(header["scale"]))
+            rr.log(f"world/inputs/cam_{idx:02d}/placement", placement, static=True, recording=recording)
+
+
+def _logged_columns(rrd: Path, entity: str, column: str) -> list[ndarray]:
+    """The flat values of `column` for each entity that matches the pattern `entity`, ordered by the number it captures."""
     from rerun.chunk import RrdReader
 
-    views: dict[int, bytes] = {}
+    values: dict[int, ndarray] = {}
     for chunk in RrdReader(rrd).stream():
-        if (match := re.fullmatch(r"/world/targets/view_(\d+)/pinhole", chunk.entity_path)) is None:
+        if (match := re.fullmatch(entity, chunk.entity_path)) is None:
             continue
         batch = chunk.to_record_batch()
-        if "EncodedImage:blob" in batch.schema.names:
-            views[int(match.group(1))] = batch.column("EncodedImage:blob").flatten().flatten().to_numpy().tobytes()
-    return [views[i] for i in sorted(views)]
+        if column in batch.schema.names:
+            cells = batch.column(column)
+            while hasattr(cells, "flatten"):  # lists of numbers, of vectors or of blobs
+                cells = cells.flatten()
+            values[int(match.group(1))] = cells.to_numpy()
+    return [values[i] for i in sorted(values)]
+
+
+def logged_points(rrd: Path) -> list[Float32[ndarray, "n 3"]]:
+    """The points of each photo that `log_points` stored in `rrd`, in photo order."""
+    return [flat.reshape(-1, 3) for flat in _logged_columns(rrd, r"/world/inputs/cam_(\d+)/points", "Points3D:positions")]
+
+
+def logged_placements(rrd: Path) -> list[tuple[Float64[ndarray, "4 4"], float]]:
+    """The camera (OpenCV camera-to-world) and the scale of each photo that `log_points` stored in `rrd`, in photo order."""
+    entity: str = r"/world/inputs/cam_(\d+)/placement"
+    return [(c2w.reshape(4, 4), float(scale[0])) for c2w, scale in zip(_logged_columns(rrd, entity, "c2w"), _logged_columns(rrd, entity, "scale"), strict=True)]
+
+
+def logged_views(rrd: Path) -> list[bytes]:
+    """The encoded rendered views that `log_run` stored in `rrd`, in view order."""
+    return [flat.tobytes() for flat in _logged_columns(rrd, r"/world/targets/view_(\d+)/pinhole", "EncodedImage:blob")]
