@@ -537,6 +537,15 @@ def module_bytes(module: torch.nn.Module) -> int:
     return sum(t.nbytes for t in [*module.parameters(), *module.buffers()])
 
 
+def pack_blocks(blocks: Iterable[torch.nn.Module]) -> PackedBlockSlabs:
+    """Move the tensors of identical blocks into `pack_block_slabs` slabs and point the blocks at them."""
+    layouts: list[list[tuple[torch.nn.Module, str, bool]]] = [tensor_slots(block) for block in blocks]
+    packed: PackedBlockSlabs = pack_block_slabs([[slot_tensor(*slot) for slot in layout] for layout in layouts])
+    for layout, views in zip(layouts, packed.views, strict=True):
+        point_slots(layout, views)
+    return packed
+
+
 def pin_slots(layout: list[tuple[torch.nn.Module, str, bool]]) -> list[torch.Tensor]:
     """Move each slot's tensor to pinned host memory, repointing each slot in place."""
     pinned: list[torch.Tensor] = []

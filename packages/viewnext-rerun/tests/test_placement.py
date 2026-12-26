@@ -135,7 +135,7 @@ def test_new_stream_buffers_wait_for_queued_work_that_still_reads_their_memory()
         first_block: torch.nn.Module = blocks[0]
         first_block(torch.zeros(1, 4096, device=device))
         torch.cuda.synchronize()
-        assert {slab.data_ptr() for slab in streamer._gpu_slabs} == addresses
+        assert {slab.data_ptr() for slab, _views in streamer.buffers} == addresses
         assert all(bool((copy == 7.0).all()) for copy in copies)
     finally:
         streamer.close()

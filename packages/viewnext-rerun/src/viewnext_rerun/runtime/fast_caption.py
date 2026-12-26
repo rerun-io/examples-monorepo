@@ -18,10 +18,7 @@ from viewnext_rerun.runtime.memory import (
     PackedBlockSlabs,
     clear_error_frames,
     empty_cache,
-    pack_block_slabs,
-    point_slots,
-    slot_tensor,
-    tensor_slots,
+    pack_blocks,
 )
 from viewnext_rerun.runtime.placement import BlockStreamer
 
@@ -81,14 +78,7 @@ class FastRef2VAEncoder:
             layers: nn.ModuleList = encoder.model.language_model.layers
             encoder.model.language_model.rotary_emb.to(self.device)
             empty_cache()
-            layouts = [tensor_slots(layer) for layer in layers]
-            raw_layers: list[list[torch.Tensor]] = [
-                [slot_tensor(o, n, is_p) for o, n, is_p in layout] for layout in layouts
-            ]
-            packed: PackedBlockSlabs = pack_block_slabs(raw_layers)
-            for layout, views in zip(layouts, packed.views, strict=True):
-                point_slots(layout, views)
-            self._host = packed
+            self._host = pack_blocks(layers)
             self._encoder, self._processor = encoder, processor
             print(f"fast_caption: Ref2VA (bf16, pinned-slab, 50 layers) ready in {time.perf_counter() - t0:.1f} s", flush=True)
 
