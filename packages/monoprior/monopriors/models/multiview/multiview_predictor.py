@@ -78,6 +78,11 @@ def is_image_preprocessing_mode(value: str) -> TypeGuard[ImagePreprocessingMode]
 class BackendUnavailableError(RuntimeError):
     """This machine cannot run the selected backend; the message names one that it can."""
 
+    def __init__(self, reason: str, way_out: str = "") -> None:
+        super().__init__(f"{reason} {way_out}".strip())
+        self.reason: str = reason
+        """What is wrong, without the CLI flags in ``way_out``: for an application that offers the choice itself."""
+
 
 class CheckpointUnavailableError(BackendUnavailableError):
     """A backend's checkpoint cannot be loaded: no access to a gated repo, or not in the local cache."""
@@ -181,8 +186,8 @@ def _checkpoint_access(label: str, repo_id: str, revision: str) -> Generator[Non
         raise CheckpointUnavailableError(
             f"Could not load the {label} checkpoint {repo_id}@{revision[:7]}: "
             "it is gated, or not in the local Hugging Face cache (offline or local_files_only). "
-            f"Request access at https://huggingface.co/{repo_id} if it asks for that, run `hf auth login`, and download it once. "
-            f"{OTHER_BACKEND_HINT}"
+            f"Request access at https://huggingface.co/{repo_id} if it asks for that, run `hf auth login`, and download it once.",
+            OTHER_BACKEND_HINT,
         ) from error
 
 
@@ -681,13 +686,12 @@ def _dmap_access() -> Generator[None]:
     except ModuleNotFoundError as error:
         if error.name != "dmap":
             raise
-        raise BackendUnavailableError("The dmap backend is not installed in this environment: use loopmap.") from error
+        raise BackendUnavailableError("The dmap backend is not installed in this environment.", "Use loopmap: --predictor-config.model-name loopmap.") from error
     except (RepositoryNotFoundError, FileNotFoundError, URLError) as error:  # LocalEntryNotFoundError is a FileNotFoundError
         raise CheckpointUnavailableError(
             f"Could not load the checkpoints of the dmap backend: {error} "
-            "If it is one of DMap's, loopmap works without it: --predictor-config.model-name loopmap. "
-            f"If it is LoopMap's ({LOOPMAP_REPO_ID}), it is gated: request access on Hugging Face and run `hf auth login`. "
-            f"{OTHER_BACKEND_HINT}"
+            f"If it is LoopMap's ({LOOPMAP_REPO_ID}), it is gated: request access on Hugging Face and run `hf auth login`.",
+            f"If it is one of DMap's, loopmap works without it: --predictor-config.model-name loopmap. {OTHER_BACKEND_HINT}",
         ) from error
 
 
@@ -719,7 +723,7 @@ class DMapBackend(MultiviewBackend):
     def __init__(self, config: MultiviewPredictorConfig) -> None:
         if config.device != "cuda" or not torch.cuda.is_available():
             raise BackendUnavailableError(
-                "The dmap backend needs a CUDA GPU: DMap's matcher exists only as Triton kernels. "
+                "The dmap backend needs a CUDA GPU: DMap's matcher exists only as Triton kernels.",
                 "Use loopmap: --predictor-config.model-name loopmap."
             )
         with _dmap_access():
@@ -801,10 +805,9 @@ class DMapBackend(MultiviewBackend):
         return mv_preds
 
     def to(self, device: Literal["cuda", "cpu"]) -> None:
-        """DMap picks its memory settings from the photos and the free GPU memory, so its models load again in the next run."""
-        if device == "cpu":
-            self._loopmap = None
-            self.refiner.unload()
+        self.refiner.to(device)
+        if self._loopmap is not None:
+            self._loopmap.to(device)
 
     def close(self) -> None:
         self._loopmap = None
@@ -860,7 +863,7 @@ class MapAnythingBackend(MultiviewBackend):
         except ModuleNotFoundError as error:
             if error.name != "mapanything":
                 raise
-            raise BackendUnavailableError(f"The mapanything backend is not installed in this environment. {OTHER_BACKEND_HINT}") from error
+            raise BackendUnavailableError("The mapanything backend is not installed in this environment.", OTHER_BACKEND_HINT) from error
         from monopriors.models.multiview.mapanything_model import MapAnythingModel
 
         with _checkpoint_access(self.label, MAPANYTHING_REPO_ID, MAPANYTHING_CHECKPOINT_REVISION):
