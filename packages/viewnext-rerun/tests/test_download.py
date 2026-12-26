@@ -6,14 +6,14 @@ from pathlib import Path
 
 import pytest
 
-from viewnext_rerun.download import REPOS, Repo, fetch, problems, stamp_key, verify_sums
+from viewnext_rerun.download import REPOS, Repo, fetch, fetch_geometry, problems, stamp_key, verify_sums
 from viewnext_rerun.runtime.hub import FOLDERS
+from viewnext_rerun.studio import GEOMETRY_MODELS
 
 # The stamp keys existing model folders already carry (models/<folder>/.viewnext-download/<key>.done); a changed key re-downloads.
 EXISTING_STAMPS: dict[str, str] = {
     "ViewNeXt": "388878e9cd5dcacc",
     "moge-2-vitl-normal": "dea4bdd0fb98fe32",
-    "map-anything-apache": "31b60167bb04c418",
     "gemma-4-E4B-it": "74c1005c24f1e7c4",
     "MiniMax-H3": "7d766556913b6ab8",
 }
@@ -168,3 +168,20 @@ def test_a_sha256sums_mismatch_fails_and_leaves_no_stamp(tmp_path: Path) -> None
     with pytest.raises(RuntimeError, match="sha256 check failed"):
         fetch(REPO, tmp_path, FakeHub({"model.pt": b"m", "SHA256SUMS": bad_sums}))
     assert not (tmp_path / "demo" / ".viewnext-download").exists()
+
+
+@pytest.mark.parametrize("name", GEOMETRY_MODELS)
+def test_a_multi_view_model_without_weights_does_not_stop_the_download_task(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    from monopriors.models.multiview.multiview_predictor import BACKENDS, CheckpointUnavailableError, is_multiview_model_name
+
+    assert is_multiview_model_name(name)
+    asked: list[bool] = []
+
+    def refuse(*, local_files_only: bool = False) -> None:
+        asked.append(local_files_only)
+        raise CheckpointUnavailableError("It is gated: run `hf auth login`.", "--some-cli-flag")
+
+    monkeypatch.setattr(BACKENDS[name], "fetch_weights", refuse)
+    line = fetch_geometry(name)
+    assert asked == [False]
+    assert line.startswith(f"skip {BACKENDS[name].label}") and "hf auth login" in line and "--some-cli-flag" not in line

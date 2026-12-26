@@ -65,10 +65,11 @@ def test_routes_are_replaced_in_place_before_a_catch_all() -> None:
     assert [getattr(route, "path", None) for route in app.router.routes] == paths
 
 
-def test_the_page_script_adds_the_paste_button_to_the_studio_drop_zone() -> None:
+def test_the_page_script_adds_the_paste_button_and_the_geometry_choice_to_the_studio() -> None:
     app: FastAPI = space_like_app()
     localize(app, device="x")
     script: str = TestClient(app).get("/static/zerogpu.js").text
     assert 'id="emptyPaste"' in script and 'aria-label="Paste image"' in script
+    assert "api/lift_multi" in script and "Geometry of several photos" in script
     assert "navigator.clipboard.read()" in script and "Paste image from the clipboard" in script
     assert 'querySelector(\'#segRes button[data-v="480p"]\')' in script

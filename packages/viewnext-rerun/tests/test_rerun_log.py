@@ -11,7 +11,9 @@ import rerun as rr
 from PIL import Image
 from rerun.chunk import RrdReader
 
-from viewnext_rerun.rerun_log import default_blueprint, image_media_type, log_run, logged_views, make_pinhole
+from viewnext_rerun.lift_blob import Lift
+from viewnext_rerun.project import image_media_type, project_from_photos
+from viewnext_rerun.rerun_log import default_blueprint, log_points, log_run, logged_placements, logged_points, logged_views, make_pinhole
 
 
 def _write_cameras(out_dir: Path, count: int, *, path_wh: tuple[int, int] = (64, 64), path_k: list[list[float]] | None = None) -> None:
@@ -65,6 +67,22 @@ def test_log_run_image_mode_writes_rrd(tmp_path: Path) -> None:
     rec.disconnect()
     assert logged == 3
     assert logged_views(rrd_path) == [(tmp_path / f"view-{i:02d}.jpg").read_bytes() for i in range(3)]
+
+
+def test_the_points_of_a_projects_visible_photos_come_back_scaled(tmp_path: Path) -> None:
+    lifts = [Lift({"c2w": (np.eye(4) * scale / 3).tolist(), "scale": scale, "width": 4, "height": 3, "K": np.eye(3).tolist()}, np.arange(2, dtype=np.uint32), np.arange(6, dtype=np.float32).reshape(2, 3), np.zeros((2, 3), np.uint8)) for scale in (1.1, 5.0, 2.0)]
+    project = project_from_photos(["a", "hidden", "c"], [b"\xff\xd8\xff"] * 3, lifts)
+    project["views"][1]["visible"] = False
+    rec = rr.RecordingStream("viewnext-test-points", recording_id="points-1")
+    rec.save(str(tmp_path / "points.rrd"))
+    log_points(project, recording=rec)
+    rec.disconnect()
+    first, last = logged_points(tmp_path / "points.rrd")
+    np.testing.assert_array_equal(first, lifts[0].points * 1.1)
+    np.testing.assert_array_equal(last, lifts[2].points * 2)
+    for (c2w, scale), lift in zip(logged_placements(tmp_path / "points.rrd"), (lifts[0], lifts[2]), strict=True):
+        np.testing.assert_array_equal(c2w, np.asarray(lift.header["c2w"]))
+        assert scale == lift.header["scale"]
 
 
 def test_log_run_video_mode_writes_rrd(tmp_path: Path) -> None:

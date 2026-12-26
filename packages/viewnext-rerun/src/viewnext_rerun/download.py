@@ -24,7 +24,6 @@ REPOS: tuple[Repo, ...] = (
         ("viewnext-6step.safetensors", "viewnext.safetensors", "SHA256SUMS", "*.md", "LICENSE", "NOTICE"),
     ),
     Repo("moge-2-vitl-normal", "model.pt", "Ruicheng/moge-2-vitl-normal", "cb0e8bbd6b1e243589717c78e750b1ba4c093acf"),
-    Repo("map-anything-apache", "model.safetensors", "facebook/map-anything-apache", "00f9c245bbcb60522d1ed7f9e9d88462c6e3f38a", ("config.json", "model.safetensors", "README.md")),
     Repo("gemma-4-E4B-it", "config.json", "google/gemma-4-E4B-it", "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c"),
     Repo(
         "MiniMax-H3", "FL2VA/transformer/model.safetensors.index.json", "MiniMaxAI/MiniMax-H3", "42ed227ee7df40d41602854ae760620d6eb651fe",
@@ -98,6 +97,22 @@ def fetch(repo: Repo, models: Path, download: Downloader) -> str:
     stamp.parent.mkdir(parents=True, exist_ok=True)
     stamp.write_text(f"{repo.repo_id}@{repo.revision} {' '.join(repo.patterns)}\n")
     return f"done {short} -> {repo.folder} (stamp {key})"
+
+
+def fetch_geometry(name: str) -> str:
+    """Bring a multi-view model's checkpoints into the shared caches, where monopriors loads them from.
+
+    Some are gated. Without access the studio still starts, and says which model is not available.
+    """
+    from monopriors.models.multiview.multiview_predictor import BACKENDS, BackendUnavailableError, is_multiview_model_name
+
+    assert is_multiview_model_name(name)
+    backend = BACKENDS[name]
+    try:
+        backend.fetch_weights()
+    except BackendUnavailableError as error:
+        return f"skip {backend.label}: {error.reason} Until the next start, use another model."
+    return f"ok   {backend.label} -> the shared caches"
 
 
 def models_dir() -> Path:
