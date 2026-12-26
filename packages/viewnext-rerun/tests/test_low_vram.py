@@ -7,7 +7,7 @@ import torch
 import torch.nn.functional as F
 
 from viewnext_rerun.apis.serve import ServeConfig
-from viewnext_rerun.runtime.low_vram import LowVramDiTSwap, install_low_vram_mlp
+from viewnext_rerun.runtime.low_vram import LowVramDiTSwap, install_low_vram_attention, install_low_vram_mlp
 from viewnext_rerun.runtime.memory import GIB, OnDemandGpu
 from viewnext_rerun.runtime.placement import OFFLOAD_BUDGET_BYTES, resolve_route
 
@@ -134,3 +134,26 @@ def test_low_vram_dit_swap_releases_streamer_and_inner_swap() -> None:
     assert events == ["release_buffers", "release_inner"]
     swap.restore()
     assert events == ["release_buffers", "release_inner", "restore_inner"]
+
+
+def test_low_vram_attention_matches_minimax_h3_attention_bit_for_bit() -> None:
+    from diffsynth.models.minimax_h3_dit import MiniMaxH3Attention
+
+    torch.manual_seed(0)
+    attn = MiniMaxH3Attention(hidden_size=64, num_attention_heads=2, attention_head_dim=32, qk_norm_eps=1e-5).to(torch.bfloat16)
+    block: Any = torch.nn.Module()
+    block.attn = attn
+    dit: Any = torch.nn.Module()
+    dit.blocks = torch.nn.ModuleList([block])
+
+    x = torch.randn(20, 64, dtype=torch.bfloat16)
+    freqs = torch.randn(20, 24, dtype=torch.float32)
+    cu = torch.tensor([0, 16, 20], dtype=torch.int32)
+    with torch.no_grad():
+        ref = attn(x, rope_freqs=freqs, cu_seqlens=cu, max_seqlen=16).clone()
+
+    patched: int = install_low_vram_attention(dit)
+    assert patched == 1
+    with torch.no_grad():
+        got = attn(x, rope_freqs=freqs, cu_seqlens=cu, max_seqlen=16)
+    assert torch.equal(got, ref)

@@ -262,10 +262,11 @@ def place_dit_and_children(
         BlockStreamer(dit.blocks, plan.streamed, device, lazy_buffers=low_vram) if plan.streamed else None
     )
     if low_vram:
-        from viewnext_rerun.runtime.low_vram import install_low_vram_mlp, wrap_on_demand_refiner
+        from viewnext_rerun.runtime.low_vram import install_low_vram_attention, install_low_vram_mlp, wrap_on_demand_refiner
 
         if hasattr(dit, "token_refiner"):
             wrap_on_demand_refiner(dit, device)
+        install_low_vram_attention(dit)
         install_low_vram_mlp(dit)
     for child_owner, exclude_owner in ((pipe, ("dit", "video_vae")), (nvs, ("pipe",))):
         for name, child in child_owner.named_children():

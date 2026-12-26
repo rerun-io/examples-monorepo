@@ -63,6 +63,63 @@ def install_low_vram_mlp(dit: nn.Module, *, chunk_tokens: int = MLP_CHUNK_TOKENS
     return count
 
 
+def install_low_vram_attention(dit: nn.Module) -> int:
+    """Materialize contiguous `v` and drop the 3x-wide `qkv` buffer before RoPE and SDPA (bit-exact, saves ~1.8 GiB at 768p).
+
+    Upstream `MiniMaxH3Attention` keeps `v = qkv[:, :, 2, :]` as a strided view into the full `qkv` buffer (1.06 GiB at
+    1376x768 56f), and `torch.slice_scatter(v, ...)` inside `_sdpa_varlen_attention` then allocates a second 1.06 GiB
+    strided buffer to match `v`'s strides. Making `v` contiguous and dropping `qkv` removes both oversized buffers.
+    """
+    from diffsynth.models.minimax_h3_dit import _apply_rope, _sdpa_varlen_attention
+
+    dit_any: Any = dit
+    count: int = 0
+    for block in dit_any.blocks:
+        attn: Any = block.attn
+        orig_forward = attn.forward
+
+        def low_vram_attn_forward(
+            x: torch.Tensor,
+            *,
+            rope_freqs: torch.Tensor | None,
+            cu_seqlens: torch.Tensor,
+            max_seqlen: int | None = None,
+            camera_prope: Any = None,
+            view_rope: Any = None,
+            prope_logit: Any = None,
+            _attn: Any = attn,
+            _orig: Any = orig_forward,
+        ) -> torch.Tensor:
+            if torch.is_grad_enabled() or camera_prope is not None or view_rope is not None or prope_logit is not None:
+                return _orig(
+                    x,
+                    rope_freqs=rope_freqs,
+                    cu_seqlens=cu_seqlens,
+                    max_seqlen=max_seqlen,
+                    camera_prope=camera_prope,
+                    view_rope=view_rope,
+                    prope_logit=prope_logit,
+                )
+            total: int = x.shape[0]
+            qkv: torch.Tensor = _attn.qkv_proj(x).view(total, _attn.num_heads, 3, _attn.head_dim)
+            q: torch.Tensor = _attn.q_norm(qkv[:, :, 0, :])
+            k: torch.Tensor = _attn.k_norm(qkv[:, :, 1, :])
+            v: torch.Tensor = qkv[:, :, 2, :].contiguous()
+            del qkv
+            if rope_freqs is not None:
+                q = _apply_rope(q, rope_freqs)
+                k = _apply_rope(k, rope_freqs)
+            out: torch.Tensor = _sdpa_varlen_attention(
+                q, k, v, cu_seqlens=cu_seqlens, softmax_scale=_attn.softmax_scale, max_seqlen=max_seqlen
+            )
+            del q, k, v
+            return _attn.out_proj(out.reshape(total, _attn.num_heads * _attn.head_dim))
+
+        attn.forward = low_vram_attn_forward
+        count += 1
+    return count
+
+
 class LowVramDiTSwap:
     """Release lazy DiT streaming slot buffers (and any resident DiT blocks) before another model uses the GPU."""
 
