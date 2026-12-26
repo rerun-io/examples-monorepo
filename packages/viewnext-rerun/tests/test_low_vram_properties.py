@@ -2,7 +2,7 @@
 
 import gc
 from collections.abc import Callable, Generator
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +15,17 @@ from torch import Tensor
 
 from viewnext_rerun.runtime.fast_caption import FastGemmaCaptioner
 from viewnext_rerun.runtime.low_vram import install_low_vram_attention, install_low_vram_mlp
-from viewnext_rerun.runtime.memory import HostSwap, MemoryManager, OnDemandGpu, PartialHostSwap, slot_tensor, tensor_slots
+from viewnext_rerun.runtime.memory import (
+    HostSwap,
+    MemoryManager,
+    OnDemandGpu,
+    PackedBlockSlabs,
+    PartialHostSwap,
+    pack_blocks,
+    slot_tensor,
+    tensor_slots,
+)
+from viewnext_rerun.runtime.placement import BlockStreamer
 
 ROW_ALIGN: int = 64
 """The packed sequence is padded to a multiple of this; the padding is the attention's tail."""
@@ -391,3 +401,120 @@ def test_the_dit_comes_back_whole_after_failed_restores(
             primary.check(on_gpu=True)
             if tight:
                 overflow.check(on_gpu=True)
+
+
+class FakeStream:
+    """A stream that does its work at once."""
+
+    def __init__(self, _device: torch.device) -> None:
+        pass
+
+    def step(self) -> None:
+        pass
+
+    def wait_event(self, _event: object) -> None:
+        self.step()
+
+    def wait_stream(self, _stream: object) -> None:
+        self.step()
+
+
+class FakeEvent:
+    def record(self, stream: FakeStream) -> None:
+        stream.step()
+
+
+class FakeCuda:
+    """`torch.cuda` as far as the streamer uses it, on the CPU, with allocations and copy steps that can run out."""
+
+    def __init__(self, patch: pytest.MonkeyPatch) -> None:
+        self.allocations: int | None = None
+        self.steps: int | None = None
+        real_empty: Callable[..., Tensor] = torch.empty
+
+        def empty(*args: Any, **kwargs: Any) -> Tensor:
+            self.allocations = self.count(self.allocations)
+            return real_empty(*args, **kwargs)
+
+        gpu: FakeCuda = self
+
+        class CopyStream(FakeStream):
+            def step(self) -> None:
+                gpu.steps = gpu.count(gpu.steps)
+
+        @contextmanager
+        def stream(used: FakeStream) -> Generator[None]:
+            used.step()
+            yield
+
+        patch.setattr(torch, "empty", empty)
+        patch.setattr(torch.cuda, "Stream", CopyStream)
+        patch.setattr(torch.cuda, "Event", FakeEvent)
+        patch.setattr(torch.cuda, "stream", stream)
+        patch.setattr(torch.cuda, "current_stream", FakeStream)
+        patch.setattr(torch.cuda, "synchronize", lambda _device: None)
+
+    @staticmethod
+    def count(left: int | None) -> int | None:
+        if left == 0:
+            raise torch.OutOfMemoryError("the pretend GPU is full")
+        return None if left is None else left - 1
+
+
+@given(
+    kept=st.booleans(),
+    half=st.integers(1, 3),
+    uses=st.lists(st.tuples(st.none() | st.integers(0, 2), st.none() | st.integers(0, 40), st.booleans()), max_size=6),
+)
+@example(kept=True, half=2, uses=[(1, None, False)])
+@example(kept=False, half=2, uses=[(1, None, False)])
+@example(kept=True, half=2, uses=[(None, 2, False)])
+@example(kept=True, half=2, uses=[(None, 9, False)])  # block 2 is already in block 0's buffer when its copy fails
+@torch.no_grad()
+def test_a_streamer_works_again_after_any_failure(kept: bool, half: int, uses: list[tuple[int | None, int | None, bool]]) -> None:
+    """Each use: the allocations and the copy steps before a failure, and whether the buffers are given back afterwards.
+
+    `kept` is the DiT's streamer, which stays; the text encoder makes a new one for each use, on the same layers.
+    """
+    layers: list[torch.nn.Linear] = [torch.nn.Linear(4, 4, bias=False) for _ in range(2 * half)]
+    blocks: torch.nn.ModuleList = torch.nn.ModuleList(layers)
+    order: tuple[int, ...] = tuple(range(len(layers)))
+    device: torch.device = torch.device("cpu")
+    x: Float32[Tensor, "2 4"] = torch.randn(2, 4)
+
+    def run() -> Tensor:
+        y: Tensor = x
+        for block in blocks:
+            y = block(y)
+        return y
+
+    expected: Float32[Tensor, "2 4"] = run()
+    host: PackedBlockSlabs = pack_blocks(blocks)
+    addresses: list[int] = [views[0].data_ptr() for views in host.views]
+    with pytest.MonkeyPatch.context() as patch:
+        gpu: FakeCuda = FakeCuda(patch)
+        dit: BlockStreamer | None = BlockStreamer(blocks, order, device, host=host, lazy_buffers=True) if kept else None
+        for allocations, steps, give_back in [*uses, (None, None, True)]:
+            had_buffers: bool = dit is not None and bool(dit.buffers)
+            gpu.allocations, gpu.steps = allocations, steps
+            streamer: BlockStreamer | None = dit
+            try:
+                if streamer is None:
+                    streamer = BlockStreamer(blocks, order, device, host=host, wrap=False)
+                else:
+                    streamer.ensure_buffers()
+            except torch.OutOfMemoryError:
+                assert not had_buffers
+                assert streamer is None or streamer.buffers == []
+            else:
+                try:
+                    assert torch.equal(run(), expected)
+                except torch.OutOfMemoryError:
+                    assert allocations is not None or steps is not None
+                if streamer is not dit:
+                    streamer.close()
+            gpu.allocations = gpu.steps = None
+            if dit is not None and give_back:
+                dit.release_buffers()
+            assert [layer.weight.data_ptr() for layer in layers] == addresses
+            assert all(len(layer._forward_pre_hooks) == len(layer._forward_hooks) == kept for layer in layers)

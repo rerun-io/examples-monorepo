@@ -1,8 +1,13 @@
 """Route choice and the bf16-offload streaming plan (pure parts; the golden test runs the GPU parts)."""
 
+import gc
+from collections.abc import Callable
+from typing import Any
+
 import pytest
 import torch
 
+from viewnext_rerun.runtime.memory import PackedBlockSlabs, pack_blocks
 from viewnext_rerun.runtime.placement import GIB, SMALL_GPU_ROUTE, BlockStreamer, plan_streaming, resolve_route
 
 BLACKWELL, ADA = (12, 0), (8, 9)
@@ -139,3 +144,58 @@ def test_new_stream_buffers_wait_for_queued_work_that_still_reads_their_memory()
         assert all(bool((copy == 7.0).all()) for copy in copies)
     finally:
         streamer.close()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("fails", ["second allocation", "first fetch", "constructor"])
+def test_a_streamer_that_cannot_start_leaves_nothing_behind_and_works_next_time(fails: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA GPU")
+    device = torch.device("cuda", 0)
+    layers: list[torch.nn.Linear] = [torch.nn.Linear(4096, 4096, bias=False) for _ in range(4)]  # 64 MiB each
+    blocks = torch.nn.ModuleList(layers)
+    host: PackedBlockSlabs = pack_blocks(blocks)
+    x = torch.randn(2, 4096, device=device)
+
+    def use() -> torch.Tensor:
+        y = x
+        for block in blocks:
+            y = block(y)
+        return y
+
+    with torch.no_grad():
+        expected = x
+        for layer in layers:
+            expected = torch.nn.functional.linear(expected, layer.weight.to(device))
+        gc.collect()
+        torch.cuda.empty_cache()
+        before: int = torch.cuda.memory_allocated()
+        lazy: BlockStreamer | None = None if fails == "constructor" else BlockStreamer(blocks, (0, 1, 2, 3), device, host=host, lazy_buffers=True)
+        real_empty: Callable[..., torch.Tensor] = torch.empty
+
+        def full_gpu(*_args: object, **_kwargs: object) -> torch.Tensor:
+            raise torch.OutOfMemoryError("no room")
+
+        def room_for_one(*args: Any, **kwargs: Any) -> torch.Tensor:
+            # Not a real cap on the memory: what an earlier test left in PyTorch's cache would still fit.
+            monkeypatch.setattr(torch, "empty", full_gpu)
+            return real_empty(*args, **kwargs)
+
+        monkeypatch.setattr(*((torch.cuda, "stream", full_gpu) if fails == "first fetch" else (torch, "empty", room_for_one)))
+        with pytest.raises(torch.OutOfMemoryError):
+            if lazy is None:
+                BlockStreamer(blocks, (0, 1, 2, 3), device, host=host, wrap=False)
+            else:
+                lazy.ensure_buffers()
+        monkeypatch.undo()
+        gc.collect()
+        assert torch.cuda.memory_allocated() == before
+        assert lazy is not None or not any(layer._forward_pre_hooks or layer._forward_hooks for layer in layers)
+
+        streamer: BlockStreamer = lazy if lazy is not None else BlockStreamer(blocks, (0, 1, 2, 3), device, host=host, wrap=False)
+        try:
+            torch.testing.assert_close(use(), expected)
+        finally:
+            streamer.close()
+        assert torch.cuda.memory_allocated() == before
+        assert all(not parameter.is_cuda for parameter in blocks.parameters())

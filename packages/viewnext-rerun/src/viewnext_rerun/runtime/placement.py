@@ -126,19 +126,27 @@ class BlockStreamer:
             # always_call: after a block raises, its parameters must point back at host memory, not at the shared GPU buffer.
             self.handles.append(blocks[idx].register_forward_hook(functools.partial(self._after, idx), always_call=True))
         if not lazy_buffers:
-            self.ensure_buffers()
+            try:
+                self.ensure_buffers()
+            except BaseException:
+                self.close()  # nobody gets this streamer, so nobody else can take its hooks off the blocks
+                raise
 
     def ensure_buffers(self) -> None:
         """Allocate the GPU streaming slot buffers if absent and prefetch the initial blocks."""
         if self.buffers:
             return
-        for _ in range(self.slots):
-            slab: torch.Tensor = torch.empty(self.host.slab_bytes, dtype=torch.uint8, device=self.device)
-            self.buffers.append((slab, slice_slab_views(slab, self.host.layout)))
-        # The allocator may hand out memory that work queued on this stream still uses; the copies below run on another stream.
-        self.copy_stream.wait_stream(torch.cuda.current_stream(self.device))
-        for idx in self.order[: self.slots]:
-            self._fetch(idx)
+        slabs: list[torch.Tensor] = [torch.empty(self.host.slab_bytes, dtype=torch.uint8, device=self.device) for _ in range(self.slots)]
+        # Set only now that all slabs exist: a list that is not empty means that every slot has its buffer.
+        self.buffers = [(slab, slice_slab_views(slab, self.host.layout)) for slab in slabs]
+        try:
+            # The allocator may hand out memory that work queued on this stream still uses; the copies below run on another stream.
+            self.copy_stream.wait_stream(torch.cuda.current_stream(self.device))
+            for idx in self.order[: self.slots]:
+                self._fetch(idx)
+        except BaseException:
+            self.release_buffers()
+            raise
 
     def release_buffers(self) -> None:
         """Drop the GPU streaming slot buffers while keeping the hooks and pinned host slabs intact."""
@@ -152,6 +160,7 @@ class BlockStreamer:
 
     def _fetch(self, index: int) -> None:
         slot = self.position[index] % self.slots
+        self.owner[slot] = None  # until the new block is in: a copy that fails may have overwritten the old one
         self.copy_stream.wait_event(self.free[slot])
         with torch.cuda.stream(self.copy_stream):
             self.buffers[slot][0].copy_(self.host.slabs[self.position[index]], non_blocking=True)
