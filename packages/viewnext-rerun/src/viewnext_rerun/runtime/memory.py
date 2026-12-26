@@ -109,6 +109,15 @@ def clear_error_frames(error: BaseException) -> None:
             pending += [link.__cause__, link.__context__]
 
 
+def give_back_freed_memory() -> None:
+    """Return the heap memory that is free inside this process to the system.
+
+    glibc keeps freed blocks that lie under one still in use. After a few models had moved to the GPU and back, that was
+    4 GB, which count against the service's memory limit. It takes up to 0.3 s.
+    """
+    ctypes.CDLL(None).malloc_trim(0)
+
+
 def disable_huge_pages() -> None:
     """Switch transparent huge pages off for this process and its threads.
 
@@ -209,6 +218,7 @@ class MemoryManager:
                 finally:
                     if weights is not None:
                         weights.to("cpu")
+                        give_back_freed_memory()
                     empty_cache(collect=False)
 
     def fits_on_gpu(self, nbytes: int) -> bool:
