@@ -13,6 +13,7 @@ import torch.nn as nn
 from PIL import Image
 from safetensors import safe_open
 
+from viewnext_rerun.kernels.quant_blackwell import quantize_linears_to_cpu
 from viewnext_rerun.runtime.memory import (
     HostSwap,
     PackedBlockSlabs,
@@ -128,25 +129,8 @@ def quantize_gemma_mxfp8(model: nn.Module, device: torch.device) -> int:
     Quantization runs per-linear on `device` and returns the quantized weight to CPU so Gemma stays under ~6.1 GiB VRAM
     (-3.4 GiB vs BF16) without a load-time spike. Returns the number of linears quantized.
     """
-    from trtkit.mxfp8 import Mxfp8Linear
-
     layers: nn.Module = model.get_submodule("model.language_model.layers")
-    count: int = 0
-    with torch.no_grad():
-        try:
-            for parent in layers.modules():
-                for child_name, child in list(parent.named_children()):
-                    if isinstance(child, nn.Linear) and child.in_features % 32 == 0 and child.out_features % 32 == 0:
-                        w_dev: torch.Tensor = child.weight.detach().to(device)
-                        b_dev: torch.Tensor | None = None if child.bias is None else child.bias.detach().to(device)
-                        q_lin: Mxfp8Linear = Mxfp8Linear(w_dev, b_dev).to("cpu")
-                        del w_dev, b_dev
-                        setattr(parent, child_name, q_lin)
-                        count += 1
-        finally:
-            if device.type == "cuda":
-                torch.cuda.empty_cache()
-    return count
+    return quantize_linears_to_cpu([(parent, name) for parent in layers.modules() for name, _child in parent.named_children()], device)
 
 
 class FastGemmaCaptioner:

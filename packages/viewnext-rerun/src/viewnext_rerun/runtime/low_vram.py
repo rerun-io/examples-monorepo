@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+from collections.abc import Callable
 from typing import Any
 from unittest.mock import patch
 
@@ -11,9 +12,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from trtkit.mxfp8 import Mxfp8Linear
 
-from viewnext_rerun.kernels.fast_vae import install_fast_vae
-from viewnext_rerun.kernels.quant_blackwell import swiglu_quant_mxfp8_triton
-from viewnext_rerun.runtime.fast_route import VAE_MAX_BATCH, VAE_TILE_OVERLAP, patch_batched_image_decode, quantize_vae_decoder
+from viewnext_rerun.kernels.quant_blackwell import quantize_linears_to_cpu, swiglu_quant_mxfp8_triton
+from viewnext_rerun.runtime.fast_route import install_mxfp8_vae
 from viewnext_rerun.runtime.memory import OnDemandGpu, Swappable, empty_cache
 
 
@@ -24,21 +24,10 @@ def quantize_dit_blocks_mxfp8(dit: nn.Module, device: torch.device) -> int:
     `adaln_proj`, `camera_branch`, norms, and non-block layers stay in exact precision. Returns the count quantized.
     """
     dit_any: Any = dit
-    count: int = 0
-    with torch.no_grad():
-        for block in dit_any.blocks:
-            for parent, attr in ((block.attn, "qkv_proj"), (block.attn, "out_proj"), (block.mlp, "fc1"), (block.mlp, "fc2")):
-                lin = getattr(parent, attr)
-                if isinstance(lin, nn.Linear) and lin.in_features % 32 == 0 and lin.out_features % 32 == 0:
-                    w_dev: torch.Tensor = lin.weight.detach().to(device)
-                    b_dev: torch.Tensor | None = None if lin.bias is None else lin.bias.detach().to(device)
-                    q_lin: Mxfp8Linear = Mxfp8Linear(w_dev, b_dev).to("cpu")
-                    del w_dev, b_dev
-                    setattr(parent, attr, q_lin)
-                    count += 1
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
-    return count
+    return quantize_linears_to_cpu(
+        ((parent, name) for block in dit_any.blocks for parent, name in ((block.attn, "qkv_proj"), (block.attn, "out_proj"), (block.mlp, "fc1"), (block.mlp, "fc2"))),
+        device,
+    )
 
 
 def install_low_vram_mlp(dit: nn.Module) -> int:
@@ -154,40 +143,31 @@ class LowVramDiTSwap:
             self.inner.restore()
 
 
+def _run_on_gpu(guard: OnDemandGpu, function: Callable[..., Any]) -> Callable[..., Any]:
+    """`function` with the guard's weights on the GPU while it runs."""
+
+    @functools.wraps(function)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        with guard.on_gpu():
+            return function(*args, **kwargs)
+
+    return wrapper
+
+
 def wrap_on_demand_refiner(dit: Any, device: torch.device) -> OnDemandGpu:
     """Keep `dit.token_refiner` (~1.44 GiB) in packed pinned host memory and onload only when invoked (once per render)."""
-    refiner: nn.Module = dit.token_refiner
-    guard: OnDemandGpu = OnDemandGpu(refiner, device=device)
-    orig_forward = refiner.forward
-
-    @functools.wraps(orig_forward)
-    def refiner_forward(*args: Any, **kwargs: Any) -> Any:
-        with guard.on_gpu():
-            return orig_forward(*args, **kwargs)
-
-    refiner_any: Any = refiner
-    refiner_any.forward = refiner_forward
+    guard: OnDemandGpu = OnDemandGpu(dit.token_refiner, device=device)
+    dit.token_refiner.forward = _run_on_gpu(guard, dit.token_refiner.forward)
     return guard
 
 
 def wrap_on_demand_lifter(lifter: Any, device: torch.device) -> OnDemandGpu:
-    """Keep MoGe-2 (`lifter.model`, ~1.23 GiB) in packed pinned host memory and onload only during depth lifts."""
+    """Keep MoGe-2 (`lifter.model`, ~1.23 GiB) in packed pinned host memory and onload only while it infers.
+
+    Every caller, `lifter.lift` too, uses the weights through `infer` alone.
+    """
     guard: OnDemandGpu = OnDemandGpu(lifter.model, device=device)
-    orig_lift = lifter.lift
-    orig_infer = lifter.model.infer
-
-    @functools.wraps(orig_lift)
-    def guarded_lift(*args: Any, **kwargs: Any) -> Any:
-        with guard.on_gpu():
-            return orig_lift(*args, **kwargs)
-
-    @functools.wraps(orig_infer)
-    def guarded_infer(*args: Any, **kwargs: Any) -> Any:
-        with guard.on_gpu():
-            return orig_infer(*args, **kwargs)
-
-    lifter.lift = guarded_lift
-    lifter.model.infer = guarded_infer
+    lifter.model.infer = _run_on_gpu(guard, lifter.model.infer)
     return guard
 
 
@@ -203,9 +183,7 @@ def _clear_decoder_caches(vae: Any) -> None:
 def prepare_low_vram_vae(pipe: Any, device: torch.device, streamer: Any | None) -> int:
     """Quantize the VAE decoder to MXFP8, park encoder and decoder in pinned host RAM, and coordinate DiT stream slots."""
     vae: Any = pipe.video_vae
-    count: int = quantize_vae_decoder(vae, device)
-    install_fast_vae(vae, attention_mode="sage", max_batch=VAE_MAX_BATCH, tile_overlap_override=VAE_TILE_OVERLAP)
-    patch_batched_image_decode()
+    count: int = install_mxfp8_vae(vae, device)
 
     encoder_group: nn.ModuleList = nn.ModuleList([vae.encoder, vae.quant_conv])
     decoder_group: nn.ModuleList = nn.ModuleList([vae.decoder, vae.post_quant_conv])

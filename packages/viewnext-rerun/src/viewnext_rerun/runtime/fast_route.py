@@ -87,11 +87,17 @@ def patch_batched_image_decode() -> None:
     nvs_mod._viewnext_batched_decode_patched = True  # type: ignore[attr-defined]
 
 
-def prepare_fast_vae(pipe: Any, device: torch.device) -> int:
-    """Keep the video VAE resident with an MXFP8 decoder and the fast decode paths. Returns the quantized linear count."""
-    count: int = quantize_vae_decoder(pipe.video_vae, device)
-    install_fast_vae(pipe.video_vae, attention_mode="sage", max_batch=VAE_MAX_BATCH, tile_overlap_override=VAE_TILE_OVERLAP)
+def install_mxfp8_vae(vae: Any, device: torch.device) -> int:
+    """Move the video VAE to `device` with an MXFP8 decoder and the fast decode paths. Returns the quantized linear count."""
+    count: int = quantize_vae_decoder(vae, device)
+    install_fast_vae(vae, attention_mode="sage", max_batch=VAE_MAX_BATCH, tile_overlap_override=VAE_TILE_OVERLAP)
     patch_batched_image_decode()
+    return count
+
+
+def prepare_fast_vae(pipe: Any, device: torch.device) -> int:
+    """`install_mxfp8_vae`, and keep the VAE resident. Returns the quantized linear count."""
+    count: int = install_mxfp8_vae(pipe.video_vae, device)
     patch.object(pipe, "load_models_to_device", lambda _names: None).start()
     return count
 
