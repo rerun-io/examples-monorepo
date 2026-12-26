@@ -173,3 +173,34 @@ def test_adapt_fast_caption_forwards_quantize_gemma_mxfp8(monkeypatch: pytest.Mo
     app = _fake_app()
     adapt_fast_caption(app, tmp_path, MemoryManager(available_bytes=lambda: 200 * 2**30), preload=False, quantize_gemma_mxfp8=True)
     assert seen == [True]
+
+
+def test_fast_gemma_captioner_releases_partial_restore_when_load_fails(tmp_path: Path) -> None:
+    module = torch.nn.Sequential(
+        torch.nn.Linear(4, 4, bias=False),
+        torch.nn.Linear(4, 4, bias=False),
+        torch.nn.Linear(4, 4, bias=False),
+    )
+    moved: list[torch.Tensor] = []
+
+    def flaky_to_device(t: torch.Tensor) -> torch.Tensor:
+        if len(moved) == 1:
+            raise RuntimeError("CUDA out of memory")
+        copy: torch.Tensor = t.detach().clone()
+        moved.append(copy)
+        return copy
+
+    swap = HostSwap(module, on_device=lambda _t: True, to_device=flaky_to_device, keep_host_copy=True)
+    swap.release()
+    host_ptrs: set[int] = {p.data_ptr() for p in module.parameters()}
+
+    cap = fast_caption.FastGemmaCaptioner(tmp_path, device="cpu")
+    cap._model = module
+    cap._swap = swap
+
+    with pytest.raises(RuntimeError, match="out of memory"):
+        cap([])
+
+    # No tensor may stay pointed at the device copy after a failed restore.
+    assert {p.data_ptr() for p in module.parameters()} == host_ptrs
+    assert len(swap.released) == 3

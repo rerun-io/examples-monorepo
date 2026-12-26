@@ -13,7 +13,16 @@ import torch.nn as nn
 from PIL import Image
 from safetensors import safe_open
 
-from viewnext_rerun.runtime.memory import HostSwap, PackedBlockSlabs, empty_cache, pack_block_slabs, point_slots, slot_tensor, tensor_slots
+from viewnext_rerun.runtime.memory import (
+    HostSwap,
+    PackedBlockSlabs,
+    clear_error_frames,
+    empty_cache,
+    pack_block_slabs,
+    point_slots,
+    slot_tensor,
+    tensor_slots,
+)
 from viewnext_rerun.runtime.placement import BlockStreamer
 
 
@@ -134,17 +143,19 @@ def quantize_gemma_mxfp8(model: nn.Module, device: torch.device) -> int:
     layers: nn.Module = model.get_submodule("model.language_model.layers")
     count: int = 0
     with torch.no_grad():
-        for parent in layers.modules():
-            for child_name, child in list(parent.named_children()):
-                if isinstance(child, nn.Linear) and child.in_features % 32 == 0 and child.out_features % 32 == 0:
-                    w_dev: torch.Tensor = child.weight.detach().to(device)
-                    b_dev: torch.Tensor | None = None if child.bias is None else child.bias.detach().to(device)
-                    q_lin: Mxfp8Linear = Mxfp8Linear(w_dev, b_dev).to("cpu")
-                    del w_dev, b_dev
-                    setattr(parent, child_name, q_lin)
-                    count += 1
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
+        try:
+            for parent in layers.modules():
+                for child_name, child in list(parent.named_children()):
+                    if isinstance(child, nn.Linear) and child.in_features % 32 == 0 and child.out_features % 32 == 0:
+                        w_dev: torch.Tensor = child.weight.detach().to(device)
+                        b_dev: torch.Tensor | None = None if child.bias is None else child.bias.detach().to(device)
+                        q_lin: Mxfp8Linear = Mxfp8Linear(w_dev, b_dev).to("cpu")
+                        del w_dev, b_dev
+                        setattr(parent, child_name, q_lin)
+                        count += 1
+        finally:
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
     return count
 
 
@@ -190,8 +201,10 @@ class FastGemmaCaptioner:
 
         self.ensure_loaded()
         assert self._swap is not None
-        self._swap.restore()
+        restored: bool = False
         try:
+            self._swap.restore()
+            restored = True
             views: list[Image.Image] = [img.convert("RGB").resize(_short_side(img.size, 384)) for img in images]
             conv = [{"role": "user", "content": [*({"type": "image", "image": v} for v in views), {"type": "text", "text": INSTRUCTION.format(**WORDS)}]}]
             caption: str = ""
@@ -210,8 +223,14 @@ class FastGemmaCaptioner:
                 if caption_problem(caption) is None:
                     break
             return caption
+        except Exception as error:
+            clear_error_frames(error)
+            raise
         finally:
-            self._swap.release()
+            if restored:
+                self._swap.release()
+            else:
+                empty_cache(collect=False)
 
 
 def _short_side(size: tuple[int, int], short: int) -> tuple[int, int]:

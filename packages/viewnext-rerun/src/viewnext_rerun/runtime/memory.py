@@ -423,14 +423,24 @@ class HostSwap:
 
     def restore(self) -> None:
         on_device: dict[_SlotKey, torch.Tensor] = {}
-        for owner, name, is_p, canonical in self.released:
-            if canonical not in on_device:
-                on_device[canonical] = self.to_device(self.host[canonical])
-            point_slot(owner, name, is_p, on_device[canonical])
+        moved: list[tuple[torch.nn.Module, str, bool, _SlotKey]] = []
+        try:
+            for owner, name, is_p, canonical in self.released:
+                if canonical not in on_device:
+                    on_device[canonical] = self.to_device(self.host[canonical])
+                point_slot(owner, name, is_p, on_device[canonical])
+                moved.append((owner, name, is_p, canonical))
+            if any(t.is_cuda for t in on_device.values()):
+                # Copies from pinned memory are asynchronous: wait, so the caller's timing and free-memory readings are true.
+                torch.cuda.synchronize()
+        except BaseException:
+            # A failed load (e.g. CUDA OOM midway) must leave nothing on the device and keep `self.released` intact.
+            for owner, name, is_p, canonical in moved:
+                point_slot(owner, name, is_p, self.host[canonical])
+            on_device.clear()
+            empty_cache(collect=False)
+            raise
         self.released = []
-        if any(t.is_cuda for t in on_device.values()):
-            # Copies from pinned memory are asynchronous: wait, so the caller's timing and free-memory readings are true.
-            torch.cuda.synchronize()
         if not self.keep_host_copy:
             self.host = {}
             gc.collect()
@@ -470,7 +480,13 @@ class OnDemandGpu:
     @contextmanager
     def on_gpu(self) -> Generator[None]:
         if self._depth == 0:
-            self._swap.restore()
+            try:
+                self._swap.restore()
+            except BaseException:
+                if self._on_offload is not None:
+                    self._on_offload()
+                empty_cache(collect=False)
+                raise
         self._depth += 1
         try:
             yield
