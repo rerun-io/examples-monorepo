@@ -1,4 +1,4 @@
-"""GPU weight placement and async PCIe streaming for H3 routes (`bf16-resident`, `bf16-offload`, `bf16-fast`, `bf16-low-vram`, `mxfp8-low-vram`)."""
+"""The choice of route, and GPU weight placement and async PCIe streaming for all routes but `bf16-resident`, which `app.py` places itself."""
 
 import functools
 import time
@@ -25,7 +25,7 @@ from viewnext_rerun.runtime.memory import (
 Route: TypeAlias = Literal["bf16-resident", "bf16-offload", "bf16-fast", "bf16-low-vram", "mxfp8-low-vram"]
 ROUTES: tuple[Route, ...] = get_args(Route)
 LOW_VRAM_ROUTES: tuple[Route, ...] = ("bf16-low-vram", "mxfp8-low-vram")
-MXFP8_DIT_ROUTES: tuple[Route, ...] = ("mxfp8-low-vram",)
+MXFP8_DIT_AND_CAPTION_ROUTES: tuple[Route, ...] = ("mxfp8-low-vram",)
 RESIDENT_MIN_BYTES: int = 90 * GIB
 SMALL_GPU_ROUTE: Route = "bf16-low-vram"
 OFFLOAD_BUDGET_BYTES: int = 21 * GIB
@@ -211,20 +211,19 @@ def _move_non_block(dit: torch.nn.Module, device: torch.device, *, exclude_child
 
 def place_dit_and_children(
     nvs: Any,
+    route: Route,
     device: torch.device,
     budget_bytes: int,
-    *,
-    low_vram: bool = False,
-    mxfp8_dit: bool = False,
 ) -> tuple[AdalnReport, StreamPlan, BlockStreamer | None]:
     """Reduce AdaLN, place resident DiT blocks and non-VAE children on `device`, and stream remaining blocks."""
     pipe, dit = nvs.pipe, nvs.pipe.dit
+    low_vram: bool = route in LOW_VRAM_ROUTES
     adaln: AdalnReport = reduce_adaln(dit)
-    if mxfp8_dit:
+    if route in MXFP8_DIT_AND_CAPTION_ROUTES:
         from viewnext_rerun.runtime.low_vram import quantize_dit_blocks_mxfp8
 
         quantize_dit_blocks_mxfp8(dit, device)
-    exclude: tuple[str, ...] = ("token_refiner",) if low_vram and hasattr(dit, "token_refiner") else ()
+    exclude: tuple[str, ...] = ("token_refiner",) if low_vram else ()
     _move_non_block(dit, device, exclude_children=exclude)
     block_bytes: int = module_bytes(dit.blocks[-1])
     other: int = sum(
@@ -242,8 +241,7 @@ def place_dit_and_children(
     if low_vram:
         from viewnext_rerun.runtime.low_vram import install_low_vram_attention, install_low_vram_mlp, wrap_on_demand_refiner
 
-        if hasattr(dit, "token_refiner"):
-            wrap_on_demand_refiner(dit, device)
+        wrap_on_demand_refiner(dit, device)
         install_low_vram_attention(dit)
         install_low_vram_mlp(dit)
     for child_owner, exclude_owner in ((pipe, ("dit", "video_vae")), (nvs, ("pipe",))):
@@ -273,13 +271,11 @@ def attach_vae_host_copy(pipe: Any, vae: torch.nn.Module, device: torch.device) 
 def place(nvs: Any, route: Route, device: torch.device, offload_budget_bytes: int, log: Callable[[str], None] = print) -> Placement:
     started: float = time.time()
     pipe = nvs.pipe
-    low_vram: bool = route in LOW_VRAM_ROUTES
-    mxfp8_dit: bool = route in MXFP8_DIT_ROUTES
-    adaln, plan, streamer = place_dit_and_children(nvs, device, offload_budget_bytes, low_vram=low_vram, mxfp8_dit=mxfp8_dit)
+    adaln, plan, streamer = place_dit_and_children(nvs, route, device, offload_budget_bytes)
     log(f"placement: AdaLN rank {adaln.rank} (curve error {adaln.error:.1e}), {adaln.freed_bytes / GIB:.1f} GiB of dense AdaLN dropped")
     vae: HostCopy | None = None
     vae_quant_linears: int = 0
-    if low_vram:
+    if route in LOW_VRAM_ROUTES:
         from viewnext_rerun.runtime.low_vram import prepare_low_vram_vae
 
         vae_quant_linears = prepare_low_vram_vae(pipe, device, streamer)

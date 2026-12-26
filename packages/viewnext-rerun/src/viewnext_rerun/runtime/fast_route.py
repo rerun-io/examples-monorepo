@@ -1,4 +1,4 @@
-"""The `bf16-fast` route: exact BF16 DiT, MXFP8 video VAE decoder, batched image decode and pinned caption swaps."""
+"""What the fast routes share: MXFP8 video VAE decoder, batched image decode, step cache and captions; and `bf16-fast`'s pinned DiT swap."""
 
 from __future__ import annotations
 
@@ -152,7 +152,7 @@ def caption_dit_swap(dit: nn.Module, on_device: Callable[[torch.Tensor], bool] =
     return PartialHostSwap(pinned, HostSwap(dit, on_device=on_device), name="dit", min_free_bytes=GEMMA_MIN_FREE_VRAM_BYTES)
 
 
-def adapt_fast_caption(app: Any, models: Path, memory: MemoryManager, *, preload: bool, quantize_gemma_mxfp8: bool = False) -> None:
+def adapt_fast_caption(app: Any, models: Path, memory: MemoryManager, *, preload: bool, quantize_gemma_mxfp8: bool = False, encode_beside_dit: bool = True) -> None:
     """Caption with the warm Gemma captioner and the streamed Ref2VA encoder, loaded on the first uncached caption."""
     from viewnext_rerun.runtime.fast_caption import FastGemmaCaptioner, FastRef2VAEncoder
     from viewnext_rerun.runtime.text_encoder import LocalTextEncoder
@@ -164,6 +164,6 @@ def adapt_fast_caption(app: Any, models: Path, memory: MemoryManager, *, preload
         enc.ensure_loaded()
     embedding = LocalTextEncoder(
         memory=memory, caption=cap, encode=enc, cache_get=app._cache_get, cache_put=app._cache_put,
-        fallback=(app.EMBEDDINGS["scene"], app.DEFAULT_PROMPT), caption_view=app._caption_view, encode_beside_dit=True,
+        fallback=(app.EMBEDDINGS["scene"], app.DEFAULT_PROMPT), caption_view=app._caption_view, encode_beside_dit=encode_beside_dit,
     )
     patch.object(app, "_embedding", embedding).start()

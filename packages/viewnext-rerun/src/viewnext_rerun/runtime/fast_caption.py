@@ -1,4 +1,4 @@
-"""Exact BF16 warm Gemma 4 E4B captioner and pinned-host 2-slot async H3 Ref2VA text encoder."""
+"""Warm Gemma 4 E4B captioner (exact BF16, or MXFP8 language layers) and exact BF16 H3 Ref2VA text encoder, streamed from pinned host memory."""
 
 from __future__ import annotations
 

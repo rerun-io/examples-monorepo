@@ -1,4 +1,4 @@
-"""Unit tests for the bit-exact low-VRAM runtime pieces (on-demand swaps, chunked SwiGLU MLP, low-VRAM route)."""
+"""Unit tests for the low-VRAM runtime pieces: on-demand swaps, the DiT swap and the MXFP8 blocks. The exact maths is in test_low_vram_properties.py."""
 
 from typing import Any
 
