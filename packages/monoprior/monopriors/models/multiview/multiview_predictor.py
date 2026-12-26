@@ -15,9 +15,10 @@ from typing import ClassVar, Literal, TypeAlias, TypeGuard, get_args
 import numpy as np
 import torch
 from einops import rearrange
-from jaxtyping import Bool, Float, Float32, UInt8
+from jaxtyping import Bool, Float, Float32, Float64, Shaped, UInt8
 from numpy import ndarray
 from simplecv.camera_orient_utils import auto_orient_and_center_poses, rotation_matrix_between
+from simplecv.camera_parameters import Intrinsics, PinholeParameters
 from simplecv.ops.conventions import CameraConventions, convert_pose
 from torch import Tensor
 from vggt.models.vggt import VGGT
@@ -35,7 +36,7 @@ from monopriors.models.multiview.multiview_model import (
 from monopriors.third_party.g3t.models.g3t import G3T
 from monopriors.third_party.g3t.utils.pose_enc import pose_encoding_to_extri_intri as decode_g3t_pose_encoding
 
-MultiviewModelName: TypeAlias = Literal["vggt", "g3t", "loopmap", "dmap"]
+MultiviewModelName: TypeAlias = Literal["vggt", "g3t", "loopmap", "dmap", "mapanything"]
 DMapFocal: TypeAlias = Literal["per-photo", "shared"]
 CenterMethod: TypeAlias = Literal["poses", "focus", "none"]
 ImagePreprocessingMode: TypeAlias = Literal["crop", "pad"]
@@ -52,6 +53,8 @@ G3T_REPO_ID: str = "thatbrguy/g3t"
 G3T_CHECKPOINT_REVISION: str = "c55e91a04f1cbbad67359072536351201fd19e8b"
 LOOPMAP_REPO_ID: str = "facebook/loopmap"
 LOOPMAP_CHECKPOINT_REVISION: str = "62fda9617533dc0da792a8ac0062b5fb86dfd051"
+MAPANYTHING_REPO_ID: str = "facebook/map-anything-apache"
+MAPANYTHING_CHECKPOINT_REVISION: str = "00f9c245bbcb60522d1ed7f9e9d88462c6e3f38a"
 OTHER_BACKEND_HINT: str = (
     "To use another backend instead, set the predictor config's model_name to 'vggt' (or 'g3t'): "
     "pick it in the app's model dropdown, or pass the CLI flag that ends in `predictor-config.model-name`, "
@@ -82,6 +85,16 @@ class CheckpointUnavailableError(BackendUnavailableError):
 
 class UnsupportedPhotosError(ValueError):
     """DMap cannot refine this set of photos; the message says why. The ``dmap`` backend then returns LoopMap's own result."""
+
+
+@dataclass(frozen=True, slots=True)
+class KnownCameras:
+    """Cameras that are known before the run, one per photo, for a backend that ``takes_known_cameras``."""
+
+    world_T_cam: Float64[ndarray, "num_cams 4 4"]
+    """OpenCV camera-to-world poses, in metres."""
+    intrinsics: Float64[ndarray, "num_cams 3 3"]
+    """Pinhole intrinsics in photo pixels; the first pixel's centre is (0.5, 0.5)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,7 +136,7 @@ class MultiviewPredictorConfig:
 
     model_name: MultiviewModelName = "dmap"
     """Model backend: DMap (default; CUDA only, LoopMap's gated weights), which refines LoopMap's cameras with dense
-    matches and bundle adjustment; looped LoopMap alone; standard VGGT; or gravity-aligned G3T. Where DMap cannot refine a
+    matches and bundle adjustment; looped LoopMap alone; standard VGGT; gravity-aligned G3T; or MapAnything, whose result is in metres. Where DMap cannot refine a
     set of photos, it returns LoopMap's own result and says why. DMap returns LoopMap's depth, so the point cloud is not
     cleaner than LoopMap's: a surface that two photos place differently stays doubled."""
     device: Literal["cuda", "cpu"] = "cuda"
@@ -193,6 +206,8 @@ class MultiviewBackend(ABC):
     """Display name."""
     metric: ClassVar[bool] = False
     """Whether depth and camera positions are in metres; otherwise the scene's scale is arbitrary."""
+    takes_known_cameras: ClassVar[bool] = False
+    """Whether ``predict_with_cameras`` works; otherwise a consumer has to fit the result to the cameras it knows."""
     gpu_peaks_gib: ClassVar[dict[int, float]]
     """Measured peak of the GPU memory that PyTorch reserves, weights included, by number of photos (3:4 photos, RTX 5090)."""
 
@@ -241,6 +256,10 @@ class MultiviewBackend(ABC):
         config: "MultiviewPredictorConfig",
     ) -> list[MultiviewPred]:
         """Return one prediction per photo in photo pixels."""
+
+    def predict_with_cameras(self, rgb_list: list[UInt8[ndarray, "H W 3"]], known: KnownCameras) -> list[MultiviewPred]:
+        """Return one prediction per photo, solved with these cameras and in their world."""
+        raise ValueError(f"{self.label} takes no known cameras.")
 
     def _canonicalize(self, decoded: MultiviewModelPredictions, *, center_method: CenterMethod) -> MultiviewModelPredictions:
         """Move decoded cameras from the model's frame to the canonical +Z-up frame."""
@@ -792,11 +811,101 @@ class DMapBackend(MultiviewBackend):
         self.refiner.close()
 
 
+def _on_whole_photo(mv_pred: MultiviewPred, rgb: UInt8[ndarray, "H W 3"], box: tuple[int, int, int, int]) -> MultiviewPred:
+    """A prediction for the part ``box`` (left, top, right, bottom) of a photo, as one for the whole photo: no depth outside the box."""
+    left, top, right, bottom = box
+    height, width = rgb.shape[:2]
+
+    def placed(part: Shaped[ndarray, "h w"]) -> Shaped[ndarray, "H W"]:
+        whole: Shaped[ndarray, "H W"] = np.zeros((height, width), part.dtype)
+        whole[top:bottom, left:right] = part
+        return whole
+
+    assert mv_pred.confidence_mask is not None and mv_pred.valid_mask is not None
+    seen: Intrinsics = mv_pred.pinhole_param.intrinsics
+    assert seen.cx is not None and seen.cy is not None
+    intrinsics: Intrinsics = Intrinsics(
+        camera_conventions="RDF", fl_x=seen.fl_x, fl_y=seen.fl_y, cx=seen.cx + left, cy=seen.cy + top, width=width, height=height
+    )
+    return replace(
+        mv_pred,
+        rgb_image=rgb,
+        depth_map=placed(mv_pred.depth_map),
+        confidence_mask=placed(mv_pred.confidence_mask),
+        valid_mask=placed(mv_pred.valid_mask),
+        pinhole_param=PinholeParameters(name=mv_pred.cam_name, intrinsics=intrinsics, extrinsics=mv_pred.pinhole_param.extrinsics),
+    )
+
+
+class MapAnythingBackend(MultiviewBackend):
+    """MapAnything adapter: metric cameras and depth, up estimated from cameras like VGGT.
+
+    It reads the centre of each photo, cropped to the photos' mean shape, so ``preprocessing_mode`` has no effect. A
+    prediction covers the whole photo like any other; outside the crop it has no valid depth.
+    """
+
+    label = "MapAnything"
+    metric = True
+    takes_known_cameras = True
+    gpu_peaks_gib = {2: 6.0, 4: 6.0, 8: 6.5, 30: 10.0}
+    """The least it works with: MapAnything splits its dense head to fit, and fills whatever is free."""
+
+    @classmethod
+    def fetch_weights(cls, *, local_files_only: bool = False) -> None:
+        _fetch_checkpoint(cls.label, MAPANYTHING_REPO_ID, MAPANYTHING_CHECKPOINT_REVISION, local_files_only=local_files_only)
+
+    def __init__(self, config: MultiviewPredictorConfig) -> None:
+        try:
+            import mapanything  # noqa: F401
+        except ModuleNotFoundError as error:
+            if error.name != "mapanything":
+                raise
+            raise BackendUnavailableError(f"The mapanything backend is not installed in this environment. {OTHER_BACKEND_HINT}") from error
+        from monopriors.models.multiview.mapanything_model import MapAnythingModel
+
+        with _checkpoint_access(self.label, MAPANYTHING_REPO_ID, MAPANYTHING_CHECKPOINT_REVISION):
+            self.model: MapAnythingModel = MapAnythingModel(device=config.device, local_files_only=config.local_files_only)
+
+    def predict_photos(
+        self,
+        rgb_list: list[UInt8[ndarray, "H W 3"]],
+        *,
+        preprocessing_mode: ImagePreprocessingMode,
+        center_method: CenterMethod,
+        config: MultiviewPredictorConfig,
+    ) -> list[MultiviewPred]:
+        return self._predict(rgb_list, None, center_method=center_method)
+
+    def predict_with_cameras(self, rgb_list: list[UInt8[ndarray, "H W 3"]], known: KnownCameras) -> list[MultiviewPred]:
+        return self._predict(rgb_list, known, center_method="none")
+
+    def _predict(self, rgb_list: list[UInt8[ndarray, "H W 3"]], known: KnownCameras | None, *, center_method: CenterMethod) -> list[MultiviewPred]:
+        """The model's result; without known cameras in the canonical +Z-up frame, with them in their own world."""
+        scene = self.model(rgb_list, known)
+        decoded: MultiviewModelPredictions = MultiviewModelPredictions(
+            depth=rearrange(scene.depth, "num_cams h w -> 1 num_cams h w 1"),
+            depth_conf=scene.confidence[None],
+            intrinsic=scene.intrinsics.astype(np.float32)[None],
+            cam_T_world_b34=np.linalg.inv(scene.world_T_cam).astype(np.float32)[None, :, :3, :],
+            valid_mask=scene.valid[None],
+        )
+        mv_preds: list[MultiviewPred] = generate_multiview_pred(
+            self._canonicalize(decoded, center_method=center_method) if known is None else decoded,
+            img_tensors=None,
+            rgb_list=[rgb[top:bottom, left:right] for rgb, (left, top, right, bottom) in zip(rgb_list, scene.boxes, strict=True)],
+        )
+        return [_on_whole_photo(mv_pred, rgb, box) for mv_pred, rgb, box in zip(mv_preds, rgb_list, scene.boxes, strict=True)]
+
+    def to(self, device: Literal["cuda", "cpu"]) -> None:
+        self.model.model.to(device)
+
+
 BACKENDS: dict[MultiviewModelName, type[MultiviewBackend]] = {
     "vggt": VGGTBackend,
     "g3t": G3TBackend,
     "loopmap": LoopMapBackend,
     "dmap": DMapBackend,
+    "mapanything": MapAnythingBackend,
 }
 
 
@@ -816,8 +925,20 @@ class MultiviewPredictor:
         *,
         preprocessing_mode: ImagePreprocessingMode = "pad",
         center_method: CenterMethod = "none",
+        known_cameras: KnownCameras | None = None,
     ) -> list[MultiviewPred]:
+        """Return one prediction per photo.
+
+        With ``known_cameras`` the result stays in their world; without, it is turned so that +Z points up.
+
+        Raises:
+            ValueError: When the backend takes no known cameras, or their number is not that of the photos.
+        """
         print("Running inference...")
+        if known_cameras is not None:
+            if len(known_cameras.world_T_cam) != len(rgb_list):
+                raise ValueError(f"{len(rgb_list)} photos but {len(known_cameras.world_T_cam)} known cameras")
+            return self.backend.predict_with_cameras(rgb_list, known_cameras)
         return self.backend.predict_photos(
             rgb_list,
             preprocessing_mode=preprocessing_mode,
