@@ -23,9 +23,10 @@ from viewnext_rerun.runtime.memory import (
     tensor_slots,
 )
 
-Route: TypeAlias = Literal["bf16-resident", "bf16-offload", "bf16-fast", "bf16-low-vram"]
+Route: TypeAlias = Literal["bf16-resident", "bf16-offload", "bf16-fast", "bf16-low-vram", "mxfp8-low-vram"]
 ROUTES: tuple[Route, ...] = get_args(Route)
-LOW_VRAM_ROUTES: tuple[Route, ...] = ("bf16-low-vram",)
+LOW_VRAM_ROUTES: tuple[Route, ...] = ("bf16-low-vram", "mxfp8-low-vram")
+MXFP8_DIT_ROUTES: tuple[Route, ...] = ("mxfp8-low-vram",)
 RESIDENT_MIN_BYTES: int = 90 * GIB
 SMALL_GPU_ROUTE: Route = "bf16-fast"
 OFFLOAD_BUDGET_BYTES: int = 21 * GIB
@@ -242,10 +243,15 @@ def place_dit_and_children(
     budget_bytes: int,
     *,
     low_vram: bool = False,
+    mxfp8_dit: bool = False,
 ) -> tuple[AdalnReport, StreamPlan, BlockStreamer | None]:
     """Reduce AdaLN, place resident DiT blocks and non-VAE children on `device`, and stream remaining blocks."""
     pipe, dit = nvs.pipe, nvs.pipe.dit
     adaln: AdalnReport = reduce_adaln(dit)
+    if mxfp8_dit:
+        from viewnext_rerun.runtime.low_vram import quantize_dit_blocks_mxfp8
+
+        quantize_dit_blocks_mxfp8(dit, device)
     exclude: tuple[str, ...] = ("token_refiner",) if low_vram and hasattr(dit, "token_refiner") else ()
     _move_non_block(dit, device, exclude_children=exclude)
     block_bytes: int = module_bytes(dit.blocks[-1])
@@ -296,7 +302,8 @@ def place(nvs: Any, route: Route, device: torch.device, offload_budget_bytes: in
     started: float = time.time()
     pipe = nvs.pipe
     low_vram: bool = route in LOW_VRAM_ROUTES
-    adaln, plan, streamer = place_dit_and_children(nvs, device, offload_budget_bytes, low_vram=low_vram)
+    mxfp8_dit: bool = route in MXFP8_DIT_ROUTES
+    adaln, plan, streamer = place_dit_and_children(nvs, device, offload_budget_bytes, low_vram=low_vram, mxfp8_dit=mxfp8_dit)
     log(f"placement: AdaLN rank {adaln.rank} (curve error {adaln.error:.1e}), {adaln.freed_bytes / GIB:.1f} GiB of dense AdaLN dropped")
     vae: HostCopy | None = None
     vae_quant_linears: int = 0

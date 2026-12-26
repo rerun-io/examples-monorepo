@@ -18,7 +18,7 @@ from viewnext_rerun.kernels.quant_blackwell import quantize_linear
 from viewnext_rerun.kernels.step_cache import install_step_cache
 from viewnext_rerun.runtime.memory import GIB, HostSwap, MemoryManager, PartialHostSwap, slot_tensor, tensor_slots
 
-FastRouteName: TypeAlias = Literal["bf16-fast", "bf16-low-vram"]
+FastRouteName: TypeAlias = Literal["bf16-fast", "bf16-low-vram", "mxfp8-low-vram"]
 FAST_ROUTES: tuple[FastRouteName, ...] = get_args(FastRouteName)
 # The VAE decode settings the route was measured with (SSIM >= 0.93, LPIPS <= 0.03 against bf16-offload on four scenes).
 VAE_MAX_BATCH: int = 8

@@ -9,8 +9,10 @@ from unittest.mock import patch
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from trtkit.mxfp8 import Mxfp8Linear
 
 from viewnext_rerun.kernels.fast_vae import install_fast_vae
+from viewnext_rerun.kernels.quant_blackwell import swiglu_quant_mxfp8_triton
 from viewnext_rerun.runtime.fast_route import VAE_MAX_BATCH, VAE_TILE_OVERLAP, patch_batched_image_decode, quantize_vae_decoder
 from viewnext_rerun.runtime.memory import OnDemandGpu, Swappable, empty_cache
 
@@ -18,13 +20,48 @@ MLP_CHUNK_TOKENS: int = 4096
 """Token chunk size for `MiniMaxH3MLP`: keeps 480p unchunked and cuts 768p 56-frame MLP activation peaks by ~2 GiB."""
 
 
+def quantize_dit_blocks_mxfp8(dit: nn.Module, device: torch.device) -> int:
+    """Quantize each DiT block's four main linears (`qkv_proj`, `out_proj`, `fc1`, `fc2`) to MXFP8, leaving them on CPU.
+
+    Quantization runs per-linear on `device` so 50 blocks finish in under 1 s on GPU without spiking VRAM.
+    `adaln_proj`, `camera_branch`, norms, and non-block layers stay in exact precision. Returns the count quantized.
+    """
+    dit_any: Any = dit
+    count: int = 0
+    with torch.no_grad():
+        for block in dit_any.blocks:
+            for parent, attr in ((block.attn, "qkv_proj"), (block.attn, "out_proj"), (block.mlp, "fc1"), (block.mlp, "fc2")):
+                lin = getattr(parent, attr)
+                if isinstance(lin, nn.Linear) and lin.in_features % 32 == 0 and lin.out_features % 32 == 0:
+                    w_dev: torch.Tensor = lin.weight.detach().to(device)
+                    b_dev: torch.Tensor | None = None if lin.bias is None else lin.bias.detach().to(device)
+                    q_lin: Mxfp8Linear = Mxfp8Linear(w_dev, b_dev).to("cpu")
+                    del w_dev, b_dev
+                    setattr(parent, attr, q_lin)
+                    count += 1
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    return count
+
+
+def _run_mlp_chunk(mlp: Any, chunk: torch.Tensor) -> torch.Tensor:
+    hidden: torch.Tensor = mlp.fc1(chunk)
+    if hidden.is_cuda and hidden.dtype == torch.bfloat16 and isinstance(mlp.fc2, Mxfp8Linear):
+        with torch.autocast(device_type="cuda", enabled=False):
+            return mlp.fc2.forward_quantized(*swiglu_quant_mxfp8_triton(hidden))
+    gate, up = hidden.chunk(2, dim=-1)
+    F.silu(gate, inplace=True)
+    gate.mul_(up)
+    return mlp.fc2(gate)
+
+
 def install_low_vram_mlp(dit: nn.Module, *, chunk_tokens: int = MLP_CHUNK_TOKENS) -> int:
-    """Replace each DiT block's MLP forward with an in-place SwiGLU + token-chunked forward for inference.
+    """Replace each DiT block's MLP forward with an in-place/fused SwiGLU + token-chunked forward for inference.
 
     For token counts `<= chunk_tokens` (including all 480p renders), this runs a single unchunked `fc1`/`fc2`
-    with in-place `F.silu_(gate); gate.mul_(up)` (zero extra activation buffer, bit-exact). For larger sequences
-    (768p multi-view / video), it processes `chunk_tokens` rows at a time so `fc1` never materializes a multi-GiB tensor.
-    Returns the number of blocks patched.
+    with in-place `F.silu_(gate); gate.mul_(up)` (BF16, bit-exact) or fused `swiglu_quant_mxfp8_triton` (MXFP8).
+    For larger sequences (768p multi-view / video), it processes `chunk_tokens` rows at a time so `fc1` never
+    materializes a multi-GiB tensor. Returns the number of blocks patched.
     """
     dit_any: Any = dit
     count: int = 0
@@ -43,19 +80,11 @@ def install_low_vram_mlp(dit: nn.Module, *, chunk_tokens: int = MLP_CHUNK_TOKENS
                 return _orig(x)
             tokens: int = x.shape[0]
             if tokens <= _chunk:
-                hidden: torch.Tensor = _mlp.fc1(x)
-                gate, up = hidden.chunk(2, dim=-1)
-                F.silu(gate, inplace=True)
-                gate.mul_(up)
-                return _mlp.fc2(gate)
+                return _run_mlp_chunk(_mlp, x)
             out: torch.Tensor = torch.empty_like(x)
             for start in range(0, tokens, _chunk):
                 end: int = min(start + _chunk, tokens)
-                hidden = _mlp.fc1(x[start:end])
-                gate, up = hidden.chunk(2, dim=-1)
-                F.silu(gate, inplace=True)
-                gate.mul_(up)
-                out[start:end] = _mlp.fc2(gate)
+                out[start:end] = _run_mlp_chunk(_mlp, x[start:end])
             return out
 
         mlp.forward = low_vram_mlp_forward

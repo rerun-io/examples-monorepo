@@ -7,8 +7,8 @@ import torch
 import torch.nn.functional as F
 
 from viewnext_rerun.apis.serve import ServeConfig
-from viewnext_rerun.runtime.low_vram import LowVramDiTSwap, install_low_vram_attention, install_low_vram_mlp
-from viewnext_rerun.runtime.memory import GIB, OnDemandGpu
+from viewnext_rerun.runtime.low_vram import LowVramDiTSwap, install_low_vram_attention, install_low_vram_mlp, quantize_dit_blocks_mxfp8
+from viewnext_rerun.runtime.memory import GIB, OnDemandGpu, pack_block_slabs, slot_tensor, tensor_slots
 from viewnext_rerun.runtime.placement import OFFLOAD_BUDGET_BYTES, resolve_route
 
 
@@ -157,3 +157,43 @@ def test_low_vram_attention_matches_minimax_h3_attention_bit_for_bit() -> None:
     with torch.no_grad():
         got = attn(x, rope_freqs=freqs, cu_seqlens=cu, max_seqlen=16)
     assert torch.equal(got, ref)
+
+
+def test_quantize_dit_blocks_mxfp8_and_pack_slabs_roundtrip() -> None:
+    from diffsynth.models.minimax_h3_dit import MiniMaxH3Attention
+    from trtkit.mxfp8 import Mxfp8Linear
+
+    torch.manual_seed(0)
+    blocks: list[Any] = []
+    for _ in range(2):
+        blk: Any = torch.nn.Module()
+        blk.attn = MiniMaxH3Attention(hidden_size=64, num_attention_heads=2, attention_head_dim=32, qk_norm_eps=1e-5).to(torch.bfloat16)
+        blk.mlp = _FakeMLP(hidden=64, ffn=64).to(torch.bfloat16)
+        blocks.append(blk)
+    dit: Any = torch.nn.Module()
+    dit.blocks = torch.nn.ModuleList(blocks)
+
+    x = torch.randn(20, 64, dtype=torch.bfloat16)
+    with torch.no_grad():
+        ref_mlp = blocks[0].mlp(x).clone()
+
+    count: int = quantize_dit_blocks_mxfp8(dit, torch.device("cpu"))
+    assert count == 8
+    assert isinstance(blocks[0].attn.qkv_proj, Mxfp8Linear)
+    assert isinstance(blocks[0].attn.out_proj, Mxfp8Linear)
+    assert isinstance(blocks[0].mlp.fc1, Mxfp8Linear)
+    assert isinstance(blocks[0].mlp.fc2, Mxfp8Linear)
+
+    # Verify PackedBlockSlabs handles float8_e4m3fn + float8_e8m0fnu buffers cleanly
+    packed = pack_block_slabs([[slot_tensor(o, n, p) for o, n, p in tensor_slots(b)] for b in blocks])
+    assert len(packed.slabs) == 2 and packed.slab_bytes > 0
+
+    install_low_vram_mlp(dit, chunk_tokens=8)
+    with torch.no_grad():
+        got_mlp = blocks[0].mlp(x)
+    rel_err: float = float((got_mlp.float() - ref_mlp.float()).norm() / ref_mlp.float().norm())
+    assert rel_err < 0.12
+
+    assert resolve_route("mxfp8-low-vram", 32 * GIB, (12, 0)) == "mxfp8-low-vram"
+    cfg = ServeConfig.from_env({"VIEWNEXT_DIT_ROUTE": "mxfp8-low-vram"}, 32 * GIB, (12, 0))
+    assert cfg.route == "mxfp8-low-vram" and cfg.offload_budget_bytes == 0
