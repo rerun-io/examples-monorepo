@@ -115,3 +115,8 @@ test("a page without a model list says so in the console", async () => {
   const studio = await openStudio({ health: { ok: true } });
   assert.match(studio.errors.join("\n"), /geometry/);
 });
+
+test("the example list never comes from the browser's old copy", async () => {
+  const studio = await openStudio();
+  assert.deepEqual(await (await studio.fetch("templates/templates.json")).json(), { cache: "no-cache" });
+});

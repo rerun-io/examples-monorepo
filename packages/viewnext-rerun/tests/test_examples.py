@@ -98,3 +98,18 @@ def test_a_mistake_in_the_folder_is_named(studio: Path, folder: Path, toml: str,
 def test_a_folder_without_a_list_is_an_error(studio: Path, tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="examples.toml"):
         example_routes(tmp_path / "missing", studio / "templates")
+
+
+@pytest.mark.parametrize("name", ["templates.json", "red-room.jpg", "red-room.pctool.json"])
+def test_the_browser_asks_again_before_it_shows_its_copy(studio: Path, folder: Path, name: str) -> None:
+    assert client(studio, folder).get(f"/studio/templates/{name}").headers["cache-control"] == "no-cache"
+
+
+def test_an_unchanged_scene_is_not_sent_again(studio: Path, folder: Path) -> None:
+    http: TestClient = client(studio, folder)
+    url: str = "/studio/templates/red-room.pctool.json"
+    known: dict[str, str] = {"if-none-match": http.get(url).headers["etag"]}
+    again = http.get(url, headers=known)
+    assert (again.status_code, again.content, again.headers["cache-control"]) == (304, b"", "no-cache")
+    (folder / "red-room.viewnext.json").write_text('{"version": 1, "views": [], "keys": []}')
+    assert http.get(url, headers=known).json() == {"version": 1, "views": [], "keys": []}
