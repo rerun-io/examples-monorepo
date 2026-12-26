@@ -43,7 +43,7 @@ from viewnext_rerun.runtime.memory import (
 from viewnext_rerun.runtime.multiview import Photo, StudioMultiView
 from viewnext_rerun.runtime.placement import OFFLOAD_BUDGET_BYTES, Route, resolve_route
 from viewnext_rerun.runtime.placement import install as install_placement
-from viewnext_rerun.runtime.routes import local_device, localize
+from viewnext_rerun.runtime.routes import local_device, localize, smooth_seam_route
 from viewnext_rerun.runtime.safety import without_safety_checker
 from viewnext_rerun.runtime.text_encoder import LocalTextEncoder, gemma_captioner, h3_streamed_text_encoder, h3_text_encoder
 from viewnext_rerun.studio import DEFAULT_PORT, GEOMETRY_MODELS, space_dir
@@ -292,7 +292,7 @@ def main() -> None:
         adapt_fast(app, models, memory, preload_caption=config.preload_caption)
     install_geometry(app, memory, config.geometry, parked=config.route != "bf16-resident")
     localize(app.app, device=local_device(torch.cuda.get_device_name(0), config.route))
-    app.app.router.routes[:0] = local_examples
+    app.app.router.routes[:0] = [*local_examples, smooth_seam_route()]
     print(f"viewnext-rerun: app loaded in {time.time() - started:.0f} s, startup {app.STARTUP}", flush=True)
     print(f"Running on local URL: http://127.0.0.1:{port}", flush=True)
     uvicorn.run(app.app, host="127.0.0.1", port=port, proxy_headers=True, forwarded_allow_ips="127.0.0.1")
