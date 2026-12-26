@@ -18,6 +18,12 @@ Novel-view synthesis with [ViewNeXt](https://huggingface.co/spaces/Journey9ni/Vi
 
 ## Run
 
+**System memory: this app needs about 120 GiB of free RAM.** The low-VRAM routes save GPU memory by keeping the weights in
+system memory, so a small GPU does not mean that a machine with little RAM is enough. After the first new photo or typed
+prompt the app holds about 117 GiB, 105 GiB of it locked; `bf16-fast` needs about the same, and `mxfp8-low-vram` about
+25 GiB less. A machine with less may start and then lose the app at the first new photo. These numbers are read from
+measurements on one machine with 186 GiB; they are not a tested minimum. `viewnext-start` caps the app at 130 GiB.
+
 ```bash
 export VIEWNEXT_MODELS=<weights dir>   # default: packages/viewnext-rerun/data/models; the start tasks download what is missing
 pixi run -e viewnext-rerun --frozen viewnext-start --wait   # memory-capped user units; Studio at http://127.0.0.1:7871/studio/
