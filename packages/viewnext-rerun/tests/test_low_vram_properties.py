@@ -162,8 +162,12 @@ def test_low_vram_attention_is_exact_for_any_row_count(cpu_attention: AttentionP
 @pytest.mark.integration
 @given(rows=ROWS, seed=SEEDS)
 @example(rows=MAX_ROWS, seed=0)
+@example(rows=5760, seed=0)
+@example(rows=8064, seed=0)
+@example(rows=17472, seed=0)
 def test_low_vram_mlp_is_exact_on_cuda_at_the_real_widths(cuda_mlp: MlpPair, rows: int, seed: int) -> None:
-    """The GPU's BF16 product depends on the row count: 4096-row chunks changed the result at 15 of 60 sizes on an RTX 5090."""
+    """The GPU's BF16 product depends on the row count: 4096-row chunks changed the result at 15 of 60 sizes on an RTX 5090,
+    among them the three small examples."""
     cuda_mlp.check(rows, seed, repeat=True)
 
 

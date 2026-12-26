@@ -6,7 +6,7 @@ import pytest
 
 from viewnext_rerun.apis.serve import ServeConfig
 from viewnext_rerun.runtime.memory import GIB
-from viewnext_rerun.runtime.placement import OFFLOAD_BUDGET_BYTES
+from viewnext_rerun.runtime.placement import LOW_VRAM_ROUTES, OFFLOAD_BUDGET_BYTES
 
 RTX_5090: tuple[int, tuple[int, int]] = (32 * GIB, (12, 0))
 
@@ -35,3 +35,12 @@ def test_an_unknown_geometry_model_fails_at_start() -> None:
 def test_a_folder_with_local_examples_is_optional() -> None:
     assert ServeConfig.from_env({"VIEWNEXT_EXAMPLES": "/data/scenes"}, *RTX_5090).examples == Path("/data/scenes")
     assert ServeConfig.from_env({"VIEWNEXT_EXAMPLES": " "}, *RTX_5090).examples is None
+
+
+@pytest.mark.parametrize("route", LOW_VRAM_ROUTES)
+def test_a_low_vram_route_keeps_no_blocks_resident_unless_asked(route: str) -> None:
+    config: ServeConfig = ServeConfig.from_env({"VIEWNEXT_DIT_ROUTE": route}, *RTX_5090)
+    assert config.route == route and config.offload_budget_bytes == 0
+    assert ServeConfig.from_env({"VIEWNEXT_DIT_ROUTE": route, "VIEWNEXT_OFFLOAD_GIB": "8"}, *RTX_5090).offload_budget_bytes == 8 * GIB
+    with pytest.raises(ValueError, match="compute capability 12.0"):
+        ServeConfig.from_env({"VIEWNEXT_DIT_ROUTE": route}, 24 * GIB, (8, 9))
