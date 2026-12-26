@@ -71,7 +71,9 @@ def app_argv(pixi: str, settings: Settings) -> list[str]:
     log_path: str = shlex.quote(str(settings.data_dir / "logs" / "app.log"))
     return [
         "systemd-run", "--user", f"--unit={APP_UNIT}", "-p", f"MemoryMax={settings.memory_max}", "-p", "MemorySwapMax=1G", "--collect",
-        f"--working-directory={settings.project}", "-E", f"VIEWNEXT_PORT={settings.port}", *forwarded, "-E", f"PATH={Path(pixi).parent}:/usr/bin:/bin",
+        f"--working-directory={settings.project}", "-E", f"VIEWNEXT_PORT={settings.port}", *forwarded,
+        "-E", "PYTORCH_ALLOC_CONF=expandable_segments:True",   # a 768p video fills the card; PyTorch's usual cache holds 2 GiB that do not fit the next block
+        "-E", f"PATH={Path(pixi).parent}:/usr/bin:/bin",
         "/usr/bin/bash", "-c", f"exec {shlex.quote(pixi)} run -e viewnext-rerun --frozen viewnext-serve > {log_path} 2>&1",
     ]
 
