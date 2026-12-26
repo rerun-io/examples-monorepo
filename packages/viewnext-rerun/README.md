@@ -9,9 +9,12 @@ Novel-view synthesis with [ViewNeXt](https://huggingface.co/spaces/Journey9ni/Vi
   views or video, the camera frustums and the input to Rerun.
 - **Low-VRAM route** (`bf16-low-vram`, the default on GPUs under 90 GiB that run MXFP8): exact BF16 DiT streamed from
   contiguous pinned host slabs with phase-exclusive GPU residency (`video_vae`, `MoGe-2`, `token_refiner`, and stream
-  slots stay off the GPU at idle) and chunked in-place MLP/attention, keeping idle VRAM under 1 GiB and worst-case
-  768p 6 s video under 10.3 GiB. Set `VIEWNEXT_DIT_ROUTE=mxfp8-low-vram` for MXFP8 DiT + MXFP8 Gemma (~30 % faster,
-  <= 8.6 GiB worst-case peak, +25 GiB free host RAM), or `bf16-fast` for the previous resident-block route.
+  slots stay off the GPU at idle) and in-place MLP and low-VRAM attention. Idle VRAM is under 1 GiB; an 8-photo 6 s
+  768p video with a new caption peaks near 10.3 GiB, and the overall studio worst case is MapAnything with 32 posed
+  views at 17.4 GiB. Set `VIEWNEXT_DIT_ROUTE=mxfp8-low-vram` (opt-in, lossy) for MXFP8 DiT + MXFP8 Gemma (~30 % faster
+  on cached video, ~6.7 GiB on 6 s 768p video, 17.4 GiB on 32-view MapAnything, ~25 GiB more free host RAM; held-out
+  photo RMSE is +1.8 % on the mean and exceeds 6 % on one public scene, and a 480p request with a new caption is about
+  2 s slower), or `bf16-fast` for the previous resident-block route.
 
 ## Run
 
@@ -101,7 +104,7 @@ models that need them are off.
 | `VIEWNEXT_DATA` | `data/outputs` | Uploads and rendered outputs |
 | `VIEWNEXT_EXAMPLES` | none | Folder with your own scenes for the example picker (see below) |
 | `VIEWNEXT_PORT` | `7871` | Server port |
-| `VIEWNEXT_DIT_ROUTE` | `auto` | `bf16-low-vram` (default < 90 GiB on Blackwell), `mxfp8-low-vram` (faster, <= 8.6 GiB), `bf16-fast`, `bf16-offload` or `bf16-resident` (>= 90 GiB) |
+| `VIEWNEXT_DIT_ROUTE` | `auto` | `bf16-low-vram` (default < 90 GiB on Blackwell; worst case 17.4 GiB on 32-view MapAnything), `mxfp8-low-vram` (opt-in, lossy; faster video, 17.4 GiB worst case), `bf16-fast`, `bf16-offload` or `bf16-resident` (>= 90 GiB) |
 | `VIEWNEXT_OFFLOAD_GIB` | `0` (`21` on `bf16-fast`/`bf16-offload`) | GPU budget for resident DiT blocks on small-GPU routes |
 | `VIEWNEXT_GEOMETRY` | `dmap` | Model for several photos when a request names none: `dmap`, `loopmap` or `mapanything` |
 | `VIEWNEXT_PRELOAD_CAPTION` | `0` | `1` loads the fast route's caption models at start instead of on the first new photo |
