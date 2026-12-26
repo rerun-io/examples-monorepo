@@ -114,3 +114,62 @@ def test_caption_dit_swap_keeps_the_plain_swap_when_the_resident_blocks_are_too_
     swap = caption_dit_swap(dit, on_device=_resident(dit, 3), log=logs.append)
     assert isinstance(swap, HostSwap) and swap.module is dit and not swap.keep_host_copy
     assert len(logs) == 1 and "keeping the full unpinned DiT swap" in logs[0]
+
+
+def test_quantize_gemma_mxfp8_quantizes_language_layers_only() -> None:
+    from trtkit.mxfp8 import Mxfp8Linear
+
+    class FakeLayer(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = torch.nn.Linear(64, 64, bias=False)
+            self.odd = torch.nn.Linear(64, 17, bias=False)
+
+    class FakeLM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layer_list: list[FakeLayer] = [FakeLayer(), FakeLayer()]
+            self.layers = torch.nn.ModuleList(self.layer_list)
+
+    class FakeInner(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.language_model = FakeLM()
+            self.vision_proj = torch.nn.Linear(64, 64, bias=False)
+
+    class FakeGemma(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = FakeInner()
+            self.lm_head = torch.nn.Linear(64, 64, bias=False)
+
+    torch.manual_seed(0)
+    gemma = FakeGemma().to(torch.bfloat16)
+    x = torch.randn(4, 64, dtype=torch.bfloat16)
+    first_layer: FakeLayer = gemma.model.language_model.layer_list[0]
+    with torch.no_grad():
+        ref = first_layer.proj(x).clone()
+
+    count: int = fast_caption.quantize_gemma_mxfp8(gemma, torch.device("cpu"))
+    assert count == 2
+    assert isinstance(first_layer.proj, Mxfp8Linear)
+    assert isinstance(first_layer.odd, torch.nn.Linear)
+    assert isinstance(gemma.model.vision_proj, torch.nn.Linear)
+    assert isinstance(gemma.lm_head, torch.nn.Linear)
+    with torch.no_grad():
+        got = first_layer.proj(x)
+    assert float((got.float() - ref.float()).norm() / ref.float().norm()) < 0.08
+
+
+def test_adapt_fast_caption_forwards_quantize_gemma_mxfp8(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    seen: list[bool] = []
+    orig_init = fast_caption.FastGemmaCaptioner.__init__
+
+    def spy_init(self: fast_caption.FastGemmaCaptioner, model_dir: Path, *, device: str = "cuda", quantize_mxfp8: bool = False) -> None:
+        seen.append(quantize_mxfp8)
+        orig_init(self, model_dir, device=device, quantize_mxfp8=quantize_mxfp8)
+
+    monkeypatch.setattr(fast_caption.FastGemmaCaptioner, "__init__", spy_init)
+    app = _fake_app()
+    adapt_fast_caption(app, tmp_path, MemoryManager(available_bytes=lambda: 200 * 2**30), preload=False, quantize_gemma_mxfp8=True)
+    assert seen == [True]

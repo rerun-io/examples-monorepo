@@ -146,12 +146,12 @@ def caption_dit_swap(dit: nn.Module, on_device: Callable[[torch.Tensor], bool] =
     return PartialHostSwap(pinned, HostSwap(dit, on_device=on_device), name="dit", min_free_bytes=GEMMA_MIN_FREE_VRAM_BYTES)
 
 
-def adapt_fast_caption(app: Any, models: Path, memory: MemoryManager, *, preload: bool) -> None:
+def adapt_fast_caption(app: Any, models: Path, memory: MemoryManager, *, preload: bool, quantize_gemma_mxfp8: bool = False) -> None:
     """Caption with the warm Gemma captioner and the streamed Ref2VA encoder, loaded on the first uncached caption."""
     from viewnext_rerun.runtime.fast_caption import FastGemmaCaptioner, FastRef2VAEncoder
     from viewnext_rerun.runtime.text_encoder import LocalTextEncoder
 
-    cap = FastGemmaCaptioner(models / "gemma-4-E4B-it")
+    cap = FastGemmaCaptioner(models / "gemma-4-E4B-it", quantize_mxfp8=quantize_gemma_mxfp8)
     enc = FastRef2VAEncoder(models / "MiniMax-H3" / "Ref2VA")
     if preload:
         cap.ensure_loaded()

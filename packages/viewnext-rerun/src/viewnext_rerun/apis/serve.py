@@ -41,7 +41,7 @@ from viewnext_rerun.runtime.memory import (
     empty_cache,
 )
 from viewnext_rerun.runtime.multiview import Photo, StudioMultiView
-from viewnext_rerun.runtime.placement import LOW_VRAM_ROUTES, OFFLOAD_BUDGET_BYTES, Route, resolve_route
+from viewnext_rerun.runtime.placement import LOW_VRAM_ROUTES, MXFP8_DIT_ROUTES, OFFLOAD_BUDGET_BYTES, Route, resolve_route
 from viewnext_rerun.runtime.placement import install as install_placement
 from viewnext_rerun.runtime.routes import local_device, localize, smooth_seam_route
 from viewnext_rerun.runtime.safety import without_safety_checker
@@ -162,8 +162,6 @@ def vae_offloaded_on_error(nvs: Any, function: Callable[..., Any], *, release_st
         except Exception:
             if nvs.placement.vae is not None:
                 nvs.placement.vae.offload()
-            if nvs.placement.streamer is not None and release_streamer_after:
-                nvs.placement.streamer.release_buffers()
             torch.cuda.empty_cache()
             raise
         finally:
@@ -257,8 +255,8 @@ def adapt_offload(app: Any, models: Path, memory: MemoryManager) -> None:
     wrap_gpu_entries(app, memory, offloaded=True)
 
 
-def adapt_fast(app: Any, models: Path, memory: MemoryManager, *, preload_caption: bool, low_vram: bool = False) -> None:
-    """`bf16-fast` / `bf16-low-vram`: pinned DiT swaps, the warm captioner, the step cache and the fast watermark."""
+def adapt_fast(app: Any, models: Path, memory: MemoryManager, *, preload_caption: bool, low_vram: bool = False, quantize_gemma_mxfp8: bool = False) -> None:
+    """`bf16-fast` / `bf16-low-vram` / `mxfp8-low-vram`: pinned swaps, warm captioner, step cache and fast watermark."""
     import torch
 
     from viewnext_rerun.runtime.fast_postprocess import install_fast_postprocess
@@ -272,7 +270,7 @@ def adapt_fast(app: Any, models: Path, memory: MemoryManager, *, preload_caption
     else:
         memory.register("dit", caption_dit_swap(app.NVS.pipe.dit))
     patch.object(app, "_lift_gpu", holding(memory, "dit", app._lift_gpu)).start()
-    adapt_fast_caption(app, models, memory, preload=preload_caption)
+    adapt_fast_caption(app, models, memory, preload=preload_caption, quantize_gemma_mxfp8=quantize_gemma_mxfp8)
     if low_vram and app.NVS.placement.resident_blocks:
         app._embedding.encode_beside_dit = False
     wrap_gpu_entries(app, memory, offloaded=True, step_cache_dit=app.NVS.pipe.dit, release_streamer_after=low_vram)
@@ -309,7 +307,14 @@ def main() -> None:
     elif config.route == "bf16-offload":
         adapt_offload(app, models, memory)
     else:
-        adapt_fast(app, models, memory, preload_caption=config.preload_caption, low_vram=config.route in LOW_VRAM_ROUTES)
+        adapt_fast(
+            app,
+            models,
+            memory,
+            preload_caption=config.preload_caption,
+            low_vram=config.route in LOW_VRAM_ROUTES,
+            quantize_gemma_mxfp8=config.route in MXFP8_DIT_ROUTES,
+        )
     install_geometry(app, memory, config.geometry, parked=config.route != "bf16-resident")
     localize(app.app, device=local_device(torch.cuda.get_device_name(0), config.route))
     app.app.router.routes[:0] = [*local_examples, smooth_seam_route()]

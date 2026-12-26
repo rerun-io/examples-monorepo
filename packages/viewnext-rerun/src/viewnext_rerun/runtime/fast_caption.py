@@ -123,11 +123,37 @@ def keep_per_layer_embeddings_on_cpu(model: nn.Module, device: torch.device) -> 
     return table
 
 
-class FastGemmaCaptioner:
-    """Warm exact-BF16 Gemma 4 E4B captioner: no audio tower, per-layer table on the CPU, pinned swap to host between captions."""
+def quantize_gemma_mxfp8(model: nn.Module, device: torch.device) -> int:
+    """Quantize 32-aligned linears in Gemma's language layers to MXFP8, leaving embeddings, vision tower, and lm_head in BF16.
 
-    def __init__(self, model_dir: Path, *, device: str = "cuda") -> None:
+    Quantization runs per-linear on `device` and returns the quantized weight to CPU so Gemma stays under ~6.1 GiB VRAM
+    (-3.4 GiB vs BF16) without a load-time spike. Returns the number of linears quantized.
+    """
+    from trtkit.mxfp8 import Mxfp8Linear
+
+    layers: nn.Module = model.get_submodule("model.language_model.layers")
+    count: int = 0
+    with torch.no_grad():
+        for parent in layers.modules():
+            for child_name, child in list(parent.named_children()):
+                if isinstance(child, nn.Linear) and child.in_features % 32 == 0 and child.out_features % 32 == 0:
+                    w_dev: torch.Tensor = child.weight.detach().to(device)
+                    b_dev: torch.Tensor | None = None if child.bias is None else child.bias.detach().to(device)
+                    q_lin: Mxfp8Linear = Mxfp8Linear(w_dev, b_dev).to("cpu")
+                    del w_dev, b_dev
+                    setattr(parent, child_name, q_lin)
+                    count += 1
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    return count
+
+
+class FastGemmaCaptioner:
+    """Warm Gemma 4 E4B captioner: no audio tower, per-layer table on CPU, optional MXFP8 language layers, pinned swap between captions."""
+
+    def __init__(self, model_dir: Path, *, device: str = "cuda", quantize_mxfp8: bool = False) -> None:
         self.model_dir, self.device = model_dir, torch.device(device)
+        self.quantize_mxfp8: bool = quantize_mxfp8
         self._lock: threading.Lock = threading.Lock()
         self._processor: Any = None
         self._model: Any = None
@@ -146,6 +172,7 @@ class FastGemmaCaptioner:
             model = AutoModelForImageTextToText.from_pretrained(str(self.model_dir), dtype=torch.bfloat16).eval()
             for attr in ("audio_tower", "embed_audio", "audio_projector"):
                 setattr(model.model, attr, None)
+            q_count: int = quantize_gemma_mxfp8(model, self.device) if self.quantize_mxfp8 else 0
             table: nn.Module = keep_per_layer_embeddings_on_cpu(model, self.device)
             swap: HostSwap = HostSwap(
                 model, on_device=lambda _t: True, to_device=lambda t: t.to(self.device, non_blocking=True),
@@ -154,7 +181,8 @@ class FastGemmaCaptioner:
             swap.release()
             # Assigned last: a first release that fails (it pins about 9 GiB) leaves the captioner unloaded, so the next call tries again.
             self._swap, self._model = swap, model
-            print(f"fast_caption: Gemma 4 E4B (bf16) ready in {time.perf_counter() - t0:.1f} s", flush=True)
+            fmt: str = f"mxfp8 {q_count} linears" if q_count else "bf16"
+            print(f"fast_caption: Gemma 4 E4B ({fmt}) ready in {time.perf_counter() - t0:.1f} s", flush=True)
 
     @torch.inference_mode()
     def __call__(self, images: list[Image.Image], *, attempts: int = 3, max_new_tokens: int = 768) -> str:
