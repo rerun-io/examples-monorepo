@@ -1,4 +1,4 @@
-"""GPU weight placement and async PCIe streaming for H3 routes (`bf16-resident`, `bf16-offload`, `bf16-fast`)."""
+"""GPU weight placement and async PCIe streaming for H3 routes (`bf16-resident`, `bf16-offload`, `bf16-fast`, `bf16-low-vram`, `mxfp8-low-vram`)."""
 
 import functools
 import time
@@ -28,7 +28,7 @@ ROUTES: tuple[Route, ...] = get_args(Route)
 LOW_VRAM_ROUTES: tuple[Route, ...] = ("bf16-low-vram", "mxfp8-low-vram")
 MXFP8_DIT_ROUTES: tuple[Route, ...] = ("mxfp8-low-vram",)
 RESIDENT_MIN_BYTES: int = 90 * GIB
-SMALL_GPU_ROUTE: Route = "bf16-fast"
+SMALL_GPU_ROUTE: Route = "bf16-low-vram"
 OFFLOAD_BUDGET_BYTES: int = 21 * GIB
 STREAM_SLOTS: int = 2
 # The fast routes decode with MXFP8 `F.scaled_mm`, which only Blackwell (sm_120) and later GPUs run.

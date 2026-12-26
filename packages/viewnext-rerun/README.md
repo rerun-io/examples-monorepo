@@ -7,8 +7,11 @@ Novel-view synthesis with [ViewNeXt](https://huggingface.co/spaces/Journey9ni/Vi
   token and the NSFW classifier.
 - **Rerun CLI** (`viewnext-run`): renders a Studio template or your own photos through the service's HTTP API and logs the
   views or video, the camera frustums and the input to Rerun.
-- **Fast route** (`bf16-fast`, the default on GPUs under 90 GiB that run MXFP8): the exact BF16 DiT with the blocks
-  that do not fit streamed from pinned host memory, an MXFP8 video VAE, and the caption models swapped in on demand.
+- **Low-VRAM route** (`bf16-low-vram`, the default on GPUs under 90 GiB that run MXFP8): exact BF16 DiT streamed from
+  contiguous pinned host slabs with phase-exclusive GPU residency (`video_vae`, `MoGe-2`, `token_refiner`, and stream
+  slots stay off the GPU at idle) and chunked in-place MLP/attention, keeping idle VRAM under 1 GiB and worst-case
+  768p 6 s video under 10.3 GiB. Set `VIEWNEXT_DIT_ROUTE=mxfp8-low-vram` for MXFP8 DiT + MXFP8 Gemma (~30 % faster,
+  <= 8.6 GiB worst-case peak, +25 GiB free host RAM), or `bf16-fast` for the previous resident-block route.
 
 ## Run
 
@@ -98,8 +101,8 @@ models that need them are off.
 | `VIEWNEXT_DATA` | `data/outputs` | Uploads and rendered outputs |
 | `VIEWNEXT_EXAMPLES` | none | Folder with your own scenes for the example picker (see below) |
 | `VIEWNEXT_PORT` | `7871` | Server port |
-| `VIEWNEXT_DIT_ROUTE` | `auto` | `bf16-fast`, `bf16-offload` (the upstream baseline) or `bf16-resident` (90 GiB or more) |
-| `VIEWNEXT_OFFLOAD_GIB` | `21` | GPU budget for resident DiT blocks on `bf16-fast` and `bf16-offload` |
+| `VIEWNEXT_DIT_ROUTE` | `auto` | `bf16-low-vram` (default < 90 GiB on Blackwell), `mxfp8-low-vram` (faster, <= 8.6 GiB), `bf16-fast`, `bf16-offload` or `bf16-resident` (>= 90 GiB) |
+| `VIEWNEXT_OFFLOAD_GIB` | `0` (`21` on `bf16-fast`/`bf16-offload`) | GPU budget for resident DiT blocks on small-GPU routes |
 | `VIEWNEXT_GEOMETRY` | `dmap` | Model for several photos when a request names none: `dmap`, `loopmap` or `mapanything` |
 | `VIEWNEXT_PRELOAD_CAPTION` | `0` | `1` loads the fast route's caption models at start instead of on the first new photo |
 | `VIEWNEXT_MEMORY_MAX` | `130G` | `MemoryMax` of the app unit (`viewnext-start`) |

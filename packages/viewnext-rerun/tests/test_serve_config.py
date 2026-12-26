@@ -11,8 +11,9 @@ from viewnext_rerun.runtime.placement import OFFLOAD_BUDGET_BYTES
 RTX_5090: tuple[int, tuple[int, int]] = (32 * GIB, (12, 0))
 
 
-def test_the_defaults_pick_the_fast_route_with_the_production_budget() -> None:
-    assert ServeConfig.from_env({}, *RTX_5090) == ServeConfig(route="bf16-fast", offload_budget_bytes=21 * GIB, preload_caption=False, geometry="dmap")
+def test_the_defaults_pick_the_low_vram_route_with_zero_resident_blocks() -> None:
+    assert ServeConfig.from_env({}, *RTX_5090) == ServeConfig(route="bf16-low-vram", offload_budget_bytes=0, preload_caption=False, geometry="dmap")
+    assert ServeConfig.from_env({"VIEWNEXT_DIT_ROUTE": "bf16-fast"}, *RTX_5090) == ServeConfig(route="bf16-fast", offload_budget_bytes=21 * GIB, preload_caption=False, geometry="dmap")
     assert OFFLOAD_BUDGET_BYTES == 21 * GIB
 
 

@@ -13,7 +13,7 @@ def test_auto_keeps_everything_resident_on_a_big_gpu() -> None:
 
 
 def test_auto_takes_the_bakeoff_winner_on_a_small_gpu() -> None:
-    assert resolve_route("auto", 32 * GIB, BLACKWELL) == SMALL_GPU_ROUTE == "bf16-fast"   # RTX 5090 default passing route
+    assert resolve_route("auto", 32 * GIB, BLACKWELL) == SMALL_GPU_ROUTE == "bf16-low-vram"   # RTX 5090 default passing route
 
 
 def test_auto_streams_plain_bf16_on_a_small_gpu_without_mxfp8() -> None:
