@@ -3,7 +3,8 @@
 from dataclasses import dataclass
 from pathlib import Path
 
-from viewnext_rerun.download import REPOS, fetch, models_dir
+from viewnext_rerun.download import REPOS, fetch, fetch_geometry, models_dir
+from viewnext_rerun.studio import GEOMETRY_MODELS
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,4 +27,6 @@ def main(config: Config) -> None:
     target.mkdir(parents=True, exist_ok=True)
     for repo in REPOS:
         print(fetch(repo, target, snapshot_download), flush=True)
+    for name in GEOMETRY_MODELS:
+        print(fetch_geometry(name), flush=True)
     print("DOWNLOAD-DONE")

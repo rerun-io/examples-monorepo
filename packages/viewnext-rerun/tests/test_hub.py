@@ -3,9 +3,8 @@
 from pathlib import Path
 
 import pytest
-import torch.hub
 
-from viewnext_rerun.runtime.hub import FOLDERS, LocalHub, pinned_torch_hub_load
+from viewnext_rerun.runtime.hub import FOLDERS, LocalHub
 from viewnext_rerun.runtime.safety import NO_MODEL
 
 
@@ -17,11 +16,13 @@ def test_files_resolve_inside_the_repos_local_folder(tmp_path: Path) -> None:
 
 
 def test_snapshots_resolve_to_the_folder_whatever_the_revision(tmp_path: Path) -> None:
-    (tmp_path / "map-anything-apache").mkdir()
-    hub = LocalHub(tmp_path)
-    folder = hub.snapshot_download("facebook/map-anything-apache", revision="00f9c245bbcb60522d1ed7f9e9d88462c6e3f38a",
-                                   allow_patterns=["config.json", "model.safetensors"])
-    assert folder == str(tmp_path / "map-anything-apache")
+    (tmp_path / "gemma-4-E4B-it").mkdir()
+    assert LocalHub(tmp_path).snapshot_download("google/gemma-4-E4B-it", revision="4ecc2ba", allow_patterns=["*.json"]) == str(tmp_path / "gemma-4-E4B-it")
+
+
+def test_the_spaces_own_multi_view_model_is_not_looked_up(tmp_path: Path) -> None:
+    """monopriors loads the multi-view models; the Space's `app.py` gets a stand-in for its own."""
+    assert LocalHub(tmp_path / "does-not-exist").snapshot_download("facebook/map-anything-apache", revision="00f9c24") == ""
 
 
 def test_a_missing_file_names_the_download_task(tmp_path: Path) -> None:
@@ -41,28 +42,3 @@ def test_the_no_safety_checker_repo_resolves_without_touching_the_models_folder(
 def test_an_unknown_repo_is_refused(tmp_path: Path) -> None:
     with pytest.raises(KeyError, match="someone/else"):
         LocalHub(tmp_path).snapshot_download("someone/else")
-
-
-def _hub_tree(tmp_path: Path) -> Path:
-    tree = tmp_path / "dinov2"
-    tree.mkdir()
-    (tree / "hubconf.py").write_text("def dinov2_vitg14(**kwargs):\n    return ('pinned tree', kwargs)\n")
-    return tree
-
-
-def test_torch_hub_github_repos_load_from_the_pinned_local_tree(tmp_path: Path) -> None:
-    load = pinned_torch_hub_load({"facebookresearch/dinov2": _hub_tree(tmp_path)}, torch.hub.load)
-    assert load("facebookresearch/dinov2", "dinov2_vitg14", force_reload=False, pretrained=False) == ("pinned tree", {"pretrained": False})
-    assert load("facebookresearch/dinov2:main", "dinov2_vitg14") == ("pinned tree", {})
-
-
-def test_torch_hub_refuses_an_unpinned_github_repo(tmp_path: Path) -> None:
-    load = pinned_torch_hub_load({"facebookresearch/dinov2": _hub_tree(tmp_path)}, torch.hub.load)
-    with pytest.raises(RuntimeError, match="someone/else.*not pinned"):
-        load("someone/else", "model")
-
-
-def test_torch_hub_local_loads_pass_through(tmp_path: Path) -> None:
-    tree = _hub_tree(tmp_path)
-    load = pinned_torch_hub_load({}, torch.hub.load)
-    assert load(str(tree), "dinov2_vitg14", source="local") == ("pinned tree", {})

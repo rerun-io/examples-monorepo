@@ -6,23 +6,48 @@ import os
 import sys
 import time
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 from unittest.mock import patch
 
+from monopriors.models.multiview.multiview_model import MultiviewPred
+from monopriors.models.multiview.multiview_predictor import (
+    BACKENDS,
+    BackendUnavailableError,
+    KnownCameras,
+    MultiviewModelName,
+    MultiviewPredictor,
+    MultiviewPredictorConfig,
+    is_multiview_model_name,
+)
+
 from viewnext_rerun.download import models_dir
 from viewnext_rerun.kernels.attention import UPSTREAM_ATTENTION, install_sdpa
 from viewnext_rerun.runtime.fast_route import FAST_ROUTES, adapt_fast_caption, caption_dit_swap, hook_vae_decode_profile, with_step_cache
-from viewnext_rerun.runtime.hub import LocalHub, pinned_torch_hub_load
-from viewnext_rerun.runtime.memory import GIB, HostSwap, MemoryManager, ModuleSwap, discrete_gpu_probe
+from viewnext_rerun.runtime.geometry import GeometryModels, LoadedGeometry, OfferedModel, install_geometry_routes
+from viewnext_rerun.runtime.hub import LocalHub
+from viewnext_rerun.runtime.memory import (
+    GIB,
+    HostSwap,
+    MemoryManager,
+    ModuleSwap,
+    disable_huge_pages,
+    discrete_gpu_probe,
+    empty_cache,
+)
+from viewnext_rerun.runtime.multiview import Photo, StudioMultiView
 from viewnext_rerun.runtime.placement import OFFLOAD_BUDGET_BYTES, Route, resolve_route
 from viewnext_rerun.runtime.placement import install as install_placement
 from viewnext_rerun.runtime.routes import local_device, localize
 from viewnext_rerun.runtime.safety import without_safety_checker
 from viewnext_rerun.runtime.text_encoder import LocalTextEncoder, gemma_captioner, h3_streamed_text_encoder, h3_text_encoder
-from viewnext_rerun.studio import DEFAULT_PORT, space_dir
+from viewnext_rerun.studio import DEFAULT_PORT, GEOMETRY_MODELS, space_dir
+
+DEFAULT_GEOMETRY: MultiviewModelName = MultiviewPredictorConfig().model_name
+"""The studio's default for several photos is monopriors' own."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +60,8 @@ class ServeConfig:
     """`VIEWNEXT_OFFLOAD_GIB`: the GPU budget for resident DiT blocks on the small-GPU routes."""
     preload_caption: bool = False
     """`VIEWNEXT_PRELOAD_CAPTION=1`: load the fast route's caption models at start, not on the first new photo."""
+    geometry: str = DEFAULT_GEOMETRY
+    """`VIEWNEXT_GEOMETRY`: the model for several photos when a request names none."""
 
     @staticmethod
     def from_env(env: Mapping[str, str], gpu_total_bytes: int, gpu_capability: tuple[int, int]) -> "ServeConfig":
@@ -42,20 +69,15 @@ class ServeConfig:
         preload: str = env.get("VIEWNEXT_PRELOAD_CAPTION", "0").strip()
         if preload not in ("0", "1"):
             raise ValueError(f"VIEWNEXT_PRELOAD_CAPTION must be 0 or 1, got {preload!r}")
+        geometry: str = env.get("VIEWNEXT_GEOMETRY", "").strip() or DEFAULT_GEOMETRY
+        if geometry not in GEOMETRY_MODELS:
+            raise ValueError(f"VIEWNEXT_GEOMETRY must be one of {', '.join(GEOMETRY_MODELS)}, got {geometry!r}")
         return ServeConfig(
             route=resolve_route(env.get("VIEWNEXT_DIT_ROUTE", "auto"), gpu_total_bytes, gpu_capability),
             offload_budget_bytes=round(float(gib) * GIB) if gib else OFFLOAD_BUDGET_BYTES,
             preload_caption=preload == "1",
+            geometry=geometry,
         )
-
-
-def pin_torch_hub() -> None:
-    import torch.hub
-
-    tree: Path = Path(sys.prefix) / "share" / "dinov2"
-    if not (tree / "hubconf.py").is_file():
-        raise FileNotFoundError(f"{tree}/hubconf.py is missing: dinov2-src is not installed")
-    patch.object(torch.hub, "load", pinned_torch_hub_load({"facebookresearch/dinov2": tree}, torch.hub.load)).start()
 
 
 def load_h3_on(device: str) -> None:
@@ -66,25 +88,28 @@ def load_h3_on(device: str) -> None:
     patch.object(nvs_cls, "from_pretrained", classmethod(lambda cls, *a, **kw: orig(cls, *a, **{**kw, "device": device}))).start()
 
 
-def load_space_app(space: Path, hub: LocalHub) -> Any:
+def load_space_app(space: Path, models: Path) -> Any:
+    """Import the Space's `app.py`, with its weights from `models` and without its own multi-view model.
+
+    `app.py` keeps the patched download functions it imports; monopriors, which loads later, gets the real ones.
+    """
     import huggingface_hub
 
-    patch.object(huggingface_hub, "hf_hub_download", hub.hf_hub_download).start()
-    patch.object(huggingface_hub, "snapshot_download", hub.snapshot_download).start()
+    hub: LocalHub = LocalHub(models)
     sys.path.insert(0, str(space))
     from viewnext import multiview  # pyrefly: ignore[missing-import]
 
-    def cpu_multiview_init(self: Any, model_path: str, lifter: Any, device: str = "cuda") -> None:
-        from mapanything.models import MapAnything
-
-        self.model, self.lifter, self.device = MapAnything.from_pretrained(model_path).eval(), lifter, device
-
-    patch.object(multiview.MultiView, "__init__", cpu_multiview_init).start()
     spec = importlib.util.spec_from_file_location("app", space / "app.py")
     assert spec is not None and spec.loader is not None
     module: Any = importlib.util.module_from_spec(spec)
     sys.modules["app"] = module
-    spec.loader.exec_module(module)
+    with (
+        patch.object(huggingface_hub, "hf_hub_download", hub.hf_hub_download),
+        patch.object(huggingface_hub, "snapshot_download", hub.snapshot_download),
+        # `install_geometry` replaces the two routes that would use it.
+        patch.object(multiview, "MultiView", lambda *_: None),
+    ):
+        spec.loader.exec_module(module)
     return module
 
 
@@ -119,21 +144,6 @@ def peak_logged(name: str, function: Callable[..., Any]) -> Callable[..., Any]:
     return wrapper
 
 
-def on_gpu_while(weights: Any, function: Callable[..., Any]) -> Callable[..., Any]:
-    import torch
-
-    @functools.wraps(function)
-    def wrapper(*args: Any, **kwargs: Any) -> Any:
-        weights.to("cuda")
-        try:
-            return function(*args, **kwargs)
-        finally:
-            weights.to("cpu")
-            torch.cuda.empty_cache()
-
-    return wrapper
-
-
 def vae_offloaded_on_error(nvs: Any, function: Callable[..., Any]) -> Callable[..., Any]:
     """On an error, send the VAE back to host memory (it has a host copy only on `bf16-offload`)."""
     import torch
@@ -162,15 +172,51 @@ def caption_encoder(app: Any, models: Path, memory: MemoryManager, *, streamed: 
     )
 
 
-def hold_multiview_on_cpu(app: Any, memory: MemoryManager) -> None:
-    """Keep MapAnything on the CPU and give it the GPU only while it holds the DiT's slot."""
-    import torch
+def offered_model(name: MultiviewModelName, lifter: Any, memory: MemoryManager, *, parked: bool) -> OfferedModel:
+    """Load one of monopriors' multi-view models for the studio's jobs, or say why it cannot be loaded.
 
-    app.MULTIVIEW.model.to("cpu")
-    torch.cuda.empty_cache()
-    for name in ("reconstruct", "reconstruct_posed"):
-        patch.object(app.MULTIVIEW, name, holding(memory, "dit", on_gpu_while(app.MULTIVIEW.model, getattr(app.MULTIVIEW, name)))).start()
-    patch.object(app, "_lift_gpu", holding(memory, "dit", app._lift_gpu)).start()
+    Args:
+        name: The model.
+        lifter: The Space's MoGe-2 lifter.
+        memory: The manager that holds the DiT; every run of the model is a visit to the GPU in the DiT's turn.
+        parked: Whether the model waits on the CPU between its runs.
+    """
+    backend = BACKENDS[name]
+    try:
+        # The service runs offline (HF_HUB_OFFLINE); the start tasks fill the caches.
+        predictor: MultiviewPredictor = MultiviewPredictor(MultiviewPredictorConfig(model_name=name, local_files_only=True))
+    except BackendUnavailableError as error:
+        # A gated checkpoint is a per-user download. Without it the rest of the studio still works.
+        print(f"viewnext-rerun: {backend.label} is off: {error.reason}", flush=True)
+        return OfferedModel(backend.label, error.reason)
+    if parked:
+        predictor.to("cpu")
+        empty_cache()
+
+    def run(photos: list[Photo], known: KnownCameras | None) -> list[MultiviewPred]:
+        return predictor(photos, known_cameras=known)
+
+    # The peak is logged inside the turn: outside, a waiting request would reset the peak of the render it waits for.
+    measured: Callable[..., list[MultiviewPred]] = peak_logged(backend.label, run)
+
+    def predict(photos: list[Photo], known: KnownCameras | None) -> list[MultiviewPred]:
+        with memory.visiting(backend.label, predictor if parked else None, backend.gpu_bytes(len(photos))):
+            return measured(photos, known)
+
+    views: StudioMultiView = StudioMultiView(
+        predict, lifter, name=name, label=backend.label, metric=backend.metric, takes_known_cameras=backend.takes_known_cameras
+    )
+    # The whole job stays in the DiT's turn; MoGe-2 lifts the photos beside it, after the model has left the GPU.
+    return OfferedModel(backend.label, LoadedGeometry(holding(memory, "dit", views.reconstruct), holding(memory, "dit", views.reconstruct_posed)))
+
+
+def install_geometry(app: Any, memory: MemoryManager, default: str, *, parked: bool) -> None:
+    """Load the multi-view models the studio offers, and install the several-photos routes that let each request choose."""
+    names: list[MultiviewModelName] = [name for name in GEOMETRY_MODELS if is_multiview_model_name(name)]
+    # A model loads on the GPU before it is parked, and there is little room beside the DiT.
+    with memory.released("dit") if parked else nullcontext():
+        offered: dict[str, OfferedModel] = {name: offered_model(name, app.LIFTER, memory, parked=parked) for name in names}
+    install_geometry_routes(app, GeometryModels(default=default, offered=offered))
 
 
 def wrap_gpu_entries(app: Any, memory: MemoryManager, *, offloaded: bool, step_cache_dit: Any | None = None) -> None:
@@ -181,31 +227,28 @@ def wrap_gpu_entries(app: Any, memory: MemoryManager, *, offloaded: bool, step_c
         patch.object(app, name, gpu_entry(memory, function, step_cache_dit=step_cache_dit)).start()
 
 
-def adapt_resident(app: Any, models: Path) -> None:
+def adapt_resident(app: Any, models: Path, memory: MemoryManager) -> None:
     """`bf16-resident`: the merged DiT stays on the GPU and swaps out only from its saved merge."""
-    memory: MemoryManager = MemoryManager(gpu_available_bytes=discrete_gpu_probe())
     adapter: str = Path(app.ADAPTER_FILE).stem
     memory.register("dit", ModuleSwap(app.NVS.pipe.dit, models / "cache" / f"h3-fl2va-dit-{adapter}-merged", device="cuda"))
     patch.object(app, "_embedding", caption_encoder(app, models, memory, streamed=False)).start()
     wrap_gpu_entries(app, memory, offloaded=False)
 
 
-def adapt_offload(app: Any, models: Path) -> None:
+def adapt_offload(app: Any, models: Path, memory: MemoryManager) -> None:
     """`bf16-offload`: the upstream kernels with streamed DiT blocks and a host-swapped DiT for captions."""
-    memory: MemoryManager = MemoryManager(gpu_available_bytes=discrete_gpu_probe())
     memory.register("dit", HostSwap(app.NVS.pipe.dit))
-    hold_multiview_on_cpu(app, memory)
+    patch.object(app, "_lift_gpu", holding(memory, "dit", app._lift_gpu)).start()
     patch.object(app, "_embedding", caption_encoder(app, models, memory, streamed=True)).start()
     wrap_gpu_entries(app, memory, offloaded=True)
 
 
-def adapt_fast(app: Any, models: Path, *, preload_caption: bool) -> None:
+def adapt_fast(app: Any, models: Path, memory: MemoryManager, *, preload_caption: bool) -> None:
     """`bf16-fast`: pinned partial DiT swaps, the warm captioner, the step cache and the fast watermark."""
     from viewnext_rerun.runtime.fast_postprocess import install_fast_postprocess
 
-    memory: MemoryManager = MemoryManager(gpu_available_bytes=discrete_gpu_probe())
     memory.register("dit", caption_dit_swap(app.NVS.pipe.dit))
-    hold_multiview_on_cpu(app, memory)
+    patch.object(app, "_lift_gpu", holding(memory, "dit", app._lift_gpu)).start()
     adapt_fast_caption(app, models, memory, preload=preload_caption)
     wrap_gpu_entries(app, memory, offloaded=True, step_cache_dit=app.NVS.pipe.dit)
     hook_vae_decode_profile(app)
@@ -216,6 +259,7 @@ def main() -> None:
     import torch
     import uvicorn
 
+    disable_huge_pages()
     models: Path = models_dir().resolve()
     data: Path = Path(os.environ.get("VIEWNEXT_DATA") or "data/outputs").resolve()
     port: int = int(os.environ.get("VIEWNEXT_PORT", DEFAULT_PORT))
@@ -223,7 +267,6 @@ def main() -> None:
     os.environ.setdefault("DEMO_DATA", str(data))
     started: float = time.time()
     config: ServeConfig = ServeConfig.from_env(os.environ, torch.cuda.get_device_properties(0).total_memory, torch.cuda.get_device_capability(0))
-    pin_torch_hub()
     without_safety_checker(sys.modules)
     # The fast route is measured pixel-exact with the SDPA kernel only; the other routes keep upstream's.
     attention: str = install_sdpa() if config.route in FAST_ROUTES else UPSTREAM_ATTENTION
@@ -232,13 +275,15 @@ def main() -> None:
         load_h3_on("cuda")
     else:
         install_placement(config.route, config.offload_budget_bytes)
-    app: ModuleType = load_space_app(space_dir(), LocalHub(models))
+    app: ModuleType = load_space_app(space_dir(), models)
+    memory: MemoryManager = MemoryManager(gpu_available_bytes=discrete_gpu_probe())
     if config.route == "bf16-resident":
-        adapt_resident(app, models)
+        adapt_resident(app, models, memory)
     elif config.route == "bf16-offload":
-        adapt_offload(app, models)
+        adapt_offload(app, models, memory)
     else:
-        adapt_fast(app, models, preload_caption=config.preload_caption)
+        adapt_fast(app, models, memory, preload_caption=config.preload_caption)
+    install_geometry(app, memory, config.geometry, parked=config.route != "bf16-resident")
     localize(app.app, device=local_device(torch.cuda.get_device_name(0), config.route))
     print(f"viewnext-rerun: app loaded in {time.time() - started:.0f} s, startup {app.STARTUP}", flush=True)
     print(f"Running on local URL: http://127.0.0.1:{port}", flush=True)
