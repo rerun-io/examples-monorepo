@@ -41,7 +41,9 @@ def pose_m(x_m: float) -> Float64[ndarray, "4 4"]:
 class FakeModel:
     """Returns the true scene in its own units and in a world frame that is not the first camera's."""
 
-    def __init__(self, jitter_m: float = 0.0, turned_view: int | None = None, units_per_metre: float = UNITS_PER_METRE, alone: str | None = None) -> None:
+    def __init__(self, jitter_m: float = 0.0, turned_view: int | None = None, units_per_metre: float = UNITS_PER_METRE, alone: str | None = None, blind_view: int | None = None) -> None:
+        self.blind_view = blind_view
+        """The model finds no depth in this photo."""
         self.jitter_m = jitter_m
         """Every other camera is this far off upwards, the noise that hides a very small camera move."""
         self.turned_view = turned_view
@@ -66,6 +68,7 @@ class FakeModel:
             valid[:, :4] = False
             depth = (depth_m(i) * self.units_per_metre).astype(np.float32)
             depth[:, :4] = 999.0
+            valid &= i != self.blind_view
             cam_T_world = np.linalg.inv(world @ pose)
             camera = PinholeParameters(
                 name=f"camera_{i}",
@@ -83,8 +86,10 @@ def studio(model: FakeModel, moge: "FakeMoge", *, metric: bool = False, takes_kn
 class FakeMoge:
     """Metric depth, off by a constant factor per photo as MoGe-2 is."""
 
-    def __init__(self, factors: list[float]) -> None:
+    def __init__(self, factors: list[float], sky_rows: int = 0) -> None:
         self.factors = factors
+        self.sky_rows = sky_rows
+        """So many rows at the top show no surface."""
         self.calls: list[tuple[float | None, int]] = []
 
     def lift(self, image_bytes: bytes, fov_x: float | None = None, max_side: int = 1024) -> bytes:
@@ -93,9 +98,10 @@ class FakeMoge:
         z = (depth_m(i) * self.factors[i]).astype(np.float32)
         v, u = np.mgrid[:HEIGHT, :WIDTH]
         points = np.stack([(u - WIDTH / 2) / FOCAL_PX * z, (v - HEIGHT / 2) / FOCAL_PX * z, z], axis=-1).reshape(-1, 3).astype(np.float32)
-        n = len(points)
+        index = np.arange(self.sky_rows * WIDTH, len(points), dtype=np.uint32)
+        n = len(index)
         header = dict(width=WIDTH, height=HEIGHT, K=np.eye(3).tolist(), model="moge-2-vitl-normal", count=n, fov_x=fov_x)
-        return pack_lift(Lift(header, np.arange(n, dtype=np.uint32), points, np.zeros((n, 3), np.uint8)))
+        return pack_lift(Lift(header, index, points[index], np.zeros((n, 3), np.uint8)))
 
 
 def test_cameras_come_out_in_metres_in_the_first_photos_frame() -> None:
@@ -107,14 +113,51 @@ def test_cameras_come_out_in_metres_in_the_first_photos_frame() -> None:
 def test_one_photo_with_a_wrong_moge_scale_does_not_change_the_scene_scale() -> None:
     lifts = unpack_lifts(studio(FakeModel(), FakeMoge([1.0, 1.6, 1.0])).reconstruct([photo()] * 3))
     np.testing.assert_allclose(lifts[2].header["c2w"], pose_m(1.0), atol=1e-6)
-    np.testing.assert_allclose([lift.header["scale"] for lift in lifts], [1.0, 1 / 1.6, 1.0], rtol=1e-5)
+
+
+def surface_m(photo_index: int) -> Float64[ndarray, "n 3"]:
+    """The true points of a photo's pixels that the model vouches for, in its camera and in metres."""
+    z = depth_m(photo_index)
+    v, u = np.mgrid[:HEIGHT, :WIDTH] + 0.5
+    return np.stack([(u - WIDTH / 2) / FOCAL_PX * z, (v - HEIGHT / 2) / FOCAL_PX * z, z], axis=-1)[:, 4:].reshape(-1, 3)
+
+
+@pytest.mark.parametrize("metric", [False, True])
+def test_the_points_are_the_models_own_so_a_wrong_moge_does_not_move_them(metric: bool) -> None:
+    """A photo's own guess is off by its own amount, so the same object stood in as many places as there were photos."""
+    lifts = unpack_lifts(studio(FakeModel(units_per_metre=1.0 if metric else UNITS_PER_METRE), FakeMoge([1.0, 1.6, 1.0]), metric=metric).reconstruct([photo()] * 3))
+    for i, lift in enumerate(lifts):
+        np.testing.assert_allclose(lift.points, surface_m(i), rtol=1e-5, atol=1e-5)
+        assert lift.header["scale"] == 1.0
+
+
+def test_only_pixels_that_the_model_vouches_for_give_a_point() -> None:
+    (first, _) = unpack_lifts(studio(FakeModel(), FakeMoge([1.0, 1.0])).reconstruct([photo()] * 2))
+    assert first.header["count"] == len(first.points) == len(first.colors) == HEIGHT * (WIDTH - 4)
+    assert (first.index % WIDTH >= 4).all()
+
+
+def test_the_sky_that_moge_finds_gives_no_points() -> None:
+    (first, second) = unpack_lifts(studio(FakeModel(), FakeMoge([1.0, 1.0], sky_rows=10)).reconstruct([photo()] * 2))
+    for lift in (first, second):
+        assert lift.header["count"] == len(lift.points) == (HEIGHT - 10) * (WIDTH - 4)
+        assert (lift.index // WIDTH >= 10).all()
+
+
+def test_the_camera_that_a_render_gets_is_the_one_from_the_field_of_view() -> None:
+    (first, _) = unpack_lifts(studio(FakeModel(), FakeMoge([1.0, 1.0])).reconstruct([photo()] * 2))
+    assert first.header["K"] == np.eye(3).tolist() and (first.header["width"], first.header["height"]) == (WIDTH, HEIGHT)
+
+
+def test_a_photo_without_any_depth_is_refused_by_number() -> None:
+    with pytest.raises(ValueError, match="no depth in photo 2"):
+        studio(FakeModel(blind_view=1), FakeMoge([1.0, 1.0])).reconstruct([photo()] * 2)
 
 
 def test_the_header_names_the_model_and_its_scene_scale() -> None:
     (first, _) = unpack_lifts(studio(FakeModel(), FakeMoge([1.0, 1.0])).reconstruct([photo()] * 2))
     assert first.header["fake"]["scene_scale"] == pytest.approx(5.0, rel=1e-5) and "note" not in first.header["fake"]
-    assert first.header["model"] == "moge-2-vitl-normal"
-    assert first.header["count"] == len(first.points) == WIDTH * HEIGHT
+    assert first.header["model"] == "fake"
 
 
 def test_what_the_model_could_not_do_is_in_every_header() -> None:
@@ -127,13 +170,12 @@ def test_what_the_model_could_not_do_is_in_every_header() -> None:
 def test_a_metric_model_keeps_its_size_whatever_moge_says() -> None:
     lifts = unpack_lifts(studio(FakeModel(units_per_metre=1.0), FakeMoge([1.3, 1.6]), metric=True).reconstruct([photo()] * 2))
     np.testing.assert_allclose(lifts[1].header["c2w"], pose_m(0.5), atol=1e-6)
-    np.testing.assert_allclose([lift.header["scale"] for lift in lifts], [1 / 1.3, 1 / 1.6], rtol=1e-5)
     assert lifts[0].header["fake"]["scene_scale"] == 1.0
 
 
 def test_a_metric_model_needs_no_shared_surface() -> None:
     lifts = unpack_lifts(studio(FakeModel(units_per_metre=1.0), FakeMoge([-1.0, -1.0]), metric=True).reconstruct([photo()] * 2))
-    assert [lift.header["scale"] for lift in lifts] == [1.0, 1.0]
+    np.testing.assert_allclose(lifts[1].points, surface_m(1), rtol=1e-5, atol=1e-5)
 
 
 def test_moge_gets_the_models_field_of_view_and_the_requested_size() -> None:
@@ -177,9 +219,8 @@ def test_an_unreadable_photo_is_refused() -> None:
         studio(FakeModel(), FakeMoge([])).reconstruct([photo(), b"no image"])
 
 
-def test_a_photo_without_a_shared_surface_gets_no_vote_and_keeps_moges_size() -> None:
+def test_a_photo_without_a_shared_surface_gets_no_vote_on_the_scene_scale() -> None:
     lifts = unpack_lifts(studio(FakeModel(), FakeMoge([1.0, -1.0])).reconstruct([photo()] * 2))
-    assert [lift.header["scale"] for lift in lifts] == pytest.approx([1.0, 1.0])
     assert lifts[1].header["fake"]["scene_scale"] == pytest.approx(5.0, rel=1e-5)
 
 
