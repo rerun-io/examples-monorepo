@@ -159,6 +159,8 @@ class BlockStreamer:
         else:
             self.buffers = [[torch.empty_like(t, device=self.device) for t in self.host[self.order[0]]] for _ in range(self.slots)]
         self.owner = [None] * self.slots
+        # The allocator may hand out memory that work queued on this stream still uses; the copies below run on another stream.
+        self.copy_stream.wait_stream(torch.cuda.current_stream(self.device))
         for idx in self.order[: self.slots]:
             self._fetch(idx)
 

@@ -106,3 +106,36 @@ def test_block_streamer_lazy_and_release_buffers_match_eager_on_cuda() -> None:
         assert torch.equal(y2, ref)
     finally:
         streamer.close()
+
+
+@pytest.mark.integration
+def test_new_stream_buffers_wait_for_queued_work_that_still_reads_their_memory() -> None:
+    """The allocator hands freed memory out again while queued work still reads it; that is safe on the same stream only."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA GPU")
+    device = torch.device("cuda", 0)
+    blocks = torch.nn.ModuleList([torch.nn.Linear(4096, 4096, bias=False) for _ in range(2)])  # 64 MiB each
+    streamer = BlockStreamer(blocks, (0, 1), device, slots=2, lazy_buffers=True)
+    try:
+        busy = torch.randn(8192, 8192, device=device)
+        torch.cuda.empty_cache()
+        in_use: list[torch.Tensor] = [torch.full((4096, 4096), 7.0, device=device) for _ in range(2)]
+        addresses: set[int] = {t.data_ptr() for t in in_use}
+        copies: list[torch.Tensor] = [torch.empty_like(t) for t in in_use]
+        torch.cuda.synchronize()
+        for _ in range(20):
+            busy = busy @ busy  # keeps the GPU busy, so that the reads below wait in the queue
+        for copy, tensor in zip(copies, in_use, strict=True):
+            copy.copy_(tensor)
+        queued = torch.cuda.Event()
+        queued.record()
+        del tensor, in_use
+        streamer.ensure_buffers()
+        assert not queued.query()  # else the GPU was too fast for this test to show anything
+        first_block: torch.nn.Module = blocks[0]
+        first_block(torch.zeros(1, 4096, device=device))
+        torch.cuda.synchronize()
+        assert {slab.data_ptr() for slab in streamer._gpu_slabs} == addresses
+        assert all(bool((copy == 7.0).all()) for copy in copies)
+    finally:
+        streamer.close()
