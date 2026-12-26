@@ -1,5 +1,7 @@
 """`ServeConfig.from_env`: the operator switches, read once at start."""
 
+from pathlib import Path
+
 import pytest
 
 from viewnext_rerun.apis.serve import ServeConfig
@@ -27,3 +29,8 @@ def test_a_preload_value_other_than_0_or_1_fails_at_start() -> None:
 def test_an_unknown_geometry_model_fails_at_start() -> None:
     with pytest.raises(ValueError, match="VIEWNEXT_GEOMETRY.*dmap, loopmap, mapanything.*vggt"):
         ServeConfig.from_env({"VIEWNEXT_GEOMETRY": "vggt"}, *RTX_5090)
+
+
+def test_a_folder_with_local_examples_is_optional() -> None:
+    assert ServeConfig.from_env({"VIEWNEXT_EXAMPLES": "/data/scenes"}, *RTX_5090).examples == Path("/data/scenes")
+    assert ServeConfig.from_env({"VIEWNEXT_EXAMPLES": " "}, *RTX_5090).examples is None
