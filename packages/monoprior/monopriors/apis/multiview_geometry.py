@@ -1,7 +1,7 @@
 """Multi-view geometry prediction node.
 
 Provides a self-contained API for running a multi-view geometry predictor
-(VGGT, gravity-aligned G3T, looped LoopMap, or DMap) to produce oriented camera
+(VGGT, gravity-aligned G3T, looped LoopMap, DMap, or MapAnything) to produce oriented camera
 poses, depths, confidences, and intrinsics from a list of RGB images.
 This is the first node in the multi-view calibration pipeline.
 
@@ -45,7 +45,7 @@ class MultiviewGeometryConfig:
     bounded point-cloud budget. A backend without confidence (LoopMap, DMap) keeps
     its valid pixels and only the point-cloud budget changes."""
     preprocessing_mode: ImagePreprocessingMode = "pad"
-    """Image preprocessing strategy for this inference run; no effect with dmap, which reads the photos themselves."""
+    """Image preprocessing strategy for this inference run; no effect with dmap, which reads the photos themselves, and mapanything, which crops them to their mean shape."""
     center_method: CenterMethod = "none"
     """How to center canonicalized camera poses after backend inference."""
     verbose: bool = False

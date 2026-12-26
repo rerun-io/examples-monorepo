@@ -60,6 +60,18 @@ login` first. Pick another backend with `--predictor-config.model-name`:
 - `loopmap`: LoopMap alone. Faster, about 4 GiB less GPU memory, and it runs without CUDA. It takes
   `--predictor-config.loopmap.loops` (4 passes by default) and `--predictor-config.loopmap.adaptive-stopping`.
 - `vggt`: no gated weights. `g3t`: no gated weights, and it predicts gravity.
+- `mapanything`: [MapAnything](https://github.com/facebookresearch/map-anything), no gated weights. Its result is in
+  metres. It also takes cameras that you know (`predictor(photos, known_cameras=KnownCameras(...))`) and then solves the
+  depth with them; they guide the model, which may still move them a little. It reads the centre of each photo, cropped to
+  the photos' mean shape, so a prediction has no valid depth on a thin border.
+  Its cameras are weaker than LoopMap's and DMap's: median rotation error 1.0° against 0.14° and 0.06° on 16 ETH3D sets,
+  and 2.5° against 0.24° and 0.34° on 11 ARKitScenes sets. With known cameras its depth is better on ETH3D (2.6 % error
+  instead of 4.6 %), but not on ARKitScenes.
+
+Code that offers these models needs no knowledge of a single one: `BACKENDS[name]` states the display name (`label`), whether
+the result is in metres (`metric`), whether it takes known cameras (`takes_known_cameras`), the free GPU memory a run needs
+(`gpu_bytes(num_photos)`), and fetches the weights (`fetch_weights()`). `MultiviewPredictor.to("cpu")` and `.to("cuda")`
+move a loaded model off the GPU and back.
 
 What to know about `dmap`:
 

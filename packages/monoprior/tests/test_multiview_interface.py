@@ -41,7 +41,7 @@ def test_the_apps_show_the_labels() -> None:
     assert [(backend.label, name) for name, backend in BACKENDS.items()] == MULTIVIEW_CHOICES
 
 
-@pytest.mark.parametrize("backend", [BACKENDS["vggt"], BACKENDS["g3t"], BACKENDS["loopmap"]])
+@pytest.mark.parametrize("backend", [BACKENDS["vggt"], BACKENDS["g3t"], BACKENDS["loopmap"], BACKENDS["mapanything"]])
 def test_weights_are_fetched_without_loading_the_model(monkeypatch: pytest.MonkeyPatch, backend: type[MultiviewBackend]) -> None:
     asked: list[tuple[str, bool]] = []
 
@@ -54,7 +54,7 @@ def test_weights_are_fetched_without_loading_the_model(monkeypatch: pytest.Monke
     assert asked == [("config.json", False), ("model.safetensors", False)]
 
 
-@pytest.mark.parametrize("name", ["vggt", "g3t", "loopmap"])
+@pytest.mark.parametrize("name", ["vggt", "g3t", "loopmap", "mapanything"])
 def test_missing_weights_have_one_error_type_that_names_the_repo_and_the_way_out(monkeypatch: pytest.MonkeyPatch, name: MultiviewModelName) -> None:
     from huggingface_hub.errors import LocalEntryNotFoundError
 
@@ -62,8 +62,9 @@ def test_missing_weights_have_one_error_type_that_names_the_repo_and_the_way_out
         raise LocalEntryNotFoundError(f"{repo_id} is not in the local cache")
 
     monkeypatch.setattr("huggingface_hub.hf_hub_download", missing)
-    with pytest.raises(CheckpointUnavailableError, match="model-name"):
+    with pytest.raises(CheckpointUnavailableError, match="model-name") as failure:
         BACKENDS[name].fetch_weights(local_files_only=True)
+    assert "hf auth login" in failure.value.reason and "model-name" not in failure.value.reason
 
 
 @integration
