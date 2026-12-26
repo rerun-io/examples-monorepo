@@ -15,7 +15,7 @@ PAGE_SCRIPT: str = """addEventListener("DOMContentLoaded", () => {
   if (button && select && select.value !== "480p") button.click();
 });
 """
-STUDIO_SCRIPTS: str = "".join((Path(__file__).parent / "static" / name).read_text() for name in ("paste.js", "geometry.js"))
+STUDIO_SCRIPTS: str = "".join((Path(__file__).parent / "static" / name).read_text() for name in ("paste.js", "geometry.js", "photo_path.js"))
 
 
 def local_device(gpu_name: str, route: str) -> str:
