@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from viewnext_rerun.runtime.routes import studio_app
 from viewnext_rerun.studio import space_dir
 
 JS_TESTS: Path = Path(__file__).parent / "js"
@@ -15,11 +16,12 @@ STATIC: Path = Path(__file__).parents[1] / "src" / "viewnext_rerun" / "runtime" 
 SCRIPTS: tuple[str, ...] = ("geometry.js", "paste.js", "photo_path.js")
 
 
-def test_the_script_tests_pass_on_node() -> None:
+def test_the_script_tests_pass_on_node(tmp_path: Path) -> None:
+    (tmp_path / "app.js").write_text(studio_app((space_dir() / "studio" / "app.js").read_text()))
     node = shutil.which("node")
     assert node is not None, "viewnext-rerun-dev carries nodejs"
     run = subprocess.run([node, "--test", *map(str, sorted(JS_TESTS.glob("*.test.cjs")))], capture_output=True, text=True, timeout=60,
-                         env={**os.environ, "VIEWNEXT_SPACE": str(space_dir())})
+                         env={**os.environ, "VIEWNEXT_SPACE": str(space_dir()), "VIEWNEXT_APP": str(tmp_path / "app.js")})
     assert run.returncode == 0, run.stdout + run.stderr
 
 
