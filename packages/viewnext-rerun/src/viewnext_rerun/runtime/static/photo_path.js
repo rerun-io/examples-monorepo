@@ -5,16 +5,19 @@
   const gap = (a, b, size) => a.position.distanceTo(b.position) / size + a.quaternion.angleTo(b.quaternion);
   const sizeOf = (poses) => Math.max(...poses.flatMap((a) => poses.map((b) => a.position.distanceTo(b.position)))) || 1;
 
-  /** The cameras in the order of the shortest way through all of them. A scene has at most 8 photos, so it tries every order. */
-  function tour(poses) {
+  /** The cameras in the order of the shortest way through all of them. A scene has at most 8 photos, so it tries every order.
+   *  `loop`: the shortest round trip from the first photo back to it; not for two photos, which would only go there and back. */
+  function tour(poses, loop) {
     const size = sizeOf(poses);
     let best = poses, shortest = Infinity;
+    loop &&= poses.length > 2;
     (function walk(order, length) {
+      if (order.length === poses.length && loop) length += gap(order.at(-1), poses[0], size);
       if (length > shortest - 1e-9) return;
       if (order.length === poses.length) { best = order; shortest = length; return; }
       for (const next of poses) if (!order.includes(next)) walk([...order, next], order.length ? length + gap(order.at(-1), next, size) : 0);
-    })([], 0);
-    return best;
+    })(loop ? [poses[0]] : [], 0);
+    return loop ? [...best, { ...best[0], position: best[0].position.clone(), quaternion: best[0].quaternion.clone() }] : best;
   }
 
   /** `count` cameras in the middle of equal parts of the path, so between the photos too: at a photo they would only repeat it. */
@@ -34,6 +37,7 @@
   addEventListener("DOMContentLoaded", () => {
     const { THREE, keys, views, selectKey, setFrame } = window.pctool;
     $("btnKey").closest(".row").insertAdjacentHTML("beforebegin", `<div class="row"><button type="button" id="vxPath">Path through my photos</button>
+      <label title="End where the path starts, at the first photo. Needs 3 or more photos."><input id="vxLoop" type="checkbox" checked> Close the loop</label>
       <label title="Images mode: 6 to 16 cameras per render, spread evenly along the path">Images: <input id="vxCameras" type="number" min="6" max="16" value="8" style="width:56px"> cameras (6–16)</label></div>
       <p id="vxPathWhy" style="color:var(--muted);font-size:12px">Needs 2 or more photos that were opened together.</p>`);
 
@@ -46,7 +50,7 @@
         const pose = { position: new THREE.Vector3(), quaternion: new THREE.Quaternion() };
         c2w.decompose(pose.position, pose.quaternion, new THREE.Vector3());
         return { ...pose, fov: THREE.MathUtils.radToDeg(2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(header.fov_x) / 2) * header.height / header.width)) };
-      })));
+      }), $("vxLoop").checked));
       const count = Math.min(16, Math.max(6, Math.round($("vxCameras").value)));
       $("vxCameras").value = count;
       if ($("segMode").querySelector('[data-v="image"]').getAttribute("aria-checked") === "true") setKeys(spread(window.pctool.pathFrames, count));

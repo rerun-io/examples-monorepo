@@ -24,6 +24,25 @@ test("the order has no zigzag, and cameras in one place are ordered by their tur
   assert.deepEqual(tour([middle, left, right]), [left, middle, right]);
 });
 
+test("a loop starts at the first photo and is the shortest round trip, not the shortest open way plus a jump back", async () => {
+  const { THREE, pose } = await setup();
+  const at = (x, z) => { const p = pose(x); p.position.z = z; return p; };
+  const photos = [at(1, 1), at(0, 4), at(4, 0), at(2, 3), at(3, 2)];
+  const order = tour(photos, true), length = (o) => o.slice(1).reduce((sum, p, i) => sum + p.position.distanceTo(o[i].position), 0);
+  assert.equal(order.length, 6);
+  assert.ok(order[0] === photos[0] && order[5] !== photos[0] && order[5].position.equals(photos[0].position));
+  const open = tour(photos);
+  assert.ok(length(order) < length([...open, open[0]]) - 2);
+  assert.equal(tour(photos.slice(0, 2), true).length, 2);   // there and back would show everything twice
+});
+
+test("cameras on a loop are spread evenly, also over the seam, and none is there twice", async () => {
+  const { pose } = await setup();
+  const square = [[0, 0], [4, 0], [4, 4], [0, 4], [0, 0]].map(([x, z]) => { const p = pose(x); p.position.z = z; return p; });
+  const cameras = spread(square, 8);
+  cameras.forEach((p, i) => assert.ok(Math.abs(p.position.distanceTo(cameras[(i + 1) % 8].position) - (i % 2 ? Math.SQRT2 : 2)) < 1e-6));
+});
+
 test("cameras are spread evenly by distance, and a turn on the spot gets cameras too", async () => {
   const { pose } = await setup();
   assert.deepEqual(xs(spread([pose(0), pose(1), pose(10)], 10)), [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5]);
