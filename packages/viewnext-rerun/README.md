@@ -9,12 +9,12 @@ Novel-view synthesis with [ViewNeXt](https://huggingface.co/spaces/Journey9ni/Vi
   views or video, the camera frustums and the input to Rerun.
 - **Low-VRAM route** (`bf16-low-vram`, the default on GPUs under 90 GiB that run MXFP8): exact BF16 DiT streamed from
   contiguous pinned host slabs with phase-exclusive GPU residency (`video_vae`, `MoGe-2`, `token_refiner`, and stream
-  slots stay off the GPU at idle) and in-place MLP and low-VRAM attention. Idle VRAM is under 1 GiB; an 8-photo 6 s
-  768p video with a new caption peaks near 10.3 GiB, and the overall studio worst case is MapAnything with 32 posed
-  views at 17.4 GiB. Set `VIEWNEXT_DIT_ROUTE=mxfp8-low-vram` (opt-in, lossy) for MXFP8 DiT + MXFP8 Gemma (~30 % faster
-  on cached video, ~6.7 GiB on 6 s 768p video, 17.4 GiB on 32-view MapAnything, ~25 GiB more free host RAM; held-out
-  photo RMSE is +1.8 % on the mean and exceeds 6 % on one public scene, and a 480p request with a new caption is about
-  2 s slower), or `bf16-fast` for the previous resident-block route.
+  slots stay off the GPU at idle) and in-place MLP and low-VRAM attention. Idle VRAM is 0.8 GiB after a fresh start and
+  0.9 to 1.2 GiB after work; an 8-photo 6 s 768p video with a new caption peaks near 10.3 GiB, and the overall studio
+  worst case is MapAnything with 32 posed views at 17.4 GiB. Set `VIEWNEXT_DIT_ROUTE=mxfp8-low-vram` (opt-in, lossy) for
+  MXFP8 DiT + MXFP8 Gemma (~30 % faster on cached video, ~7.3 GiB on 6 s 768p video, 17.4 GiB on 32-view MapAnything,
+  ~25 GiB more free host RAM; held-out photo RMSE is +1.8 % on the mean and exceeds 6 % on one public scene, and a 480p
+  request with a new caption is about 2 s slower), or `bf16-fast` for the previous resident-block route.
 
 ## Run
 

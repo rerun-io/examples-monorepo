@@ -137,13 +137,13 @@ def test_low_vram_mlp_matches_reference_bit_for_bit_on_cuda_at_real_h3_shapes() 
         pytest.skip("needs a CUDA GPU")
     torch.manual_seed(0)
     block: Any = torch.nn.Module()
-    block.mlp = _FakeMLP(hidden=3584, ffn=14080).to(device="cuda", dtype=torch.bfloat16)
+    block.mlp = _FakeMLP(hidden=5376, ffn=14336).to(device="cuda", dtype=torch.bfloat16)
     dit: Any = torch.nn.Module()
     dit.blocks = torch.nn.ModuleList([block])
 
-    # Row counts where 4096-token chunking selects a different BF16 GEMM kernel on RTX 5090.
+    # At 5760, 8064 and 17472 rows, 4096-token chunking gives a different BF16 result on an RTX 5090.
     row_counts: tuple[int, ...] = (5760, 8064, 10112, 17472, 22208)
-    inputs: list[torch.Tensor] = [torch.randn(rows, 3584, device="cuda", dtype=torch.bfloat16) for rows in row_counts]
+    inputs: list[torch.Tensor] = [torch.randn(rows, 5376, device="cuda", dtype=torch.bfloat16) for rows in row_counts]
     with torch.no_grad():
         refs: list[torch.Tensor] = [block.mlp(x).clone() for x in inputs]
 
