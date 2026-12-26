@@ -474,7 +474,10 @@ def test_host_swap_restore_rolls_back_moved_tensors_when_load_fails_midway() -> 
 def test_host_swap_restore_oom_leaves_nothing_on_cuda() -> None:
     if not torch.cuda.is_available():
         pytest.skip("needs a CUDA GPU")
-    layers = torch.nn.ModuleList([torch.nn.Linear(4096, 4096, bias=False, dtype=torch.float32) for _ in range(8)])  # 64 MiB each = 512 MiB
+    torch.cuda.empty_cache()
+    spare: int = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()  # an earlier test can leave room in the cache, which the cap allows
+    layer_count: int = 8 + spare // (64 * 2**20)
+    layers = torch.nn.ModuleList([torch.nn.Linear(4096, 4096, bias=False, dtype=torch.float32) for _ in range(layer_count)])  # 64 MiB each
     swap = HostSwap(layers, on_device=lambda _t: True, to_device=lambda t: t.to("cuda", non_blocking=True), keep_host_copy=True, pack_pinned=True)
     swap.release()
     torch.cuda.empty_cache()
