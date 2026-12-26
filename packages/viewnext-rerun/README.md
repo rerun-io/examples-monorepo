@@ -31,6 +31,8 @@ The app and the tailnet share use the same port number, so stop the share before
 
 "Open photos…" takes 2 to 8 photos of one place. A multi-view model finds the cameras and the points; MoGe-2 only
 gives the metres and leaves out the sky. One photo uses MoGe-2 alone, so the choice changes nothing there.
+"Path through my photos" in step 3 (`runtime/static/photo_path.js`) makes the keyframes from the photos' cameras, in the order
+of the shortest way through them; in Images mode, 6 to 16 cameras spread evenly along that path.
 
 The models belong to `monopriors` (`packages/monoprior`). This package only lists the ones it offers (`GEOMETRY_MODELS` in
 `studio.py`); their names, weights, GPU need and abilities come from there, and one adapter (`runtime/multiview.py`) serves

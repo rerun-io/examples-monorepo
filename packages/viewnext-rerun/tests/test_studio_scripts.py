@@ -1,5 +1,6 @@
 """The scripts added to the studio page: their own tests run on Node, and every studio name they use exists in the pinned Space."""
 
+import os
 import re
 import shutil
 import subprocess
@@ -11,13 +12,14 @@ from viewnext_rerun.studio import space_dir
 
 JS_TESTS: Path = Path(__file__).parent / "js"
 STATIC: Path = Path(__file__).parents[1] / "src" / "viewnext_rerun" / "runtime" / "static"
-SCRIPTS: tuple[str, ...] = ("geometry.js", "paste.js")
+SCRIPTS: tuple[str, ...] = ("geometry.js", "paste.js", "photo_path.js")
 
 
 def test_the_script_tests_pass_on_node() -> None:
     node = shutil.which("node")
     assert node is not None, "viewnext-rerun-dev carries nodejs"
-    run = subprocess.run([node, "--test", *map(str, sorted(JS_TESTS.glob("*.test.cjs")))], capture_output=True, text=True, timeout=60)
+    run = subprocess.run([node, "--test", *map(str, sorted(JS_TESTS.glob("*.test.cjs")))], capture_output=True, text=True, timeout=60,
+                         env={**os.environ, "VIEWNEXT_SPACE": str(space_dir())})
     assert run.returncode == 0, run.stdout + run.stderr
 
 
@@ -44,13 +46,14 @@ def test_the_studio_page_has_every_element_a_script_uses(script: str) -> None:
     assert used - page_ids == set()
 
 
-def test_the_studio_offers_every_member_the_geometry_script_uses() -> None:
+@pytest.mark.parametrize("script", ["geometry.js", "photo_path.js"])
+def test_the_studio_offers_every_member_a_script_uses(script: str) -> None:
     app = (space_dir() / "studio" / "app.js").read_text()
     offered = re.search(r"window\.pctool = \{(.+?)\};", app, re.DOTALL)
     assert offered is not None
     members = set(re.findall(r"\w+", re.sub(r"\{[^{}]*\}|//.*", "", offered.group(1))))
-    used = used_members((STATIC / "geometry.js").read_text())
-    assert {"views", "keys", "camera", "controls", "handleFiles", "selectKey"} <= used
+    used = used_members((STATIC / script).read_text())
+    assert {"views", "keys", "selectKey"} <= used
     assert used - members == set()
 
 
