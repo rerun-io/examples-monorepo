@@ -18,8 +18,10 @@ from viewnext_rerun.runtime.memory import (
     HostSwap,
     MemoryManager,
     ModuleSwap,
+    PackedBlockSlabs,
     PartialHostSwap,
     cgroup_headroom,
+    pack_block_slabs,
     pack_pinned_tensors,
 )
 
@@ -410,3 +412,25 @@ print(anon_mib() - before)
 def test_a_model_that_parks_gives_the_freed_host_memory_back() -> None:
     grown: str = subprocess.run([sys.executable, "-c", FREED_HEAP], check=True, capture_output=True, text=True).stdout
     assert int(grown.splitlines()[-1]) < 60  # of the 230 MiB that were freed
+
+
+def test_pack_block_slabs_packs_each_block_contiguously_in_shared_arenas(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(memory, "_BLOCK_ARENA_BYTES", 8192)
+    torch.manual_seed(0)
+    blocks: list[list[torch.Tensor]] = [
+        [torch.randn(17, 19, dtype=torch.bfloat16), torch.randn(31, dtype=torch.float32), torch.empty(0, 4, dtype=torch.float32)]
+        for _ in range(5)
+    ]
+    packed: PackedBlockSlabs = pack_block_slabs(blocks)
+    assert len(packed.slabs) == 5 and len(packed.views) == 5
+    for orig_list, slab, view_list in zip(blocks, packed.slabs, packed.views, strict=True):
+        assert slab.dtype == torch.uint8 and slab.ndim == 1 and slab.is_contiguous()
+        assert slab.nbytes == packed.slab_bytes
+        for orig, view in zip(orig_list, view_list, strict=True):
+            assert view.dtype == orig.dtype and view.shape == orig.shape
+            assert torch.equal(view, orig)
+            if orig.nbytes:
+                assert view.untyped_storage().data_ptr() == slab.untyped_storage().data_ptr()
+    # Multiple blocks share fewer backing arenas than one per block
+    arenas: set[int] = {s.untyped_storage().data_ptr() for s in packed.slabs}
+    assert len(arenas) < len(blocks)

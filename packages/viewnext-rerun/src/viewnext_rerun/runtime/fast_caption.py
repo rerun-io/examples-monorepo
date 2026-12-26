@@ -13,7 +13,7 @@ import torch.nn as nn
 from PIL import Image
 from safetensors import safe_open
 
-from viewnext_rerun.runtime.memory import HostSwap, empty_cache, pin_slots, tensor_slots
+from viewnext_rerun.runtime.memory import HostSwap, PackedBlockSlabs, empty_cache, pack_block_slabs, point_slots, slot_tensor, tensor_slots
 from viewnext_rerun.runtime.placement import BlockStreamer
 
 
@@ -58,7 +58,7 @@ class FastRef2VAEncoder:
         self._lock: threading.Lock = threading.Lock()
         self._encoder: Any = None
         self._processor: Any = None
-        self._host: dict[int, list[torch.Tensor]] = {}
+        self._host: PackedBlockSlabs | None = None
 
     def ensure_loaded(self) -> None:
         if self._encoder is not None:
@@ -72,9 +72,16 @@ class FastRef2VAEncoder:
             layers: nn.ModuleList = encoder.model.language_model.layers
             encoder.model.language_model.rotary_emb.to(self.device)
             empty_cache()
-            self._host = {i: pin_slots(tensor_slots(layer)) for i, layer in enumerate(layers)}
+            layouts = [tensor_slots(layer) for layer in layers]
+            raw_layers: list[list[torch.Tensor]] = [
+                [slot_tensor(o, n, is_p) for o, n, is_p in layout] for layout in layouts
+            ]
+            packed: PackedBlockSlabs = pack_block_slabs(raw_layers)
+            for layout, views in zip(layouts, packed.views, strict=True):
+                point_slots(layout, views)
+            self._host = packed
             self._encoder, self._processor = encoder, processor
-            print(f"fast_caption: Ref2VA (bf16, pinned-ephemeral, 50 layers) ready in {time.perf_counter() - t0:.1f} s", flush=True)
+            print(f"fast_caption: Ref2VA (bf16, pinned-slab, 50 layers) ready in {time.perf_counter() - t0:.1f} s", flush=True)
 
     @torch.inference_mode()
     def __call__(self, text: str) -> torch.Tensor:

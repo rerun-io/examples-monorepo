@@ -6,8 +6,9 @@ import os
 import threading
 import time
 import traceback
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol, TypeAlias, runtime_checkable
 
@@ -20,8 +21,10 @@ GIB: int = 2**30
 COMPLETE: str = "COMPLETE"
 _PIN_ALIGN: int = 256
 _SLAB_BYTES: int = 512 * 2**20
+_BLOCK_ARENA_BYTES: int = 4 * GIB
 _SlotKey: TypeAlias = tuple[int, str, bool]
 _TensorSig: TypeAlias = tuple[int, tuple[int, ...], tuple[int, ...], torch.dtype]
+SlabSlotSpec: TypeAlias = tuple[int, int, tuple[int, ...], torch.dtype]
 
 
 def _next_pow2(n: int) -> int:
@@ -54,6 +57,83 @@ def pack_pinned_tensors(tensors: list[torch.Tensor]) -> list[torch.Tensor]:
         view.copy_(t.detach())
         views.append(view)
     return views
+
+
+@dataclass(frozen=True, slots=True)
+class PackedBlockSlabs:
+    """Identical-layout blocks packed as contiguous per-block slices inside shared pinned host arenas."""
+
+    slab_bytes: int
+    """Byte length of one block's contiguous 1D uint8 slab."""
+    layout: tuple[SlabSlotSpec, ...]
+    """Per-tensor `(offset, nbytes, shape, dtype)` inside a block slab."""
+    slabs: list[torch.Tensor]
+    """One contiguous 1D uint8 pinned host slice per block."""
+    views: list[list[torch.Tensor]]
+    """Per-block tensor views carved out of `slabs`."""
+
+
+def slice_slab_views(slab: torch.Tensor, layout: tuple[SlabSlotSpec, ...]) -> list[torch.Tensor]:
+    """Carve typed tensor views out of a 1D uint8 slab (host or GPU) using `layout`."""
+    views: list[torch.Tensor] = []
+    for offset, nbytes, shape, dtype in layout:
+        if nbytes == 0:
+            views.append(torch.empty(shape, dtype=dtype, device=slab.device))
+        else:
+            views.append(slab[offset : offset + nbytes].view(dtype).view(shape))
+    return views
+
+
+def pack_block_slabs(blocks_tensors: Sequence[list[torch.Tensor]]) -> PackedBlockSlabs:
+    """Pack blocks with identical tensor layouts into contiguous per-block slices of shared pinned arenas.
+
+    Each block gets one contiguous 1D uint8 slice so streaming transfers the whole block in a single
+    `copy_(..., non_blocking=True)` DMA call, while sharing power-of-two arenas avoids per-tensor pinned rounding waste.
+    """
+    if not blocks_tensors:
+        return PackedBlockSlabs(slab_bytes=0, layout=(), slabs=[], views=[])
+    first: list[torch.Tensor] = blocks_tensors[0]
+    specs: list[SlabSlotSpec] = []
+    offset: int = 0
+    for tensor in first:
+        nbytes: int = tensor.nbytes
+        specs.append((offset, nbytes, tuple(tensor.shape), tensor.dtype))
+        if nbytes:
+            offset += -(-nbytes // _PIN_ALIGN) * _PIN_ALIGN
+    layout: tuple[SlabSlotSpec, ...] = tuple(specs)
+    slab_bytes: int = offset
+    for block_idx, tensors in enumerate(blocks_tensors[1:], start=1):
+        if len(tensors) != len(first) or any(
+            (t.nbytes, tuple(t.shape), t.dtype) != (s[1], s[2], s[3]) for t, s in zip(tensors, layout, strict=True)
+        ):
+            raise ValueError(f"block {block_idx} tensor layout differs from block 0")
+    if slab_bytes == 0:
+        empty_slabs: list[torch.Tensor] = [torch.empty(0, dtype=torch.uint8) for _ in blocks_tensors]
+        return PackedBlockSlabs(
+            slab_bytes=0,
+            layout=layout,
+            slabs=empty_slabs,
+            views=[slice_slab_views(s, layout) for s in empty_slabs],
+        )
+    arena_cap: int = max(_BLOCK_ARENA_BYTES, _next_pow2(slab_bytes))
+    blocks_per_arena: int = max(1, arena_cap // slab_bytes)
+    pin: bool = torch.cuda.is_available()
+    slabs: list[torch.Tensor] = []
+    views: list[list[torch.Tensor]] = []
+    total_blocks: int = len(blocks_tensors)
+    for start in range(0, total_blocks, blocks_per_arena):
+        count: int = min(blocks_per_arena, total_blocks - start)
+        arena_bytes: int = _next_pow2(count * slab_bytes)
+        arena: torch.Tensor = torch.empty(arena_bytes, dtype=torch.uint8, pin_memory=pin)
+        for local_idx in range(count):
+            slab: torch.Tensor = arena[local_idx * slab_bytes : (local_idx + 1) * slab_bytes]
+            block_views: list[torch.Tensor] = slice_slab_views(slab, layout)
+            for view, src in zip(block_views, blocks_tensors[start + local_idx], strict=True):
+                if src.nbytes:
+                    view.copy_(src.detach())
+            slabs.append(slab)
+            views.append(block_views)
+    return PackedBlockSlabs(slab_bytes=slab_bytes, layout=layout, slabs=slabs, views=views)
 
 
 @runtime_checkable

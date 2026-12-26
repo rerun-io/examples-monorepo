@@ -1,8 +1,9 @@
 """Route choice and the bf16-offload streaming plan (pure parts; the golden test runs the GPU parts)."""
 
 import pytest
+import torch
 
-from viewnext_rerun.runtime.placement import GIB, SMALL_GPU_ROUTE, plan_streaming, resolve_route
+from viewnext_rerun.runtime.placement import GIB, SMALL_GPU_ROUTE, BlockStreamer, plan_streaming, resolve_route
 
 BLACKWELL, ADA = (12, 0), (8, 9)
 
@@ -66,3 +67,42 @@ def test_an_odd_block_count_that_cannot_stream_in_whole_slot_cycles_raises_not_a
         plan_streaming(num_blocks=5, block_bytes=10, other_bytes=0, budget_bytes=20, slots=2)
     plan = plan_streaming(num_blocks=5, block_bytes=10, other_bytes=0, budget_bytes=30, slots=2)
     assert plan.resident == (0,) and plan.streamed == (1, 2, 3, 4)
+
+
+def test_plan_streaming_allows_zero_resident_blocks_when_only_slots_fit() -> None:
+    plan = plan_streaming(num_blocks=6, block_bytes=10, other_bytes=5, budget_bytes=25, slots=2)
+    assert plan.resident == () and plan.streamed == (0, 1, 2, 3, 4, 5) and plan.gpu_bytes == 25
+
+
+@pytest.mark.integration
+def test_block_streamer_lazy_and_release_buffers_match_eager_on_cuda() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA GPU")
+    torch.manual_seed(0)
+    device = torch.device("cuda", 0)
+    blocks = torch.nn.ModuleList([torch.nn.Sequential(torch.nn.Linear(64, 64), torch.nn.ReLU()) for _ in range(4)])
+    x = torch.randn(8, 64, device=device)
+    ref = x
+    for blk in blocks:
+        ref = blk.to(device)(ref)
+        blk.to("cpu")
+
+    streamer = BlockStreamer(blocks, (0, 1, 2, 3), device, slots=2, lazy_buffers=True)
+    try:
+        assert streamer.buffers == []
+        streamer.ensure_buffers()
+        assert len(streamer.buffers) == 2
+        y = x
+        for blk in blocks:
+            y = blk(y)
+        assert torch.equal(y, ref)
+        streamer.release_buffers()
+        assert streamer.buffers == []
+        assert all(not p.is_cuda for p in blocks.parameters())
+        # Auto-reacquires buffers on the next forward pass even without explicit ensure_buffers()
+        y2 = x
+        for blk in blocks:
+            y2 = blk(y2)
+        assert torch.equal(y2, ref)
+    finally:
+        streamer.close()

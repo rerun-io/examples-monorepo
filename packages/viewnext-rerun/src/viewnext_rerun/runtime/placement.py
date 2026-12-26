@@ -11,7 +11,17 @@ from torch.utils.hooks import RemovableHandle
 
 from viewnext_rerun.runtime.adaln import AdalnReport, reduce_adaln
 from viewnext_rerun.runtime.fast_route import FAST_ROUTES, prepare_fast_vae
-from viewnext_rerun.runtime.memory import GIB, module_bytes, pin_slots, point_slots, tensor_slots
+from viewnext_rerun.runtime.memory import (
+    GIB,
+    PackedBlockSlabs,
+    module_bytes,
+    pack_block_slabs,
+    pin_slots,
+    point_slots,
+    slice_slab_views,
+    slot_tensor,
+    tensor_slots,
+)
 
 Route: TypeAlias = Literal["bf16-resident", "bf16-offload", "bf16-fast"]
 ROUTES: tuple[Route, ...] = get_args(Route)
@@ -78,39 +88,104 @@ class BlockStreamer:
 
     With `wrap`, the last blocks prefetch the first ones for the next forward pass and the hooks stay for good
     (the DiT). Without it, the stream ends at the last block and the caller calls `close()` after one pass.
+    With `lazy_buffers`, GPU slot buffers are allocated on demand via `ensure_buffers()` and freed via
+    `release_buffers()` so idle and non-DiT phases hold zero slot VRAM.
     """
 
     def __init__(
-        self, blocks: torch.nn.ModuleList, streamed: tuple[int, ...], device: torch.device, slots: int = STREAM_SLOTS,
-        *, host: dict[int, list[torch.Tensor]] | None = None, wrap: bool = True,
+        self,
+        blocks: torch.nn.ModuleList,
+        streamed: tuple[int, ...],
+        device: torch.device,
+        slots: int = STREAM_SLOTS,
+        *,
+        host: dict[int, list[torch.Tensor]] | PackedBlockSlabs | None = None,
+        wrap: bool = True,
+        lazy_buffers: bool = False,
     ) -> None:
         if wrap and len(streamed) % slots:
             raise ValueError(f"{len(streamed)} streamed blocks are not a multiple of {slots} slots")
-        self.order, self.device, self.slots, self.wrap = streamed, device, slots, wrap
-        self.layout = {i: tensor_slots(blocks[i]) for i in streamed}
-        self.host = host if host is not None else {i: pin_slots(self.layout[i]) for i in streamed}
-        self.buffers = [[torch.empty_like(t, device=device) for t in self.host[streamed[0]]] for _ in range(slots)]
+        self.order: tuple[int, ...] = streamed
+        self.device: torch.device = device
+        self.slots: int = slots
+        self.wrap: bool = wrap
+        self.layout: dict[int, list[tuple[torch.nn.Module, str, bool]]] = {i: tensor_slots(blocks[i]) for i in streamed}
+        self._packed: PackedBlockSlabs | None = None
+        self._host_slabs: dict[int, torch.Tensor] = {}
+        self._gpu_slabs: list[torch.Tensor] = []
+        if isinstance(host, PackedBlockSlabs):
+            self._packed = host
+            self.host: dict[int, list[torch.Tensor]] = {idx: host.views[pos] for pos, idx in enumerate(streamed)}
+            self._host_slabs = {idx: host.slabs[pos] for pos, idx in enumerate(streamed)}
+            for idx in streamed:
+                point_slots(self.layout[idx], self.host[idx])
+        elif host is not None:
+            self.host = host
+        else:
+            raw_blocks: list[list[torch.Tensor]] = [
+                [slot_tensor(o, n, is_p) for o, n, is_p in self.layout[idx]] for idx in streamed
+            ]
+            packed: PackedBlockSlabs = pack_block_slabs(raw_blocks)
+            self._packed = packed
+            self.host = {idx: packed.views[pos] for pos, idx in enumerate(streamed)}
+            self._host_slabs = {idx: packed.slabs[pos] for pos, idx in enumerate(streamed)}
+            for idx in streamed:
+                point_slots(self.layout[idx], self.host[idx])
+        self.buffers: list[list[torch.Tensor]] = []
         self.owner: list[int | None] = [None] * slots
-        self.ready, self.free = [torch.cuda.Event() for _ in range(slots)], [torch.cuda.Event() for _ in range(slots)]
-        self.copy_stream, self.position = torch.cuda.Stream(device), {idx: p for p, idx in enumerate(streamed)}
+        self.ready: list[torch.cuda.Event] = [torch.cuda.Event() for _ in range(slots)]
+        self.free: list[torch.cuda.Event] = [torch.cuda.Event() for _ in range(slots)]
+        self.copy_stream: torch.cuda.Stream = torch.cuda.Stream(device)
+        self.position: dict[int, int] = {idx: p for p, idx in enumerate(streamed)}
         self.handles: list[RemovableHandle] = []
         for idx in streamed:
             self.handles.append(blocks[idx].register_forward_pre_hook(functools.partial(self._before, idx)))
             # always_call: after a block raises, its parameters must point back at host memory, not at the shared GPU buffer.
             self.handles.append(blocks[idx].register_forward_hook(functools.partial(self._after, idx), always_call=True))
-        for idx in streamed[:slots]:
+        if not lazy_buffers:
+            self.ensure_buffers()
+
+    def ensure_buffers(self) -> None:
+        """Allocate the GPU streaming slot buffers if absent and prefetch the initial blocks."""
+        if self.buffers:
+            return
+        if self._packed is not None:
+            self._gpu_slabs = [
+                torch.empty(self._packed.slab_bytes, dtype=torch.uint8, device=self.device) for _ in range(self.slots)
+            ]
+            self.buffers = [slice_slab_views(slab, self._packed.layout) for slab in self._gpu_slabs]
+        else:
+            self.buffers = [[torch.empty_like(t, device=self.device) for t in self.host[self.order[0]]] for _ in range(self.slots)]
+        self.owner = [None] * self.slots
+        for idx in self.order[: self.slots]:
             self._fetch(idx)
+
+    def release_buffers(self) -> None:
+        """Drop the GPU streaming slot buffers while keeping the hooks and pinned host slabs intact."""
+        if not self.buffers:
+            return
+        torch.cuda.synchronize(self.device)
+        for idx in self.order:
+            point_slots(self.layout[idx], self.host[idx])
+        self.owner = [None] * self.slots
+        self.buffers = []
+        self._gpu_slabs = []
 
     def _fetch(self, index: int) -> None:
         slot = self.position[index] % self.slots
         self.copy_stream.wait_event(self.free[slot])
         with torch.cuda.stream(self.copy_stream):
-            for tgt, src in zip(self.buffers[slot], self.host[index], strict=True):
-                tgt.copy_(src, non_blocking=True)
+            if self._gpu_slabs:
+                self._gpu_slabs[slot].copy_(self._host_slabs[index], non_blocking=True)
+            else:
+                for tgt, src in zip(self.buffers[slot], self.host[index], strict=True):
+                    tgt.copy_(src, non_blocking=True)
             self.ready[slot].record(self.copy_stream)
         self.owner[slot] = index
 
     def _before(self, index: int, _block: torch.nn.Module, _args: tuple) -> None:
+        if not self.buffers:
+            self.ensure_buffers()
         slot = self.position[index] % self.slots
         if self.owner[slot] != index:
             self._fetch(index)
@@ -127,12 +202,10 @@ class BlockStreamer:
 
     def close(self) -> None:
         """Remove the hooks, point every block back at host memory and drop the GPU buffers."""
-        torch.cuda.synchronize(self.device)
+        self.release_buffers()
         for handle in self.handles:
             handle.remove()
-        for idx in self.order:
-            point_slots(self.layout[idx], self.host[idx])
-        self.handles, self.buffers = [], []
+        self.handles = []
 
 
 @dataclass(slots=True)
