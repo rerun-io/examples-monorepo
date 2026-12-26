@@ -29,8 +29,8 @@ The app and the tailnet share use the same port number, so stop the share before
 
 ## Several photos: a choice of multi-view model
 
-"Open photos…" takes 2 to 8 photos of one place. A multi-view model finds the cameras, and MoGe-2 gives the points.
-One photo uses MoGe-2 alone, so the choice changes nothing there.
+"Open photos…" takes 2 to 8 photos of one place. A multi-view model finds the cameras and the points; MoGe-2 only
+gives the metres and leaves out the sky. One photo uses MoGe-2 alone, so the choice changes nothing there.
 
 The models belong to `monopriors` (`packages/monoprior`). This package only lists the ones it offers (`GEOMETRY_MODELS` in
 `studio.py`); their names, weights, GPU need and abilities come from there, and one adapter (`runtime/multiview.py`) serves
@@ -62,8 +62,14 @@ and their cameras are less accurate than LoopMap's.
 - **Errors** say what is wrong with the photos, or name the model that failed and the reason. The service never runs another model instead.
 
 **Metres.** MapAnything's result is in metres and keeps its size. The others have no unit, so the scene gets one scale: per
-photo the median ratio of MoGe-2 depth to the model's depth, then the median over the photos. With any model, each photo's
-points then get their own scale, which puts them on the model's depth.
+photo the median ratio of MoGe-2 depth to the model's depth, then the median over the photos. Rendering does
+not use the points: it takes the photos, their cameras and your path, and finds the near depth in the photos itself.
+
+**Points.** They are the model's own depth at every pixel it vouches for, as in monopriors' multi-view app. Edges are left
+out, so there are gaps around objects. MoGe-2's points are sharper, but each photo then guesses alone how far an object stands
+from the wall: on 5 sets of 8 photos the points of two photos disagreed by 1.3 to 5.3 % (median) and with DMap's depth by 0.4 to
+3.2 %. A part of an object can still land on the wall behind, in the app too. Projects that were saved with MoGe-2's points keep
+them until you press Recompute.
 
 **"Make all views agree"** solves views whose cameras are known. MapAnything takes the cameras, and its depth is used as it
 is. The others take none, so their cameras are fitted to the given ones (one rotation, one scale) and the depths get that
