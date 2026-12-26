@@ -436,6 +436,53 @@ class HostSwap:
             gc.collect()
 
 
+class OnDemandGpu:
+    """Keep a module in packed pinned host memory and move it to the GPU only inside `on_gpu()` blocks."""
+
+    def __init__(
+        self,
+        module: torch.nn.Module,
+        *,
+        device: torch.device | str = "cuda",
+        on_device: Callable[[torch.Tensor], bool] | None = None,
+        to_device: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        on_offload: Callable[[], None] | None = None,
+        pack_pinned: bool = True,
+    ) -> None:
+        dev: torch.device = torch.device(device)
+        move_to_dev: Callable[[torch.Tensor], torch.Tensor] = (
+            to_device if to_device is not None else (lambda t: t.to(dev, non_blocking=True))
+        )
+        check_on_dev: Callable[[torch.Tensor], bool] = on_device if on_device is not None else (lambda _t: True)
+        self._swap: HostSwap = HostSwap(
+            module,
+            on_device=check_on_dev,
+            to_device=move_to_dev,
+            keep_host_copy=True,
+            pack_pinned=pack_pinned,
+        )
+        self._on_offload: Callable[[], None] | None = on_offload
+        self._depth: int = 0
+        self._swap.release()
+        if self._on_offload is not None:
+            self._on_offload()
+
+    @contextmanager
+    def on_gpu(self) -> Generator[None]:
+        if self._depth == 0:
+            self._swap.restore()
+        self._depth += 1
+        try:
+            yield
+        finally:
+            self._depth -= 1
+            if self._depth == 0:
+                self._swap.release()
+                if self._on_offload is not None:
+                    self._on_offload()
+                empty_cache(collect=False)
+
+
 class PartialHostSwap:
     """Release `primary` first, and `overflow` (the rest) only when that leaves too little free GPU memory."""
 

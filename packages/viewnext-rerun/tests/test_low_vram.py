@@ -1,0 +1,136 @@
+"""Unit tests for the bit-exact low-VRAM runtime pieces (on-demand swaps, chunked SwiGLU MLP, low-VRAM route)."""
+
+from typing import Any
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from viewnext_rerun.apis.serve import ServeConfig
+from viewnext_rerun.runtime.low_vram import LowVramDiTSwap, install_low_vram_mlp
+from viewnext_rerun.runtime.memory import GIB, OnDemandGpu
+from viewnext_rerun.runtime.placement import OFFLOAD_BUDGET_BYTES, resolve_route
+
+
+class _FakeMLP(torch.nn.Module):
+    def __init__(self, hidden: int = 32, ffn: int = 64) -> None:
+        super().__init__()
+        self.fc1 = torch.nn.Linear(hidden, ffn * 2, bias=False)
+        self.fc2 = torch.nn.Linear(ffn, hidden, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        hidden = self.fc1(x)
+        gate, up = hidden.chunk(2, dim=-1)
+        return self.fc2(F.silu(gate) * up)
+
+
+class _FakeBlock(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.mlp = _FakeMLP()
+
+
+class _FakeDiT(torch.nn.Module):
+    def __init__(self, num_blocks: int = 2) -> None:
+        super().__init__()
+        self.block_list: list[_FakeBlock] = [_FakeBlock() for _ in range(num_blocks)]
+        self.blocks = torch.nn.ModuleList(self.block_list)
+
+
+def test_on_demand_gpu_is_reentrant_and_runs_offload_callback() -> None:
+    module = torch.nn.Linear(8, 8)
+    expected = module.weight.detach().clone()
+    restores: list[int] = []
+    offload_callbacks: list[int] = []
+    on_dev: list[bool] = [True]
+
+    def to_device(t: torch.Tensor) -> torch.Tensor:
+        restores.append(1)
+        on_dev[0] = True
+        return t.clone()
+
+    def on_offload() -> None:
+        on_dev[0] = False
+        offload_callbacks.append(1)
+
+    guard = OnDemandGpu(
+        module,
+        on_device=lambda _t: True,
+        to_device=to_device,
+        on_offload=on_offload,
+        pack_pinned=True,
+    )
+    assert len(offload_callbacks) == 1
+    with guard.on_gpu():
+        assert len(restores) == 2  # weight + bias once
+        with guard.on_gpu():
+            assert len(restores) == 2  # reentrant: no second restore
+        assert len(offload_callbacks) == 1  # inner exit does not offload
+    assert len(offload_callbacks) == 2
+    assert torch.equal(module.weight.detach(), expected)
+
+
+def test_on_demand_gpu_offloads_even_when_body_raises() -> None:
+    module = torch.nn.Linear(4, 4, bias=False)
+    offloads: list[int] = []
+    guard = OnDemandGpu(module, on_device=lambda _t: True, to_device=lambda t: t.clone(), on_offload=lambda: offloads.append(1))
+    assert len(offloads) == 1
+    with pytest.raises(RuntimeError, match="boom"), guard.on_gpu():
+        raise RuntimeError("boom")
+    assert len(offloads) == 2
+
+
+def test_low_vram_mlp_matches_reference_unchunked_and_chunked() -> None:
+    torch.manual_seed(0)
+    dit = _FakeDiT(num_blocks=2)
+    x_small = torch.randn(10, 32, dtype=torch.bfloat16)
+    x_large = torch.randn(37, 32, dtype=torch.bfloat16)
+    dit.to(torch.bfloat16)
+    with torch.no_grad():
+        ref_small = dit.block_list[0].mlp(x_small).clone()
+        ref_large = dit.block_list[0].mlp(x_large).clone()
+
+    patched: int = install_low_vram_mlp(dit, chunk_tokens=16)
+    assert patched == 2
+    with torch.no_grad():
+        got_small = dit.block_list[0].mlp(x_small)
+        got_large = dit.block_list[0].mlp(x_large)
+    assert torch.equal(got_small, ref_small)
+    torch.testing.assert_close(got_large, ref_large, rtol=1e-2, atol=1e-2)
+
+
+def test_bf16_low_vram_route_is_selectable_and_defaults_to_zero_offload_budget() -> None:
+    assert resolve_route("bf16-low-vram", 32 * GIB, (12, 0)) == "bf16-low-vram"
+    with pytest.raises(ValueError, match="compute capability 12.0"):
+        resolve_route("bf16-low-vram", 24 * GIB, (8, 9))
+
+    cfg_default = ServeConfig.from_env({"VIEWNEXT_DIT_ROUTE": "bf16-low-vram"}, 32 * GIB, (12, 0))
+    assert cfg_default.route == "bf16-low-vram" and cfg_default.offload_budget_bytes == 0
+
+    cfg_override = ServeConfig.from_env({"VIEWNEXT_DIT_ROUTE": "bf16-low-vram", "VIEWNEXT_OFFLOAD_GIB": "8"}, 32 * GIB, (12, 0))
+    assert cfg_override.offload_budget_bytes == 8 * GIB
+
+    cfg_fast = ServeConfig.from_env({"VIEWNEXT_DIT_ROUTE": "bf16-fast"}, 32 * GIB, (12, 0))
+    assert cfg_fast.offload_budget_bytes == OFFLOAD_BUDGET_BYTES
+
+
+def test_low_vram_dit_swap_releases_streamer_and_inner_swap() -> None:
+    events: list[str] = []
+
+    class FakeStreamer:
+        def release_buffers(self) -> None:
+            events.append("release_buffers")
+
+    class FakeSwap:
+        def release(self) -> None:
+            events.append("release_inner")
+
+        def restore(self) -> None:
+            events.append("restore_inner")
+
+    streamer: Any = FakeStreamer()
+    swap = LowVramDiTSwap(streamer=streamer, inner=FakeSwap())
+    swap.release()
+    assert events == ["release_buffers", "release_inner"]
+    swap.restore()
+    assert events == ["release_buffers", "release_inner", "restore_inner"]

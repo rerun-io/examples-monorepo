@@ -23,8 +23,9 @@ from viewnext_rerun.runtime.memory import (
     tensor_slots,
 )
 
-Route: TypeAlias = Literal["bf16-resident", "bf16-offload", "bf16-fast"]
+Route: TypeAlias = Literal["bf16-resident", "bf16-offload", "bf16-fast", "bf16-low-vram"]
 ROUTES: tuple[Route, ...] = get_args(Route)
+LOW_VRAM_ROUTES: tuple[Route, ...] = ("bf16-low-vram",)
 RESIDENT_MIN_BYTES: int = 90 * GIB
 SMALL_GPU_ROUTE: Route = "bf16-fast"
 OFFLOAD_BUDGET_BYTES: int = 21 * GIB
@@ -222,9 +223,10 @@ class Placement:
     streamer: BlockStreamer | None = field(default=None, repr=False)
 
 
-def _move_non_block(dit: torch.nn.Module, device: torch.device) -> None:
+def _move_non_block(dit: torch.nn.Module, device: torch.device, *, exclude_children: tuple[str, ...] = ()) -> None:
+    skip: set[str] = {"blocks", *exclude_children}
     for name, child in dit.named_children():
-        if name != "blocks":
+        if name not in skip:
             child.to(device)
     for p in list(dit._parameters.values()):
         if p is not None:
@@ -234,19 +236,40 @@ def _move_non_block(dit: torch.nn.Module, device: torch.device) -> None:
             dit._buffers[name] = buf.to(device)
 
 
-def place_dit_and_children(nvs: Any, device: torch.device, budget_bytes: int) -> tuple[AdalnReport, StreamPlan, BlockStreamer | None]:
+def place_dit_and_children(
+    nvs: Any,
+    device: torch.device,
+    budget_bytes: int,
+    *,
+    low_vram: bool = False,
+) -> tuple[AdalnReport, StreamPlan, BlockStreamer | None]:
     """Reduce AdaLN, place resident DiT blocks and non-VAE children on `device`, and stream remaining blocks."""
     pipe, dit = nvs.pipe, nvs.pipe.dit
     adaln: AdalnReport = reduce_adaln(dit)
-    _move_non_block(dit, device)
-    other: int = module_bytes(dit) - sum(module_bytes(b) for b in dit.blocks)
-    plan: StreamPlan = plan_streaming(len(dit.blocks), module_bytes(dit.blocks[-1]), other, budget_bytes)
+    exclude: tuple[str, ...] = ("token_refiner",) if low_vram and hasattr(dit, "token_refiner") else ()
+    _move_non_block(dit, device, exclude_children=exclude)
+    block_bytes: int = module_bytes(dit.blocks[-1])
+    other: int = sum(
+        module_bytes(child) for name, child in dit.named_children() if name not in ("blocks", *exclude)
+    )
+    if low_vram and budget_bytes == 0:
+        plan: StreamPlan = StreamPlan((), tuple(range(len(dit.blocks))), other + STREAM_SLOTS * block_bytes)
+    else:
+        plan = plan_streaming(len(dit.blocks), block_bytes, other, budget_bytes)
     for index in plan.resident:
         dit.blocks[index].to(device)
-    streamer: BlockStreamer | None = BlockStreamer(dit.blocks, plan.streamed, device) if plan.streamed else None
-    for child_owner, exclude in ((pipe, ("dit", "video_vae")), (nvs, ("pipe",))):
+    streamer: BlockStreamer | None = (
+        BlockStreamer(dit.blocks, plan.streamed, device, lazy_buffers=low_vram) if plan.streamed else None
+    )
+    if low_vram:
+        from viewnext_rerun.runtime.low_vram import install_low_vram_mlp, wrap_on_demand_refiner
+
+        if hasattr(dit, "token_refiner"):
+            wrap_on_demand_refiner(dit, device)
+        install_low_vram_mlp(dit)
+    for child_owner, exclude_owner in ((pipe, ("dit", "video_vae")), (nvs, ("pipe",))):
         for name, child in child_owner.named_children():
-            if name not in exclude:
+            if name not in exclude_owner:
                 child.to(device)
     return adaln, plan, streamer
 
@@ -271,11 +294,16 @@ def attach_vae_host_copy(pipe: Any, vae: torch.nn.Module, device: torch.device) 
 def place(nvs: Any, route: Route, device: torch.device, offload_budget_bytes: int, log: Callable[[str], None] = print) -> Placement:
     started: float = time.time()
     pipe = nvs.pipe
-    adaln, plan, streamer = place_dit_and_children(nvs, device, offload_budget_bytes)
+    low_vram: bool = route in LOW_VRAM_ROUTES
+    adaln, plan, streamer = place_dit_and_children(nvs, device, offload_budget_bytes, low_vram=low_vram)
     log(f"placement: AdaLN rank {adaln.rank} (curve error {adaln.error:.1e}), {adaln.freed_bytes / GIB:.1f} GiB of dense AdaLN dropped")
     vae: HostCopy | None = None
     vae_quant_linears: int = 0
-    if route in FAST_ROUTES:
+    if low_vram:
+        from viewnext_rerun.runtime.low_vram import prepare_low_vram_vae
+
+        vae_quant_linears = prepare_low_vram_vae(pipe, device, streamer)
+    elif route in FAST_ROUTES:
         vae_quant_linears = prepare_fast_vae(pipe, device)
     else:
         vae = attach_vae_host_copy(pipe, pipe.video_vae, device)

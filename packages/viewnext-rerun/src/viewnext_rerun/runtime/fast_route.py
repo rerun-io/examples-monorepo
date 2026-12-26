@@ -18,7 +18,7 @@ from viewnext_rerun.kernels.quant_blackwell import quantize_linear
 from viewnext_rerun.kernels.step_cache import install_step_cache
 from viewnext_rerun.runtime.memory import GIB, HostSwap, MemoryManager, PartialHostSwap, slot_tensor, tensor_slots
 
-FastRouteName: TypeAlias = Literal["bf16-fast"]
+FastRouteName: TypeAlias = Literal["bf16-fast", "bf16-low-vram"]
 FAST_ROUTES: tuple[FastRouteName, ...] = get_args(FastRouteName)
 # The VAE decode settings the route was measured with (SSIM >= 0.93, LPIPS <= 0.03 against bf16-offload on four scenes).
 VAE_MAX_BATCH: int = 8
@@ -78,7 +78,7 @@ def patch_batched_image_decode() -> None:
         vae = self.pipe.video_vae
         self.pipe.load_models_to_device(["video_vae"])
         decode_kwargs["tile_overlap"] = VAE_TILE_OVERLAP
-        with getattr(vae, "_decode_timer", contextlib.nullcontext)():
+        with getattr(vae, "_decode_timer", contextlib.nullcontext)(), getattr(vae, "_decode_gpu", contextlib.nullcontext)():
             px = decode_image_latents_batched(vae, torch.cat(captured, dim=2), max_batch=VAE_MAX_BATCH, image_repeat=VAE_IMAGE_REPEAT, image_frame_index=VAE_IMAGE_FRAME, **decode_kwargs)
         self.pipe.load_models_to_device([])
         return list(raw[: len(images)]) + [orig_img(px[i : i + 1], min_value=0, max_value=1) for i in range(px.shape[0])]
