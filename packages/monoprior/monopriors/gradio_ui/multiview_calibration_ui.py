@@ -36,6 +36,7 @@ from monopriors.gradio_ui._calibration_runtime import (
     CalibrationAuxiliaryModels,
 )
 from monopriors.gradio_ui._multiview_common import (
+    MULTIVIEW_CHOICES,
     discover_multiview_examples,
     parse_multiview_model,
     parse_preprocessing_mode,
@@ -43,7 +44,6 @@ from monopriors.gradio_ui._multiview_common import (
 from monopriors.gradio_ui._multiview_runtime import PREDICTOR_CACHE, load_with_status
 from monopriors.models.multiview.multiview_predictor import (
     IMAGE_PREPROCESSING_MODES,
-    MULTIVIEW_MODEL_NAMES,
     BackendUnavailableError,
     MultiviewPredictorConfig,
 )
@@ -254,8 +254,8 @@ def main() -> gr.Blocks:
                         with gr.Accordion("Config", open=False):
                             model_dropdown = gr.Dropdown(
                                 label="Multi-view Model",
-                                info="dmap: LoopMap with refined cameras, or LoopMap alone where it cannot refine. loopmap: faster, less GPU memory.",
-                                choices=MULTIVIEW_MODEL_NAMES,
+                                info="LoopMap + DMap: LoopMap with refined cameras, or LoopMap alone where it cannot refine. LoopMap: faster, less GPU memory.",
+                                choices=MULTIVIEW_CHOICES,
                                 value=DEFAULT_CALIBRATOR_CONFIG.predictor_config.model_name,
                             )
                             keep_top_percent_slider = gr.Slider(
@@ -276,7 +276,7 @@ def main() -> gr.Blocks:
                             )
                             preprocessing_radio = gr.Radio(
                                 label="Preprocessing Mode",
-                                info="dmap reads the photos themselves; this counts only where it returns LoopMap's result.",
+                                info="LoopMap + DMap reads the photos themselves; this counts only where it returns LoopMap's result.",
                                 choices=IMAGE_PREPROCESSING_MODES,
                                 value=DEFAULT_CALIBRATOR_CONFIG.geometry_config.preprocessing_mode,
                             )
