@@ -1,4 +1,4 @@
-"""Bit-exact low-VRAM runtime: phase-exclusive GPU residency and chunked in-place SwiGLU MLP."""
+"""Bit-exact low-VRAM runtime: phase-exclusive GPU residency and in-place SwiGLU MLP."""
 
 from __future__ import annotations
 
@@ -15,9 +15,6 @@ from viewnext_rerun.kernels.fast_vae import install_fast_vae
 from viewnext_rerun.kernels.quant_blackwell import swiglu_quant_mxfp8_triton
 from viewnext_rerun.runtime.fast_route import VAE_MAX_BATCH, VAE_TILE_OVERLAP, patch_batched_image_decode, quantize_vae_decoder
 from viewnext_rerun.runtime.memory import OnDemandGpu, Swappable, empty_cache
-
-MLP_CHUNK_TOKENS: int = 4096
-"""Token chunk size for `MiniMaxH3MLP`: keeps 480p unchunked and cuts 768p 56-frame MLP activation peaks by ~2 GiB."""
 
 
 def quantize_dit_blocks_mxfp8(dit: nn.Module, device: torch.device) -> int:
@@ -44,24 +41,12 @@ def quantize_dit_blocks_mxfp8(dit: nn.Module, device: torch.device) -> int:
     return count
 
 
-def _run_mlp_chunk(mlp: Any, chunk: torch.Tensor) -> torch.Tensor:
-    hidden: torch.Tensor = mlp.fc1(chunk)
-    if hidden.is_cuda and hidden.dtype == torch.bfloat16 and isinstance(mlp.fc2, Mxfp8Linear):
-        with torch.autocast(device_type="cuda", enabled=False):
-            return mlp.fc2.forward_quantized(*swiglu_quant_mxfp8_triton(hidden))
-    gate, up = hidden.chunk(2, dim=-1)
-    F.silu(gate, inplace=True)
-    gate.mul_(up)
-    return mlp.fc2(gate)
+def install_low_vram_mlp(dit: nn.Module) -> int:
+    """Replace each DiT block's MLP forward with an unchunked in-place/fused SwiGLU forward for inference.
 
-
-def install_low_vram_mlp(dit: nn.Module, *, chunk_tokens: int = MLP_CHUNK_TOKENS) -> int:
-    """Replace each DiT block's MLP forward with an in-place/fused SwiGLU + token-chunked forward for inference.
-
-    For token counts `<= chunk_tokens` (including all 480p renders), this runs a single unchunked `fc1`/`fc2`
-    with in-place `F.silu_(gate); gate.mul_(up)` (BF16, bit-exact) or fused `swiglu_quant_mxfp8_triton` (MXFP8).
-    For larger sequences (768p multi-view / video), it processes `chunk_tokens` rows at a time so `fc1` never
-    materializes a multi-GiB tensor. Returns the number of blocks patched.
+    BF16 runs a single full-sequence `fc1` -> in-place `F.silu_(gate); gate.mul_(up)` -> `fc2`, avoiding the two extra
+    activation buffers while matching upstream `MiniMaxH3MLP` bit for bit (chunking selects different GEMM kernels for
+    some row counts). MXFP8 runs fused `swiglu_quant_mxfp8_triton` and frees `hidden` before `fc2`.
     """
     dit_any: Any = dit
     count: int = 0
@@ -74,18 +59,19 @@ def install_low_vram_mlp(dit: nn.Module, *, chunk_tokens: int = MLP_CHUNK_TOKENS
             *,
             _mlp: Any = mlp,
             _orig: Any = orig_forward,
-            _chunk: int = chunk_tokens,
         ) -> torch.Tensor:
             if torch.is_grad_enabled() or x.ndim != 2:
                 return _orig(x)
-            tokens: int = x.shape[0]
-            if tokens <= _chunk:
-                return _run_mlp_chunk(_mlp, x)
-            out: torch.Tensor = torch.empty_like(x)
-            for start in range(0, tokens, _chunk):
-                end: int = min(start + _chunk, tokens)
-                out[start:end] = _run_mlp_chunk(_mlp, x[start:end])
-            return out
+            hidden: torch.Tensor = _mlp.fc1(x)
+            if hidden.is_cuda and hidden.dtype == torch.bfloat16 and isinstance(_mlp.fc2, Mxfp8Linear):
+                with torch.autocast(device_type="cuda", enabled=False):
+                    fp8, scales = swiglu_quant_mxfp8_triton(hidden)
+                    del hidden
+                    return _mlp.fc2.forward_quantized(fp8, scales)
+            gate, up = hidden.chunk(2, dim=-1)
+            F.silu(gate, inplace=True)
+            gate.mul_(up)
+            return _mlp.fc2(gate)
 
         mlp.forward = low_vram_mlp_forward
         count += 1

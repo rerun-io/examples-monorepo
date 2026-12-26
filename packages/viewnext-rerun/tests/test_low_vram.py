@@ -80,23 +80,44 @@ def test_on_demand_gpu_offloads_even_when_body_raises() -> None:
     assert len(offloads) == 2
 
 
-def test_low_vram_mlp_matches_reference_unchunked_and_chunked() -> None:
+def test_low_vram_mlp_matches_reference_bit_for_bit() -> None:
     torch.manual_seed(0)
     dit = _FakeDiT(num_blocks=2)
-    x_small = torch.randn(10, 32, dtype=torch.bfloat16)
-    x_large = torch.randn(37, 32, dtype=torch.bfloat16)
     dit.to(torch.bfloat16)
+    inputs: list[torch.Tensor] = [
+        torch.randn(10, 32, dtype=torch.bfloat16),
+        torch.randn(5760, 32, dtype=torch.bfloat16),
+    ]
     with torch.no_grad():
-        ref_small = dit.block_list[0].mlp(x_small).clone()
-        ref_large = dit.block_list[0].mlp(x_large).clone()
+        refs: list[torch.Tensor] = [dit.block_list[0].mlp(x).clone() for x in inputs]
 
-    patched: int = install_low_vram_mlp(dit, chunk_tokens=16)
+    patched: int = install_low_vram_mlp(dit)
     assert patched == 2
     with torch.no_grad():
-        got_small = dit.block_list[0].mlp(x_small)
-        got_large = dit.block_list[0].mlp(x_large)
-    assert torch.equal(got_small, ref_small)
-    torch.testing.assert_close(got_large, ref_large, rtol=1e-2, atol=1e-2)
+        for x, ref in zip(inputs, refs, strict=True):
+            assert torch.equal(dit.block_list[0].mlp(x), ref)
+
+
+@pytest.mark.integration
+def test_low_vram_mlp_matches_reference_bit_for_bit_on_cuda_at_real_h3_shapes() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA GPU")
+    torch.manual_seed(0)
+    block: Any = torch.nn.Module()
+    block.mlp = _FakeMLP(hidden=3584, ffn=14080).to(device="cuda", dtype=torch.bfloat16)
+    dit: Any = torch.nn.Module()
+    dit.blocks = torch.nn.ModuleList([block])
+
+    # Row counts where 4096-token chunking selects a different BF16 GEMM kernel on RTX 5090.
+    row_counts: tuple[int, ...] = (5760, 8064, 10112, 17472, 22208)
+    inputs: list[torch.Tensor] = [torch.randn(rows, 3584, device="cuda", dtype=torch.bfloat16) for rows in row_counts]
+    with torch.no_grad():
+        refs: list[torch.Tensor] = [block.mlp(x).clone() for x in inputs]
+
+    assert install_low_vram_mlp(dit) == 1
+    with torch.no_grad():
+        for rows, x, ref in zip(row_counts, inputs, refs, strict=True):
+            assert torch.equal(block.mlp(x), ref), f"MLP output differed at {rows} rows"
 
 
 def test_bf16_low_vram_route_is_selectable_and_defaults_to_zero_offload_budget() -> None:
@@ -188,7 +209,7 @@ def test_quantize_dit_blocks_mxfp8_and_pack_slabs_roundtrip() -> None:
     packed = pack_block_slabs([[slot_tensor(o, n, p) for o, n, p in tensor_slots(b)] for b in blocks])
     assert len(packed.slabs) == 2 and packed.slab_bytes > 0
 
-    install_low_vram_mlp(dit, chunk_tokens=8)
+    install_low_vram_mlp(dit)
     with torch.no_grad():
         got_mlp = blocks[0].mlp(x)
     rel_err: float = float((got_mlp.float() - ref_mlp.float()).norm() / ref_mlp.float().norm())
