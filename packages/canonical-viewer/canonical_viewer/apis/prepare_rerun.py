@@ -36,6 +36,7 @@ RERUN_PATCHES: tuple[str, ...] = (
     "patches/re_viewer-0.46.1-ios-host-bridge.patch",  # iOS: safe-area insets for a host overlay, narrow top bar when insets set
     "patches/re_video-0.46.1-videotoolbox.patch",  # iOS: external decoder hook + opt-in ApplePixelBuffer handle (decoder lives in rerun-ios + kornia-staging-vt)
     "patches/re_renderer-0.46.1-ios-metal-video.patch",  # iOS: opt-in ApplePixelBuffer NV12 -> wgpu texture via Metal sharing yuv_to_srgb.wgsl
+    "patches/re_viewport-0.46.1-hide-if-empty.patch",  # a view can opt in to being hidden while the recording has nothing for it
 )
 APPROVED_LARGE_PATCHES: tuple[str, ...] = (
     "patches/rerun-0.46.1-proxy-slow-reader.patch",
