@@ -87,6 +87,7 @@ models that need them are off.
 | --- | --- | --- |
 | `VIEWNEXT_MODELS` | `data/models` | Weights directory (`tools/download.py` fills it) |
 | `VIEWNEXT_DATA` | `data/outputs` | Uploads and rendered outputs |
+| `VIEWNEXT_EXAMPLES` | none | Folder with your own scenes for the example picker (see below) |
 | `VIEWNEXT_PORT` | `7871` | Server port |
 | `VIEWNEXT_DIT_ROUTE` | `auto` | `bf16-fast`, `bf16-offload` (the upstream baseline) or `bf16-resident` (90 GiB or more) |
 | `VIEWNEXT_OFFLOAD_GIB` | `21` | GPU budget for resident DiT blocks on `bf16-fast` and `bf16-offload` |
@@ -94,6 +95,12 @@ models that need them are off.
 | `VIEWNEXT_PRELOAD_CAPTION` | `0` | `1` loads the fast route's caption models at start instead of on the first new photo |
 | `VIEWNEXT_MEMORY_MAX` | `130G` | `MemoryMax` of the app unit (`viewnext-start`) |
 | `VIEWNEXT_FLOOR_MIB` | `3072` | The watchdog stops the app below this `MemAvailable` |
+
+**Your own examples.** `VIEWNEXT_EXAMPLES` names a folder whose scenes come first in the example picker. It holds
+`examples.toml`, with one `[[scene]]` per scene (`id`, `title`, `description`, and if you like `photos`, the number on the card,
+and `credit`), and per scene `<id>.viewnext.json` (File > Save project in the studio), a thumbnail `<id>.jpg` and, if you have
+one, `<id>.mp4`, a video rendered from the project's path. The service reads the list once, at start; without the video the "Sample" card stays black. Anyone who can open the
+studio can open these scenes.
 
 `src/spaces` stands in for Hugging Face's `spaces` package: the Space's `app.py` imports it first, and locally its
 `GPU` decorator only has to run the function.
