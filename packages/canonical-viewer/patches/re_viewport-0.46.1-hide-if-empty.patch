@@ -1,0 +1,119 @@
+re_viewport: a view can opt in to being hidden while the recording has nothing for it.
+
+What: a view whose blueprint sets `HideIfEmpty:enabled` (on `/view/<uuid>/HideIfEmpty`) gets no tile while none of its
+entities can be visualized (`num_visualized_entities == 0`). egui_tiles gives its space to the other tiles. The flag is
+only set on this frame's copy of the tile tree, so the view's saved visibility does not change. A view without the
+component is laid out as before.
+
+Why: one dataset blueprint can hold a fixed view per camera slot, and each recording shows only its own cameras, with no
+"No data available" tiles.
+
+Opt in from Python, with no SDK change:
+`view.properties["HideIfEmpty"] = rr.DynamicArchetype("HideIfEmpty", components={"enabled": [True]})`
+
+A maximized view that is empty in this recording is ignored, not cleared: recordings that have its data still show it
+maximized. When every view is hidden, the viewport is blank.
+
+Upstream: none. Drop when Rerun can hide empty views from the blueprint.
+
+Proof: `tests/test_hide_if_empty.py`.
+
+diff --git a/crates/panels/re_viewport/src/viewport_ui.rs b/crates/panels/re_viewport/src/viewport_ui.rs
+index 472e60f..8d9fdc8 100644
+--- a/crates/panels/re_viewport/src/viewport_ui.rs
++++ b/crates/panels/re_viewport/src/viewport_ui.rs
+@@ -40,6 +40,26 @@ fn is_toggle_maximize_view_pressed(input: &mut egui::InputState) -> bool {
+         && input.consume_shortcut(&TOGGLE_MAXIMIZE_VIEW)
+ }
+ 
++/// Whether a view opted in to `HideIfEmpty`, and the current recording has nothing it can visualize.
++///
++/// Opt in by logging the component `HideIfEmpty:enabled` to `/view/<uuid>/HideIfEmpty` in the blueprint.
++/// This looks at which entities and components the recording has at any time, not at the time cursor,
++/// so a gap in the data doesn't change the layout.
++fn is_hidden_because_empty(ctx: &ViewerContext<'_>, view_id: ViewId) -> bool {
++    if ctx.lookup_query_result(view_id).num_visualized_entities != 0 {
++        return false;
++    }
++    let component = "HideIfEmpty:enabled".into();
++    ctx.blueprint_db()
++        .latest_at(
++            ctx.blueprint_query,
++            &view_id.as_entity_path().join(&"HideIfEmpty".into()),
++            [component],
++        )
++        .component_mono::<re_sdk_types::components::Visible>(component)
++        .is_some_and(|enabled| *enabled.0)
++}
++
+ /// Defines the UI and layout of the Viewport.
+ pub struct ViewportUi {
+     /// The blueprint that drives this viewport.
+@@ -68,9 +88,21 @@ impl ViewportUi {
+             return;
+         }
+ 
+-        let mut maximized = blueprint.maximized;
++        let hidden_views: Vec<ViewId> = blueprint
++            .views
++            .keys()
++            .copied()
++            .filter(|view_id| is_hidden_because_empty(ctx, *view_id))
++            .collect();
++
++        // The blueprint is shared by all recordings of a dataset. So a maximized view that is empty in
++        // this recording is ignored, not cleared: it stays maximized in the recordings that have its data.
++        let blueprint_maximized = blueprint
++            .maximized
++            .filter(|view_id| !hidden_views.contains(view_id));
++        let mut maximized = blueprint_maximized;
+ 
+-        if let Some(view_id) = blueprint.maximized {
++        if let Some(view_id) = blueprint_maximized {
+             if !blueprint.views.contains_key(&view_id) {
+                 maximized = None;
+             } else if let Some(tile_id) = blueprint.tree.tiles.find_pane(&view_id)
+@@ -85,7 +117,7 @@ impl ViewportUi {
+             .unwrap_or_default()
+             .animated_view_and_rect(ui.ctx(), ui.max_rect());
+ 
+-        let mut tree = if let Some(view_id) = blueprint.maximized.or(animating_view_id) {
++        let mut tree = if let Some(view_id) = blueprint_maximized.or(animating_view_id) {
+             let mut tiles = egui_tiles::Tiles::default();
+ 
+             // we must ensure that our temporary tree has the correct tile id, such that the tile id
+@@ -94,7 +126,13 @@ impl ViewportUi {
+             tiles.insert(tile_id, egui_tiles::Tile::Pane(view_id));
+             egui_tiles::Tree::new(ui.make_persistent_id("viewport_tree"), tile_id, tiles)
+         } else {
+-            blueprint.tree.clone()
++            // `egui_tiles` gives no space to hidden panes, nor to containers with only hidden panes.
++            // This flag is never saved: a view's visibility is saved from its `ViewBlueprint`.
++            let mut tree = blueprint.tree.clone();
++            for view_id in &hidden_views {
++                tree.set_visible(Contents::View(*view_id).as_tile_id(), false);
++            }
++            tree
+         };
+ 
+         // Reset all error states.
+@@ -256,7 +294,7 @@ impl ViewportUi {
+                 );
+             }
+ 
+-            if blueprint.maximized.is_none() {
++            if blueprint_maximized.is_none() {
+                 // Detect if the user has moved a tab or similar.
+                 // If so we can no longer automatically change the layout without discarding user edits.
+                 let is_dragging_a_tile = tree.dragged_id(ui.ctx()).is_some();
+@@ -292,7 +330,9 @@ impl ViewportUi {
+                 }
+             }
+         });
+-        self.blueprint.set_maximized(maximized, ctx);
++        if maximized != blueprint_maximized {
++            self.blueprint.set_maximized(maximized, ctx);
++        }
+     }
+ 
+     pub fn on_frame_start(&self, ctx: &ViewerContext<'_>) {
