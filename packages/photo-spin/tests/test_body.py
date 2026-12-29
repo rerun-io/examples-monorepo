@@ -67,6 +67,12 @@ def test_only_a_body_that_lies_on_the_person_fits() -> None:
     assert fit_problem(shape, body.joints_xy, knees_only) == ""
 
 
+def test_a_person_too_faint_for_a_body_gets_the_video_without_it() -> None:
+    cut: CutOut = CutOut(torch.zeros(1, 3, 40, 20, dtype=torch.uint8), torch.full((1, 40, 20), 76, dtype=torch.uint8))
+    answer = follow_body(Models(), np.zeros((1344, 768, 3), dtype=np.uint8), cut, "portrait", lambda _: None)
+    assert isinstance(answer, str) and "faint" in answer
+
+
 def test_without_access_to_the_body_model_the_video_is_made_without_it(monkeypatch: pytest.MonkeyPatch) -> None:
     def no_weights(_self: BodyModel) -> None:
         raise LocalEntryNotFoundError("not in the cache")

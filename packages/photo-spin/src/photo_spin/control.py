@@ -122,7 +122,7 @@ class ControlBranch(torch.nn.Module):
             point_slots(tensor_slots(self), [tensor.to(GPU, non_blocking=True) for tensor in self.host])
 
     def _after(self, *_: object) -> None:
-        self.streams = []
+        self.streams, self.video_indices, self.audio_indices = [], None, None
         if self.active and self.host:
             torch.cuda.synchronize()
             point_slots(tensor_slots(self), self.host)

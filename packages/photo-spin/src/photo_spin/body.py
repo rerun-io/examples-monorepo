@@ -59,8 +59,8 @@ class BodyModel:
             masks=torch.from_numpy(mask.copy())[None].cuda(),
         )
         model: torch.nn.Module = self.predictor.estimator.model
-        model.cuda()
         try:
+            model.cuda()
             person: Any = self.predictor(torch.from_numpy(picture.copy())[None].cuda(), found)
         finally:
             model.cpu()

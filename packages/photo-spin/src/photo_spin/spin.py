@@ -159,6 +159,8 @@ def follow_body(models: Models, reference: UInt8[ndarray, "ch cw 3"], cut: CutOu
     on_stage("Fitting a 3D body")
     alpha: Float32[ndarray, "h w"] = cut.alpha[0].numpy().astype(np.float32) / 255.0
     mask: Bool[ndarray, "ch cw"] = on_canvas(cut.rgb[0].permute(1, 2, 0).numpy(), alpha, orientation)[..., 3] > 128
+    if not mask.any():
+        return "the person in the cut-out is too faint"
     try:
         model: BodyModel = models.body
     except (GatedRepoError, LocalEntryNotFoundError):

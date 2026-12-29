@@ -93,7 +93,8 @@ def run(config: SpinConfig, models: Models, results: Results, on_stage: OnStage)
     key: VideoKey = config.key()
     steps: Steps = resolve(config.steps, results.done(key, config.steps))[0]
     todo: list[StepName] = [name for name in steps.on() if name not in results.done(key, steps)]
-    require_free_gpu(free_gpu_gb(), todo, follow=key.follow)
+    no_body: bool = isinstance(results.bodies.get((key.photo, config.orientation)), str)  # known from an earlier run
+    require_free_gpu(free_gpu_gb(), todo, follow=key.follow and not no_body)
     photo: UInt8[ndarray, "h w 3"] = np.asarray(ImageOps.exif_transpose(Image.open(config.image)).convert("RGB"))
     stem: str = f"{config.image.stem}-seed{config.seed}"
     config.output_dir.mkdir(parents=True, exist_ok=True)

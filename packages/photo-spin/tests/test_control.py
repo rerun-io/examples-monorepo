@@ -96,3 +96,4 @@ def test_the_branch_works_only_in_the_first_steps_of_each_video(small: tuple[Any
         with controlled(branch, [Control(torch.randn(TARGET, 96).double(), 1.0)], steps=1):
             first, second = transformer(**inputs)[0], transformer(**inputs)[0]
         assert not torch.equal(first, plain) and torch.equal(second, plain)
+        assert branch.video_indices is None and branch.audio_indices is None  # on the GPU they would stay there
