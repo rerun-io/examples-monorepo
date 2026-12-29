@@ -157,6 +157,23 @@ def free_gpu() -> None:
     torch.cuda.empty_cache()
 
 
+def jobs_ahead(locks: str, file: os.stat_result, pid: int) -> int | None:
+    """How many jobs hold a lock file or stand in its queue before process ``pid``; None when the kernel's list does not tell.
+
+    ``locks`` is ``/proc/locks``: the holder's line, then its waiters in the order of the queue, marked ``->``.
+    """
+    name: str = f"{os.major(file.st_dev):02x}:{os.minor(file.st_dev):02x}:{file.st_ino}"
+    queue: list[str] = [fields[-4] for line in locks.splitlines() if name in (fields := line.split())]
+    return queue.index(str(pid)) if str(pid) in queue else None
+
+
+def waiting_line(ahead: int | None) -> str:
+    """What the page says while a run waits."""
+    if not ahead:
+        return "Waiting for the GPU"
+    return f"Waiting for the GPU: {ahead} job{'s' if ahead > 1 else ''} ahead"
+
+
 @contextmanager
 def gpu_turn(lock: Path | None, say: Callable[[str], None]) -> Iterator[None]:
     """Hold the machine's GPU lock; while others have it, stand in its queue and say so.
@@ -172,7 +189,7 @@ def gpu_turn(lock: Path | None, say: Callable[[str], None]) -> Iterator[None]:
         queue: subprocess.Popen[bytes] = subprocess.Popen(["flock", "--exclusive", str(file)], pass_fds=[file])
         try:
             while queue.poll() is None:
-                say("Waiting for the GPU: another job has it")
+                say(waiting_line(jobs_ahead(Path("/proc/locks").read_text(), os.fstat(file), queue.pid)))
                 time.sleep(PUMP_SECONDS)
         finally:
             queue.kill()

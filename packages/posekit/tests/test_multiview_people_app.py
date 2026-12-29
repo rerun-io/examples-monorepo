@@ -123,12 +123,24 @@ def test_a_run_waits_for_the_gpu_and_frees_it_at_its_end(monkeypatch: pytest.Mon
     monkeypatch.setattr(app, "segment_live", quick)
     steps = app.run_app("rerun+http://nowhere", "data", "clip", ["rig_01/cam_00"], app.Config(gpu_lock=lock), page("mine"))
     waiting: list[str] = [str(next(steps)[1]) for _ in range(5)]
-    assert "Waiting for the GPU" in waiting[-1] and not quick.seen
+    assert "Waiting for the GPU: 1 job ahead" in waiting[-1] and not quick.seen
     os.close(other)
     assert str(list(steps)[-1][1]).startswith("Done")
     mine: int = os.open(lock, os.O_RDWR)
     fcntl.flock(mine, fcntl.LOCK_EX | fcntl.LOCK_NB)
     os.close(mine)
+
+
+def test_the_page_counts_the_jobs_ahead_of_it(tmp_path: Path) -> None:
+    file = os.stat(tmp_path)
+    name = f"{os.major(file.st_dev):02x}:{os.minor(file.st_dev):02x}:{file.st_ino}"
+    locks = f"""60: FLOCK  ADVISORY  WRITE 7 00:99:1 0 EOF
+61: FLOCK  ADVISORY  WRITE 100 {name} 0 EOF
+61: -> FLOCK  ADVISORY  WRITE 200 {name} 0 EOF
+61:  -> FLOCK  ADVISORY  WRITE 300 {name} 0 EOF
+"""
+    assert app.jobs_ahead(locks, file, 300) == 2
+    assert app.jobs_ahead(locks, file, 7) is None
 
 
 def test_stop_leaves_the_queue_for_the_gpu(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, clip: PeopleClip) -> None:
