@@ -518,3 +518,18 @@ def test_a_streamer_works_again_after_any_failure(kept: bool, half: int, uses: l
                 dit.release_buffers()
             assert [layer.weight.data_ptr() for layer in layers] == addresses
             assert all(len(layer._forward_pre_hooks) == len(layer._forward_hooks) == kept for layer in layers)
+
+
+@pytest.mark.parametrize("stopped_at", [0, 1, 3])
+def test_a_streamer_that_is_stopped_while_it_takes_hold_of_the_blocks_lets_go_of_them(monkeypatch: pytest.MonkeyPatch, stopped_at: int) -> None:
+    """The text encoder makes a streamer per caption on layers that stay loaded: a hook left on them would run in the next one."""
+    FakeCuda(monkeypatch)
+    blocks: torch.nn.ModuleList = torch.nn.ModuleList(torch.nn.Linear(4, 4, bias=False) for _ in range(4))
+
+    def stop(*_: object, **__: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(blocks[stopped_at], "register_forward_hook", stop)  # just after its first hook
+    with pytest.raises(KeyboardInterrupt):
+        BlockStreamer(blocks, (0, 1, 2, 3), torch.device("cpu"), wrap=False)
+    assert not any(block._forward_pre_hooks or block._forward_hooks for block in blocks)

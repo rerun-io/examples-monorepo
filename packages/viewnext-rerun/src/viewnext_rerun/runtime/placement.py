@@ -121,16 +121,16 @@ class BlockStreamer:
         self.copy_stream: torch.cuda.Stream = torch.cuda.Stream(device)
         self.position: dict[int, int] = {idx: p for p, idx in enumerate(streamed)}
         self.handles: list[RemovableHandle] = []
-        for idx in streamed:
-            self.handles.append(blocks[idx].register_forward_pre_hook(functools.partial(self._before, idx)))
-            # always_call: after a block raises, its parameters must point back at host memory, not at the shared GPU buffer.
-            self.handles.append(blocks[idx].register_forward_hook(functools.partial(self._after, idx), always_call=True))
-        if not lazy_buffers:
-            try:
+        try:
+            for idx in streamed:
+                self.handles.append(blocks[idx].register_forward_pre_hook(functools.partial(self._before, idx)))
+                # always_call: after a block raises, its parameters must point back at host memory, not at the shared GPU buffer.
+                self.handles.append(blocks[idx].register_forward_hook(functools.partial(self._after, idx), always_call=True))
+            if not lazy_buffers:
                 self.ensure_buffers()
-            except BaseException:
-                self.close()  # nobody gets this streamer, so nobody else can take its hooks off the blocks
-                raise
+        except BaseException:
+            self.close()  # nobody gets this streamer, so nobody else can take its hooks off the blocks
+            raise
 
     def ensure_buffers(self) -> None:
         """Allocate the GPU streaming slot buffers if absent and prefetch the initial blocks."""
