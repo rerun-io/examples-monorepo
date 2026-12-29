@@ -49,7 +49,8 @@ class RigTrackerConfig:
             sam2_config="configs/efficienttam/efficienttam_s_512x512.yaml", hypothesis="best", transient_hold=False, graph_capture="lazy"
         )
     )
-    """Mask model. EfficientTAM-S leaves far fewer body pixels without a mask than -Ti in close contact, for 1-2 ms a frame. The hold of a collapsed mask is off: it would show a stale mask when a person is suddenly hidden."""
+    """Mask model. EfficientTAM-S leaves far fewer body pixels without a mask than -Ti in close contact, for
+    1-2 ms a frame. The hold of a collapsed mask is off: it would show a stale mask when a person is suddenly hidden."""
     engine_px: int = 512
     """Side of the square the mask model sees: its own input size. It resizes any frame to that square itself, so the
     stretch loses nothing, and cameras of any size and shape share one batch."""
