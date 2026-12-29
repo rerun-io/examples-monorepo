@@ -87,10 +87,16 @@ def diffusers_tensors(name: str, tensor: Tensor) -> dict[str, Tensor]:
 
 
 def read_lora(lora: Lora) -> dict[str, LoraPair]:
-    """The pairs of a LoRA by the diffusers name of their layer."""
+    """The pairs of a LoRA by the diffusers name of their layer.
+
+    Raises:
+        ValueError: If the file has an alpha of its own and one per layer, or tensors that belong to no pair.
+    """
     with safe_open(lora.path, framework="pt") as file:
         alpha: str | None = (file.metadata() or {}).get("alpha")
         tensors: dict[str, Tensor] = {name: file.get_tensor(name) for name in file.keys()}  # noqa: SIM118 (not a dict)
+    if alpha is not None and any(name.endswith(".alpha") for name in tensors):
+        raise ValueError(f"{lora.path} has an alpha for the file and one per layer; which one counts is not known")
     if not any("transformer_blocks." in name or "refiner_blocks." in name for name in tensors):
         tensors = _convert_non_diffusers_minimax_h3_lora_to_diffusers(tensors)
     tensors = {name.removeprefix("transformer.").replace(".default.", "."): tensor for name, tensor in tensors.items()}

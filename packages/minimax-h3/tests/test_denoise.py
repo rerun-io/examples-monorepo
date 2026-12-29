@@ -67,19 +67,19 @@ def test_known_cells_come_back_unchanged(transformer: MiniMaxH3Transformer3DMode
 
 def test_a_known_patch_is_told_to_be_clean(transformer: MiniMaxH3Transformer3DModel, prompt: Prompt) -> None:
     """Whole known patches carry the time 0.999, half known ones the time of the step."""
-    frames: int = 5
-    keep: torch.Tensor = torch.zeros(2, HEIGHT, WIDTH, dtype=torch.bool)
+    frames: int = 22
+    keep: torch.Tensor = torch.zeros(7, HEIGHT, WIDTH, dtype=torch.bool)
     keep[0, :, :3] = True  # the first patch column whole, half of the second
     seen: list[torch.Tensor] = []
 
     def look(_module: torch.nn.Module, _args: object, kwargs: dict[str, torch.Tensor]) -> None:
         rows: torch.Tensor = kwargs["timestep"][kwargs["timestep_indices"]]
-        seen.append(rows[kwargs["video_indices"]].reshape(2, 2, 3))
+        seen.append(rows[kwargs["video_indices"]].reshape(7, 2, 3))
 
     hook = transformer.register_forward_pre_hook(look, with_kwargs=True)
     try:
         noise: Noise = Noise.draw(torch.Generator().manual_seed(5), frames, HEIGHT, WIDTH)
-        denoise(transformer, prompt, [], frames, noise, euler(Schedule.linear(2, 12.0)), Known(torch.zeros(24, 2, HEIGHT, WIDTH), keep))
+        denoise(transformer, prompt, [], frames, noise, euler(Schedule.linear(2, 12.0)), Known(torch.zeros(24, 7, HEIGHT, WIDTH), keep))
     finally:
         hook.remove()
     assert seen[0][0, 0].tolist() == pytest.approx([0.999, 0.0, 0.0], abs=1e-6)
@@ -89,10 +89,10 @@ def test_a_known_patch_is_told_to_be_clean(transformer: MiniMaxH3Transformer3DMo
 
 def test_the_same_seed_gives_the_same_video(transformer: MiniMaxH3Transformer3DModel, prompt: Prompt) -> None:
     """ER-SDE draws noise in every step; other work on the device must not change it."""
-    noise: Noise = Noise.draw(torch.Generator().manual_seed(5), 5, HEIGHT, WIDTH)
+    noise: Noise = Noise.draw(torch.Generator().manual_seed(5), 22, HEIGHT, WIDTH)
     steps = er_sde(Schedule.comfy_simple(3, 12.0))
     videos: list[torch.Tensor] = []
     for seed in (1, 1, 2):
         torch.randn(3)
-        videos.append(denoise(transformer, prompt, [], 5, noise, steps, seed=seed)[0])
+        videos.append(denoise(transformer, prompt, [], 22, noise, steps, seed=seed)[0])
     assert torch.equal(videos[0], videos[1]) and not torch.equal(videos[0], videos[2])

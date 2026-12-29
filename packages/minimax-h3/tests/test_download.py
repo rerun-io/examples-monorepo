@@ -17,7 +17,17 @@ def fetched(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[tuple[str, 
     monkeypatch.setenv("H3_MODELS", str(tmp_path / "models"))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     calls: list[tuple[str, str]] = []
-    monkeypatch.setattr(module, "snapshot_download", lambda repo, *, allow_patterns, **_: calls.extend((repo, pattern) for pattern in allow_patterns))
+
+
+    def download(repo: str, *, allow_patterns: list[str], local_dir: Path, **_: object) -> None:
+        for pattern in allow_patterns:
+            calls.append((repo, pattern))
+            path: Path = local_dir / pattern.replace("*", "some.file")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+
+    monkeypatch.setattr(module, "snapshot_download", download)
+    monkeypatch.setattr(module, "list_repo_files", lambda *_, **__: [pattern.replace("*", "some.file") for _, pattern in calls])
     return calls
 
 
@@ -33,6 +43,15 @@ def test_nothing_is_asked_for_twice(fetched: list[tuple[str, str]]) -> None:
     fetched.clear()
     fetch("fl2va", [])
     assert fetched == []
+
+
+def test_a_download_with_a_file_missing_is_not_ready(fetched: list[tuple[str, str]], monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Without a network ``snapshot_download`` returns the folder of a broken download, with only a warning."""
+    monkeypatch.setattr(module, "snapshot_download", lambda *_, **__: None)
+    monkeypatch.setattr(module, "list_repo_files", lambda *_, **__: ["README.md", "vae/model.safetensors"])
+    with pytest.raises(FileNotFoundError, match="vae/model.safetensors"):
+        fetch("fl2va", [])
+    assert not list((tmp_path / "models").glob("*.ready"))
 
 
 def test_a_prepared_transformer_needs_no_shards(fetched: list[tuple[str, str]]) -> None:

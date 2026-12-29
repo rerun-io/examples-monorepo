@@ -33,9 +33,11 @@ def sound(tokens: int, frame: float = 0.0) -> Condition:
 
 
 def test_frame_counts() -> None:
-    assert [whole_frames(n) for n in (1, 5, 6, 22, 23, 80, 107, 357)] == [5, 5, 22, 22, 39, 90, 107, 362]
-    assert [video_length(n) for n in (5, 22, 73, 107, 124, 634)] == [2, 7, 22, 32, 37, 187]
+    assert [whole_frames(n) for n in (1, 5, 6, 22, 23, 80, 107, 357)] == [22, 22, 22, 22, 39, 90, 107, 362]
+    assert [video_length(n) for n in (22, 73, 107, 124, 634)] == [7, 22, 32, 37, 187]
     assert [audio_length(n) for n in (22, 56, 73, 107, 124, 634)] == [37, 93, 122, 178, 207, 1057]
+    with pytest.raises(ValueError, match="not 5"):  # the VAE decodes no clip from its two latents
+        video_length(5)
 
 
 def test_person_removal_with_history_has_comfys_layout() -> None:

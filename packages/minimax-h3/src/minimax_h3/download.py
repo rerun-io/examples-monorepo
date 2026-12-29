@@ -4,7 +4,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from huggingface_hub import snapshot_download
+from huggingface_hub import list_repo_files, snapshot_download
+from huggingface_hub.utils import filter_repo_objects
 
 from minimax_h3.weights import H3Files, Task, is_prepared
 
@@ -75,7 +76,11 @@ def lora_path(snapshot: Snapshot) -> Path:
 
 
 def fetch(task: Task, loras: list[Snapshot]) -> None:
-    """Download what is missing for one transformer and its LoRAs."""
+    """Download what is missing for one transformer and its LoRAs.
+
+    Raises:
+        FileNotFoundError: If a file is still missing after the download.
+    """
     models: Path = models_dir()
     wanted: list[Snapshot] = [*SHARED, *loras]
     if not is_prepared(h3_files(task)):
@@ -85,6 +90,10 @@ def fetch(task: Task, loras: list[Snapshot]) -> None:
         if marker.is_file():
             continue
         print(f"{snapshot.repo_id}: {', '.join(snapshot.patterns)} -> {models / snapshot.folder}", flush=True)
+        needed: list[str] = list(filter_repo_objects(list_repo_files(snapshot.repo_id, revision=snapshot.revision), allow_patterns=list(snapshot.patterns)))
         snapshot_download(snapshot.repo_id, revision=snapshot.revision, allow_patterns=list(snapshot.patterns), local_dir=models / snapshot.folder)
+        # Without a network it returns the folder of a broken download, with only a warning.
+        if missing := [name for name in needed if not (models / snapshot.folder / name).is_file()]:
+            raise FileNotFoundError(f"{snapshot.repo_id}: the download is not complete, for example {missing[0]} is missing")
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.touch()

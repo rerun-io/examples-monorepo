@@ -96,6 +96,14 @@ def test_a_lora_with_minimax_names_covers_split_layers(tmp_path: Path) -> None:
     assert pairs[f"{block}.attn.to_q"][2] == 0.5
 
 
+def test_a_lora_with_two_kinds_of_alpha_is_refused(tmp_path: Path) -> None:
+    path: Path = tmp_path / "lora.safetensors"
+    layer: str = "blocks.0.attn.qkv_proj"
+    save_file({f"{layer}.lora_down.weight": torch.ones(4, 8), f"{layer}.lora_up.weight": torch.ones(21504, 4), f"{layer}.alpha": torch.tensor(2.0)}, path, metadata={"alpha": "2"})
+    with pytest.raises(ValueError, match="alpha"):
+        read_lora(Lora(path))
+
+
 def test_the_other_transformer_is_not_taken_for_this_one(tmp_path: Path) -> None:
     prepared: Path = tmp_path / "prepared.safetensors"
     files: H3Files = H3Files("fl2va", tmp_path, tmp_path, tmp_path, tmp_path, prepared)

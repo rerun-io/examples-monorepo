@@ -36,14 +36,14 @@ AUDIO_TAG: int = 2
 
 
 def whole_frames(frames: int) -> int:
-    """The smallest frame count that H3 can draw (17n + 5) and that holds ``frames``."""
-    return max(0, -(-(frames - 5) // CLIP_FRAMES)) * CLIP_FRAMES + 5
+    """The smallest frame count that H3 can draw (17n + 5, from 22 on) and that holds ``frames``."""
+    return max(1, -(-(frames - 5) // CLIP_FRAMES)) * CLIP_FRAMES + 5
 
 
 def video_length(frames: int) -> int:
     """Latent frames of ``17n + 5`` video frames."""
-    if frames < 5 or (frames - 5) % CLIP_FRAMES:
-        raise ValueError(f"H3 draws 17n + 5 frames, not {frames}.")
+    if frames < CLIP_FRAMES + 5 or (frames - 5) % CLIP_FRAMES:
+        raise ValueError(f"H3 draws 17n + 5 frames, 22 or more, not {frames}.")
     return (frames - 5) // CLIP_FRAMES * CLIP_TOKENS + 2
 
 

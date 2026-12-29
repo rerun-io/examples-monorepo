@@ -34,8 +34,8 @@ class VideoVae:
     @contextmanager
     def on_gpu(self) -> Generator[None]:
         """Keep the VAE on its device for the length of a ``with`` block; outside it waits in RAM."""
-        self.model.to(self.device)
         try:
+            self.model.to(self.device)
             yield
         finally:
             self.model.cpu()
