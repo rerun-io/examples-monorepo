@@ -32,6 +32,10 @@ DECODE_CHUNK: int = 15
 """Frames per camera and decoder call."""
 ENCODE_THREADS: int = 6
 """PNG encoders; zlib releases the GIL."""
+MIN_SUPPORT: float = 0.3
+"""Mean detector confidence over the clip (a miss counts 0) that an id seen by two or more cameras needs to be a person."""
+MIN_SUPPORT_ALONE: float = 0.6
+"""The same for an id that one camera sees."""
 LOG_CLOCKS: frozenset[str] = frozenset({"log_time", "log_tick"})
 """Clocks of the logging process, not of the data."""
 
@@ -171,6 +175,8 @@ class PeopleClip:
     """The people that remain."""
     table: UInt8[ndarray, "256"]
     """Pixel value of the run -> final pixel value: joined ids are renamed, dropped ones become background."""
+    doubtful: frozenset[int] = frozenset()
+    """Those of ``people`` that are more likely a thing, a limb or a picture (:func:`is_person`); callers leave them out unless a user keeps them."""
     timing: ClipTiming = field(default_factory=ClipTiming)
     """Cost."""
 
@@ -277,16 +283,22 @@ def segment_clip(source: ClipSource, tracker: RigPeopleTracker, *, frames: range
         if track is not None:
             kept: Float32[ndarray, "n 3"] = positions.setdefault(first, np.full_like(track, np.nan))
             positions[first] = np.where(np.isfinite(kept), kept, track)
-    people: dict[int, layer.PersonRecord] = {i: r for i, r in person_records(tracker.evidence, seen, names).items() if is_person(tracker.evidence[i])}
+    people: dict[int, layer.PersonRecord] = {i: r for i, r in person_records(tracker.evidence, seen, names).items() if tracker.evidence[i].hits}
+    doubtful: frozenset[int] = frozenset(i for i in people if not is_person(tracker.evidence[i]))
     table: UInt8[ndarray, "256"] = np.arange(256, dtype=np.uint8)
     for later, first in tracker.joined.items():
         table[later + 1] = first + 1
     for value in range(1, 256):
         if table[value] and int(table[value]) - 1 not in people:
             table[value] = 0
-    return PeopleClip(source, wanted, blobs, {i: p for i, p in positions.items() if i in people}, people, table, timing)
+    return PeopleClip(source, wanted, blobs, {i: p for i, p in positions.items() if i in people}, people, table, doubtful, timing)
 
 
 def is_person(evidence: Evidence) -> bool:
-    """Whether the detector's evidence over the clip supports a person rather than a thing."""
-    return evidence.hits > 0
+    """Whether the detector supports a person over the clip, rather than a mannequin, a machine or a loose limb.
+
+    Nothing here looks at motion, so somebody who stands still stays. The detector must be surer of a person whom no second
+    camera confirms.
+    """
+    support: float = evidence.score_sum / max(evidence.chances, 1)
+    return support >= (MIN_SUPPORT if len(evidence.cameras) > 1 else MIN_SUPPORT_ALONE)

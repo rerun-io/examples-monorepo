@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from posekit.multiview_people.clip import check_synchronized, person_records
+from posekit.multiview_people.clip import check_synchronized, is_person, person_records
 from posekit.multiview_people.rig_tracker import Evidence
 
 FRAME_NS: int = 33_333_333
@@ -24,3 +24,13 @@ def test_confidence_is_halved_for_a_person_of_one_camera() -> None:
     assert (records[0].confidence, records[1].confidence) == (0.9, 0.45)
     assert records[1].cameras == ("rig_02/cam_00",) and records[0].frames == 100
     assert person_records({0: Evidence(chances=10, hits=10, score_sum=9.0, cameras={0})}, {}, ["rig_01/cam_00"])[0].confidence == 0.9
+
+
+@pytest.mark.parametrize(
+    ("support", "cameras", "expected"),
+    [(0.77, 4, True), (0.7, 1, True), (0.51, 1, False), (0.42, 1, False), (0.4, 3, True), (0.19, 2, False)],
+    ids=["person", "person whom one camera sees", "mannequin", "machine", "person hidden much of the time", "loose legs"],
+)
+def test_the_detector_must_support_a_person_over_the_clip(support: float, cameras: int, expected: bool) -> None:
+    """Measured supports of the YOLO detector; a person is asked for more when no second camera confirms it."""
+    assert is_person(Evidence(chances=40, hits=40, score_sum=support * 40, cameras=set(range(cameras)))) is expected

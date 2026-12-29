@@ -37,6 +37,8 @@ class MultiviewPeopleConfig:
     """Clock on which the frames are read; the layer gets every clock of the videos."""
     register: bool = False
     """Register the layer on the catalog when it is written."""
+    keep_doubtful: bool = False
+    """Also write what is probably not a person: mannequins, machines, loose limbs."""
     tracker: RigTrackerConfig = field(default_factory=RigTrackerConfig)
     """Detector, identity and mask options."""
 
@@ -90,9 +92,10 @@ def write_layer(config: MultiviewPeopleConfig, dataset: DatasetEntry, segment: s
     tracker = RigPeopleTracker(len(source.cameras), config.tracker)
     end: int = source.n_frames if config.end is None else config.end
     clip: PeopleClip = segment_clip(source, tracker, frames=range(config.start, end))
-    path: Path = clip.write(config.output_dir.resolve() / f"{segment}.rrd", run)
-    for record in clip.people.values():
-        print(f"  {record.name}: {record.frames} frames, {len(record.cameras)} cameras, confidence {record.confidence:.2f}")
+    path: Path = clip.write(config.output_dir.resolve() / f"{segment}.rrd", run, without=() if config.keep_doubtful else clip.doubtful)
+    for person, record in clip.people.items():
+        note: str = "" if person not in clip.doubtful else ", probably not a person" + ("" if config.keep_doubtful else ": left out")
+        print(f"  {record.name}: {record.frames} frames, {len(record.cameras)} cameras, confidence {record.confidence:.2f}{note}")
     fps: float = len(clip.frames) / max(clip.timing.total, 1e-9)
     print(f"{fps:.1f} framesets/s ({fps * len(source.cameras):.0f} images/s): {clip.timing}")
     print(f"wrote {path} ({path.stat().st_size / 1e6:.1f} MB)")

@@ -81,6 +81,13 @@ def test_a_run_shows_progress_and_offers_the_people(monkeypatch: pytest.MonkeyPa
     assert slot_is_free()
 
 
+def test_what_is_probably_not_a_person_starts_unticked(monkeypatch: pytest.MonkeyPatch, clip: PeopleClip) -> None:
+    clip.doubtful = frozenset({1})
+    done = list(start(monkeypatch, QuickRun(clip)))[-1]
+    assert done[4]["value"] == [0]
+    assert [("probably not a person" in line, i) for line, i in done[4]["choices"]] == [(False, 0), (True, 1)]
+
+
 def test_a_run_without_a_segment_asks_for_one() -> None:
     (step,) = list(app.run_app("url", "data", None, [], app.Config(), page("mine")))
     assert "Choose" in str(step[1])

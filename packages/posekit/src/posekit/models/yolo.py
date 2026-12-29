@@ -18,7 +18,6 @@ from torch import Tensor
 from posekit.models.base import PersonDetector
 from posekit.predictions import BoxDetections, validate_frames_rgb
 
-
 WEIGHTS_REPO: str = "pablovela5620/mamma-streaming-data"
 """Hugging Face dataset with ``weights/yolo/<name>``; Ultralytics itself would download into the current directory."""
 

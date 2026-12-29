@@ -49,7 +49,7 @@ SEND_FRAMES: int = 15
 DESCRIPTION: str = (
     app_title("Multi-view People") + "\n\n"
     "Finds every person in synchronized cameras by itself and gives each one the same colour in all cameras and all frames. "
-    "**Choose a dataset and a segment, then press Run.** Afterwards hide what is not a person, and save the masks as a layer."
+    "**Choose a dataset and a segment, then press Run.** Afterwards tick the people to keep, and save the masks as a layer."
 )
 
 Update: TypeAlias = str | dict[str, object]
@@ -266,7 +266,7 @@ def segment_live(request: RunRequest, config: RigTrackerConfig, recording: rr.Re
 
 def send_final(recording: rr.RecordingStream, clip: PeopleClip) -> None:
     """Replace what changed at the end of the clip: images with joined or dropped ids, and the list of people."""
-    layer.log_people(recording, [c.name for c in clip.source.cameras], clip.people)
+    layer.log_people(recording, [c.name for c in clip.source.cameras], clip.people, clip.doubtful)
     for camera, name in enumerate(c.name for c in clip.source.cameras):
         changed: list[tuple[int, bytes]] = [
             (row, new) for row, blob in enumerate(clip.images[camera]) if (new := layer.relabel(blob, clip.table)) is not blob
@@ -353,8 +353,8 @@ def _run_in_turn(wanted: RunRequest, config: Config, stop: threading.Event) -> G
         return
     clip: PeopleClip = results[0]
     page = PageResult(clip, wanted.catalog_url, wanted.dataset, recording_id)
-    people: list[tuple[str, int]] = [(person_line(record), i) for i, record in clip.people.items()]
-    yield rest, f"Done in {seconds:.0f} s.", summary_table(clip, seconds), page, gr.update(choices=people, value=[i for _, i in people], visible=True)
+    people: list[tuple[str, int]] = [(person_line(record) + (" (probably not a person)" if i in clip.doubtful else ""), i) for i, record in clip.people.items()]
+    yield rest, f"Done in {seconds:.0f} s.", summary_table(clip, seconds), page, gr.update(choices=people, value=[i for _, i in people if i not in clip.doubtful], visible=True)
 
 
 def person_line(record: layer.PersonRecord) -> str:
@@ -368,7 +368,7 @@ def summary_table(clip: PeopleClip, seconds: float) -> str:
     fps: float = count / max(clip.timing.total, 1e-9)
     rows: list[tuple[str, str]] = [
         ("Segment", clip.source.segment),
-        ("People", str(len(clip.people))),
+        ("People", str(len(clip.people) - len(clip.doubtful))),
         ("Frames", f"{count} in {cameras} cameras"),
         ("Speed", f"{fps:.0f} frames/s for all cameras together ({fps * cameras:.0f} images/s)"),
         ("Elapsed", f"{seconds:.0f} s with loading"),
