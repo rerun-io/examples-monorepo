@@ -110,6 +110,31 @@ def test_photos_from_one_spot_keep_loopmaps_own_result() -> None:
     np.testing.assert_array_equal(scene.depth, start.depth)
 
 
+def test_unified_memory_mem_get_info_reports_host_available_only_on_integrated_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On integrated CUDA SoCs (e.g. DGX Spark), report cgroup-capped host_available; leave discrete GPUs untouched."""
+    gib: int = 2**30
+    orig_called: list[object] = []
+
+    def fake_mem_get_info(device: object = None) -> tuple[int, int]:
+        orig_called.append(device)
+        return (1 * gib, 128 * gib)
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", fake_mem_get_info)
+    monkeypatch.setattr("dsolve.compiler.host_memory.host_available", lambda: 40 * gib)
+
+    # Discrete GPU: context manager is a no-op.
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _dev: SimpleNamespace(is_integrated=0))
+    with dmap_refinement.unified_memory_mem_get_info("cuda"):
+        assert torch.cuda.mem_get_info() == (1 * gib, 128 * gib)
+
+    # Integrated GPU: reports cgroup-capped host_available and restores original function on exit.
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _dev: SimpleNamespace(is_integrated=1))
+    with dmap_refinement.unified_memory_mem_get_info("cuda"):
+        assert torch.cuda.mem_get_info() == (40 * gib, 128 * gib)
+    assert torch.cuda.mem_get_info is fake_mem_get_info
+
+
 class FakeRefiner:
     """Two 128 x 96 photos, 3 units apart, 6 units from a plane, with a focal length of 110 px (27.5 on the depth grid)."""
 
