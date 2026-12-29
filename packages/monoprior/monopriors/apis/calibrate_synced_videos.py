@@ -149,7 +149,7 @@ def main(config: CalibConfig) -> int:
             [cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB) for bgr in reader[idx]] for idx in calib_indices
         ]
         rig_cal = multiview_predictor.backend.refiner.calibrate_rig(
-            framesets, focal=config.predictor_config.dmap.focal
+            framesets, focal="held" if config.predictor_config.dmap.focal == "per-photo" else config.predictor_config.dmap.focal
         )
         k_per = [rig_cal.intrinsics[i] for i in range(len(mv))]
         w2c_per = [np.linalg.inv(rig_cal.world_T_cam[i]) for i in range(len(mv))]

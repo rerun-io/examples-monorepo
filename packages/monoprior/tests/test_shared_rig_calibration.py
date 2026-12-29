@@ -13,7 +13,7 @@ from dsolve import CameraRows  # noqa: E402
 from dsolve.geometry import se3_rows_from_matrix  # noqa: E402
 
 from monopriors.apis.calibrate_synced_videos import CalibConfig, sample_sync_indices  # noqa: E402
-from monopriors.models.multiview.dmap_refinement import RigCalibrationResult, solve_shared_rig_ba  # noqa: E402
+from monopriors.models.multiview.dmap_refinement import RigCalibrationResult, robust_average_rig, solve_shared_rig_ba  # noqa: E402
 from monopriors.models.multiview.multiview_predictor import MultiviewPredictorConfig  # noqa: E402
 
 
@@ -169,6 +169,67 @@ def test_solve_shared_rig_ba_recovers_poses_and_focals_across_moving_timestamps(
     b1_est = float(np.linalg.norm(result.world_T_cam[1, :3, 3] - result.world_T_cam[0, :3, 3]))
     b2_est = float(np.linalg.norm(result.world_T_cam[2, :3, 3] - result.world_T_cam[0, :3, 3]))
     assert (b2_est / b1_est) == pytest.approx(b2_true / b1_true, rel=5e-3)
+
+    # Also verify focal="held" locks intrinsics while still recovering poses accurately.
+    result_held: RigCalibrationResult = solve_shared_rig_ba(
+        ts_inputs,
+        cam_indices,
+        init_world_T_cam=poses_init,
+        init_intrinsics=ks_true,
+        image_size_wh=np.tile(np.array([[img_wh[0], img_wh[1]]], dtype=np.int64), (num_cams, 1)),
+        focal="held",
+        device="cpu",
+        max_iterations=40,
+    )
+    np.testing.assert_allclose(result_held.intrinsics, ks_true, atol=1e-9)
+    for c in range(num_cams):
+        angle_deg = float(np.degrees(Rotation.from_matrix(result_held.world_T_cam[c, :3, :3].T @ poses_true[c, :3, :3]).magnitude()))
+        assert angle_deg < 0.15
+
+
+def test_robust_average_rig_recovers_true_rig_across_sim3_gauges_and_outlier() -> None:
+    """Robust Sim(3)-aligned multi-timestamp averaging rejects an outlier timestamp and reduces noise."""
+    rng = np.random.default_rng(42)
+    num_cams = 4
+    poses_true: Float64[ndarray, "4 4 4"] = np.tile(np.eye(4, dtype=np.float64), (num_cams, 1, 1))
+    for c in range(num_cams):
+        poses_true[c, :3, :3] = Rotation.from_euler("yx", [15.0 * c - 22.5, 5.0 * (c % 2)], degrees=True).as_matrix()
+        poses_true[c, :3, 3] = np.array([0.8 * c, 0.2 * (c % 2), 0.15 * c])
+    ks_true: Float64[ndarray, "4 3 3"] = np.array(
+        [[[500.0 + 10.0 * c, 0.0, 320.0], [0.0, 500.0 + 10.0 * c, 240.0], [0.0, 0.0, 1.0]] for c in range(num_cams)],
+        dtype=np.float64,
+    )
+
+    n_ts = 11
+    poses_ts = np.zeros((n_ts, num_cams, 4, 4), dtype=np.float64)
+    ks_ts = np.zeros((n_ts, num_cams, 3, 3), dtype=np.float64)
+    for t in range(n_ts):
+        s_g = float(rng.uniform(0.5, 2.5))
+        r_g = Rotation.random(random_state=rng).as_matrix()
+        t_g = rng.uniform(-3.0, 3.0, size=3)
+        for c in range(num_cams):
+            noise_r = Rotation.from_rotvec(rng.normal(0.0, np.deg2rad(0.4), size=3)).as_matrix()
+            noise_t = rng.normal(0.0, 0.005, size=3)
+            poses_ts[t, c] = np.eye(4)
+            poses_ts[t, c, :3, :3] = r_g @ poses_true[c, :3, :3] @ noise_r
+            poses_ts[t, c, :3, 3] = s_g * (r_g @ (poses_true[c, :3, 3] + noise_t)) + t_g
+            ks_ts[t, c] = ks_true[c].copy()
+            f_noise = float(rng.normal(0.0, 2.0))
+            ks_ts[t, c, 0, 0] += f_noise
+            ks_ts[t, c, 1, 1] += f_noise
+    # Corrupt one outlier timestamp heavily.
+    poses_ts[5, 2, :3, 3] += np.array([4.0, -3.0, 2.0])
+    ks_ts[5, :, 0, 0] *= 2.0
+    ks_ts[5, :, 1, 1] *= 2.0
+
+    avg_poses, avg_ks = robust_average_rig(poses_ts, ks_ts)
+    np.testing.assert_allclose(avg_ks[:, 0, 0], ks_true[:, 0, 0], atol=2.5)
+    # Check pairwise baseline ratios match ground truth to < 0.3%.
+    b_true = np.linalg.norm(poses_true[:, None, :3, 3] - poses_true[None, :, :3, 3], axis=-1)
+    b_est = np.linalg.norm(avg_poses[:, None, :3, 3] - avg_poses[None, :, :3, 3], axis=-1)
+    tri = np.triu_indices(num_cams, k=1)
+    ratios = b_est[tri] / b_true[tri]
+    assert float(np.std(ratios) / np.mean(ratios)) < 0.003
 
 
 def test_sample_sync_indices_and_calib_config_validation(tmp_path) -> None:
