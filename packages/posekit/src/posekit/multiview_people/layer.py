@@ -4,7 +4,7 @@ The contract for a reader (a person remover above all):
 
 - ``<camera>/pinhole/pred/multiview_people/segmentation``: ``EncodedSegmentationImage``, lossless 8-bit PNG at the size of
   the video frame; 0 = background, ``n + 1`` = ``person_n``. One row for every video frame, on every clock of the video. A
-  frame that was not segmented (a run over a part, or a camera that is longer than the others) has no mask: that is not "nobody".
+  frame that was not segmented (a run over a part, or a camera that is longer than the others) has an empty blob: that is not "nobody".
 - ``AnnotationContext`` with the people's names and colours on ``<camera>/pinhole/pred/multiview_people``.
 - ``/world/pred/multiview_people/people/person_NN``: ``Points3D`` (centre of the body, metres), a row per frame, empty
   where fewer than two cameras see the person; static ``PersonRecord`` fields beside it.

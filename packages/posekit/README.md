@@ -351,8 +351,8 @@ The `people_masks` layer, on every clock of the videos:
 | `/world/<camera>/pinhole/pred/multiview_people` | `AnnotationContext`: names and colours |
 | `/world/pred/multiview_people/people/person_NN` | `Points3D`: centre of the body in metres, empty where fewer than two cameras see it; static `frames`, `cameras`, `confidence`, `doubtful` |
 
-A frame that was not segmented (a run over a part, or a camera that is longer than the others) has no mask, which is not
-the same as an image without people. The app writes a new file for every save.
+A frame that was not segmented (a run over a part, or a camera that is longer than the others) has an empty
+blob, which is not the same as an image without people. The app writes a new file for every save.
 
 `select_people` turns an id image into the mask of the people you choose:
 
