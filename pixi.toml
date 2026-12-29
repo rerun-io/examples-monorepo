@@ -1659,6 +1659,26 @@ cwd = "packages/vistadream"
 description = "Launch the VistaDream Gradio app: one photo in, a 3D Gaussian scene in an embedded Rerun viewer (needs the GPU)"
 
 # ═══════════════════════════════════════════════════════════════════════════
+# minimax-h3: the video model MiniMax H3 on one 32 GB GPU, for the tools that use it
+# ═══════════════════════════════════════════════════════════════════════════
+[feature.minimax-h3]
+platforms = ["linux-64"]
+
+[feature.minimax-h3.dependencies]
+python = "3.12.*"
+
+[feature.minimax-h3.pypi-dependencies]
+minimax-h3 = { path = "packages/minimax-h3", editable = true }
+# The MXFP8 layer (trtkit.mxfp8).
+trtkit = { path = "packages/trtkit", editable = true }
+# The transformer, the VAE and the functions that place its tokens; minimax_h3 imports private names of this version.
+diffusers = ">=0.43,<0.44"
+accelerate = "*"
+
+[feature.minimax-h3.activation.env]
+PACKAGE_DIR = "packages/minimax-h3"
+
+# ═══════════════════════════════════════════════════════════════════════════
 # pyvrs-viewer
 # ═══════════════════════════════════════════════════════════════════════════
 # Explicit platforms required — see AGENTS.md "Platforms & lockfile".
@@ -5252,6 +5272,8 @@ vistadream-dev = { features = [
     "dev",
     "ffmpeg",
 ], solve-group = "vistadream", no-default-feature = true }
+minimax-h3 = { features = ["common", "cuda", "minimax-h3", "torchcodec", "ffmpeg"], solve-group = "minimax-h3", no-default-feature = true }
+minimax-h3-dev = { features = ["common", "cuda", "minimax-h3", "dev", "torchcodec", "ffmpeg"], solve-group = "minimax-h3", no-default-feature = true }
 pyvrs-viewer = { features = [
     "common",
     "pyvrs-viewer",
