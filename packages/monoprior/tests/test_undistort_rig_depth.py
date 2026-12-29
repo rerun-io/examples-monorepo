@@ -1,0 +1,110 @@
+"""Synthetic distorted-camera tests for undistort_rig_views and remap_depth_to_original."""
+
+import cv2
+import numpy as np
+import pytest
+from jaxtyping import Bool, Float32, Float64, UInt8
+from numpy import ndarray
+
+from monopriors.models.rig_depth.dmap_rig import pinhole_intrinsics_from_rays
+from monopriors.models.rig_depth.undistort import (
+    DistortedCamera,
+    UndistortedRigViews,
+    remap_depth_to_original,
+    undistort_rig_views,
+)
+
+
+@pytest.mark.parametrize(
+    ("name", "coeffs"),
+    [
+        ("assembly101_bc5", np.array([-0.13, 0.12, 5e-5, -2e-4, -0.015], dtype=np.float64)),
+        (
+            "epfl_rational8",
+            np.array([0.53, -3.10, 6e-5, -2e-4, 1.85, 0.40, -2.88, 1.75], dtype=np.float64),
+        ),
+    ],
+)
+def test_distorted_camera_undistort_and_depth_back_mapping_preserves_3d_plane(
+    name: str, coeffs: Float64[ndarray, "k"]
+) -> None:
+    """Undistorting a synthetic distorted camera and mapping pinhole depth back recovers exact 3D depth."""
+    width, height = 160, 120
+    k_src: Float64[ndarray, "3 3"] = np.array(
+        [[95.0, 0.0, 80.5], [0.0, 95.0, 60.5], [0.0, 0.0, 1.0]], dtype=np.float64
+    )
+    cam = DistortedCamera(
+        k_matrix=k_src,
+        width=width,
+        height=height,
+        distortion_model="brown_conrady",
+        distortion_coeffs=coeffs,
+    )
+
+    # Known sloped 3D plane in camera frame: Z = 2.0 + 0.35 * X - 0.25 * Y
+    # => Z * (1 - 0.35 * rx + 0.25 * ry) = 2.0, where (rx, ry, 1) is the undistorted camera ray.
+    u_grid, v_grid = np.meshgrid(np.arange(width, dtype=np.float64), np.arange(height, dtype=np.float64), indexing="xy")
+    k_cv: Float64[ndarray, "3 3"] = k_src.copy()
+    k_cv[0, 2] -= 0.5
+    k_cv[1, 2] -= 0.5
+    pts_n12: Float64[ndarray, "n 1 2"] = np.stack((u_grid, v_grid), axis=-1).reshape(-1, 1, 2)
+    norm_orig: Float64[ndarray, "h w 2"] = np.asarray(
+        cv2.undistortPoints(pts_n12, k_cv, coeffs), dtype=np.float64
+    ).reshape(height, width, 2)
+    gt_depth_distorted: Float32[ndarray, "h w"] = (
+        2.0 / (1.0 - 0.35 * norm_orig[..., 0] + 0.25 * norm_orig[..., 1])
+    ).astype(np.float32)
+
+    # Paint a smooth synthetic colour pattern from the 3D ray coordinates.
+    rgb_distorted: UInt8[ndarray, "1 h w 3"] = np.clip(
+        np.stack(
+            [
+                128.0 + 80.0 * norm_orig[..., 0],
+                128.0 + 80.0 * norm_orig[..., 1],
+                128.0 + 40.0 * (gt_depth_distorted - 2.0),
+            ],
+            axis=-1,
+        ),
+        0,
+        255,
+    ).astype(np.uint8)[None]
+
+    undistorted: UndistortedRigViews = undistort_rig_views(rgb_distorted, [cam], alpha=0.0)
+
+    # Pinhole rays recovered from undistort_rig_views must match undistorted.k_pinhole exactly.
+    recovered_k: Float64[ndarray, "1 3 3"] = pinhole_intrinsics_from_rays(undistorted.rays)
+    np.testing.assert_allclose(recovered_k, undistorted.k_pinhole, atol=1e-3, rtol=1e-4)
+
+    # Ground-truth depth on the undistorted pinhole grid from the exact same 3D plane.
+    rx_p: Float64[ndarray, "h w"] = undistorted.rays[0, :, :, 0].astype(np.float64) / undistorted.rays[0, :, :, 2].astype(np.float64)
+    ry_p: Float64[ndarray, "h w"] = undistorted.rays[0, :, :, 1].astype(np.float64) / undistorted.rays[0, :, :, 2].astype(np.float64)
+    gt_depth_pinhole: Float32[ndarray, "1 h w"] = (2.0 / (1.0 - 0.35 * rx_p + 0.25 * ry_p)).astype(np.float32)[None]
+    conf_pinhole: Float32[ndarray, "1 h w"] = np.full((1, height, width), 12.5, dtype=np.float32)
+
+    mapped_depth, mapped_conf = remap_depth_to_original(
+        gt_depth_pinhole, undistorted, confidence_pinhole=conf_pinhole
+    )
+    assert mapped_conf is not None
+
+    valid: Bool[ndarray, "h w"] = mapped_depth[0] > 0.0
+    assert float(valid.mean()) > 0.55, f"{name}: too few valid back-mapped pixels ({valid.mean():.2f})"
+    err_m: Float32[ndarray, "n"] = np.abs(mapped_depth[0][valid] - gt_depth_distorted[valid])
+    assert float(np.median(err_m)) < 0.005, f"{name}: median back-map depth error {float(np.median(err_m)) * 1000:.2f} mm"
+    assert float(np.percentile(err_m, 95)) < 0.015
+    np.testing.assert_allclose(mapped_conf[0][valid], 12.5)
+    assert float(mapped_conf[0][~valid].max(initial=0.0)) == 0.0
+
+
+def test_pinhole_camera_is_exact_identity_in_undistort_and_remap() -> None:
+    width, height = 64, 48
+    k_src: Float64[ndarray, "3 3"] = np.array([[50.0, 0.0, 32.5], [0.0, 50.0, 24.5], [0.0, 0.0, 1.0]], dtype=np.float64)
+    cam = DistortedCamera(k_matrix=k_src, width=width, height=height, distortion_model="pinhole")
+    rgb: UInt8[ndarray, "1 h w 3"] = np.random.default_rng(0).integers(0, 256, size=(1, height, width, 3), dtype=np.uint8)
+    depth: Float32[ndarray, "1 h w"] = np.random.default_rng(1).uniform(0.5, 4.0, size=(1, height, width)).astype(np.float32)
+
+    undistorted: UndistortedRigViews = undistort_rig_views(rgb, [cam])
+    mapped_depth, _ = remap_depth_to_original(depth, undistorted)
+
+    np.testing.assert_array_equal(undistorted.images, rgb)
+    np.testing.assert_allclose(undistorted.k_pinhole[0], k_src)
+    np.testing.assert_array_equal(mapped_depth, depth)

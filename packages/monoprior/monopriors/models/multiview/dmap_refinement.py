@@ -10,13 +10,17 @@ Imported only by the ``dmap`` backend: ``recipes/dmap-src`` is installed in the 
 
 import gc
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Literal
 
 import cv2
+import dsolve
 import numpy as np
 import torch
-from dmap.config import Camera, Config
+from dmap.ba import DenseInputs
+from dmap.config import Camera, Compute, Config
 from dmap.matcher.backends.loopmap import LoopMap
 from dmap.matcher.weights import REGISTRY, Weights
 from dmap.pipeline.frontend import InitGeometry, TrunkTokens
@@ -25,8 +29,12 @@ from dmap.pipeline.reconstruct import aligned_start, camera_rows, matched_inputs
 from dmap.pipeline.resolution import resolve_scene
 from dmap.pipeline.scene import FrontEnd, fit_photos, load_front_end
 from dmap.pipeline.solve import pose_rows
+from dsolve import Camera as DsolveCamera
+from dsolve import Gauge, dense
 from dsolve.compiler.kernel.backend import cuda_arch, prepare_lowering
-from dsolve.geometry import matrix_from_se3_rows, se3_rows_from_matrix
+from dsolve.factors import CauchyLoss, Pixels, log_depth_prior
+from dsolve.geometry import SE3, AnchoredDepth, InvDepth, LogScale, matrix_from_se3_rows, se3_rows_from_matrix
+from dsolve.problem import CameraRows, Star
 from huggingface_hub import hf_hub_download
 from jaxtyping import Bool, Float32, Float64, Int64, UInt8
 from numpy import ndarray
@@ -36,9 +44,12 @@ from torch import Tensor
 from monopriors.models.multiview.multiview_predictor import LOOPMAP_CHECKPOINT_REVISION, LOOPMAP_REPO_ID, DMapFocal, UnsupportedPhotosError
 
 
-def dmap_config(focal: DMapFocal) -> Config:
+def dmap_config(focal: DMapFocal, *, memory: Literal["auto", "default", "lean", "offload"] = "auto", feature_cache_gib: float = 2.0) -> Config:
     """DMap's defaults, except that our cameras are pinholes and a free principal point drifts when there are few photos."""
-    return Config(camera=Camera(model="PINHOLE", principal_point="held", turn="off", sharing="per-image" if focal == "per-photo" else "auto"))
+    return Config(
+        camera=Camera(model="PINHOLE", principal_point="held", turn="off", sharing="per-image" if focal == "per-photo" else "auto"),
+        compute=Compute(memory=memory, feature_cache_gib=feature_cache_gib),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +80,196 @@ class RefinedCameras:
     """Pinhole intrinsics in pixels of LoopMap's depth grid."""
     depth: Float32[ndarray, "k grid_h grid_w"]
     """Solved depth on the match grid; 0 where there is none."""
+
+
+@dataclass(frozen=True, slots=True)
+class RigCalibrationResult:
+    """One shared static multi-camera rig solved jointly over multiple synchronized timestamps."""
+
+    world_T_cam: Float64[ndarray, "c 4 4"]
+    """Shared OpenCV camera-to-world poses in one up-to-scale world."""
+    intrinsics: Float64[ndarray, "c 3 3"]
+    """Shared pinhole intrinsics in full image pixels."""
+    image_size_wh: Int64[ndarray, "c 2"]
+    """Per-camera image dimensions ``(width, height)``."""
+    refined: Bool[ndarray, "c"]
+    """Whether each camera participated in the multi-timestamp shared-rig BA."""
+    num_timestamps: int
+    """Number of synchronized timestamps pooled into the shared-rig solve."""
+    initial_cost: float
+    """Robust objective cost before shared-rig BA."""
+    final_cost: float
+    """Robust objective cost after shared-rig BA."""
+
+
+def solve_shared_rig_ba(
+    timestamp_inputs: Sequence[DenseInputs],
+    camera_indices_per_timestamp: Sequence[Int64[ndarray, "_"]],
+    *,
+    init_world_T_cam: Float64[ndarray, "c 4 4"],
+    init_intrinsics: Float64[ndarray, "c 3 3"],
+    image_size_wh: Int64[ndarray, "c 2"],
+    focal: DMapFocal = "per-photo",
+    device: str = "cuda",
+    max_iterations: int = 30,
+) -> RigCalibrationResult:
+    """Solve ONE shared static multi-camera rig jointly across synchronized timestamps via ``dsolve``.
+
+    Each timestamp contributes strictly intra-timestamp dense correspondences and its own
+    per-view ``log_scale`` variable (absorbing LoopMap's per-call scale drift), while all
+    timestamps share one set of ``C`` camera poses and intrinsics.
+    """
+    if not timestamp_inputs or len(timestamp_inputs) != len(camera_indices_per_timestamp):
+        raise ValueError("solve_shared_rig_ba requires matching non-empty timestamp_inputs and camera indices")
+
+    num_cams: int = init_world_T_cam.shape[0]
+    if init_intrinsics.shape != (num_cams, 3, 3) or image_size_wh.shape != (num_cams, 2):
+        raise ValueError("init_world_T_cam, init_intrinsics, and image_size_wh must agree on camera count")
+
+    all_edges: list[Int64[ndarray, "e 2"]] = []
+    all_host: list[Int64[ndarray, "l"]] = []
+    all_px: list[Float64[ndarray, "l 2"]] = []
+    all_d0: list[Float64[ndarray, "l"]] = []
+    all_dff: list[Float64[ndarray, "l"]] = []
+    all_dconf: list[Float64[ndarray, "l"]] = []
+    all_uv: list[Float64[ndarray, "o 2"]] = []
+    all_cert: list[Float32[ndarray, "o"]] = []
+    pose_of_view_parts: list[Int64[ndarray, "v"]] = []
+    refined_mask: Bool[ndarray, "c"] = np.zeros(num_cams, dtype=bool)
+    view_offset: int = 0
+
+    for d_t, cam_ids in zip(timestamp_inputs, camera_indices_per_timestamp, strict=True):
+        n_views_t: int = d_t.n_views
+        if len(cam_ids) != n_views_t:
+            raise ValueError(f"camera_indices length {len(cam_ids)} != DenseInputs views {n_views_t}")
+        if len(d_t.edges) == 0 or len(d_t.host_of_pixel) == 0:
+            continue
+        pose_of_view_parts.append(np.asarray(cam_ids, dtype=np.int64))
+        refined_mask[cam_ids] = True
+        all_edges.append(np.asarray(d_t.edges, dtype=np.int64) + view_offset)
+        all_host.append(np.asarray(d_t.host_of_pixel, dtype=np.int64) + view_offset)
+        all_px.append(d_t.pixel_xy.detach().cpu().numpy() if torch.is_tensor(d_t.pixel_xy) else np.asarray(d_t.pixel_xy, dtype=np.float64))
+        all_d0.append(d_t.depth0.detach().cpu().numpy() if torch.is_tensor(d_t.depth0) else np.asarray(d_t.depth0, dtype=np.float64))
+        all_dff.append(d_t.depth_ff.detach().cpu().numpy() if torch.is_tensor(d_t.depth_ff) else np.asarray(d_t.depth_ff, dtype=np.float64))
+        all_dconf.append(d_t.depth_conf.detach().cpu().numpy() if torch.is_tensor(d_t.depth_conf) else np.asarray(d_t.depth_conf, dtype=np.float64))
+        all_uv.append(d_t.match_uv.detach().cpu().numpy() if torch.is_tensor(d_t.match_uv) else np.asarray(d_t.match_uv, dtype=np.float64))
+        all_cert.append(d_t.certainty.detach().cpu().numpy() if torch.is_tensor(d_t.certainty) else np.asarray(d_t.certainty, dtype=np.float32))
+        view_offset += n_views_t
+
+    if not all_edges:
+        raise ValueError("no valid intra-timestamp correspondences across the supplied timestamps")
+
+    pose_of_view: Int64[ndarray, "v_total"] = np.concatenate(pose_of_view_parts)
+    total_views: int = len(pose_of_view)
+    edges: Int64[ndarray, "e_total 2"] = np.concatenate(all_edges, axis=0)
+    host_of_pixel: Int64[ndarray, "l_total"] = np.concatenate(all_host, axis=0)
+    pixel_xy: Float64[ndarray, "l_total 2"] = np.concatenate(all_px, axis=0)
+    depth0: Float64[ndarray, "l_total"] = np.concatenate(all_d0, axis=0)
+    depth_ff: Float64[ndarray, "l_total"] = np.concatenate(all_dff, axis=0)
+    depth_conf: Float64[ndarray, "l_total"] = np.concatenate(all_dconf, axis=0)
+    match_uv: Float64[ndarray, "o_total 2"] = np.concatenate(all_uv, axis=0)
+    certainty: Float32[ndarray, "o_total"] = np.concatenate(all_cert, axis=0)
+
+    if focal == "shared":
+        shared_f: float = float(np.median(init_intrinsics[:, 0, 0]))
+        cam_params: Float64[ndarray, "1 4"] = np.array(
+            [[shared_f, shared_f, float(init_intrinsics[0, 0, 2]), float(init_intrinsics[0, 1, 2])]], dtype=np.float64
+        )
+        cam_sizes: Float64[ndarray, "1 2"] = image_size_wh[:1].astype(np.float64)
+        cam_of_view: Int64[ndarray, "v_total"] = np.zeros(total_views, dtype=np.int64)
+    else:
+        cam_params = np.column_stack(
+            [init_intrinsics[:, 0, 0], init_intrinsics[:, 1, 1], init_intrinsics[:, 0, 2], init_intrinsics[:, 1, 2]]
+        ).astype(np.float64)
+        cam_sizes = image_size_wh.astype(np.float64)
+        cam_of_view = pose_of_view.copy()
+
+    pb = dsolve.Problem("shared_rig_ba")
+    pose_var = pb.variables(
+        "pose",
+        SE3("world_from_cam"),
+        init=se3_rows_from_matrix(init_world_T_cam),
+        constant=~refined_mask,
+    )
+    cam_var = pb.variables(
+        "camera",
+        DsolveCamera("PINHOLE", free=("f",)),
+        init=CameraRows(cam_params, cam_sizes),
+        constant=None if focal == "shared" else ~refined_mask,
+    )
+    scale_var = pb.variables("log_scale", LogScale(), init=np.zeros(total_views, dtype=np.float64))
+    depth_var = pb.landmarks(
+        "depth",
+        AnchoredDepth(InvDepth()),
+        init=1.0 / np.maximum(depth0, 1e-4),
+        host=host_of_pixel,
+        pixel=pixel_xy,
+        bounds=dsolve.lower(1e-6),
+        ordered=True,
+    )
+    obs = Star(depth_var, edges=edges)
+    pb.add(
+        "reproj",
+        dense.Options.reprojection,
+        obs,
+        refs={
+            "host": pose_var[obs.host.map(pose_of_view)],
+            "target": pose_var[obs.target.map(pose_of_view)],
+            "host_camera": cam_var[obs.host.map(cam_of_view)],
+            "target_camera": cam_var[obs.target.map(cam_of_view)],
+        },
+        data={"uv": match_uv},
+        weight=(certainty, 1.0 / obs.views_per_host),
+        loss=CauchyLoss(a=Pixels(2.0), invalid="ceiling"),
+    )
+    depth_prior = dense.Options.depth_prior
+    assert depth_prior is not None
+    one = obs.hosts_only()
+    pb.add(
+        "depth_prior",
+        log_depth_prior(),
+        one,
+        refs={"scale": scale_var[one.host]},
+        data={"target": depth_ff},
+        weight=depth_prior.weight * depth_conf,
+        loss=depth_prior.loss,
+    )
+    pb.solver = dense.trust_region(
+        max_trust_region_radius=1e16,
+        max_num_iterations=max_iterations,
+        landmark_damping=1e-4,
+    )
+    pb.gauge = Gauge("first_frame_scale", "pose")
+
+    compiled = dsolve.compile(pb, device=device)  # pyrefly: ignore  # not-callable — dsolve re-exports compile() from _solve
+    with compiled.prepare(pb) as prepared:
+        solution = prepared.solve()
+
+    solved_rows: Float64[ndarray, "c 12"] = solution["pose"].detach().double().cpu().numpy().reshape(num_cams, 12)
+    solved_world_T_cam: Float64[ndarray, "c 4 4"] = _from_rows(solved_rows)
+    solved_cam_params: Float64[ndarray, "k 4"] = solution["camera"].detach().double().cpu().numpy().reshape(-1, 4)
+    solved_intrinsics: Float64[ndarray, "c 3 3"] = np.tile(np.eye(3, dtype=np.float64), (num_cams, 1, 1))
+    if focal == "shared":
+        f_val: float = float(solved_cam_params[0, 0])
+        solved_intrinsics[:, 0, 0] = f_val
+        solved_intrinsics[:, 1, 1] = f_val
+        solved_intrinsics[:, 0, 2] = init_intrinsics[:, 0, 2]
+        solved_intrinsics[:, 1, 2] = init_intrinsics[:, 1, 2]
+    else:
+        solved_intrinsics[:, 0, 0] = solved_cam_params[:, 0]
+        solved_intrinsics[:, 1, 1] = solved_cam_params[:, 1]
+        solved_intrinsics[:, 0, 2] = solved_cam_params[:, 2]
+        solved_intrinsics[:, 1, 2] = solved_cam_params[:, 3]
+
+    return RigCalibrationResult(
+        world_T_cam=solved_world_T_cam,
+        intrinsics=solved_intrinsics,
+        image_size_wh=image_size_wh.astype(np.int64),
+        refined=refined_mask,
+        num_timestamps=len(all_edges),
+        initial_cost=float(solution.summary.iterations[0].cost),
+        final_cost=float(solution.summary.final_cost),
+    )
 
 
 def _from_rows(rows: Float64[ndarray, "n 12"]) -> Float64[ndarray, "n 4 4"]:
@@ -242,6 +443,143 @@ class DMapRefiner:
             depth=depth[kept],
         )
         return combine(start, cameras)
+
+    def calibrate_rig(
+        self,
+        framesets: Sequence[list[UInt8[ndarray, "_ _ 3"]]],
+        *,
+        focal: DMapFocal = "per-photo",
+        memory: Literal["auto", "default", "lean", "offload"] = "lean",
+        max_iterations: int = 30,
+    ) -> RigCalibrationResult:
+        """Calibrate ONE shared static rig jointly over ``framesets`` (10-20 synchronized timestamps)."""
+        if not framesets:
+            raise ValueError("calibrate_rig requires at least one synchronized frameset")
+        num_cams: int = len(framesets[0])
+        if num_cams < 2:
+            raise UnsupportedPhotosError("DMap needs at least two cameras per timestamp")
+        if any(len(fs) != num_cams for fs in framesets):
+            raise ValueError("every frameset in calibrate_rig must contain the same number of cameras")
+
+        image_size_wh: Int64[ndarray, "c 2"] = np.array(
+            [[rgb.shape[1], rgb.shape[0]] for rgb in framesets[0]], dtype=np.int64
+        )
+        names: list[str] = [f"{index:06d}.bmp" for index in range(num_cams)]
+        ts_inputs: list[DenseInputs] = []
+        ts_cam_indices: list[Int64[ndarray, "_"]] = []
+        best_score: tuple[int, int] = (-1, -1)
+        best_poses: Float64[ndarray, "c 4 4"] | None = None
+        best_intrinsics: Float64[ndarray, "c 3 3"] | None = None
+        best_kept: Bool[ndarray, "c"] | None = None
+        per_ts_solved: list[tuple[Float64[ndarray, "c 4 4"], Float64[ndarray, "c 3 3"], Bool[ndarray, "c"]]] = []
+
+        for rgb_list in framesets:
+            with tempfile.TemporaryDirectory(prefix="dmap-calib-") as folder:
+                photos_dir: Path = Path(folder) / "photos"
+                photos_dir.mkdir()
+                for name, rgb in zip(names, rgb_list, strict=True):
+                    Image.fromarray(rgb).save(photos_dir / name)
+                scene = resolve_scene(dmap_config(focal, memory=memory), photo_headers(photos_dir))
+                canvas_wh: tuple[int, int] = scene.photos.frame.details()["canvas_wh"]
+                held_bytes: int = sum(
+                    tensor.nbytes for model in self._models.values() for tensor in (*model.parameters(), *model.buffers())
+                )
+                pipeline: PipelinePreset = fit_photos(
+                    scene.pipeline, LoopMapWithStart, [(num_cams, canvas_wh)], None, "cuda", held_bytes=held_bytes
+                )
+                front_end: FrontEnd = load_front_end(
+                    pipeline,
+                    trunk_weights=self._files.trunk,
+                    matcher_weights=self._files.matcher,
+                    refiner_weights=self._files.refiner,
+                    refiner_compile="fused",
+                    trunk=f"{__name__}:{LoopMapWithStart.__name__}",
+                    held=self._models,
+                )
+                trunk = front_end.trunk
+                assert isinstance(trunk, LoopMapWithStart)
+                try:
+                    inputs, _, _ = matched_inputs(front_end, pipeline, photos_dir, scene.photos, Path(folder), scene.known)
+                    result, _, kept, _ = register(inputs, pipeline.ba, scene.photos.sizes, print)
+                except ValueError as error:
+                    if str(error).startswith("No overlap"):
+                        continue
+                    raise
+                finally:
+                    trunk.start = None
+
+                cam_ids: Int64[ndarray, "_"] = np.array([names.index(name) for name in inputs.names], dtype=np.int64)
+                solved_rows_k: Float64[ndarray, "m 12"] = pose_rows(inputs, result)[1]
+                params_k: Float64[ndarray, "m 4"] = camera_rows(inputs, result).params[inputs.camera_of_view]
+                ts_pose: Float64[ndarray, "c 4 4"] = np.tile(np.eye(4, dtype=np.float64), (num_cams, 1, 1))
+                ts_k: Float64[ndarray, "c 3 3"] = np.tile(np.eye(3, dtype=np.float64), (num_cams, 1, 1))
+                ts_k[:, 0, 0] = image_size_wh[:, 0].astype(np.float64)
+                ts_k[:, 1, 1] = image_size_wh[:, 0].astype(np.float64)
+                ts_k[:, 0, 2] = 0.5 * image_size_wh[:, 0].astype(np.float64)
+                ts_k[:, 1, 2] = 0.5 * image_size_wh[:, 1].astype(np.float64)
+                ts_kept: Bool[ndarray, "c"] = np.zeros(num_cams, dtype=bool)
+                ts_pose[cam_ids[kept]] = _from_rows(solved_rows_k[kept])
+                for local_i in np.flatnonzero(kept):
+                    c_id: int = int(cam_ids[local_i])
+                    ts_k[c_id, 0, 0] = float(params_k[local_i, 0])
+                    ts_k[c_id, 1, 1] = float(params_k[local_i, 1])
+                    ts_k[c_id, 0, 2] = float(params_k[local_i, 2])
+                    ts_k[c_id, 1, 2] = float(params_k[local_i, 3])
+                    ts_kept[c_id] = True
+                per_ts_solved.append((ts_pose, ts_k, ts_kept))
+                score: tuple[int, int] = (int(kept.sum()), int(len(inputs.certainty)))
+                if score > best_score:
+                    best_score = score
+                    best_poses = ts_pose.copy()
+                    best_intrinsics = ts_k.copy()
+                    best_kept = ts_kept.copy()
+
+                # Move arrays to CPU immediately so multi-timestamp accumulation stays within 11 GB VRAM.
+                cpu_inputs = replace(
+                    inputs,
+                    pixel_rc=inputs._stored_rc,
+                    pixel_xy=inputs.pixel_xy.detach().cpu().numpy() if torch.is_tensor(inputs.pixel_xy) else inputs.pixel_xy,
+                    depth0=inputs.depth0.detach().cpu().numpy() if torch.is_tensor(inputs.depth0) else inputs.depth0,
+                    depth_ff=inputs.depth_ff.detach().cpu().numpy() if torch.is_tensor(inputs.depth_ff) else inputs.depth_ff,
+                    depth_conf=inputs.depth_conf.detach().cpu().numpy() if torch.is_tensor(inputs.depth_conf) else inputs.depth_conf,
+                    match_uv=inputs.match_uv.detach().cpu().numpy() if torch.is_tensor(inputs.match_uv) else inputs.match_uv,
+                    certainty=inputs.certainty.detach().cpu().numpy() if torch.is_tensor(inputs.certainty) else inputs.certainty,
+                )
+                ts_inputs.append(cpu_inputs)
+                ts_cam_indices.append(cam_ids)
+                del inputs, result
+                torch.cuda.empty_cache()
+
+        if best_poses is None or best_intrinsics is None or best_kept is None or not ts_inputs:
+            raise UnsupportedPhotosError("no timestamp had enough overlap to calibrate the rig")
+
+        # Fill any camera missing from the best single timestamp using another timestamp aligned via Sim(3).
+        if not best_kept.all():
+            for ts_pose, ts_k, ts_kept in per_ts_solved:
+                overlap: Bool[ndarray, "c"] = best_kept & ts_kept
+                missing_here: Bool[ndarray, "c"] = (~best_kept) & ts_kept
+                if int(overlap.sum()) >= 2 and missing_here.any():
+                    aligned_rows, _ = aligned_start(
+                        se3_rows_from_matrix(ts_pose), se3_rows_from_matrix(best_poses), overlap
+                    )
+                    aligned_mats: Float64[ndarray, "c 4 4"] = _from_rows(aligned_rows)
+                    best_poses[missing_here] = aligned_mats[missing_here]
+                    best_intrinsics[missing_here] = ts_k[missing_here]
+                    best_kept[missing_here] = True
+
+        # Unload front-end models before the pooled shared-rig BA to keep peak VRAM minimal.
+        self.unload()
+        torch.cuda.empty_cache()
+        return solve_shared_rig_ba(
+            ts_inputs,
+            ts_cam_indices,
+            init_world_T_cam=best_poses,
+            init_intrinsics=best_intrinsics,
+            image_size_wh=image_size_wh,
+            focal=focal,
+            device="cuda",
+            max_iterations=max_iterations,
+        )
 
     def to(self, device: str) -> None:
         """Move the loaded models; before the first call there are none."""
