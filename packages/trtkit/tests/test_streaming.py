@@ -379,6 +379,41 @@ def test_a_streamed_model_that_fails_leaves_the_gpu_and_works_next_time() -> Non
         assert torch.equal(model(x), expected)
 
 
+@pytest.mark.integration
+def test_a_streamed_model_works_after_ctrl_c() -> None:
+    """PyTorch calls no forward hook after a KeyboardInterrupt, so the next call has to clean up."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA GPU")
+    x: Tensor = torch.ones(4, 1024, device="cuda", dtype=torch.bfloat16)
+    model: Stack = Stack()
+    stream_model(model, model.blocks)
+    expected: Tensor = model(x)
+    before: int = torch.cuda.memory_allocated()
+
+    def interrupt(*_: object) -> None:
+        raise KeyboardInterrupt
+
+    hook = model.blocks[3].register_forward_pre_hook(interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        model(x)
+    hook.remove()
+    assert torch.equal(model(x), expected)
+    gc.collect()
+    assert torch.cuda.memory_allocated() == before
+
+
+@pytest.mark.parametrize("allocations", [0, 1])
+def test_a_model_that_does_not_fit_into_ram_keeps_no_hooks(monkeypatch: pytest.MonkeyPatch, allocations: int) -> None:
+    model: torch.nn.Module = torch.nn.Module()
+    blocks: torch.nn.ModuleList = torch.nn.ModuleList([torch.nn.Linear(4, 4), torch.nn.Linear(4, 4)])
+    model.add_module("blocks", blocks)
+    model.add_module("head", torch.nn.Linear(4, 4))
+    FakeCuda(monkeypatch).allocations = allocations
+    with pytest.raises(torch.OutOfMemoryError):
+        stream_model(model, blocks)
+    assert not any(module._forward_pre_hooks or module._forward_hooks for module in model.modules())
+
+
 def test_blocks_with_different_tensors_are_refused() -> None:
     model: torch.nn.Module = torch.nn.Module()
     blocks: torch.nn.ModuleList = torch.nn.ModuleList([torch.nn.Linear(4, 4), torch.nn.Linear(4, 5)])

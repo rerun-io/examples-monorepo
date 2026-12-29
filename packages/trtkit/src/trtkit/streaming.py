@@ -266,11 +266,13 @@ def stream_model(owner: torch.nn.Module, blocks: torch.nn.ModuleList) -> None:
     """Run ``owner`` on the GPU from now on, with ``blocks`` streamed and its other tensors moved as a whole.
 
     All weights move to packed pinned host memory. Between two calls the GPU holds nothing of the model, also after a call
-    that failed. Hooks that other code registers on ``owner`` later run while the weights are on the GPU.
+    that failed (after Ctrl-C, from the next call on). Pre-hooks that other code registers on ``owner`` later run while the
+    weights are on the GPU; forward hooks run after they have left.
 
     Args:
         owner: The model; its inputs must be on the GPU.
-        blocks: Blocks of ``owner`` with equal tensor layouts, which run in their order, each once per call.
+        blocks: Blocks of ``owner`` with equal tensor layouts, which run in their order, each once per call. A block must not
+            return its own weights or a view of them: the next block's weights overwrite them.
 
     Raises:
         ValueError: If the tensor layouts of the blocks differ.
@@ -278,11 +280,12 @@ def stream_model(owner: torch.nn.Module, blocks: torch.nn.ModuleList) -> None:
     device: torch.device = torch.device("cuda")
     in_blocks: set[int] = {id(module) for module in blocks.modules()}
     rest: list[tuple[torch.nn.Module, str, bool]] = [slot for slot in tensor_slots(owner) if id(slot[0]) not in in_blocks]
-    streamer: BlockStreamer = BlockStreamer(blocks, tuple(range(len(blocks))), device, wrap=False, lazy_buffers=True)
     host: list[torch.Tensor] = pack_pinned_tensors([slot_tensor(*slot) for slot in rest])
+    streamer: BlockStreamer = BlockStreamer(blocks, tuple(range(len(blocks))), device, wrap=False, lazy_buffers=True)
     point_slots(rest, host)
 
     def enter(_owner: torch.nn.Module, _args: tuple) -> None:
+        streamer.release_buffers()  # a call that Ctrl-C ended left them: PyTorch then skips `leave`
         point_slots(rest, [tensor.to(device, non_blocking=True) for tensor in host])
         streamer.ensure_buffers()
 
