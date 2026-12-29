@@ -10,7 +10,8 @@ Imported only by the ``dmap`` backend: ``recipes/dmap-src`` is installed in the 
 
 import gc
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
@@ -50,6 +51,38 @@ def dmap_config(focal: DMapFocal, *, memory: Literal["auto", "default", "lean", 
         camera=Camera(model="PINHOLE", principal_point="held", turn="off", sharing="per-image" if focal == "per-photo" else "auto"),
         compute=Compute(memory=memory, feature_cache_gib=feature_cache_gib),
     )
+
+
+@contextmanager
+def unified_memory_mem_get_info(device: torch.device | str = "cuda") -> Generator[None, None, None]:
+    """On integrated/unified-memory CUDA devices (e.g. DGX Spark GB10), report cgroup-capped ``MemAvailable``.
+
+    ``torch.cuda.mem_get_info`` returns Linux ``MemFree`` on unified-memory SoCs, ignoring
+    tens of GiB of reclaimable page cache and causing DMap/dsolve admission to falsely refuse
+    tiny scenes. On discrete GPUs (``is_integrated == 0``) this context manager is a no-op.
+    """
+    dev = torch.device(device)
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        yield
+        return
+    if not torch.cuda.get_device_properties(dev).is_integrated:
+        yield
+        return
+
+    from dsolve.compiler.host_memory import host_available
+
+    orig_mem_get_info = torch.cuda.mem_get_info
+
+    def _unified_mem_get_info(d: object = None) -> tuple[int, int]:
+        free, total = orig_mem_get_info(d)  # pyrefly: ignore  # bad-argument-type — passthrough to torch.cuda.mem_get_info
+        avail: int = int(host_available())
+        return max(int(free), min(avail, int(total))), int(total)
+
+    torch.cuda.mem_get_info = _unified_mem_get_info  # type: ignore[assignment]
+    try:
+        yield
+    finally:
+        torch.cuda.mem_get_info = orig_mem_get_info  # type: ignore[assignment]
 
 
 @dataclass(frozen=True, slots=True)
@@ -388,7 +421,7 @@ class DMapRefiner:
 
     def __call__(self, rgb_list: list[UInt8[ndarray, "_ _ 3"]], *, focal: DMapFocal) -> SceneGeometry:
         """Reconstruct the photos; when DMap links no two of them, this is LoopMap's own result and no camera is refined."""
-        with tempfile.TemporaryDirectory(prefix="dmap-photos-") as folder:
+        with unified_memory_mem_get_info("cuda"), tempfile.TemporaryDirectory(prefix="dmap-photos-") as folder:
             photos_dir: Path = Path(folder) / "photos"
             photos_dir.mkdir()
             names: list[str] = [f"{index:06d}.bmp" for index in range(len(rgb_list))]
@@ -474,7 +507,7 @@ class DMapRefiner:
         per_ts_solved: list[tuple[Float64[ndarray, "c 4 4"], Float64[ndarray, "c 3 3"], Bool[ndarray, "c"]]] = []
 
         for rgb_list in framesets:
-            with tempfile.TemporaryDirectory(prefix="dmap-calib-") as folder:
+            with unified_memory_mem_get_info("cuda"), tempfile.TemporaryDirectory(prefix="dmap-calib-") as folder:
                 photos_dir: Path = Path(folder) / "photos"
                 photos_dir.mkdir()
                 for name, rgb in zip(names, rgb_list, strict=True):
@@ -570,16 +603,17 @@ class DMapRefiner:
         # Unload front-end models before the pooled shared-rig BA to keep peak VRAM minimal.
         self.unload()
         torch.cuda.empty_cache()
-        return solve_shared_rig_ba(
-            ts_inputs,
-            ts_cam_indices,
-            init_world_T_cam=best_poses,
-            init_intrinsics=best_intrinsics,
-            image_size_wh=image_size_wh,
-            focal=focal,
-            device="cuda",
-            max_iterations=max_iterations,
-        )
+        with unified_memory_mem_get_info("cuda"):
+            return solve_shared_rig_ba(
+                ts_inputs,
+                ts_cam_indices,
+                init_world_T_cam=best_poses,
+                init_intrinsics=best_intrinsics,
+                image_size_wh=image_size_wh,
+                focal=focal,
+                device="cuda",
+                max_iterations=max_iterations,
+            )
 
     def to(self, device: str) -> None:
         """Move the loaded models; before the first call there are none."""

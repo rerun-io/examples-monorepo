@@ -370,10 +370,14 @@ class DMapRigDepthPredictor(BaseRigDepthPredictor):
         from dmap.pipeline.scene import FrontEnd, fit_photos, load_front_end, run_front_end
         from dsolve import Refused
 
-        from monopriors.models.multiview.dmap_refinement import LoopMapWithStart, SceneGeometry
+        from monopriors.models.multiview.dmap_refinement import (
+            LoopMapWithStart,
+            SceneGeometry,
+            unified_memory_mem_get_info,
+        )
 
         dev_str: str = str(self.device)
-        with tempfile.TemporaryDirectory(prefix="dmap-rig-photos-") as folder:
+        with unified_memory_mem_get_info(self.device), tempfile.TemporaryDirectory(prefix="dmap-rig-photos-") as folder:
             root: Path = Path(folder)
             photos_dir: Path = root / "photos"
             photos_dir.mkdir()
