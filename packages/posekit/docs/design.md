@@ -167,14 +167,16 @@ posekit (including Sapiens2 human pointmaps), scene-domain in monoprior.
 
 ### Explicit non-goals (stay in consumers / simplecv)
 
-Triangulation (weighted DLT, RANSAC, gating), cross-view association, temporal
-filtering/extrapolation, auto-calibration/BA, SMPL-X fitting, metric-scale
+Triangulation (weighted DLT, RANSAC, gating), temporal filtering/extrapolation, auto-calibration/BA, SMPL-X fitting, metric-scale
 estimation. These are *geometry glue*, not networks — Kineo, mamma, and mv-api
 each need different variants, and simplecv.ops already hosts triangulate.
 (Small pure-tensor helpers shared by consumers — edge-margin confidence
 modulation, per-view temporal median — can live in `posekit.ops` as composable
 functions on `Keypoints2d`. rtmlib's fork-only `MultiviewBodyTracker` stays in
 mv-api territory.)
+
+One exception: cross-view association of *people masks* lives here, in `posekit.multiview_people`. The mask engine must
+know who is who to prompt every camera, and mamma, the people app and the mask layer all need the same engine.
 
 ## 4. Model sources (where weights come from)
 
@@ -245,10 +247,9 @@ two call lines in `multiview_pose_estimator.py`. Plan:
 
 Already half-way there: `LandmarkEstimator` accepts a TRT engine, and posekit's
 `TensorRtRuntime(use_cuda_graph=True)` subsumes `MammaNetTrtRunner` 1:1. Plan:
-`MultiViewTracker.__init__` takes `detector` + `segmenter: VideoSegmenter` +
-`identity: IdentityEncoder`; `LandmarkEstimator` takes a
-`TopDownDenseLandmarks2d`. Then "run MAMMA with RF-DETR proposals" or "with
-SAM3 masks" is config, not a fork.
+`LandmarkEstimator` takes a `TopDownDenseLandmarks2d`. Done: `MultiViewTracker`
+moved to `posekit.multiview_people.reference_tracker` with its detector as a
+config, and mamma imports it.
 
 ## 7. Phasing
 

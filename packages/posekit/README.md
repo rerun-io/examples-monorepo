@@ -365,6 +365,16 @@ sometimes a real person far away or half hidden (a camera operator scores like a
 the app notes "maybe not a person" and you untick it; the CLI writes it with its mark, or leaves it out with
 `--drop-doubtful`. Motion plays no part, so a person who stands still is not doubtful for that.
 
+Known faults:
+
+- In close contact, a limb can get the other person's id, above all when both wear the same trousers: when one person
+  carries the other, the legs of the carrier can go to the carried person. For removing *all* people this does no harm;
+  for removing one person, check those frames.
+- Right after a crossing or a lift, a mask can be missing in one camera until a detection finds the person again.
+- A person whom only one camera sees gets a mask 10 frames after they appear (two detections must agree).
+- SAM 3 as detector (`tracker.detector:sam3-person-detector-config`) leaves fewer body pixels without a mask, but mixes
+  up ids more often in contact, runs at about half the speed and needs about 7 GB instead of 2.5 GB.
+
 ## 360 operator masks (FullCircle)
 
 `posekit.models.fullcircle` masks the person holding a 360 camera, the method of FullCircle
