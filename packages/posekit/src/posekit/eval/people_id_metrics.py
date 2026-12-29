@@ -29,6 +29,8 @@ class PeopleIdScores:
     """Mean IoU with the best-covering id over the found observations: mask quality apart from identity."""
     missed: int
     """Observations that no predicted id covers."""
+    missed_at: tuple[tuple[int, int, int, int], ...]
+    """``(camera, frame, reference id, visible reference pixels)`` of those observations."""
     wrong_id: int
     """Found observations under another id than the paired one."""
     wrong_at: tuple[tuple[int, int, int], ...]
@@ -63,8 +65,12 @@ def score_people_ids(predicted: UInt8[ndarray, "c f h w"], reference: UInt8[ndar
     pred_area: Int64[ndarray, "c f p"] = overlap.sum(axis=2)[:, :, 1:]
     hit: Int64[ndarray, "c f r p"] = overlap[:, :, 1:, 1:]
     visible: Bool[ndarray, "c f r"] = ref_area >= min_area_px
+
+    def missed_at(missed: Bool[ndarray, "c f r"]) -> tuple[tuple[int, int, int, int], ...]:
+        return tuple((int(c), int(f), int(r) + 1, int(ref_area[c, f, r])) for c, f, r in np.argwhere(missed))
+
     if n_pred == 1 or n_ref == 1:
-        return PeopleIdScores(int(visible.sum()), 0.0, 0.0, int(visible.sum()), 0, (), 0, 0, n_pred - 1)
+        return PeopleIdScores(int(visible.sum()), 0.0, 0.0, int(visible.sum()), missed_at(visible), 0, (), 0, 0, n_pred - 1)
     best: Int64[ndarray, "c f r"] = np.zeros((n_cameras, n_frames, n_ref - 1), dtype=np.int64)
     found: Bool[ndarray, "c f r"] = np.zeros_like(visible)
     for camera in range(n_cameras):
@@ -97,6 +103,7 @@ def score_people_ids(predicted: UInt8[ndarray, "c f h w"], reference: UInt8[ndar
         mean_iou=float(paired_iou[visible].mean()) if visible.any() else 0.0,
         mean_found_iou=float(found_iou[found].mean()) if found.any() else 0.0,
         missed=int((visible & ~found).sum()),
+        missed_at=missed_at(visible & ~found),
         wrong_id=int((found & (best != paired)).sum()),
         wrong_at=tuple((int(c), int(f), int(r) + 1) for c, f, r in np.argwhere(found & (best != paired))),
         switches=switches,
