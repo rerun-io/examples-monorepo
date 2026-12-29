@@ -41,7 +41,9 @@ def pose_m(x_m: float) -> Float64[ndarray, "4 4"]:
 class FakeModel:
     """Returns the true scene in its own units and in a world frame that is not the first camera's."""
 
-    def __init__(self, jitter_m: float = 0.0, turned_view: int | None = None, units_per_metre: float = UNITS_PER_METRE, alone: str | None = None, blind_view: int | None = None) -> None:
+    def __init__(self, jitter_m: float = 0.0, turned_view: int | None = None, units_per_metre: float = UNITS_PER_METRE, alone: str | None = None, blind_view: int | None = None, centre_px: tuple[float, float] = (WIDTH / 2, HEIGHT / 2)) -> None:
+        self.centre_px = centre_px
+        """The principal point that the model finds."""
         self.blind_view = blind_view
         """The model finds no depth in this photo."""
         self.jitter_m = jitter_m
@@ -72,7 +74,7 @@ class FakeModel:
             cam_T_world = np.linalg.inv(world @ pose)
             camera = PinholeParameters(
                 name=f"camera_{i}",
-                intrinsics=Intrinsics(camera_conventions="RDF", fl_x=FOCAL_PX, fl_y=FOCAL_PX, cx=WIDTH / 2, cy=HEIGHT / 2, width=WIDTH, height=HEIGHT),
+                intrinsics=Intrinsics(camera_conventions="RDF", fl_x=FOCAL_PX, fl_y=FOCAL_PX, cx=self.centre_px[0], cy=self.centre_px[1], width=WIDTH, height=HEIGHT),
                 extrinsics=Extrinsics(cam_R_world=cam_T_world[:3, :3], cam_t_world=cam_T_world[:3, 3]),
             )
             out.append(MultiviewPred(f"camera_{i}", np.zeros((HEIGHT, WIDTH, 3), np.uint8), depth, None, camera, valid_mask=valid, loopmap_only=self.alone))
@@ -144,9 +146,13 @@ def test_the_sky_that_moge_finds_gives_no_points() -> None:
         assert (lift.index // WIDTH >= 10).all()
 
 
-def test_the_camera_that_a_render_gets_is_the_one_from_the_field_of_view() -> None:
-    (first, _) = unpack_lifts(studio(FakeModel(), FakeMoge([1.0, 1.0])).reconstruct([photo()] * 2))
-    assert first.header["K"] == np.eye(3).tolist() and (first.header["width"], first.header["height"]) == (WIDTH, HEIGHT)
+@pytest.mark.parametrize("centre_px", [(WIDTH / 2, HEIGHT / 2), (WIDTH / 2 + 6, HEIGHT / 2 - 3)], ids=["centred", "off centre"])
+def test_the_camera_that_a_render_gets_puts_every_point_on_its_own_pixel(centre_px: tuple[float, float]) -> None:
+    (first, _) = unpack_lifts(studio(FakeModel(centre_px=centre_px), FakeMoge([1.0, 1.0])).reconstruct([photo()] * 2))
+    seen = first.points @ np.asarray(first.header["K"]).T
+    rows, columns = np.divmod(first.index.astype(np.int64), WIDTH)
+    np.testing.assert_allclose(seen[:, :2] / seen[:, 2:], np.stack([columns, rows], axis=1) + 0.5, atol=1e-3)
+    assert (first.header["width"], first.header["height"]) == (WIDTH, HEIGHT)
 
 
 def test_a_photo_without_any_depth_is_refused_by_number() -> None:

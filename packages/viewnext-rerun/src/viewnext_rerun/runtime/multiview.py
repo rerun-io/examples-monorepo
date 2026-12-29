@@ -95,15 +95,20 @@ def moge_over_model(lift: Lift, prediction: MultiviewPred) -> float | None:
 
 
 def own_points(lift: Lift, prediction: MultiviewPred, scale: float) -> Lift:
-    """The lift with the model's own depth times `scale`, for the pixels where the model has one and MoGe-2 sees a surface and no sky."""
+    """The lift with the model's own depth times `scale`, for the pixels where the model has one and MoGe-2 sees a surface and no sky.
+
+    The header's `K` becomes the model's too. MoGe-2's is centred and has square pixels; the model's need not be, and then a
+    render would see the photo and its points in two places.
+    """
     depth: Float32[ndarray, "h w"] = valid_depth(prediction) * np.float32(scale)
     kept: Bool[ndarray, "n"] = depth.reshape(-1)[lift.index] > 0
     index: UInt32[ndarray, "k"] = lift.index[kept]
     y, x = np.divmod(index.astype(np.int64), depth.shape[1])
-    K_33: Float32[ndarray, "3 3"] = np.array(prediction.pinhole_param.intrinsics.k_matrix, dtype=np.float32)
+    K: list[list[float]] = np.asarray(prediction.pinhole_param.intrinsics.k_matrix, dtype=np.float64).tolist()
+    K_33: Float32[ndarray, "3 3"] = np.array(K, dtype=np.float32)
     K_33[:2, 2] -= 0.5  # `unproject_selected_pixels` puts a pixel's centre at its index, the model at the index + 0.5
     points: Float32[ndarray, "k 3"] = unproject_selected_pixels(depth, K_33, np.eye(4, dtype=np.float32), y, x).astype(np.float32)
-    return Lift(header={**lift.header, "count": len(index)}, index=index, points=points, colors=lift.colors[kept])
+    return Lift(header={**lift.header, "K": K, "count": len(index)}, index=index, points=points, colors=lift.colors[kept])
 
 
 def field_of_view_deg(prediction: MultiviewPred) -> float:
@@ -224,7 +229,6 @@ class StudioMultiView:
             c2w[:3, 3] *= scene_scale
             size: list[int] = [prediction.depth_map.shape[1], prediction.depth_map.shape[0]]
             record = self.provenance(predictions, fov_x=fov_x, size=size, scene_scale=scene_scale)
-            # `K`, `width` and `height` stay as they are: with `c2w` they are what a render reads of the photo.
             placed.append(replace(own, header={**own.header, "model": self.name, "c2w": c2w.tolist(), "scale": 1.0, **record}))
         return pack_lifts(placed)
 
