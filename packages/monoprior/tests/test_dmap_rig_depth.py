@@ -296,3 +296,8 @@ def test_wide_angle_inward_rig_detector_triggers_for_90_deg_studio_cameras() -> 
         image_size_wh=np.tile(np.array([[80.0, 60.0]]), (3, 1)),
     )
     assert not _needs_wide_angle_calibrator(solved_par)
+
+    from monopriors.models.rig_depth.dmap_rig import _build_wide_angle_calibrator
+
+    cal = _build_wide_angle_calibrator()
+    assert callable(cal.prepare_pairs)
