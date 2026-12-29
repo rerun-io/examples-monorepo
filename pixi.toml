@@ -1677,6 +1677,48 @@ accelerate = "*"
 
 [feature.minimax-h3.activation.env]
 PACKAGE_DIR = "packages/minimax-h3"
+# photo-spin: one photo of a person to a turntable video with mattes
+# ═══════════════════════════════════════════════════════════════════════════
+[feature.photo-spin]
+platforms = ["linux-64"]
+
+[feature.photo-spin.dependencies]
+python = "3.12.*"
+# DMap behind LoopMap, for the 3D step.
+dmap-src = { path = "recipes/dmap-src" }
+
+[feature.photo-spin.pypi-dependencies]
+photo-spin = { path = "packages/photo-spin", editable = true }
+# The 3D step: monoprior's multi-view backend `dmap` (monopriors.models.multiview).
+monopriors = { path = "packages/monoprior", editable = true }
+sam3 = { path = "packages/sam3", editable = true }
+vggt = { git = "https://github.com/pablovela5620/vggt.git", rev = "5ed6ec88a951f27959f73bc72eb4b6dc7a028b0c" }
+# Keep in step with the loopmap pin in [feature.monoprior.pypi-dependencies]; dmap-src accepts only this commit.
+loopmap = { git = "https://github.com/facebookresearch/loopmap.git", rev = "7f1723b2d8b5a0f3895d989c10513406e456e738" }
+# BiRefNet's remote code imports these.
+timm = "*"
+kornia = ">=0.8,<0.9"
+einops = "*"
+
+[feature.photo-spin.activation.env]
+PACKAGE_DIR = "packages/photo-spin"
+
+[feature.photo-spin.tasks._photo-spin-download]
+cmd = "python tools/download.py"
+cwd = "packages/photo-spin"
+description = "Download the weights (95 GB, once) and the example photos"
+
+[feature.photo-spin.tasks.photo-spin]
+cmd = "python tools/run.py"
+depends-on = ["_photo-spin-download"]
+cwd = "packages/photo-spin"
+description = "Turn the person in one photo once around: video, cut-out video, RGBA frames and a Rerun recording"
+
+[feature.photo-spin.tasks.photo-spin-app]
+cmd = "python tools/gradio_app.py"
+depends-on = ["_photo-spin-download"]
+cwd = "packages/photo-spin"
+description = "Launch the photo-spin Gradio app: a photo of a person in, a turntable video in an embedded Rerun viewer out"
 
 # ═══════════════════════════════════════════════════════════════════════════
 # pyvrs-viewer
@@ -5274,6 +5316,8 @@ vistadream-dev = { features = [
 ], solve-group = "vistadream", no-default-feature = true }
 minimax-h3 = { features = ["common", "cuda", "minimax-h3", "torchcodec", "ffmpeg"], solve-group = "minimax-h3", no-default-feature = true }
 minimax-h3-dev = { features = ["common", "cuda", "minimax-h3", "dev", "torchcodec", "ffmpeg"], solve-group = "minimax-h3", no-default-feature = true }
+photo-spin = { features = ["common", "cuda", "photo-spin", "minimax-h3", "torchcodec", "ffmpeg"], solve-group = "photo-spin", no-default-feature = true }
+photo-spin-dev = { features = ["common", "cuda", "photo-spin", "minimax-h3", "dev", "torchcodec", "ffmpeg"], solve-group = "photo-spin", no-default-feature = true }
 pyvrs-viewer = { features = [
     "common",
     "pyvrs-viewer",
