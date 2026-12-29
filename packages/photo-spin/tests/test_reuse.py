@@ -42,6 +42,7 @@ def photo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         return small_scene(3)
 
     monkeypatch.setattr(run_module, "cut_out", cut_out)
+    monkeypatch.setattr(run_module, "follow_body", lambda *_: [])
     monkeypatch.setattr(run_module, "draw", lambda *_: torch.zeros(4, 3, 64, 64, dtype=torch.uint8))
     monkeypatch.setattr(run_module, "solve_scene", solve_scene)
     monkeypatch.setattr(run_module, "free_gpu_gb", lambda: 30.0)
@@ -143,3 +144,34 @@ def test_the_3d_file_holds_every_camera_in_few_chunks(tmp_path: Path) -> None:
     entities: set[str] = {str(chunk.entity_path) for chunk in chunks}
     assert len([entity for entity in entities if entity.startswith("/scene/cameras/")]) == 40
     assert len([chunk for chunk in chunks if str(chunk.entity_path) == "/depth"]) == 1
+
+
+def test_a_body_that_does_not_fit_gives_todays_video_and_one_line(photo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    drawn: list[object] = []
+    monkeypatch.setattr(run_module, "follow_body", lambda *_: "the 3D body does not fit the photo")
+    monkeypatch.setattr(run_module, "draw", lambda *values: drawn.append(values[-1]) or torch.zeros(4, 3, 64, 64, dtype=torch.uint8))
+    results: Results = Results()
+    result: RunResult = spin(photo, results, Steps(True, True, False, False))
+    assert "does not fit" in result.body_note and drawn == [[]]
+    assert spin(photo, results, Steps(True, True, False, False)).body_note == result.body_note
+
+
+def test_without_the_cut_out_no_body_is_asked_for_and_the_result_says_so(photo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def never(*_: object) -> None:
+        raise AssertionError
+
+    monkeypatch.setattr(run_module, "follow_body", never)
+    assert "background" in spin(photo, Results(), Steps(False, True, False, False)).body_note
+
+
+def test_another_seed_keeps_the_body_and_the_switch_makes_another_video(photo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    asked: list[int] = []
+    monkeypatch.setattr(run_module, "follow_body", lambda *_: asked.append(1) or [])
+    results: Results = Results()
+    steps: Steps = Steps(True, True, False, False)
+    spin(photo, results, steps)
+    spin(photo, results, steps, seed=2)
+    assert len(asked) == 1
+    with rr.RecordingStream("test"):
+        off: RunResult = run(SpinConfig(photo, photo.parent / "out", 1, follow_body=False, steps=steps), Models(), results, lambda _: None)
+    assert off.ran == ["video"] and off.body_note == ""

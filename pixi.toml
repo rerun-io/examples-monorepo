@@ -1686,6 +1686,10 @@ platforms = ["linux-64"]
 python = "3.12.*"
 # DMap behind LoopMap, for the 3D step.
 dmap-src = { path = "recipes/dmap-src" }
+# Renders the 3D body that the turntable follows (photo_spin.turntable).
+open3d = ">=0.19.0,<0.20"
+# posekit brings SAM2-streaming, which Hydra 1.4 rejects (as in [feature.posekit-body]); it also keeps omegaconf below 2.4.
+hydra-core = "<1.4"
 
 [feature.photo-spin.pypi-dependencies]
 photo-spin = { path = "packages/photo-spin", editable = true }
@@ -1702,11 +1706,14 @@ einops = "*"
 
 [feature.photo-spin.activation.env]
 PACKAGE_DIR = "packages/photo-spin"
+# The first feature's value wins: without these, posekit's typecheck settings would reach photo-spin-dev.
+PYREFLY_TARGET = "."
+PYREFLY_EXTRA_ARGS = ""
 
 [feature.photo-spin.tasks._photo-spin-download]
 cmd = "python tools/download.py"
 cwd = "packages/photo-spin"
-description = "Download the weights (95 GB, once) and the example photos"
+description = "Download the weights (109 GB, once) and the example photos"
 
 [feature.photo-spin.tasks.photo-spin]
 cmd = "python tools/run.py"
@@ -5316,8 +5323,8 @@ vistadream-dev = { features = [
 ], solve-group = "vistadream", no-default-feature = true }
 minimax-h3 = { features = ["common", "cuda", "minimax-h3", "torchcodec", "ffmpeg"], solve-group = "minimax-h3", no-default-feature = true }
 minimax-h3-dev = { features = ["common", "cuda", "minimax-h3", "dev", "torchcodec", "ffmpeg"], solve-group = "minimax-h3", no-default-feature = true }
-photo-spin = { features = ["common", "cuda", "photo-spin", "minimax-h3", "torchcodec", "ffmpeg"], solve-group = "photo-spin", no-default-feature = true }
-photo-spin-dev = { features = ["common", "cuda", "photo-spin", "minimax-h3", "dev", "torchcodec", "ffmpeg"], solve-group = "photo-spin", no-default-feature = true }
+photo-spin = { features = ["common", "cuda", "photo-spin", "minimax-h3", "posekit", "posekit-sam3d-body", "torchcodec", "ffmpeg"], solve-group = "photo-spin", no-default-feature = true }
+photo-spin-dev = { features = ["common", "cuda", "photo-spin", "minimax-h3", "posekit", "posekit-sam3d-body", "dev", "torchcodec", "ffmpeg"], solve-group = "photo-spin", no-default-feature = true }
 pyvrs-viewer = { features = [
     "common",
     "pyvrs-viewer",

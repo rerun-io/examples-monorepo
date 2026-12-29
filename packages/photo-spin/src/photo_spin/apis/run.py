@@ -18,16 +18,18 @@ from PIL import Image, ImageOps
 from simplecv.rerun_log_utils import RerunTyroConfig
 from simplecv.video_encoder import encode_h264
 
+from photo_spin.control import Control
 from photo_spin.h3 import FPS, OnStage
 from photo_spin.matte import CutOut, composite, cut_out
 from photo_spin.rerun_log import log_photo, log_reference, log_scene, log_video_part, save_scene
 from photo_spin.results import Made, Masks, Results, SceneFile, VideoKey
 from photo_spin.scene import Scene, solve_scene
-from photo_spin.spin import Models, Orientation, draw, free_gpu_gb, png, reference_picture, require_free_gpu
+from photo_spin.spin import Models, Orientation, draw, follow_body, free_gpu_gb, png, reference_picture, require_free_gpu
 from photo_spin.steps import StepName, Steps, plan_line, resolve
 
 WHITE: tuple[int, int, int] = (255, 255, 255)
 """Behind the person in the cut-out video."""
+NO_CUT_OUT: str = "it needs the photo without its background"
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,12 +44,14 @@ class SpinConfig:
     """Another seed gives another guess of the unseen side."""
     orientation: Orientation = "auto"
     """Shape of the video; auto takes the one that shows the person larger."""
+    follow_body: bool = True
+    """Let the video follow a 3D body (depth and pose), so that the person turns once, evenly. Needs the cut-out."""
     steps: Annotated[Steps, tyro.conf.arg(name="")] = field(default_factory=Steps)
     """The parts to run."""
 
     def key(self) -> VideoKey:
         """What decides whether a finished video can be used again."""
-        return VideoKey(hashlib.sha256(self.image.read_bytes()).hexdigest(), self.orientation, self.seed, self.steps.cut_out)
+        return VideoKey(hashlib.sha256(self.image.read_bytes()).hexdigest(), self.orientation, self.seed, self.steps.cut_out, self.follow_body and self.steps.cut_out)
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +64,8 @@ class RunResult:
     """The steps that were run; the others were ready or off."""
     note: str = ""
     """What to know about the 3D part; empty when it went well."""
+    body_note: str = ""
+    """Why the video follows no 3D body; empty if it does, or if that is switched off."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,7 +93,7 @@ def run(config: SpinConfig, models: Models, results: Results, on_stage: OnStage)
     key: VideoKey = config.key()
     steps: Steps = resolve(config.steps, results.done(key, config.steps))[0]
     todo: list[StepName] = [name for name in steps.on() if name not in results.done(key, steps)]
-    require_free_gpu(free_gpu_gb(), todo)
+    require_free_gpu(free_gpu_gb(), todo, follow=key.follow)
     photo: UInt8[ndarray, "h w 3"] = np.asarray(ImageOps.exif_transpose(Image.open(config.image)).convert("RGB"))
     stem: str = f"{config.image.stem}-seed{config.seed}"
     config.output_dir.mkdir(parents=True, exist_ok=True)
@@ -108,10 +114,22 @@ def run(config: SpinConfig, models: Models, results: Results, on_stage: OnStage)
         files[-1].write_bytes(png(cut, 0))
 
     if "video" in todo:
+        body: list[Control] | str = NO_CUT_OUT if config.follow_body else ""
+        picture: UInt8[ndarray, "ch cw 3"] = reference_picture(photo, None, config.orientation) if reference is None else reference
+        if key.follow:
+            if (key.photo, config.orientation) not in results.bodies:
+                results.add_body(
+                    key.photo, config.orientation, follow_body(models, picture, results.cuts[key.photo], config.orientation, on_stage)
+                )
+            body = results.bodies[key.photo, config.orientation]
+        controls, body_note = ([], body) if isinstance(body, str) else (body, "")
+        if body_note:
+            body_note = f"Without a 3D body to follow: {body_note}."
+            on_stage(body_note)
         if not models.video_model_loaded:
             on_stage("Loading the video model, only for the first video")
-        frames = draw(models.h3, reference_picture(photo, None, config.orientation) if reference is None else reference, config.seed, config.orientation, on_stage)
-        results.add_video(key, Made(frames, encode_h264(frames, FPS, config.output_dir / f"{stem}.mp4")))
+        frames = draw(models.h3, picture, config.seed, config.orientation, on_stage, controls)
+        results.add_video(key, Made(frames, encode_h264(frames, FPS, config.output_dir / f"{stem}.mp4"), body_note=body_note))
     made: Made | None = results.find(key, steps)
     if made is None:  # only the cut-out, or nothing
         return RunResult(files, todo)
@@ -149,8 +167,8 @@ def run(config: SpinConfig, models: Models, results: Results, on_stage: OnStage)
         shown.append("scene")
         log_scene(made.scene.scene, shown)
         files.append(made.scene.file)
-        return RunResult(files, todo, made.scene.scene.note)
-    return RunResult(files, todo)
+        return RunResult(files, todo, made.scene.scene.note, made.body_note)
+    return RunResult(files, todo, body_note=made.body_note)
 
 
 def main(config: RunConfig) -> None:
@@ -163,8 +181,10 @@ def main(config: RunConfig) -> None:
     steps, note = resolve(config.spin.steps, frozenset())
     if note:
         on_stage(note)
-    on_stage(plan_line(steps, frozenset(), video_model_loaded=False))
+    on_stage(plan_line(steps, frozenset(), video_model_loaded=False, new_body=config.spin.key().follow))
     result: RunResult = run(config.spin, Models(), Results(), on_stage)
     if result.note:
         on_stage(result.note)
+    if result.body_note:
+        on_stage(result.body_note)
     on_stage("Done: " + ", ".join(str(path) for path in result.files))

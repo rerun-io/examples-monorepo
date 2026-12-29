@@ -113,14 +113,30 @@ def models() -> Models:
 
 
 def fit_switches(
-    photo: str | None, seed: int | float, orientation: Orientation, cut_out: bool, video: bool, masks: bool, scene: bool, results: Results, switched_off: bool
+    photo: str | None,
+    seed: int | float,
+    orientation: Orientation,
+    cut_out: bool,
+    video: bool,
+    masks: bool,
+    scene: bool,
+    follow: bool,
+    results: Results,
+    switched_off: bool,
 ) -> tuple[bool, bool, bool, bool, str]:
     """After a change: the four switches, made to fit together, and what Spin would do now."""
     steps: Steps = Steps(cut_out, video, masks, scene)
-    key: VideoKey | None = None if photo is None else SpinConfig(Path(photo), seed=int(seed or 0), orientation=orientation, steps=steps).key()
+    key: VideoKey | None = (
+        None if photo is None else SpinConfig(Path(photo), seed=int(seed or 0), orientation=orientation, follow_body=follow, steps=steps).key()
+    )
     steps, note = resolve(steps, frozenset() if key is None else results.done(key, steps), switched_off)
+    if key is not None:
+        key = key._replace(cut_out=steps.cut_out, follow=follow and steps.cut_out)
     done = frozenset() if key is None else results.done(key, steps)  # which video counts depends on the switches
-    line: str = plan_line(steps, done, models().video_model_loaded)
+    new_body: bool = follow and steps.cut_out and (key is None or (key.photo, orientation) not in results.bodies)
+    line: str = plan_line(steps, done, models().video_model_loaded, new_body)
+    if follow and steps.video and not steps.cut_out:
+        line += " Without the cut-out the video follows no 3D body."
     return steps.cut_out, steps.video, steps.masks, steps.scene, f"{note} {line}".strip()
 
 
@@ -132,6 +148,7 @@ def run_app(
     video: bool,
     masks: bool,
     scene: bool,
+    follow: bool,
     page_results: Results,
     request: gr.Request,
 ) -> Generator[RunYield, None, None]:
@@ -149,7 +166,7 @@ def run_app(
         yield None, "Too many runs are waiting. Try again in a few minutes.", skip, skip
         return
     try:
-        yield from _run_in_turn(SpinConfig(Path(photo), seed=int(seed or 0), orientation=orientation, steps=steps), page_results, stop)
+        yield from _run_in_turn(SpinConfig(Path(photo), seed=int(seed or 0), orientation=orientation, follow_body=follow, steps=steps), page_results, stop)
     finally:
         SLOT.leave(request.session_hash, stop)  # a closed page ends this generator: its worker stops at the next step and frees the slot
 
@@ -219,6 +236,8 @@ def _run_in_turn(settings: SpinConfig, page_results: Results, stop: threading.Ev
     files: list[str] = [str(path) for path in results[0].files]
     ran: str = ", ".join(LABELS[name] for name in results[0].ran) or "nothing, all was ready"
     rows: list[tuple[str, str]] = [("Photo", config.image.name), ("Seed", str(config.seed)), ("Ran", ran), ("Elapsed", f"{seconds:.0f} s")]
+    if results[0].body_note:
+        rows.append(("3D body", results[0].body_note))
     if results[0].note:
         rows.append(("3D", results[0].note))
     summary: str = run_table(rows)
@@ -249,6 +268,9 @@ def build(examples: list[Path] | None = None) -> gr.Blocks:
                         with gr.Group(elem_id="parts"):
                             cut_out: gr.Checkbox = gr.Checkbox(label="1. Remove the background of the photo", value=True)
                             video: gr.Checkbox = gr.Checkbox(label="2. Make the spinning video", value=True)
+                            follow: gr.Checkbox = gr.Checkbox(
+                                label="Follow a 3D body (depth + pose)", value=True, info="For the video: one even turn. Needs part 1.", elem_id="follow-body"
+                            )
                             masks: gr.Checkbox = gr.Checkbox(label="3. Remove the background of the video", value=True)
                             scene: gr.Checkbox = gr.Checkbox(label="4. 3D: cameras, depth and points", value=True)
                         with gr.Accordion("More: seed and orientation", open=False):
@@ -272,7 +294,7 @@ def build(examples: list[Path] | None = None) -> gr.Blocks:
                 )
         page_results: gr.State = gr.State(Results())
         parts: list[gr.Checkbox] = [cut_out, video, masks, scene]
-        settings: list[gr.components.Component] = [photo, seed, orientation, *parts, page_results]
+        settings: list[gr.components.Component] = [photo, seed, orientation, *parts, follow, page_results]
         updates: dict[str, Any] = {"inputs": settings, "outputs": [*parts, status], "show_progress": "hidden", "queue": False}
         for part in parts:  # input: only the user's own changes, not ours
 
@@ -282,6 +304,7 @@ def build(examples: list[Path] | None = None) -> gr.Blocks:
             part.input(switched, **updates)
         for setting in (photo, seed, orientation):
             setting.change(lambda *values: fit_switches(*values, switched_off=False), **updates)
+        follow.input(lambda *values: fit_switches(*values, switched_off=False), **updates)
         run_button.click(  # the files of the last run go: this one can fail
             lambda: (gr.Tabs(selected="outputs"), "No result yet.", gr.update(value=None, visible=False)), outputs=[tabs, summary, files], queue=False
         ).then(

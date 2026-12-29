@@ -1,4 +1,4 @@
-"""The weights (95 GB) and the example photos, each from a pinned commit."""
+"""The weights (109 GB) and the example photos, each from a pinned commit."""
 
 import urllib.request
 from dataclasses import replace
@@ -22,6 +22,13 @@ BIREFNET: Snapshot = Snapshot(
     "e2bf8e4460fc8fa32bba5ea4d94b3233d367b0e4",
     ("BiRefNet_config.py", "birefnet.py", "config.json", "model.safetensors"),
 )
+CONTROL: Snapshot = Snapshot(
+    "MiniMax-H3-Fun-Controlnet-Union-2.0",
+    "alibaba-pai/MiniMax-H3-Fun-Controlnet-Union-2.0",
+    "7d2c95de2e351ed6a0b360af45f62daa04c26f88",
+    ("MiniMax-H3-Fun-Controlnet-Union-2.0.safetensors",),
+)
+"""The control branch, with which the video follows a 3D body."""
 
 EXAMPLES: dict[str, str] = {
     "dancer.jpg": "facebookresearch/sam-3d-body/184b11459dd1d14ca2fc037679766d2dc2f91ef7/notebook/images/dancing.jpg",
@@ -35,7 +42,7 @@ EXAMPLES_DIR: Path = Path(__file__).resolve().parents[3] / "data" / "examples"
 
 def main() -> None:
     """Fetch the weights and the examples that are missing."""
-    fetch("ref2va", [REF2V_TURBO, SOUND_VAE, BIREFNET])
+    fetch("ref2va", [REF2V_TURBO, SOUND_VAE, BIREFNET, CONTROL])
     for name, source in EXAMPLES.items():
         if not (EXAMPLES_DIR / name).is_file():
             with atomic_write(EXAMPLES_DIR / name) as partial:

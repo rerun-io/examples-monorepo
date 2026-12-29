@@ -7,6 +7,7 @@ from typing import NamedTuple
 from jaxtyping import UInt8
 from torch import Tensor
 
+from photo_spin.control import Control
 from photo_spin.matte import CutOut
 from photo_spin.scene import Scene
 from photo_spin.spin import Orientation
@@ -24,6 +25,8 @@ class VideoKey(NamedTuple):
     orientation: Orientation
     seed: int
     cut_out: bool
+    follow: bool
+    """Follow a 3D body; False without the cut-out, which it needs."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +56,8 @@ class Made:
     video: Path
     masks: Masks | None = None
     scene: SceneFile | None = None
+    body_note: str = ""
+    """Why the video follows no 3D body although it should; empty if it does."""
 
 
 @dataclass(slots=True)
@@ -65,12 +70,20 @@ class Results:
 
     cuts: dict[str, CutOut] = field(default_factory=dict)
     videos: dict[VideoKey, Made] = field(default_factory=dict)
+    bodies: dict[tuple[str, Orientation], list[Control] | str] = field(default_factory=dict)
+    """What :func:`photo_spin.spin.follow_body` said about a photo: a new seed does not ask again."""
 
     def add_cut(self, photo: str, cut: CutOut) -> None:
         """Keep a cut-out photo, and forget the oldest."""
         self.cuts[photo] = cut
         if len(self.cuts) > KEEP:
             del self.cuts[next(iter(self.cuts))]
+
+    def add_body(self, photo: str, orientation: Orientation, body: list[Control] | str) -> None:
+        """Keep the 3D body of a photo, and forget the oldest."""
+        self.bodies[photo, orientation] = body
+        if len(self.bodies) > KEEP:
+            del self.bodies[next(iter(self.bodies))]
 
     def add_video(self, key: VideoKey, made: Made) -> None:
         """Keep a video, and forget the oldest."""
@@ -79,9 +92,11 @@ class Results:
             del self.videos[next(iter(self.videos))]
 
     def find(self, key: VideoKey, steps: Steps) -> Made | None:
-        """The video for these settings. With the video step off, a video made with the other cut-out setting will do too."""
-        other: Made | None = None if steps.video else self.videos.get(key._replace(cut_out=not key.cut_out))
-        return self.videos.get(key, other)
+        """The video for these settings. With the video step off, a video made with other settings for the cut-out and the 3D body will do too."""
+        if key in self.videos or steps.video:
+            return self.videos.get(key)
+        others: list[VideoKey] = [key._replace(cut_out=cut_out, follow=follow) for cut_out, follow in ((True, True), (True, False), (False, False))]
+        return next((self.videos[other] for other in others if other in self.videos), None)
 
     def done(self, key: VideoKey, steps: Steps) -> frozenset[StepName]:
         """The steps that are ready for these settings."""

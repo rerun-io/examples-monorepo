@@ -11,6 +11,8 @@ REASONS: dict[StepName, str] = {"masks": "the masks need a video", "scene": "3D 
 SECONDS: dict[StepName, int] = {"cut_out": 2, "video": 70, "masks": 10, "scene": 30}
 """Measured on an RTX 5090, with the models loaded."""
 LOAD_VIDEO_MODEL_SECONDS: int = 40
+BODY_SECONDS: int = 75
+"""What following a 3D body adds to the first video of a photo."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,13 +56,13 @@ def resolve(steps: Steps, done: frozenset[StepName], switched_off: bool = False)
     return Steps(**{name: name in on for name in LABELS}), note[0].upper() + note[1:]
 
 
-def plan_line(steps: Steps, done: frozenset[StepName], video_model_loaded: bool) -> str:
-    """What Spin will do with these switches, and about how long it takes."""
+def plan_line(steps: Steps, done: frozenset[StepName], video_model_loaded: bool, new_body: bool = False) -> str:
+    """What Spin will do with these switches, and about how long it takes. ``new_body``: the video must first find a 3D body to follow."""
     if not steps.on():
         return "Switch on at least one part."
     todo: list[StepName] = [name for name in steps.on() if name not in done]
     ready: list[str] = [LABELS[name] for name in steps.on() if name in done]
-    line: str = "Spin will run: " + ", ".join(f"{LABELS[name]} {SECONDS[name]} s" for name in todo) + "." if todo else "Nothing to run."
+    line: str = "Spin will run: " + ", ".join(f"{LABELS[name]} {SECONDS[name] + (BODY_SECONDS if new_body and name == 'video' else 0)} s" for name in todo) + "." if todo else "Nothing to run."
     if "video" in todo and not video_model_loaded:
         line += f" The first video also loads its model, {LOAD_VIDEO_MODEL_SECONDS} s."
     return line + (f" Ready from before: {', '.join(ready)}." if ready else "")

@@ -47,7 +47,7 @@ def page(name: str) -> gr.Request:
 def start(monkeypatch: pytest.MonkeyPatch, quick: QuickRun, name: str = "mine") -> Generator[app.RunYield, None, None]:
     monkeypatch.setattr(app, "run", quick)
     monkeypatch.setattr(app, "PUMP_SECONDS", 0.02)
-    return app.run_app("person.jpg", 7, "landscape", False, True, False, False, Results(), page(name))
+    return app.run_app("person.jpg", 7, "landscape", False, True, False, False, True, Results(), page(name))
 
 
 def slot_is_free() -> bool:
@@ -63,7 +63,7 @@ def test_the_app_has_one_streaming_viewer() -> None:
 
 
 def test_a_run_without_a_photo_asks_for_one() -> None:
-    (step,) = list(app.run_app(None, 7, "auto", True, True, True, False, Results(), page("mine")))
+    (step,) = list(app.run_app(None, 7, "auto", True, True, True, False, True, Results(), page("mine")))
     assert step[1] == "Choose a photo first."
 
 
@@ -82,13 +82,13 @@ def test_a_run_takes_the_settings_shows_progress_and_offers_the_files(monkeypatc
 
 
 def test_a_run_with_everything_off_says_so() -> None:
-    (step,) = list(app.run_app("person.jpg", 7, "auto", False, False, False, False, Results(), page("mine")))
+    (step,) = list(app.run_app("person.jpg", 7, "auto", False, False, False, False, True, Results(), page("mine")))
     assert step[1] == "Switch on at least one part."
 
 
 def test_switching_3d_on_brings_what_it_needs_and_switching_the_video_off_takes_it_away() -> None:
-    assert app.fit_switches(None, 7, "auto", False, False, False, True, Results(), switched_off=False)[:4] == (False, True, True, True)
-    assert app.fit_switches(None, 7, "auto", True, False, True, True, Results(), switched_off=True)[:4] == (True, False, False, False)
+    assert app.fit_switches(None, 7, "auto", False, False, False, True, True, Results(), switched_off=False)[:4] == (False, True, True, True)
+    assert app.fit_switches(None, 7, "auto", True, False, True, True, True, Results(), switched_off=True)[:4] == (True, False, False, False)
 
 
 def test_stop_ends_the_run_and_frees_the_slot(monkeypatch: pytest.MonkeyPatch) -> None:
