@@ -321,3 +321,27 @@ def test_a_stranger_at_the_place_of_someone_who_left_gets_a_new_id() -> None:
     first: int = ids_of(step(identity, rig, 0, sightings, [{} for _ in RING]), who)[0].pop()
     sightings, who = see(rig, {1: (0.3, 0.2)})
     assert ids_of(step(identity, rig, 10, sightings, [{} for _ in RING]), who)[1] != {first}
+
+
+def test_a_spare_box_on_a_body_does_not_bring_someone_from_one_other_camera() -> None:
+    """Only camera 0 sees person 1. Person 0 walks into that ray, and in camera 2 the detector gives person 0 two boxes."""
+    rig = Rig(RING)
+    identity = RigIdentity(RigIdentityConfig())
+    near: Float64[ndarray, "2"] = np.array([0.2, 0.1])
+    away: Float64[ndarray, "2"] = near - RING[0, :2]
+    behind: tuple[float, float] = tuple((near + 0.8 * away / np.linalg.norm(away)).tolist())
+    hidden: set[tuple[int, int]] = {(0, 0), *((camera, 1) for camera in range(1, len(RING)))}
+    sideways: Float64[ndarray, "2"] = np.array([-away[1], away[0]]) / np.linalg.norm(away)
+    plan = IdentityPlan()
+    for frame, aside in ((0, 1.6), (10, 1.6), (20, 0.0)):  # person 0 walks into the ray
+        sightings, who = see(rig, {0: tuple((near + aside * sideways).tolist()), 1: behind}, hidden)
+        live = [{i: sightings[row].box_xyxy for row, i in plan.assigned.items() if sightings[row].camera == camera} for camera in range(len(RING))]
+        plan = step(identity, rig, frame, sightings, live)
+    ids: dict[int, int] = {person: found.pop() for person, found in ids_of(plan, who).items()}
+    assert ids[0] != ids[1]
+    live = live_boxes(plan, sightings, len(RING))
+    body: Sighting = next(s for s, person in zip(sightings, who, strict=True) if s.camera == 2 and person == 0)
+    spare: Sighting = replace(body, box_xyxy=body.box_xyxy + np.array([6.0, 4.0, 2.0, -8.0], np.float32), score=0.5)
+    spare = replace(spare, fan=rig.fan(2, spare.box_xyxy))
+    plan = step(identity, rig, 30, [*sightings, spare], live)
+    assert plan.assigned.get(len(sightings)) != ids[1]

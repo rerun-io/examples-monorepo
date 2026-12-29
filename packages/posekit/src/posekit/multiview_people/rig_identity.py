@@ -6,7 +6,8 @@ Between detection ticks the masks carry the ids. At a tick:
    place, mask and look creates swaps there (13-49 % wrong ids on hugging and ballroom boxes in simulation).
 2. It is released only when the masks of the *other* cameras put the person somewhere else, ``contradiction_ticks`` times
    in a row. That repairs a camera whose masks slid onto the wrong person once people part.
-3. A detection without a mask goes, by place, to a person whom another camera holds.
+3. A detection without a mask goes, by place, to a person whom another camera holds; if its box also shows somebody else,
+   two other cameras must hold that person.
 4. The other detections are grouped over the cameras by where their rays meet; no camera is a reference. A group is a
    person who was away from all cameras (by place while that is fresh, else by a look that clearly fits this person
    best), or a new one. Two cameras make a new person at once, one camera needs ``confirm_ticks``. A person of one camera
@@ -261,6 +262,8 @@ class RigIdentity:
         for p, person_id in enumerate(ids):
             for d, row in enumerate(rows):
                 fan: RayFan | None = sightings[row].fan
+                if row in plan.crowded and len(others[person_id]) < 2:
+                    continue  # the box also shows somebody else, and one ray crosses many bodies
                 distance: float | None = None if fan is None else self._held_distance_m(fan, others[person_id])
                 if distance is not None:
                     score[p, d] = self._score(distance, self._look(self.people[person_id], sightings[row]), age=0)
