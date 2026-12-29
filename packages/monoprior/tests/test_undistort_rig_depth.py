@@ -108,3 +108,52 @@ def test_pinhole_camera_is_exact_identity_in_undistort_and_remap() -> None:
     np.testing.assert_array_equal(undistorted.images, rgb)
     np.testing.assert_allclose(undistorted.k_pinhole[0], k_src)
     np.testing.assert_array_equal(mapped_depth, depth)
+
+
+def test_predict_distorted_undistorts_and_maps_depth_and_confidence_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DMapRigDepthPredictor.predict_distorted undistorts inputs, calls __call__, and remaps depth+conf back."""
+    import torch
+
+    from monopriors.models.rig_depth.base_rig_depth import RigDepthPrediction
+    from monopriors.models.rig_depth.dmap_rig import DistortedRigDepthPrediction, DMapRigDepthPredictor
+
+    width, height = 80, 60
+    k_src: Float64[ndarray, "3 3"] = np.array([[60.0, 0.0, 40.0], [0.0, 60.0, 30.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    cam = DistortedCamera(
+        k_matrix=k_src,
+        width=width,
+        height=height,
+        distortion_model="brown_conrady",
+        distortion_coeffs=np.array([-0.13, 0.12, 0.0, 0.0, 0.0], dtype=np.float64),
+    )
+    images: UInt8[ndarray, "2 h w 3"] = np.zeros((2, height, width, 3), dtype=np.uint8)
+    poses: Float64[ndarray, "2 4 4"] = np.tile(np.eye(4, dtype=np.float64), (2, 1, 1))
+    poses[1, 0, 3] = 0.5
+
+    predictor = object.__new__(DMapRigDepthPredictor)
+
+    def _fake_call(
+        self: DMapRigDepthPredictor,
+        imgs: UInt8[ndarray, "s h w 3"],
+        rays: Float32[ndarray, "s h w 3"],
+        cam_types: ndarray,
+        cam_T_ref: Float64[ndarray, "s 4 4"] | None,
+    ) -> RigDepthPrediction:
+        assert (cam_types == 1).all()
+        assert cam_T_ref is not None
+        s, h, w = imgs.shape[:3]
+        return RigDepthPrediction(
+            depth_m=torch.full((s, h, w), 2.5, dtype=torch.float32),
+            confidence=torch.full((s, h, w), 10.0, dtype=torch.float32),
+            mask=torch.ones((s, h, w), dtype=torch.float32),
+            scale=1.0,
+        )
+
+    monkeypatch.setattr(DMapRigDepthPredictor, "__call__", _fake_call)
+    out: DistortedRigDepthPrediction = predictor.predict_distorted(images, [cam, cam], poses, map_to_original=True)
+    assert out.depth_original_m is not None
+    assert out.confidence_original is not None
+    valid = out.depth_original_m > 0.0
+    assert float(valid.mean()) > 0.5
+    np.testing.assert_allclose(out.depth_original_m[valid], 2.5)
+    np.testing.assert_allclose(out.confidence_original[valid], 10.0)

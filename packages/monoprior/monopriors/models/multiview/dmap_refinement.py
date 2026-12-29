@@ -386,6 +386,7 @@ def solve_shared_rig_ba(
         landmark_damping=1e-4,
     )
     pb.gauge = Gauge("first_frame_scale", "pose")
+    assert pb.gauge is not None
 
     compiled = dsolve.compile(pb, device=device)  # pyrefly: ignore  # not-callable — dsolve re-exports compile() from _solve
     with compiled.prepare(pb) as prepared:
