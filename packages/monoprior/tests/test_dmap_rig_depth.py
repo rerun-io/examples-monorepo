@@ -262,3 +262,37 @@ def test_dmap_rig_predictor_rejects_missing_poses_and_fisheye_cam_types(monkeypa
 
     with pytest.raises(ValueError, match="at least two"):
         predictor(images[:1], rays[:1], np.array([1], dtype=np.int64), poses[:1])
+
+
+def test_wide_angle_inward_rig_detector_triggers_for_90_deg_studio_cameras() -> None:
+    """90-degree inward studio rigs (like FORM-HOI) trigger the wide-angle sigma calibrator."""
+    from scipy.spatial.transform import Rotation
+
+    from monopriors.models.rig_depth.dmap_rig import _needs_wide_angle_calibrator
+
+    # Four cameras at corners pointing inward at 90 degrees to each adjacent neighbour.
+    poses_inward: Float64[ndarray, "4 4 4"] = np.tile(np.eye(4, dtype=np.float64), (4, 1, 1))
+    for i, yaw_deg in enumerate((0.0, 90.0, 180.0, 270.0)):
+        poses_inward[i, :3, :3] = Rotation.from_euler("y", yaw_deg, degrees=True).as_matrix()
+        poses_inward[i, :3, 3] = -2.0 * poses_inward[i, :3, 2]
+    ks: Float64[ndarray, "4 3 3"] = np.tile(np.array([[100.0, 0.0, 40.0], [0.0, 100.0, 30.0], [0.0, 0.0, 1.0]]), (4, 1, 1))
+    size_wh: Float64[ndarray, "4 2"] = np.tile(np.array([[80.0, 60.0]]), (4, 1))
+    solved_inward = build_solved_cameras(
+        names=("0", "1", "2", "3"),
+        fixed_world_T_cam=poses_inward,
+        init_world_T_cam=poses_inward,
+        intrinsics=ks,
+        image_size_wh=size_wh,
+    )
+    assert _needs_wide_angle_calibrator(solved_inward)
+
+    # Parallel forward-facing cameras do NOT trigger the wide-angle override.
+    _, ks_par, poses_par = _synthetic_pinhole_rig(width=80, height=60, xs_m=(0.0, 0.4, 0.8))
+    solved_par = build_solved_cameras(
+        names=("0", "1", "2"),
+        fixed_world_T_cam=poses_par,
+        init_world_T_cam=poses_par,
+        intrinsics=ks_par,
+        image_size_wh=np.tile(np.array([[80.0, 60.0]]), (3, 1)),
+    )
+    assert not _needs_wide_angle_calibrator(solved_par)
