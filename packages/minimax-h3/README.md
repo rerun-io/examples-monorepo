@@ -19,7 +19,7 @@ with h3.vae.on_gpu():
 | `sampler` | Schedules, and samplers as lists of weights: `euler`, `res_multistep`, `er_sde`. |
 | `denoise` | The loop. `Known` cells of the target keep their values. |
 | `vae` | Videos of any length, 17 frames at a time. |
-| `weights`, `layers`, `streaming` | From the published files to 21 GB in RAM, of which 2 GB are on the GPU. |
+| `weights`, `layers` | From the published files to 21 GB in RAM; `trtkit.streaming` brings the blocks to the GPU, 2 GB at a time. |
 | `model`, `download` | Everything together; pinned commits. |
 
 ## What to know

@@ -23,9 +23,9 @@ from simplecv.catalog_layers import atomic_write
 from torch import Tensor
 from transformers import AutoConfig, Qwen3VLForConditionalGeneration
 from trtkit.mxfp8 import Mxfp8Linear
+from trtkit.streaming import stream_model
 
 from minimax_h3.layers import Int8Embedding, LoraLinear, LowRankLinear, Nvfp4Linear
-from minimax_h3.streaming import BlockStreamer
 
 GPU: torch.device = torch.device("cuda")
 Task: TypeAlias = Literal["fl2va", "ref2va"]
@@ -242,7 +242,7 @@ def load_transformer(files: H3Files, loras: list[Lora]) -> MiniMaxH3Transformer3
     model: MiniMaxH3Transformer3DModel = transformer_shell(json.loads(files.transformer_config.read_text()))
     model.load_state_dict(load_file(files.prepared), strict=True, assign=True)
     attach_loras(model, loras)
-    BlockStreamer(model, model.transformer_blocks)
+    stream_model(model, model.transformer_blocks)
     return model.eval().requires_grad_(False)
 
 
@@ -273,8 +273,8 @@ def load_prompt_encoder(files: H3Files) -> Qwen3VLForConditionalGeneration:
         if not name.endswith("comfy_quant")
     }
     model.load_state_dict(weights, strict=True, assign=True)
-    del weights  # the streamer below replaces the tensors one by one
+    del weights  # the lines below move the tensors to pinned memory
     config.text_config.num_hidden_layers = 51  # diffusers takes hidden state 50 only from a deeper model
-    BlockStreamer(language, language.layers)
-    BlockStreamer(visual, visual.blocks)
+    stream_model(language, language.layers)
+    stream_model(visual, visual.blocks)
     return model.eval().requires_grad_(False)

@@ -16,11 +16,11 @@ from numpy import ndarray
 from PIL import Image
 from torch import Tensor
 from transformers import AutoTokenizer, Qwen3VLProcessor
+from trtkit.streaming import release_pinned
 
 from minimax_h3.denoise import Prompt
 from minimax_h3.layers import LoraLinear
 from minimax_h3.layout import FPS
-from minimax_h3.streaming import release_pinned
 from minimax_h3.vae import VideoVae
 from minimax_h3.weights import GPU, H3Files, Lora, load_prompt_encoder, load_transformer
 
