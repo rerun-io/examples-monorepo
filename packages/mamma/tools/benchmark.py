@@ -14,14 +14,14 @@ from pathlib import Path
 
 import numpy as np
 import tyro
+from posekit.multiview_people.reference_tracker import TrackerConfig
 from simplecv.rerun_log_utils import RerunTyroConfig
 
 from mamma.datasets.mamma_npz import load_mamma_sequence
 from mamma.datasets.sequence import MultiViewSequence
 from mamma.engine.pipeline import StreamingPipeline, build_streaming_pipeline
-from mamma.engine.presets import PresetName, get_preset
+from mamma.engine.presets import PresetName, get_preset, mamma_tracker
 from mamma.fitting.window_fitter import FitterConfig
-from mamma.tracking.tracker import TrackerConfig
 
 
 @dataclass
@@ -32,7 +32,7 @@ class BenchmarkConfig:
     preset: PresetName | None = None
     """When set ('quality'|'fast'), overrides tracker/fitter/resize/hires_crops
     AND gate_realtime_fraction with that preset's operating point."""
-    tracker: TrackerConfig = field(default_factory=lambda: TrackerConfig(expected_subjects=1))
+    tracker: TrackerConfig = field(default_factory=lambda: mamma_tracker(expected_subjects=1))
     """Tracker settings."""
     fitter: FitterConfig = field(default_factory=FitterConfig)
     """Fitter settings."""

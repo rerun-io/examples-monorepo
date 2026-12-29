@@ -23,14 +23,30 @@ regardless of operating point.
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from posekit.models import YoloDetectorConfig
+from posekit.multiview_people.reference_tracker import TrackerConfig
+
 from mamma.fitting.window_fitter import FitterConfig
-from mamma.tracking.tracker import TrackerConfig
 
 PresetName = Literal["quality", "fast"]
+
+
+def mamma_tracker(expected_subjects: int | None = None) -> TrackerConfig:
+    """The tracker configuration MAMMA runs by default, on the package's downloaded weights (paths from ``packages/mamma``).
+
+    The detector is YOLOv12-X (Pablo, 2026-11-21): RT-DETRv2-R50 re-detects faster and matches it on single-person clips,
+    but its weak background boxes scramble a bootstrap whose subject count is inferred.
+    """
+    return TrackerConfig(
+        sam2_checkpoint=Path("data/weights/efficienttam/efficienttam_ti.pt"),
+        detector=YoloDetectorConfig(weights=Path("data/weights/yolo/yolo12x.pt")),
+        expected_subjects=expected_subjects,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,10 +82,10 @@ def quality_preset(expected_subjects: int | None = 1) -> PipelinePreset:
     """
     return PipelinePreset(
         name="quality",
-        tracker=TrackerConfig(
+        tracker=dataclasses.replace(
+            mamma_tracker(expected_subjects),
             sam2_config="configs/sam2.1/sam2.1_hiera_s.yaml",
             sam2_checkpoint=Path("data/weights/sam2/sam2.1_hiera_small.pt"),
-            expected_subjects=expected_subjects,
             redetect_interval=45,
             reprompt_alive_on_routine=True,
             transient_hold=True,
@@ -98,8 +114,8 @@ def fast_preset(expected_subjects: int | None = 1) -> PipelinePreset:
     """
     return PipelinePreset(
         name="fast",
-        tracker=TrackerConfig(
-            expected_subjects=expected_subjects,
+        tracker=dataclasses.replace(
+            mamma_tracker(expected_subjects),
             redetect_interval=45,
             reprompt_alive_on_routine=True,
             transient_hold=True,

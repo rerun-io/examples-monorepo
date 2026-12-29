@@ -13,6 +13,8 @@ from pathlib import Path
 
 import torch
 from jaxtyping import UInt8
+from posekit.multiview_people.reference_tracker import MultiViewTracker, TrackerConfig
+from posekit.multiview_people.tracks import CameraTracks
 from simplecv.ops.gpu_image import area_downscale_uint8
 from simplecv.video_io import TorchCodecMultiVideoReader
 
@@ -20,11 +22,9 @@ from mamma.calibration.npz_contract import CameraCalibration
 from mamma.capture_lock import GRAPH_CAPTURE_LOCK
 from mamma.datasets.sequence import MultiViewSequence
 from mamma.engine.profiler import StageProfiler
-from mamma.engine.types import CameraTracks
 from mamma.fitting.stage import FittingStage, TickFitOutput
 from mamma.fitting.window_fitter import FitterConfig
 from mamma.landmarks.estimator import CameraLandmarks, LandmarkEstimator
-from mamma.tracking.tracker import MultiViewTracker, TrackerConfig
 from mamma.viz.stream_logger import StreamLogger
 
 
@@ -387,7 +387,7 @@ def build_streaming_pipeline(
     tracker: MultiViewTracker | None = None
     if tracker_config is not None:
         tracker_config.device = device
-        tracker = MultiViewTracker(scaled_cams, tracker_config)
+        tracker = MultiViewTracker([cam.to_pinhole_parameters() for cam in scaled_cams], tracker_config)
 
     landmarks: LandmarkEstimator | None = None
     if tracker is not None and mammanet_weights is not None:

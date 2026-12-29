@@ -1,4 +1,4 @@
-"""Shared per-tick data types for the streaming engine."""
+"""What the mask engine returns per camera and frame: one mask, box and score per person id."""
 
 from __future__ import annotations
 

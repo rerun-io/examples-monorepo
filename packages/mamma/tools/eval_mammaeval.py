@@ -28,6 +28,8 @@ import numpy as np
 import tyro
 from jaxtyping import Bool, Float32, Float64, Int64
 from numpy import ndarray
+from posekit.multiview_people.reference_tracker import TrackerConfig
+from posekit.multiview_people.tracks import CameraTracks
 from scipy.optimize import linear_sum_assignment
 from serde import serde
 from serde.json import to_json
@@ -36,14 +38,12 @@ from simplecv.rerun_log_utils import RerunTyroConfig
 from mamma.datasets.mamma_npz import load_mamma_sequence
 from mamma.datasets.sequence import MultiViewSequence
 from mamma.engine.pipeline import PipelineStats, ResultCollector, StreamingPipeline, build_streaming_pipeline
-from mamma.engine.presets import PresetName, get_preset
-from mamma.engine.types import CameraTracks
+from mamma.engine.presets import PresetName, get_preset, mamma_tracker
 from mamma.eval.mosh_gt import NUM_KINEMATIC_JOINTS, MoshSequence, PosedBody, load_mosh_gt, pose_mosh_person
 from mamma.eval.paper_metrics import AggregateMetrics, SequenceMetrics, aggregate, sequence_metrics
 from mamma.fitting.stage import FittingStage, TickFitOutput
 from mamma.fitting.window_fitter import FitResult, FitterConfig
 from mamma.landmarks.estimator import CameraLandmarks
-from mamma.tracking.tracker import TrackerConfig
 
 PAPER_MPJPE_MM: float = 12.96
 """MAMMA, MammaEval-S, 16 cameras (Table 4)."""
@@ -71,7 +71,7 @@ class EvalConfig:
     1.37:1 MammaEval frames)."""
     preset: PresetName | None = None
     """When set, overrides tracker/fitter/hires_crops with that preset's operating point (resize_hw stays ours)."""
-    tracker: TrackerConfig = field(default_factory=lambda: TrackerConfig(expected_subjects=None))
+    tracker: TrackerConfig = field(default_factory=lambda: mamma_tracker(expected_subjects=None))
     """Tracker settings. expected_subjects defaults to None (track everyone the bootstrap finds): MammaEval-S has
     non-mocapped bystanders (e.g. the ball thrower in CatchBall), and with 1 the bootstrap can lock onto one of them;
     the GT person is then matched to a track by pelvis distance."""

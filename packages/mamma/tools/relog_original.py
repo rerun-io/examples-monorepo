@@ -21,12 +21,12 @@ import torch
 import tyro
 from jaxtyping import Float32, UInt8
 from numpy import ndarray
+from posekit.multiview_people.tracks import CameraTracks, TrackedObject
 from simplecv.rerun_log_utils import RerunTyroConfig
 from simplecv.video_io import TorchCodecMultiVideoReader
 
 from mamma.datasets.mamma_npz import load_mamma_sequence
 from mamma.datasets.sequence import MultiViewSequence
-from mamma.engine.types import CameraTracks, TrackedObject
 from mamma.fitting.smplx_wrapper import build_smplx_neutral, smplx_forward_per_parts
 from mamma.fitting.window_fitter import FitResult
 from mamma.landmarks.estimator import CameraLandmarks, LandmarkResult
