@@ -37,9 +37,10 @@ BeartypeException: tuple[type[Exception], ...] = (sys.modules["beartype.roar"].B
 RUNS_DIR: Path = EXAMPLES_DIR.parent / "app-runs"
 """One directory per run: the videos and the frames. The app deletes nothing."""
 SERVED: tuple[Path, ...] = (EXAMPLES_DIR,)
-"""What anyone may fetch by path. Not the runs: they hold photos of people, and a page gets its own files as copies."""
+"""What anyone may fetch by path. Not the runs: they hold photos of people. A page gets copies of its own files; their addresses hold a
+hash of the content, so another page can fetch one only if it is given the address."""
 MAX_RUNS: int = 8
-"""Runs that are open at once: one works, the others wait in :func:`run_app`, where they show it and Stop reaches them."""
+"""Runs that are open at once: one works, the others wait in :func:`run_app`, where they show it and Stop reaches them; one more is refused."""
 PUMP_SECONDS: float = 0.2
 """How often new recording bytes go to the viewer."""
 READY: str = "Drop a photo, or pick an example, then press Spin."
@@ -119,6 +120,9 @@ def run_app(
     steps: Steps = Steps(cut_out, video, masks, scene)
     if not steps.on():
         yield None, "Switch on at least one part.", skip, skip
+        return
+    if len(SLOT.stops) >= MAX_RUNS:
+        yield None, "Too many runs are waiting. Try again in a few minutes.", skip, skip
         return
     stop: threading.Event = threading.Event()
     SLOT.stops.add((request.session_hash, stop))
@@ -262,7 +266,7 @@ def build(examples: list[Path] | None = None) -> gr.Blocks:
         run_button.click(  # the files of the last run go: this one can fail
             lambda: (gr.Tabs(selected="outputs"), "No result yet.", gr.update(value=None, visible=False)), outputs=[tabs, summary, files], queue=False
         ).then(
-            run_app, inputs=settings, outputs=[viewer, status, summary, files], concurrency_limit=MAX_RUNS
+            run_app, inputs=settings, outputs=[viewer, status, summary, files], concurrency_limit=None  # run_app has its own limit
         )
         stop_button.click(request_stop, queue=False)  # no `cancels`: the cancelled run would write its last status over ours
     return demo
@@ -271,7 +275,7 @@ def build(examples: list[Path] | None = None) -> gr.Blocks:
 def main(config: Config) -> None:
     """Serve the app, one run at a time."""
     demo: gr.Blocks = build()
-    demo.queue(max_size=MAX_RUNS)
+    demo.queue()
     demo.launch(
         server_name=config.server_name,
         server_port=config.server_port,

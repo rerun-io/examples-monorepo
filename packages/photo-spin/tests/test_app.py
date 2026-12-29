@@ -135,8 +135,19 @@ def test_waiting_runs_and_stop_do_not_stand_in_gradios_queue() -> None:
     """A run that waits there has no stop event yet, and a Stop that waits there comes too late."""
     events = {function.name: function for function in app.build(examples=[]).fns.values()}
     assert not events["request_stop"].queue
-    limit = events["run_app"].concurrency_limit
-    assert isinstance(limit, int) and limit > 1
+    assert events["run_app"].concurrency_limit is None
+
+
+def test_one_run_too_many_is_told_so_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    quick: QuickRun = QuickRun(hold=True)
+    runs = [start(monkeypatch, quick, str(number)) for number in range(app.MAX_RUNS)]
+    for run in runs:
+        next(run)
+    (step,) = list(start(monkeypatch, quick, "late"))
+    assert "Too many" in str(step[1])
+    for run in reversed(runs):
+        run.close()
+    assert slot_is_free()
 
 
 @pytest.mark.parametrize("broken", ["threading.Thread.start", "photo_spin.gradio_ui.app.free_gpu"])
