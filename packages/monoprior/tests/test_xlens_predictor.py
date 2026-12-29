@@ -38,7 +38,7 @@ def random_model() -> XLensNet:
 
 def test_registry_has_eager_and_tensorrt_configs() -> None:
     assert fields(BaseRigDepthPredictorConfig) == ()
-    assert set(rig_depth_predictor_defaults) == {"xlens", "xlens-trt"}
+    assert set(rig_depth_predictor_defaults) == {"xlens", "xlens-trt", "dmap"}
     eager: BaseRigDepthPredictorConfig = rig_depth_predictor_defaults["xlens"]
     assert isinstance(eager, XLensConfig) and eager.amp == "bf16" and eager.freeze_geometry is True
     tensorrt: BaseRigDepthPredictorConfig = rig_depth_predictor_defaults["xlens-trt"]

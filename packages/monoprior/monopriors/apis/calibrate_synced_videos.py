@@ -53,7 +53,9 @@ class CalibConfig:
     """Capture dir holding time-synced videos (one per camera, no calibration).
     Videos may sit directly inside, or in a ``videos_light/`` (etc.) subdir."""
     ts_idx: int = 0
-    """Frame index used for the single-shot multiview calibration (rig is static)."""
+    """Frame index used for single-shot calibration (when ``num_calib_frames == 1``)."""
+    num_calib_frames: int = 1
+    """Number of synchronized timestamps pooled into ONE shared-rig calibration (1 = single-shot, 10-20 = multi-timestamp shared rig with ``dmap``)."""
     predictor_config: MultiviewPredictorConfig = field(default_factory=MultiviewPredictorConfig)
     """Construction settings for the selected multi-view backend."""
     geometry_config: MultiviewGeometryConfig = field(default_factory=MultiviewGeometryConfig)
@@ -69,12 +71,32 @@ class CalibConfig:
     """Recompute even if ``meta/`` already exists."""
 
     def __post_init__(self) -> None:
+        if self.num_calib_frames < 1:
+            raise ValueError(f"num_calib_frames must be at least 1, got {self.num_calib_frames}")
+        if self.num_calib_frames > 1 and self.predictor_config.model_name != "dmap":
+            raise ValueError(
+                f"num_calib_frames={self.num_calib_frames} requires predictor_config.model_name='dmap' "
+                f"(got {self.predictor_config.model_name!r})"
+            )
         # Only G3T predicts gravity; LoopMap and VGGT estimate up from the cameras, which is no gravity reference.
         if self.gravity == "model" and self.predictor_config.model_name != "g3t":
             raise ValueError(
                 f"gravity='model' needs a backend that predicts gravity; {self.predictor_config.model_name} does not. "
                 "Pass --predictor-config.model-name g3t, or use gravity='ground'."
             )
+
+
+def sample_sync_indices(*, frame_count: int, num_frames: int, ts_idx: int) -> list[int]:
+    """Select synchronized frame indices: ``[ts_idx]`` for single-shot or evenly spaced across ``[5%, 95%]``."""
+    if frame_count < 1:
+        raise ValueError(f"frame_count must be positive, got {frame_count}")
+    if num_frames == 1:
+        return [min(max(ts_idx, 0), frame_count - 1)]
+    count: int = min(num_frames, frame_count)
+    start: int = int(round(0.05 * (frame_count - 1))) if frame_count >= 20 else 0
+    stop: int = int(round(0.95 * (frame_count - 1))) if frame_count >= 20 else frame_count - 1
+    indices: list[int] = sorted({int(round(v)) for v in np.linspace(start, stop, count)})
+    return indices
 
 
 def _unproject(depth: Float64[ndarray, "h w"], k_33: Float64[ndarray, "3 3"], w2c: Float64[ndarray, "4 4"], valid: ndarray, stride: int) -> Float64[ndarray, "n 3"]:
@@ -115,8 +137,35 @@ def main(config: CalibConfig) -> int:
         config=config.geometry_config,
     )
     mv = geo.mv_pred_list
-    k_per: list[Float64[ndarray, "3 3"]] = [np.asarray(p.pinhole_param.intrinsics.k_matrix, dtype=np.float64) for p in mv]
-    w2c_per: list[Float64[ndarray, "4 4"]] = [np.asarray(p.pinhole_param.extrinsics.cam_T_world, dtype=np.float64) for p in mv]
+    if config.num_calib_frames > 1:
+        from monopriors.models.multiview.multiview_predictor import DMapBackend
+
+        assert isinstance(multiview_predictor.backend, DMapBackend)
+        calib_indices: list[int] = sample_sync_indices(
+            frame_count=frame_count, num_frames=config.num_calib_frames, ts_idx=config.ts_idx
+        )
+        print(f"calibrating shared rig across {len(calib_indices)} timestamps: {calib_indices}")
+        framesets: list[list[ndarray]] = [
+            [cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB) for bgr in reader[idx]] for idx in calib_indices
+        ]
+        rig_cal = multiview_predictor.backend.refiner.calibrate_rig(
+            framesets, focal=config.predictor_config.dmap.focal
+        )
+        k_per = [rig_cal.intrinsics[i] for i in range(len(mv))]
+        w2c_per = [np.linalg.inv(rig_cal.world_T_cam[i]) for i in range(len(mv))]
+        # Scale single-shot depth map to match the shared rig's baseline scale for MoGe-v2 alignment.
+        c_mv: Float64[ndarray, "c 3"] = np.array([p.pinhole_param.extrinsics.world_t_cam for p in mv], dtype=np.float64)
+        c_rig: Float64[ndarray, "c 3"] = rig_cal.world_T_cam[:, :3, 3]
+        i_idx, j_idx = np.triu_indices(len(mv), k=1)
+        d_mv = np.linalg.norm(c_mv[i_idx] - c_mv[j_idx], axis=-1)
+        d_rig = np.linalg.norm(c_rig[i_idx] - c_rig[j_idx], axis=-1)
+        ok_b = (d_mv > 1e-6) & (d_rig > 1e-6)
+        rig_over_mv: float = float(np.median(d_rig[ok_b] / d_mv[ok_b])) if ok_b.any() else 1.0
+        for p in mv:
+            p.depth_map = (p.depth_map * np.float32(rig_over_mv)).astype(np.float32)
+    else:
+        k_per = [np.asarray(p.pinhole_param.intrinsics.k_matrix, dtype=np.float64) for p in mv]
+        w2c_per = [np.asarray(p.pinhole_param.extrinsics.cam_T_world, dtype=np.float64) for p in mv]
 
     # 2. MoGe-v2 metric scale + keep per-view metric depth (for the ground fit).
     moge: MoGeV2MetricPredictor = MoGeV2MetricPredictor(device=config.predictor_config.device)

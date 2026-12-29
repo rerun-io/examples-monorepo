@@ -1,0 +1,186 @@
+"""Synthetic CPU tests for multi-timestamp shared-rig DMap calibration."""
+
+import numpy as np
+import pytest
+from jaxtyping import Float64
+from numpy import ndarray
+from scipy.spatial.transform import Rotation
+
+pytest.importorskip("dmap", reason="DMap is installed only in the monoprior environments")
+
+from dmap.ba import DenseInputs, build_dense_inputs  # noqa: E402
+from dsolve import CameraRows  # noqa: E402
+from dsolve.geometry import se3_rows_from_matrix  # noqa: E402
+
+from monopriors.apis.calibrate_synced_videos import CalibConfig, sample_sync_indices  # noqa: E402
+from monopriors.models.multiview.dmap_refinement import RigCalibrationResult, solve_shared_rig_ba  # noqa: E402
+from monopriors.models.multiview.multiview_predictor import MultiviewPredictorConfig  # noqa: E402
+
+
+def _make_synthetic_timestamp(
+    *,
+    poses_true: Float64[ndarray, "c 4 4"],
+    ks_true: Float64[ndarray, "c 3 3"],
+    img_wh: tuple[int, int],
+    grid_hw: tuple[int, int],
+    depth_base_m: float,
+    slope_x: float,
+    slope_y: float,
+    loopmap_scale: float,
+    t_idx: int,
+) -> DenseInputs:
+    """Build synthetic exact intra-timestamp DenseInputs for a non-planar 3D scene."""
+    num_cams: int = poses_true.shape[0]
+    img_w, img_h = img_wh
+    grid_h, grid_w = grid_hw
+    ys, xs = np.meshgrid(np.arange(grid_h) + 0.5, np.arange(grid_w) + 0.5, indexing="ij")
+    u_src: Float64[ndarray, "gh gw"] = xs * img_w / grid_w
+    v_src: Float64[ndarray, "gh gw"] = ys * img_h / grid_h
+
+    # True 3D surface: Z_world = depth_base_m + slope_x * X_world + slope_y * Y_world + 0.25 * sin(2*X)
+    # Solve along each camera ray via 3 fixed-point iterations so every camera sees the EXACT same 3D surface.
+    edges = np.array([[i, j] for i in range(num_cams) for j in range(num_cams) if i != j], dtype=np.int64)
+    warp = np.zeros((len(edges), grid_h, grid_w, 2), dtype=np.float32)
+    cert = np.zeros((len(edges), grid_h, grid_w), dtype=np.float32)
+    depths = np.empty((num_cams, grid_h, grid_w), dtype=np.float32)
+
+    pts_world_per_cam: list[Float64[ndarray, "gh gw 3"]] = []
+    for c in range(num_cams):
+        fx, fy, cx, cy = ks_true[c, 0, 0], ks_true[c, 1, 1], ks_true[c, 0, 2], ks_true[c, 1, 2]
+        r_cw: Float64[ndarray, "3 3"] = poses_true[c, :3, :3]
+        t_cw: Float64[ndarray, "3"] = poses_true[c, :3, 3]
+        ray_cam: Float64[ndarray, "gh gw 3"] = np.stack([(u_src - cx) / fx, (v_src - cy) / fy, np.ones_like(u_src)], axis=-1)
+        ray_w: Float64[ndarray, "gh gw 3"] = ray_cam @ r_cw.T
+        z_c: Float64[ndarray, "gh gw"] = np.full((grid_h, grid_w), depth_base_m, dtype=np.float64)
+        for _ in range(8):
+            pw = t_cw[None, None, :] + z_c[..., None] * ray_w
+            target_zw = depth_base_m + slope_x * pw[..., 0] + slope_y * pw[..., 1] + 0.25 * np.sin(1.8 * pw[..., 0] + t_idx)
+            # Adjust z_c along ray_w so pw[..., 2] hits target_zw.
+            z_c = np.clip(z_c + (target_zw - pw[..., 2]) / np.maximum(ray_w[..., 2], 0.2), 0.5, 10.0)
+        pw = t_cw[None, None, :] + z_c[..., None] * ray_w
+        pts_world_per_cam.append(pw)
+        depths[c] = (z_c / loopmap_scale).astype(np.float32)
+
+    for e_idx, (src, tgt) in enumerate(edges):
+        pw = pts_world_per_cam[src]
+        r_t: Float64[ndarray, "3 3"] = poses_true[tgt, :3, :3]
+        t_t: Float64[ndarray, "3"] = poses_true[tgt, :3, 3]
+        pc = (pw - t_t[None, None, :]) @ r_t  # world -> cam_tgt
+        z_t = pc[..., 2]
+        fx, fy, cx, cy = ks_true[tgt, 0, 0], ks_true[tgt, 1, 1], ks_true[tgt, 0, 2], ks_true[tgt, 1, 2]
+        u_t = fx * pc[..., 0] / np.maximum(z_t, 1e-4) + cx
+        v_t = fy * pc[..., 1] / np.maximum(z_t, 1e-4) + cy
+        warp[e_idx, ..., 0] = (2.0 * u_t / img_w - 1.0).astype(np.float32)
+        warp[e_idx, ..., 1] = (2.0 * v_t / img_h - 1.0).astype(np.float32)
+        inside = (z_t > 0.2) & (u_t >= 0) & (u_t < img_w) & (v_t >= 0) & (v_t < img_h)
+        cert[e_idx] = np.where(inside, 0.95, 0.0).astype(np.float32)
+
+    cam_params = np.column_stack([ks_true[:, 0, 0], ks_true[:, 1, 1], ks_true[:, 0, 2], ks_true[:, 1, 2]])
+    cams = CameraRows(cam_params, np.tile(np.array([[float(img_w), float(img_h)]]), (num_cams, 1)))
+    return build_dense_inputs(
+        names=tuple(f"t{t_idx}_c{c}" for c in range(num_cams)),
+        world_from_cam=se3_rows_from_matrix(poses_true),
+        camera_model="PINHOLE",
+        cameras=cams,
+        camera_of_view=np.arange(num_cams, dtype=np.int64),
+        edges=edges,
+        warp=warp,
+        certainty=cert,
+        depth=depths,
+        depth_conf=np.ones_like(depths),
+        codec_floor=None,
+        min_certainty=0.05,
+        device=None,
+    )
+
+
+def test_solve_shared_rig_ba_recovers_poses_and_focals_across_moving_timestamps() -> None:
+    """Shared-rig BA over 3 timestamps with different 3D scenes recovers exact shared cameras and poses."""
+    num_cams = 3
+    img_wh = (120, 96)
+    grid_hw = (10, 12)
+    poses_true: Float64[ndarray, "3 4 4"] = np.tile(np.eye(4, dtype=np.float64), (num_cams, 1, 1))
+    poses_true[1, :3, :3] = Rotation.from_euler("y", -10.0, degrees=True).as_matrix()
+    poses_true[1, :3, 3] = np.array([0.45, 0.05, 0.05])
+    poses_true[2, :3, :3] = Rotation.from_euler("y", -20.0, degrees=True).as_matrix()
+    poses_true[2, :3, 3] = np.array([0.90, -0.05, 0.15])
+
+    ks_true: Float64[ndarray, "3 3 3"] = np.array(
+        [
+            [[92.0, 0.0, 60.0], [0.0, 92.0, 48.0], [0.0, 0.0, 1.0]],
+            [[98.0, 0.0, 60.0], [0.0, 98.0, 48.0], [0.0, 0.0, 1.0]],
+            [[88.0, 0.0, 60.0], [0.0, 88.0, 48.0], [0.0, 0.0, 1.0]],
+        ],
+        dtype=np.float64,
+    )
+
+    # 3 distinct timestamps with different scene depths, slopes, and arbitrary LoopMap scales.
+    ts_inputs = [
+        _make_synthetic_timestamp(
+            poses_true=poses_true,
+            ks_true=ks_true,
+            img_wh=img_wh,
+            grid_hw=grid_hw,
+            depth_base_m=base,
+            slope_x=sx,
+            slope_y=sy,
+            loopmap_scale=sc,
+            t_idx=idx,
+        )
+        for idx, (base, sx, sy, sc) in enumerate([(2.0, 0.3, -0.2, 1.4), (2.7, -0.25, 0.35, 0.7), (3.3, 0.2, 0.15, 2.1)])
+    ]
+    cam_indices = [np.arange(num_cams, dtype=np.int64) for _ in ts_inputs]
+
+    # Perturb initial poses (rot + translation) and focal lengths by ~8-10%.
+    poses_init: Float64[ndarray, "3 4 4"] = poses_true.copy()
+    poses_init[1, :3, :3] = poses_true[1, :3, :3] @ Rotation.from_euler("xyz", [2.5, -3.0, 1.5], degrees=True).as_matrix()
+    poses_init[1, :3, 3] += np.array([0.07, -0.04, 0.05])
+    poses_init[2, :3, :3] = poses_true[2, :3, :3] @ Rotation.from_euler("xyz", [-2.0, 3.0, -1.5], degrees=True).as_matrix()
+    poses_init[2, :3, 3] += np.array([-0.06, 0.05, -0.04])
+    ks_init: Float64[ndarray, "3 3 3"] = ks_true.copy()
+    ks_init[:, 0, 0] *= np.array([0.92, 1.08, 0.94])
+    ks_init[:, 1, 1] = ks_init[:, 0, 0]
+
+    result: RigCalibrationResult = solve_shared_rig_ba(
+        ts_inputs,
+        cam_indices,
+        init_world_T_cam=poses_init,
+        init_intrinsics=ks_init,
+        image_size_wh=np.tile(np.array([[img_wh[0], img_wh[1]]], dtype=np.int64), (num_cams, 1)),
+        focal="per-photo",
+        device="cpu",
+        max_iterations=40,
+    )
+
+    assert result.num_timestamps == 3
+    assert result.refined.all()
+    assert result.final_cost < result.initial_cost * 0.01
+
+    # Check recovered relative rotations (< 0.2 deg) and baseline ratio (< 0.5%) and focal lengths (< 1%).
+    for c in range(num_cams):
+        r_err_mat = result.world_T_cam[c, :3, :3].T @ poses_true[c, :3, :3]
+        angle_deg = float(np.degrees(Rotation.from_matrix(r_err_mat).magnitude()))
+        assert angle_deg < 0.2, f"camera {c} rotation error {angle_deg:.3f} deg"
+        f_rel_err = abs(float(result.intrinsics[c, 0, 0]) - float(ks_true[c, 0, 0])) / float(ks_true[c, 0, 0])
+        assert f_rel_err < 0.01, f"camera {c} focal rel error {f_rel_err:.4f}"
+
+    b1_true = float(np.linalg.norm(poses_true[1, :3, 3] - poses_true[0, :3, 3]))
+    b2_true = float(np.linalg.norm(poses_true[2, :3, 3] - poses_true[0, :3, 3]))
+    b1_est = float(np.linalg.norm(result.world_T_cam[1, :3, 3] - result.world_T_cam[0, :3, 3]))
+    b2_est = float(np.linalg.norm(result.world_T_cam[2, :3, 3] - result.world_T_cam[0, :3, 3]))
+    assert (b2_est / b1_est) == pytest.approx(b2_true / b1_true, rel=5e-3)
+
+
+def test_sample_sync_indices_and_calib_config_validation(tmp_path) -> None:
+    assert sample_sync_indices(frame_count=100, num_frames=1, ts_idx=7) == [7]
+    indices = sample_sync_indices(frame_count=100, num_frames=15, ts_idx=0)
+    assert len(indices) == 15
+    assert indices == sorted(set(indices))
+    assert indices[0] >= 0 and indices[-1] < 100
+
+    with pytest.raises(ValueError, match="dmap"):
+        CalibConfig(
+            videos_dir=tmp_path,
+            num_calib_frames=15,
+            predictor_config=MultiviewPredictorConfig(model_name="loopmap"),
+        )
