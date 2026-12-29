@@ -128,9 +128,15 @@ def test_unified_memory_mem_get_info_reports_host_available_only_on_integrated_g
     with dmap_refinement.unified_memory_mem_get_info("cuda"):
         assert torch.cuda.mem_get_info() == (1 * gib, 128 * gib)
 
-    # Integrated GPU: reports cgroup-capped host_available and restores original function on exit.
+    # Integrated GPU: reports cgroup-capped host_available, supports nested/exception exit and device= kwarg.
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _dev: SimpleNamespace(is_integrated=1))
     with dmap_refinement.unified_memory_mem_get_info("cuda"):
+        assert torch.cuda.mem_get_info(device=0) == (40 * gib, 128 * gib)
+        with pytest.raises(RuntimeError, match="boom"), dmap_refinement.unified_memory_mem_get_info("cuda"):
+            assert torch.cuda.mem_get_info() == (40 * gib, 128 * gib)
+            raise RuntimeError("boom")
+        # Outer context still holds the patch cleanly after inner context exited on exception.
         assert torch.cuda.mem_get_info() == (40 * gib, 128 * gib)
     assert torch.cuda.mem_get_info is fake_mem_get_info
 

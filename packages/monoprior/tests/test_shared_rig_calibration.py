@@ -217,10 +217,11 @@ def test_robust_average_rig_recovers_true_rig_across_sim3_gauges_and_outlier() -
             f_noise = float(rng.normal(0.0, 2.0))
             ks_ts[t, c, 0, 0] += f_noise
             ks_ts[t, c, 1, 1] += f_noise
-    # Corrupt one outlier timestamp heavily.
+    # Corrupt one outlier timestamp heavily and collapse another timestamp to a single point.
     poses_ts[5, 2, :3, 3] += np.array([4.0, -3.0, 2.0])
     ks_ts[5, :, 0, 0] *= 2.0
     ks_ts[5, :, 1, 1] *= 2.0
+    poses_ts[9, :, :3, 3] = 0.0
 
     avg_poses, avg_ks = robust_average_rig(poses_ts, ks_ts)
     np.testing.assert_allclose(avg_ks[:, 0, 0], ks_true[:, 0, 0], atol=2.5)
@@ -230,6 +231,68 @@ def test_robust_average_rig_recovers_true_rig_across_sim3_gauges_and_outlier() -
     tri = np.triu_indices(num_cams, k=1)
     ratios = b_est[tri] / b_true[tri]
     assert float(np.std(ratios) / np.mean(ratios)) < 0.003
+
+
+def test_robust_average_rig_preserves_stereo_roll_under_independent_sim3() -> None:
+    """Two-camera stereo rigs use camera orientations to resolve baseline-axis roll."""
+    rng = np.random.default_rng(7)
+    poses_true: Float64[ndarray, "2 4 4"] = np.tile(np.eye(4, dtype=np.float64), (2, 1, 1))
+    poses_true[1, :3, :3] = Rotation.from_euler("y", -15.0, degrees=True).as_matrix()
+    poses_true[1, :3, 3] = np.array([0.6, 0.0, 0.0])
+    ks_true: Float64[ndarray, "2 3 3"] = np.tile(
+        np.array([[400.0, 0.0, 320.0], [0.0, 400.0, 240.0], [0.0, 0.0, 1.0]]), (2, 1, 1)
+    )
+    poses_ts = np.zeros((5, 2, 4, 4), dtype=np.float64)
+    ks_ts = np.tile(ks_true[None], (5, 1, 1, 1))
+    for t in range(5):
+        s_g = float(rng.uniform(0.5, 2.0))
+        r_g = Rotation.random(random_state=rng).as_matrix()
+        t_g = rng.uniform(-2.0, 2.0, size=3)
+        for c in range(2):
+            poses_ts[t, c] = np.eye(4)
+            poses_ts[t, c, :3, :3] = r_g @ poses_true[c, :3, :3]
+            poses_ts[t, c, :3, 3] = s_g * (r_g @ poses_true[c, :3, 3]) + t_g
+
+    avg_poses, _ = robust_average_rig(poses_ts, ks_ts)
+    rel_est = avg_poses[0, :3, :3].T @ avg_poses[1, :3, :3]
+    rel_true = poses_true[0, :3, :3].T @ poses_true[1, :3, :3]
+    err_deg = float(np.degrees(Rotation.from_matrix(rel_est.T @ rel_true).magnitude()))
+    assert err_deg < 1e-4
+
+
+def test_solve_shared_rig_ba_rejects_disconnected_groups_and_asymmetric_shared_pp() -> None:
+    """Disconnected camera components and incompatible principal points under focal='shared' raise ValueError."""
+    poses_2: Float64[ndarray, "2 4 4"] = np.tile(np.eye(4, dtype=np.float64), (2, 1, 1))
+    poses_2[1, :3, 3] = np.array([0.4, 0.0, 0.0])
+    ks_2: Float64[ndarray, "2 3 3"] = np.tile(np.array([[90.0, 0.0, 60.0], [0.0, 90.0, 48.0], [0.0, 0.0, 1.0]]), (2, 1, 1))
+    d_ab = _make_synthetic_timestamp(
+        poses_true=poses_2, ks_true=ks_2, img_wh=(120, 96), grid_hw=(6, 8), depth_base_m=2.0, slope_x=0.1, slope_y=0.0, loopmap_scale=1.0, t_idx=0
+    )
+    poses_4: Float64[ndarray, "4 4 4"] = np.tile(np.eye(4, dtype=np.float64), (4, 1, 1))
+    ks_4: Float64[ndarray, "4 3 3"] = np.tile(ks_2[0:1], (4, 1, 1))
+    with pytest.raises(ValueError, match="disconnected"):
+        solve_shared_rig_ba(
+            [d_ab, d_ab],
+            [np.array([0, 1], dtype=np.int64), np.array([2, 3], dtype=np.int64)],
+            init_world_T_cam=poses_4,
+            init_intrinsics=ks_4,
+            image_size_wh=np.tile(np.array([[120, 96]], dtype=np.int64), (4, 1)),
+            focal="held",
+            device="cpu",
+        )
+
+    ks_asym = ks_2.copy()
+    ks_asym[1, 0, 2] = 75.0
+    with pytest.raises(ValueError, match="principal points"):
+        solve_shared_rig_ba(
+            [d_ab],
+            [np.array([0, 1], dtype=np.int64)],
+            init_world_T_cam=poses_2,
+            init_intrinsics=ks_asym,
+            image_size_wh=np.tile(np.array([[120, 96]], dtype=np.int64), (2, 1)),
+            focal="shared",
+            device="cpu",
+        )
 
 
 def test_sample_sync_indices_and_calib_config_validation(tmp_path) -> None:

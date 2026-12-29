@@ -10,6 +10,7 @@ Imported only by the ``dmap`` backend: ``recipes/dmap-src`` is installed in the 
 
 import gc
 import tempfile
+import threading
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -56,6 +57,11 @@ def dmap_config(focal: DMapFocal, *, memory: Literal["auto", "default", "lean", 
     )
 
 
+_UNIFIED_MEM_LOCK = threading.RLock()
+_UNIFIED_MEM_DEPTH: int = 0
+_UNIFIED_MEM_ORIG: object | None = None
+
+
 @contextmanager
 def unified_memory_mem_get_info(device: torch.device | str = "cuda") -> Generator[None, None, None]:
     """On integrated/unified-memory CUDA devices (e.g. DGX Spark GB10), report cgroup-capped ``MemAvailable``.
@@ -63,7 +69,11 @@ def unified_memory_mem_get_info(device: torch.device | str = "cuda") -> Generato
     ``torch.cuda.mem_get_info`` returns Linux ``MemFree`` on unified-memory SoCs, ignoring
     tens of GiB of reclaimable page cache and causing DMap/dsolve admission to falsely refuse
     tiny scenes. On discrete GPUs (``is_integrated == 0``) this context manager is a no-op.
+    Nested and concurrent entries are serialized with a reference count so the original
+    ``torch.cuda.mem_get_info`` is restored cleanly when the last context exits.
     """
+    global _UNIFIED_MEM_DEPTH, _UNIFIED_MEM_ORIG
+
     dev = torch.device(device)
     if dev.type != "cuda" or not torch.cuda.is_available():
         yield
@@ -74,18 +84,30 @@ def unified_memory_mem_get_info(device: torch.device | str = "cuda") -> Generato
 
     from dsolve.compiler.host_memory import host_available
 
-    orig_mem_get_info = torch.cuda.mem_get_info
+    with _UNIFIED_MEM_LOCK:
+        if _UNIFIED_MEM_DEPTH == 0:
+            orig_fn = torch.cuda.mem_get_info
+            _UNIFIED_MEM_ORIG = orig_fn
 
-    def _unified_mem_get_info(d: object = None) -> tuple[int, int]:
-        free, total = orig_mem_get_info(d)  # pyrefly: ignore  # bad-argument-type — passthrough to torch.cuda.mem_get_info
-        avail: int = int(host_available())
-        return max(int(free), min(avail, int(total))), int(total)
+            def _unified_mem_get_info(device: torch.device | str | int | None = None) -> tuple[int, int]:
+                free, total = orig_fn(device)
+                queried = torch.device("cuda", torch.cuda.current_device()) if device is None else torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
+                if queried.type == "cuda" and torch.cuda.get_device_properties(queried).is_integrated:
+                    avail: int = int(host_available())
+                    return max(int(free), min(avail, int(total))), int(total)
+                return int(free), int(total)
 
-    torch.cuda.mem_get_info = _unified_mem_get_info  # type: ignore[assignment]
+            torch.cuda.mem_get_info = _unified_mem_get_info  # type: ignore[assignment]
+        _UNIFIED_MEM_DEPTH += 1
+
     try:
         yield
     finally:
-        torch.cuda.mem_get_info = orig_mem_get_info  # type: ignore[assignment]
+        with _UNIFIED_MEM_LOCK:
+            _UNIFIED_MEM_DEPTH -= 1
+            if _UNIFIED_MEM_DEPTH == 0 and _UNIFIED_MEM_ORIG is not None:
+                torch.cuda.mem_get_info = _UNIFIED_MEM_ORIG  # type: ignore[assignment]
+                _UNIFIED_MEM_ORIG = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,25 +163,47 @@ class RigCalibrationResult:
 def _umeyama_sim3(
     src: Float64[ndarray, "n 3"],
     dst: Float64[ndarray, "n 3"],
+    *,
+    src_rots: Float64[ndarray, "n 3 3"] | None = None,
+    dst_rots: Float64[ndarray, "n 3 3"] | None = None,
 ) -> tuple[float, Float64[ndarray, "3 3"], Float64[ndarray, "3"]]:
-    """Return ``(s, R, t)`` minimizing ``sum ||s * R @ src_i + t - dst_i||^2``."""
+    """Return ``(s, R, t)`` minimizing ``sum ||s * R @ src_i + t - dst_i||^2``.
+
+    When the camera centres are collinear or a 2-camera stereo pair (rank < 2), camera
+    orientations ``src_rots`` / ``dst_rots`` resolve the rotation around the baseline axis.
+    """
     mu_s: Float64[ndarray, "3"] = src.mean(axis=0)
     mu_d: Float64[ndarray, "3"] = dst.mean(axis=0)
     xs: Float64[ndarray, "n 3"] = src - mu_s
     xd: Float64[ndarray, "n 3"] = dst - mu_d
     var_s: float = float(np.mean(np.sum(xs * xs, axis=1)))
-    if var_s < 1e-12:
-        return 1.0, np.eye(3, dtype=np.float64), mu_d - mu_s
+    var_d: float = float(np.mean(np.sum(xd * xd, axis=1)))
+    if var_s < 1e-12 or var_d < 1e-12:
+        raise ValueError("degenerate camera centres with zero baseline spread")
+
     cov: Float64[ndarray, "3 3"] = (xd.T @ xs) / float(len(src))
     u: Float64[ndarray, "3 3"]
     d: Float64[ndarray, "3"]
     vt: Float64[ndarray, "3 3"]
     u, d, vt = np.linalg.svd(cov)
-    sign: Float64[ndarray, "3 3"] = np.eye(3, dtype=np.float64)
-    if float(np.linalg.det(u) * np.linalg.det(vt)) < 0.0:
-        sign[2, 2] = -1.0
-    rot: Float64[ndarray, "3 3"] = u @ sign @ vt
-    scale: float = float(np.trace(np.diag(d) @ sign) / var_s)
+    rank_deficient: bool = len(src) < 3 or float(d[1]) <= 1e-4 * max(float(d[0]), 1e-12)
+    if rank_deficient and src_rots is not None and dst_rots is not None:
+        # Resolve roll around a stereo/collinear baseline using the camera orientation frames.
+        rot_cov: Float64[ndarray, "3 3"] = np.einsum("nij,nkj->ik", dst_rots, src_rots)
+        u_r, _, vt_r = np.linalg.svd(rot_cov)
+        sign_r: Float64[ndarray, "3 3"] = np.eye(3, dtype=np.float64)
+        if float(np.linalg.det(u_r) * np.linalg.det(vt_r)) < 0.0:
+            sign_r[2, 2] = -1.0
+        rot: Float64[ndarray, "3 3"] = u_r @ sign_r @ vt_r
+        scale: float = float(np.sqrt(var_d / var_s))
+    else:
+        sign: Float64[ndarray, "3 3"] = np.eye(3, dtype=np.float64)
+        if float(np.linalg.det(u) * np.linalg.det(vt)) < 0.0:
+            sign[2, 2] = -1.0
+        rot = u @ sign @ vt
+        scale = float(np.trace(np.diag(d) @ sign) / var_s)
+        if not np.isfinite(scale) or scale <= 0.0:
+            raise ValueError(f"invalid Sim(3) scale {scale}")
     trans: Float64[ndarray, "3"] = mu_d - scale * (rot @ mu_s)
     return scale, rot, trans
 
@@ -193,29 +237,50 @@ def robust_average_rig(
 ) -> tuple[Float64[ndarray, "c 4 4"], Float64[ndarray, "c 3 3"]]:
     """Robustly average synchronized multi-timestamp rig estimates after Sim(3) alignment.
 
-    Aligns every timestamp to the medoid timestamp via Umeyama Sim(3) on camera centres,
-    re-aligns once to the median centres, then aggregates per-camera centres (median),
-    orientations (Weiszfeld geodesic median on ``SO(3)``), and intrinsics (median).
+    Rejects degenerate timestamps with collapsed or non-finite camera centres, aligns every
+    valid timestamp to the medoid timestamp via Umeyama Sim(3) (augmented by camera
+    orientations for 2-camera/collinear rigs), re-aligns once to the median centres, then
+    aggregates per-camera centres (median), orientations (Weiszfeld geodesic median on
+    ``SO(3)``), and intrinsics (median).
     """
-    n_ts: int = world_T_cam_ts.shape[0]
+    n_ts_raw: int = world_T_cam_ts.shape[0]
     n_cams: int = world_T_cam_ts.shape[1]
-    if n_ts < 1 or n_cams < 2:
+    if n_ts_raw < 1 or n_cams < 2:
         raise ValueError("robust_average_rig requires at least 1 timestamp and 2 cameras")
+
+    valid_ts: list[int] = []
+    for t_i in range(n_ts_raw):
+        poses_t = world_T_cam_ts[t_i]
+        ks_t = intrinsics_ts[t_i]
+        if not (np.isfinite(poses_t).all() and np.isfinite(ks_t).all()):
+            continue
+        c_t: Float64[ndarray, "c 3"] = poses_t[:, :3, 3]
+        spread: float = float(np.median(np.linalg.norm(c_t - c_t.mean(axis=0), axis=1)))
+        if spread > 1e-5:
+            valid_ts.append(t_i)
+    if not valid_ts:
+        raise ValueError("all timestamps have degenerate or non-finite camera centres")
+
+    poses_valid: Float64[ndarray, "tv c 4 4"] = world_T_cam_ts[valid_ts]
+    ks_valid: Float64[ndarray, "tv c 3 3"] = intrinsics_ts[valid_ts]
+    n_ts: int = len(valid_ts)
     if n_ts == 1:
-        return world_T_cam_ts[0].copy(), intrinsics_ts[0].copy()
+        return poses_valid[0].copy(), ks_valid[0].copy()
 
     ref_idx: int = 0
     if n_ts >= 3:
         best_cost: float = float("inf")
         for i in range(n_ts):
-            ci: Float64[ndarray, "c 3"] = world_T_cam_ts[i, :, :3, 3]
-            scale_norm: float = max(float(np.median(np.linalg.norm(ci - ci.mean(axis=0), axis=1))), 1e-6)
+            ci: Float64[ndarray, "c 3"] = poses_valid[i, :, :3, 3]
+            ri: Float64[ndarray, "c 3 3"] = poses_valid[i, :, :3, :3]
+            scale_norm: float = float(np.median(np.linalg.norm(ci - ci.mean(axis=0), axis=1)))
             costs: list[float] = []
             for j in range(n_ts):
                 if i == j:
                     continue
-                cj: Float64[ndarray, "c 3"] = world_T_cam_ts[j, :, :3, 3]
-                s_ij, r_ij, t_ij = _umeyama_sim3(cj, ci)
+                cj: Float64[ndarray, "c 3"] = poses_valid[j, :, :3, 3]
+                rj: Float64[ndarray, "c 3 3"] = poses_valid[j, :, :3, :3]
+                s_ij, r_ij, t_ij = _umeyama_sim3(cj, ci, src_rots=rj, dst_rots=ri)
                 aligned_j: Float64[ndarray, "c 3"] = s_ij * (cj @ r_ij.T) + t_ij
                 costs.append(float(np.median(np.linalg.norm(aligned_j - ci, axis=1))) / scale_norm)
             med_cost: float = float(np.median(costs))
@@ -223,21 +288,28 @@ def robust_average_rig(
                 best_cost = med_cost
                 ref_idx = i
 
-    ref_centers: Float64[ndarray, "c 3"] = world_T_cam_ts[ref_idx, :, :3, 3].copy()
-    aligned: Float64[ndarray, "t c 4 4"] = np.tile(np.eye(4, dtype=np.float64), (n_ts, n_cams, 1, 1))
+    ref_centers: Float64[ndarray, "c 3"] = poses_valid[ref_idx, :, :3, 3].copy()
+    ref_rots: Float64[ndarray, "c 3 3"] = poses_valid[ref_idx, :, :3, :3].copy()
+    aligned: Float64[ndarray, "tv c 4 4"] = np.tile(np.eye(4, dtype=np.float64), (n_ts, n_cams, 1, 1))
     for _ in range(2):
         for t_i in range(n_ts):
-            s_t, r_t, tr_t = _umeyama_sim3(world_T_cam_ts[t_i, :, :3, 3], ref_centers)
+            s_t, r_t, tr_t = _umeyama_sim3(
+                poses_valid[t_i, :, :3, 3],
+                ref_centers,
+                src_rots=poses_valid[t_i, :, :3, :3],
+                dst_rots=ref_rots,
+            )
             for c_i in range(n_cams):
-                aligned[t_i, c_i, :3, :3] = r_t @ world_T_cam_ts[t_i, c_i, :3, :3]
-                aligned[t_i, c_i, :3, 3] = s_t * (r_t @ world_T_cam_ts[t_i, c_i, :3, 3]) + tr_t
+                aligned[t_i, c_i, :3, :3] = r_t @ poses_valid[t_i, c_i, :3, :3]
+                aligned[t_i, c_i, :3, 3] = s_t * (r_t @ poses_valid[t_i, c_i, :3, 3]) + tr_t
         ref_centers = np.median(aligned[:, :, :3, 3], axis=0)
+        ref_rots = np.stack([_geodesic_median_so3(aligned[:, c_i, :3, :3]) for c_i in range(n_cams)])
 
     avg_poses: Float64[ndarray, "c 4 4"] = np.tile(np.eye(4, dtype=np.float64), (n_cams, 1, 1))
-    avg_intrinsics: Float64[ndarray, "c 3 3"] = np.median(intrinsics_ts, axis=0)
+    avg_intrinsics: Float64[ndarray, "c 3 3"] = np.median(ks_valid, axis=0)
     for c_i in range(n_cams):
-        avg_poses[c_i, :3, :3] = _geodesic_median_so3(aligned[:, c_i, :3, :3])
-        avg_poses[c_i, :3, 3] = np.median(aligned[:, c_i, :3, 3], axis=0)
+        avg_poses[c_i, :3, :3] = ref_rots[c_i]
+        avg_poses[c_i, :3, 3] = ref_centers[c_i]
     return avg_poses, avg_intrinsics
 
 
@@ -284,7 +356,6 @@ def solve_shared_rig_ba(
         if len(d_t.edges) == 0 or len(d_t.host_of_pixel) == 0:
             continue
         pose_of_view_parts.append(np.asarray(cam_ids, dtype=np.int64))
-        refined_mask[cam_ids] = True
         all_edges.append(np.asarray(d_t.edges, dtype=np.int64) + view_offset)
         all_host.append(np.asarray(d_t.host_of_pixel, dtype=np.int64) + view_offset)
         all_px.append(d_t.pixel_xy.detach().cpu().numpy() if torch.is_tensor(d_t.pixel_xy) else np.asarray(d_t.pixel_xy, dtype=np.float64))
@@ -309,11 +380,43 @@ def solve_shared_rig_ba(
     match_uv: Float64[ndarray, "o_total 2"] = np.concatenate(all_uv, axis=0)
     certainty: Float32[ndarray, "o_total"] = np.concatenate(all_cert, axis=0)
 
-    if focal == "shared":
-        shared_f: float = float(np.median(init_intrinsics[:, 0, 0]))
-        cam_params: Float64[ndarray, "1 4"] = np.array(
-            [[shared_f, shared_f, float(init_intrinsics[0, 0, 2]), float(init_intrinsics[0, 1, 2])]], dtype=np.float64
+    # Mark only cameras that participate in cross-camera correspondence edges and verify one connected rig component.
+    cam_edges: Int64[ndarray, "e_total 2"] = pose_of_view[edges]
+    adj: dict[int, set[int]] = {}
+    for src_c, tgt_c in cam_edges.tolist():
+        if src_c == tgt_c:
+            continue
+        adj.setdefault(src_c, set()).add(tgt_c)
+        adj.setdefault(tgt_c, set()).add(src_c)
+    if len(adj) < 2:
+        raise ValueError("shared-rig BA requires at least two cameras linked by cross-camera correspondences")
+    start_node: int = min(adj)
+    visited: set[int] = {start_node}
+    stack: list[int] = [start_node]
+    while stack:
+        cur = stack.pop()
+        for nxt in adj[cur]:
+            if nxt not in visited:
+                visited.add(nxt)
+                stack.append(nxt)
+    if len(visited) != len(adj):
+        disconnected: list[int] = sorted(set(adj) - visited)
+        raise ValueError(
+            f"shared-rig correspondence graph is disconnected: component {sorted(visited)} "
+            f"has no cross-camera link to {disconnected}"
         )
+    for cam_id in visited:
+        refined_mask[cam_id] = True
+
+    if focal == "shared":
+        if not np.all(image_size_wh == image_size_wh[0]):
+            raise ValueError("focal='shared' requires all cameras to share identical image dimensions; use focal='held' or 'per-photo'")
+        if not np.allclose(init_intrinsics[:, :2, 2], init_intrinsics[0, :2, 2], atol=1.0):
+            raise ValueError("focal='shared' requires compatible principal points across cameras (within 1 px); use focal='held' or 'per-photo'")
+        shared_f: float = float(np.median(init_intrinsics[:, 0, 0]))
+        shared_cx: float = float(init_intrinsics[0, 0, 2])
+        shared_cy: float = float(init_intrinsics[0, 1, 2])
+        cam_params: Float64[ndarray, "1 4"] = np.array([[shared_f, shared_f, shared_cx, shared_cy]], dtype=np.float64)
         cam_sizes: Float64[ndarray, "1 2"] = image_size_wh[:1].astype(np.float64)
         cam_of_view: Int64[ndarray, "v_total"] = np.zeros(total_views, dtype=np.int64)
     else:
@@ -400,8 +503,8 @@ def solve_shared_rig_ba(
         f_val: float = float(solved_cam_params[0, 0])
         solved_intrinsics[:, 0, 0] = f_val
         solved_intrinsics[:, 1, 1] = f_val
-        solved_intrinsics[:, 0, 2] = init_intrinsics[:, 0, 2]
-        solved_intrinsics[:, 1, 2] = init_intrinsics[:, 1, 2]
+        solved_intrinsics[:, 0, 2] = float(solved_cam_params[0, 2])
+        solved_intrinsics[:, 1, 2] = float(solved_cam_params[0, 3])
     else:
         solved_intrinsics[:, 0, 0] = solved_cam_params[:, 0]
         solved_intrinsics[:, 1, 1] = solved_cam_params[:, 1]
@@ -662,18 +765,18 @@ class DMapRefiner:
                 finally:
                     trunk.start = None
 
-                if start_t is not None:
-                    grid_h, grid_w = start_t.depth.shape[1:]
-                    ks_full: Float64[ndarray, "c 3 3"] = start_t.intrinsics.copy()
-                    sx: Float64[ndarray, "c"] = image_size_wh[:, 0].astype(np.float64) / float(grid_w)
-                    sy: Float64[ndarray, "c"] = image_size_wh[:, 1].astype(np.float64) / float(grid_h)
-                    ks_full[:, 0, :] *= sx[:, None]
-                    ks_full[:, 1, :] *= sy[:, None]
-                    lm_poses_all.append(start_t.world_T_cam.copy())
-                    lm_ks_all.append(ks_full)
-
                 if inputs is None or start_t is None:
+                    del front_end, trunk
                     continue
+
+                grid_h, grid_w = start_t.depth.shape[1:]
+                ks_full: Float64[ndarray, "c 3 3"] = start_t.intrinsics.copy()
+                sx: Float64[ndarray, "c"] = image_size_wh[:, 0].astype(np.float64) / float(grid_w)
+                sy: Float64[ndarray, "c"] = image_size_wh[:, 1].astype(np.float64) / float(grid_h)
+                ks_full[:, 0, :] *= sx[:, None]
+                ks_full[:, 1, :] *= sy[:, None]
+                lm_poses_all.append(start_t.world_T_cam.copy())
+                lm_ks_all.append(ks_full)
 
                 cam_ids: Int64[ndarray, "_"] = np.array([names.index(name) for name in inputs.names], dtype=np.int64)
                 # Move arrays to CPU immediately so multi-timestamp accumulation stays within 11 GB VRAM.
@@ -690,7 +793,7 @@ class DMapRefiner:
                 ts_inputs.append(cpu_inputs)
                 ts_cam_indices.append(cam_ids)
                 matched_lm_poses.append(start_t.world_T_cam.copy())
-                del inputs
+                del inputs, front_end, trunk
                 torch.cuda.empty_cache()
 
         if not lm_poses_all or not ts_inputs:
@@ -704,11 +807,20 @@ class DMapRefiner:
 
         # Align every timestamp's initial depth0 and depth_ff into init_poses's world scale.
         scaled_inputs: list[DenseInputs] = []
+        valid_cam_indices: list[Int64[ndarray, "_"]] = []
         for d_t, cam_ids, lm_p in zip(ts_inputs, ts_cam_indices, matched_lm_poses, strict=True):
-            scale_t: float = 1.0
-            if len(cam_ids) >= 2:
-                scale_t, _, _ = _umeyama_sim3(lm_p[cam_ids, :3, 3], init_poses[cam_ids, :3, 3])
-            if scale_t != 1.0 and np.isfinite(scale_t) and scale_t > 0.0:
+            if len(cam_ids) < 2:
+                continue
+            try:
+                scale_t, _, _ = _umeyama_sim3(
+                    lm_p[cam_ids, :3, 3],
+                    init_poses[cam_ids, :3, 3],
+                    src_rots=lm_p[cam_ids, :3, :3],
+                    dst_rots=init_poses[cam_ids, :3, :3],
+                )
+            except ValueError:
+                continue
+            if scale_t != 1.0:
                 d_t = replace(
                     d_t,
                     pixel_rc=d_t._stored_rc,
@@ -716,11 +828,15 @@ class DMapRefiner:
                     depth_ff=np.asarray(d_t.depth_ff, dtype=np.float64) * scale_t,
                 )
             scaled_inputs.append(d_t)
+            valid_cam_indices.append(cam_ids)
+
+        if not scaled_inputs:
+            raise UnsupportedPhotosError("no timestamp had valid non-degenerate camera baselines for shared-rig BA")
 
         with unified_memory_mem_get_info("cuda"):
             return solve_shared_rig_ba(
                 scaled_inputs,
-                ts_cam_indices,
+                valid_cam_indices,
                 init_world_T_cam=init_poses,
                 init_intrinsics=init_intrinsics,
                 image_size_wh=image_size_wh,

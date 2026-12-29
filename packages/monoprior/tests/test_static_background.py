@@ -120,3 +120,17 @@ def test_compute_motion_mask_flags_moving_patch_without_external_segmentation() 
     assert mask[0, 0, 5, 1]
     assert mask[2, 0, 5, 5]
     assert not mask[:, 0, 0, 0].any()
+
+
+def test_static_background_confidence_is_median_and_sanitizes_nan() -> None:
+    """Skewed confidence weights produce their exact median (not mean), and NaN conf is sanitized on merge."""
+    depths: Float32[ndarray, "3 1 1 1"] = np.array([[[[2.0]]], [[[2.0]]], [[[2.0]]]], dtype=np.float32)
+    confs: Float32[ndarray, "3 1 1 1"] = np.array([[[[1.0]]], [[[2.0]]], [[[100.0]]]], dtype=np.float32)
+    bg: StaticBackgroundResult = estimate_static_background(depths, confs)
+    assert float(bg.confidence[0, 0, 0]) == pytest.approx(2.0)
+
+    nan_depth: Float32[ndarray, "1 1 1"] = np.array([[[np.nan]]], dtype=np.float32)
+    nan_conf: Float32[ndarray, "1 1 1"] = np.array([[[np.nan]]], dtype=np.float32)
+    merged_d, merged_c = apply_persistent_background(nan_depth, nan_conf, bg)
+    assert float(merged_d[0, 0, 0]) == pytest.approx(2.0)
+    assert float(merged_c[0, 0, 0]) == pytest.approx(2.0)
