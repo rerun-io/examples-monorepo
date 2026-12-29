@@ -1728,6 +1728,31 @@ cwd = "packages/photo-spin"
 description = "Launch the photo-spin Gradio app: a photo of a person in, a turntable video in an embedded Rerun viewer out"
 
 # ═══════════════════════════════════════════════════════════════════════════
+# h3-edit: outpaint a video with MiniMax H3
+# ═══════════════════════════════════════════════════════════════════════════
+[feature.h3-edit]
+platforms = ["linux-64"]
+
+[feature.h3-edit.dependencies]
+python = "3.12.*"
+
+[feature.h3-edit.pypi-dependencies]
+h3-edit = { path = "packages/h3-edit", editable = true }
+
+[feature.h3-edit.activation.env]
+PACKAGE_DIR = "packages/h3-edit"
+
+[feature.h3-edit.tasks.h3-outpaint]
+cmd = "python tools/outpaint.py"
+cwd = "packages/h3-edit"
+description = "Make a video wider or taller: H3 draws the border (downloads 94 GB of weights once)"
+
+[feature.h3-edit.tasks.h3-edit-app]
+cmd = "python tools/gradio_app.py"
+cwd = "packages/h3-edit"
+description = "Launch the video outpainting app: a video in, the wider one in an embedded Rerun viewer out"
+
+# ═══════════════════════════════════════════════════════════════════════════
 # pyvrs-viewer
 # ═══════════════════════════════════════════════════════════════════════════
 # Explicit platforms required — see AGENTS.md "Platforms & lockfile".
@@ -5325,6 +5350,8 @@ minimax-h3 = { features = ["common", "cuda", "minimax-h3", "torchcodec", "ffmpeg
 minimax-h3-dev = { features = ["common", "cuda", "minimax-h3", "dev", "torchcodec", "ffmpeg"], solve-group = "minimax-h3", no-default-feature = true }
 photo-spin = { features = ["common", "cuda", "photo-spin", "minimax-h3", "posekit", "posekit-sam3d-body", "torchcodec", "ffmpeg"], solve-group = "photo-spin", no-default-feature = true }
 photo-spin-dev = { features = ["common", "cuda", "photo-spin", "minimax-h3", "posekit", "posekit-sam3d-body", "dev", "torchcodec", "ffmpeg"], solve-group = "photo-spin", no-default-feature = true }
+h3-edit = { features = ["common", "cuda", "h3-edit", "minimax-h3", "torchcodec", "ffmpeg"], solve-group = "minimax-h3", no-default-feature = true }
+h3-edit-dev = { features = ["common", "cuda", "h3-edit", "minimax-h3", "dev", "torchcodec", "ffmpeg"], solve-group = "minimax-h3", no-default-feature = true }
 pyvrs-viewer = { features = [
     "common",
     "pyvrs-viewer",

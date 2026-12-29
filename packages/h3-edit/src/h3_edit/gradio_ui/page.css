@@ -1,0 +1,14 @@
+/* On top of simplecv's APP_CSS: Run and Stop stay in sight, however long the settings are. */
+
+/* Beside the viewer, the column is as high as the window, and the settings scroll inside their tab. The elements around the
+   main row would else grow with the settings. */
+@media (min-width: 800px) {
+    .contain, .contain > .column { min-height: 0 !important; }
+    #main-row { flex: 1 1 0 !important; }
+}
+/* Above the viewer, on a tablet or a phone, the page scrolls and the buttons stick to its lower edge. */
+@media (max-width: 799px) {
+    #left-column { height: auto; max-height: none; overflow: visible; }
+    #run-row { position: sticky; bottom: 0; z-index: 50; flex-wrap: nowrap; padding: 0.5rem 0; background: var(--body-background-fill) !important; }
+    #run-row button { min-width: 0; }
+}

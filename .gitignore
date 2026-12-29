@@ -130,6 +130,7 @@ packages/dpvo/data/
 packages/vistadream/data/
 packages/minimax-h3/data/
 packages/photo-spin/data/
+packages/h3-edit/data/
 packages/slam-rs/data/
 packages/*/outputs/
 packages/*/checkpoints/
