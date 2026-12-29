@@ -12,16 +12,10 @@ import torch
 import torch.nn as nn
 from PIL import Image
 from safetensors import safe_open
+from trtkit.streaming import BlockStreamer, PackedBlockSlabs, pack_blocks
 
 from viewnext_rerun.kernels.quant_blackwell import quantize_linears_to_cpu
-from viewnext_rerun.runtime.memory import (
-    HostSwap,
-    PackedBlockSlabs,
-    clear_error_frames,
-    empty_cache,
-    pack_blocks,
-)
-from viewnext_rerun.runtime.placement import BlockStreamer
+from viewnext_rerun.runtime.memory import HostSwap, clear_error_frames, empty_cache
 
 
 def load_ref2va_text_layers_only(ref2va_root: Path, *, num_layers: int = 50) -> tuple[Any, Any]:

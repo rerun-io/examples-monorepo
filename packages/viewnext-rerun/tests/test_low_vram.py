@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from viewnext_rerun.runtime.low_vram import LowVramDiTSwap, install_low_vram_mlp, quantize_dit_blocks_mxfp8
-from viewnext_rerun.runtime.memory import OnDemandGpu, pack_block_slabs, slot_tensor, tensor_slots
+from viewnext_rerun.runtime.memory import OnDemandGpu
 
 
 def test_on_demand_gpu_is_reentrant_and_runs_offload_callback() -> None:
@@ -105,6 +105,7 @@ def test_low_vram_dit_swap_releases_streamer_and_inner_swap() -> None:
 def test_quantize_dit_blocks_mxfp8_and_pack_slabs_roundtrip() -> None:
     from diffsynth.models.minimax_h3_dit import MiniMaxH3Attention, MiniMaxH3MLP
     from trtkit.mxfp8 import Mxfp8Linear
+    from trtkit.streaming import pack_block_slabs, slot_tensor, tensor_slots
 
     torch.manual_seed(0)
     blocks: list[Any] = []
