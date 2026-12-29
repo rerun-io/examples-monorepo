@@ -1,7 +1,8 @@
 """Scores of person id images: mask overlap, missed people, and identity over time and between cameras.
 
-An observation is one reference person visible in one camera and frame. Its predicted id is the one that covers it best;
-an observation that no id covers is missed. The id numbers carry no meaning: each reference person is paired with the
+An observation is one reference person visible in one camera and frame. In each image, reference people and predicted ids
+are matched one-to-one by overlap, so a person who is nearly hidden does not count as the person in front. An observation
+without a match is missed. The id numbers carry no meaning: each reference person is paired with the
 predicted id that overlaps it most over the whole clip (one-to-one), and identity errors count against that pairing.
 """
 
@@ -30,6 +31,8 @@ class PeopleIdScores:
     """Observations that no predicted id covers."""
     wrong_id: int
     """Found observations under another id than the paired one."""
+    wrong_at: tuple[tuple[int, int, int], ...]
+    """``(camera, frame, reference id)`` of those observations."""
     switches: int
     """Changes of the predicted id of one reference person in one camera between two found frames."""
     camera_disagreements: int
@@ -61,10 +64,15 @@ def score_people_ids(predicted: UInt8[ndarray, "c f h w"], reference: UInt8[ndar
     hit: Int64[ndarray, "c f r p"] = overlap[:, :, 1:, 1:]
     visible: Bool[ndarray, "c f r"] = ref_area >= min_area_px
     if n_pred == 1 or n_ref == 1:
-        return PeopleIdScores(int(visible.sum()), 0.0, 0.0, int(visible.sum()), 0, 0, 0, n_pred - 1)
-    best: Int64[ndarray, "c f r"] = hit.argmax(axis=3)
-    best_hit: Int64[ndarray, "c f r"] = np.take_along_axis(hit, best[..., None], axis=3)[..., 0]
-    found: Bool[ndarray, "c f r"] = visible & (best_hit >= COVERED_FRACTION * ref_area)
+        return PeopleIdScores(int(visible.sum()), 0.0, 0.0, int(visible.sum()), 0, (), 0, 0, n_pred - 1)
+    best: Int64[ndarray, "c f r"] = np.zeros((n_cameras, n_frames, n_ref - 1), dtype=np.int64)
+    found: Bool[ndarray, "c f r"] = np.zeros_like(visible)
+    for camera in range(n_cameras):
+        for frame in range(n_frames):
+            table: Int64[ndarray, "r p"] = np.where(visible[camera, frame, :, None], hit[camera, frame], 0)
+            for person, predicted_id in zip(*linear_sum_assignment(-table), strict=True):
+                best[camera, frame, person] = predicted_id
+                found[camera, frame, person] = table[person, predicted_id] >= max(1.0, COVERED_FRACTION * ref_area[camera, frame, person])
     paired_rows: tuple[ndarray, ndarray] = linear_sum_assignment(-(hit * visible[..., None]).sum(axis=(0, 1)))
     paired: Int64[ndarray, "r"] = np.full(n_ref - 1, -1, dtype=np.int64)
     paired[paired_rows[0]] = paired_rows[1]
@@ -90,6 +98,7 @@ def score_people_ids(predicted: UInt8[ndarray, "c f h w"], reference: UInt8[ndar
         mean_found_iou=float(found_iou[found].mean()) if found.any() else 0.0,
         missed=int((visible & ~found).sum()),
         wrong_id=int((found & (best != paired)).sum()),
+        wrong_at=tuple((int(c), int(f), int(r) + 1) for c, f, r in np.argwhere(found & (best != paired))),
         switches=switches,
         camera_disagreements=disagreements,
         extra_ids=len(set(np.flatnonzero(pred_area.any(axis=(0, 1))).tolist()) - set(best[found].tolist())),

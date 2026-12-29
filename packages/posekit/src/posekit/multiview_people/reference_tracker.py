@@ -89,6 +89,7 @@ class MultiViewTracker:
         """
         self.config: TrackerConfig = config
         self.cameras: list[PinholeParameters] = cameras
+        self._k_matrices: list[Float64[ndarray, "3 3"]] = [np.asarray(cam.intrinsics.k_matrix, dtype=np.float64) for cam in cameras]
         height, width = cameras[0].intrinsics.height, cameras[0].intrinsics.width
         self.engine: MaskEngine = MaskEngine(len(cameras), (height, width), config)
         self.finder: PersonFinder = PersonFinder(config.detector, config.device)
@@ -105,9 +106,8 @@ class MultiViewTracker:
         return self.engine.step(frame_idx, torch.stack(frames, dim=0), prompts)
 
     def _fundamental(self, source_idx: int, target_idx: int) -> Float64[ndarray, "3 3"] | None:
-        src: PinholeParameters = self.cameras[source_idx]
-        tgt: PinholeParameters = self.cameras[target_idx]
-        return fundamental_matrix(src.intrinsics.k_matrix, src.extrinsics.cam_T_world, tgt.intrinsics.k_matrix, tgt.extrinsics.cam_T_world)
+        k_src, k_tgt = self._k_matrices[source_idx], self._k_matrices[target_idx]
+        return fundamental_matrix(k_src, self.cameras[source_idx].extrinsics.cam_T_world, k_tgt, self.cameras[target_idx].extrinsics.cam_T_world)
 
     # ── Bootstrap ───────────────────────────────────────────────────────────
 
@@ -142,7 +142,7 @@ class MultiViewTracker:
                 ref_idx,
                 ref.scores,
                 [d.centers_xy1 for d in detections],
-                [cam.intrinsics.k_matrix for cam in self.cameras],
+                self._k_matrices,
                 [cam.extrinsics.cam_T_world for cam in self.cameras],
                 self._sigma_px,
                 self._max_dist_px,

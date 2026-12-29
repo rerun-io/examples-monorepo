@@ -73,3 +73,13 @@ def test_tiny_reference_regions_are_not_scored() -> None:
     reference = _image((1, 0))
     reference[0, 50:55] = 2
     assert _score([[_image((1, 0))]], [[reference]]).observations == 1
+
+
+def test_a_hidden_person_is_missed_not_the_person_in_front() -> None:
+    """The reference shows a strip of person 2 where the prediction has only person 1 in front: missed, no wrong id."""
+    reference = _image((1, 0))
+    reference[5:15, 10:13] = 2
+    predicted = _image((1, 0))
+    predicted[5:15, 10:13] = 1
+    scores: PeopleIdScores = _score([[predicted, _image((1, 0), (2, 30))]], [[reference, _image((1, 0), (2, 30))]])
+    assert (scores.missed, scores.wrong_id) == (1, 0)

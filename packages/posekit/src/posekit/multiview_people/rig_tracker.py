@@ -47,7 +47,7 @@ class RigTrackerConfig:
     """Frames between two detection passes. A person who enters has no mask until the next one."""
     identity: RigIdentityConfig = field(default_factory=RigIdentityConfig)
     """Gates of the identity decisions."""
-    masks: MaskEngineConfig = field(default_factory=lambda: MaskEngineConfig(transient_hold=False, graph_capture="lazy"))
+    masks: MaskEngineConfig = field(default_factory=lambda: MaskEngineConfig(hypothesis="best", transient_hold=False, graph_capture="lazy"))
     """Mask model. The hold of a collapsed mask is off: it would show a stale mask when a person is suddenly hidden."""
 
 
@@ -75,6 +75,20 @@ class FramePeople:
     """World position (centre of the body, metres) of the people whom two or more cameras see."""
 
 
+@dataclass(slots=True)
+class Evidence:
+    """How well the detector supports one person, over the detection passes of a clip."""
+
+    chances: int = 0
+    """Camera images, on detection passes, in which the person has a mask or a detection."""
+    hits: int = 0
+    """Those with a detection of the person."""
+    score_sum: float = 0.0
+    """Sum of the detections' confidences."""
+    cameras: set[int] = field(default_factory=set)
+    """Cameras with at least one detection."""
+
+
 class RigPeopleTracker:
     """Masks and ids of all people in a set of synchronized cameras."""
 
@@ -87,31 +101,34 @@ class RigPeopleTracker:
         self.identity: RigIdentity = RigIdentity(config.identity)
         self.joined: dict[int, int] = {}
         """Ids of earlier frames that turned out to be another person: ``{later id: first id}``."""
+        self.evidence: dict[int, Evidence] = {}
+        """What the detector says about each person."""
         self._frames_seen: int = 0
 
-    def reset(self) -> None:
-        """Start a new clip; the models stay loaded."""
-        self.engine.reset()
+    def reset(self, n_cameras: int | None = None) -> None:
+        """Start a new clip, with another number of cameras if given; the models stay loaded."""
+        self.engine.reset(n_cameras)
         self.identity = RigIdentity(self.config.identity)
         self.joined = {}
+        self.evidence = {}
         self._frames_seen = 0
 
     @torch.inference_mode()
-    def step(self, frames: Sequence[UInt8[Tensor, "3 _h _w"]], cameras: Sequence[RigCamera] | None) -> FramePeople:
+    def step(self, frames: Sequence[UInt8[Tensor, "3 _h _w"]], cameras: Sequence[RigCamera | None]) -> FramePeople:
         """Segment the people of the next synchronized frame.
 
         Args:
             frames: One RGB frame per camera on the device, of any sizes.
-            cameras: Their calibration at the frames' sizes, with this frame's poses (a rig may move). None without
-                calibration: then only one camera can be used.
+            cameras: Their calibration at the frames' sizes, with this frame's poses (a rig may move); None for a camera
+                without one. Its people can only be matched to other cameras by look.
 
         Returns:
             Id images, boxes and positions.
 
         Raises:
-            ValueError: If several cameras come without calibration, or a clip holds more than 255 people.
+            ValueError: If none of several cameras is calibrated, or a clip holds more than 255 people.
         """
-        if cameras is None and len(frames) > 1:
+        if len(frames) > 1 and all(camera is None for camera in cameras):
             raise ValueError(f"{len(frames)} cameras need a calibration: ids are matched between cameras in 3D")
         squares: UInt8[Tensor, "c 3 s s"] = torch.stack([_to_square(frame) for frame in frames])
         prompts: list[dict[int, PersonPrompt]] = [{} for _ in frames]
@@ -133,9 +150,11 @@ class RigPeopleTracker:
             boxes.append({i: (t.bbox_xyxy + np.array([0, 0, 1, 1], np.float32)) * scale for i, t in tracks.items() if t.bbox_xyxy is not None})
         return boxes
 
-    def _fan(self, box: Float32[ndarray, "4"], frame: UInt8[Tensor, "3 _h _w"], camera: RigCamera) -> RayFan:
-        """World rays of a box."""
-        height, width = int(frame.shape[1]), int(frame.shape[2])
+    def _fan(self, box: Float32[ndarray, "4"], frame: UInt8[Tensor, "3 _h _w"], camera: RigCamera | None) -> RayFan | None:
+        """World rays of a box; None without calibration."""
+        if camera is None:
+            return None
+        height, width = frame.shape[1], frame.shape[2]
         cut: bool = bool(box[0] <= BORDER_PX or box[1] <= BORDER_PX or box[2] >= width - BORDER_PX or box[3] >= height - BORDER_PX)
         world_T_cam: Float64[ndarray, "4 4"] = np.asarray(camera.extrinsics.world_T_cam, dtype=np.float64)
         return box_fan(box.astype(np.float64), lambda pixels: unproject_pixels(camera, pixels), world_T_cam, cut=cut)
@@ -148,11 +167,11 @@ class RigPeopleTracker:
             found |= dict(zip(members, self.finder([frames[i] for i in members]), strict=True))
         return [found[i] for i in range(len(frames))]
 
-    def _detect(self, frames: Sequence[UInt8[Tensor, "3 _h _w"]], cameras: Sequence[RigCamera] | None) -> list[dict[int, PersonPrompt]]:
+    def _detect(self, frames: Sequence[UInt8[Tensor, "3 _h _w"]], cameras: Sequence[RigCamera | None]) -> list[dict[int, PersonPrompt]]:
         """Find people in all cameras, decide who they are, and turn that into prompts."""
         live: list[dict[int, Float32[ndarray, "4"]]] = self._live_boxes(frames)
         fans: LiveFans = [
-            {i: None if cameras is None else self._fan(box, frames[c], cameras[c]) for i, box in boxes.items()} for c, boxes in enumerate(live)
+            {i: self._fan(box, frames[c], cameras[c]) for i, box in boxes.items()} for c, boxes in enumerate(live)
         ]
         sightings: list[Sighting] = []
         masks: list[Bool[Tensor, "s s"] | None] = []
@@ -162,7 +181,7 @@ class RigPeopleTracker:
             looks: Float32[ndarray, "n d"] = F.normalize(detections.features, dim=1).numpy()
             for row in range(len(detections)):
                 box: Float32[ndarray, "4"] = detections.boxes_xyxy[row]
-                fan: RayFan | None = None if cameras is None else self._fan(box, frames[camera], cameras[camera])
+                fan: RayFan | None = self._fan(box, frames[camera], cameras[camera])
                 sightings.append(
                     Sighting(camera=camera, box_xyxy=box, score=float(detections.scores[row]), fan=fan, appearance=looks[row], overlaps=overlaps[row])
                 )
@@ -170,6 +189,7 @@ class RigPeopleTracker:
         plan: IdentityPlan = self.identity.update(self._frames_seen, sightings, fans)
         if self.identity.people and max(self.identity.people) >= MAX_PEOPLE:
             raise ValueError(f"more than {MAX_PEOPLE} people in one clip: an id image holds uint8 ids")
+        self._count_evidence(sightings, live, plan)
         for later, first in plan.joined.items():
             self.joined = {i: first if to == later else to for i, to in self.joined.items()} | {later: first}
         for camera, person_id in plan.released:
@@ -180,7 +200,7 @@ class RigPeopleTracker:
             holds: bool = person_id in live[camera] and (camera, person_id) not in plan.released
             if holds and row in plan.crowded and masks[row] is None:
                 continue  # one box for two people in contact: the mask memory knows better
-            height, width = int(frames[camera].shape[1]), int(frames[camera].shape[2])
+            height, width = frames[camera].shape[1], frames[camera].shape[2]
             scale: Float32[ndarray, "4"] = ENGINE_PX / np.array([width, height, width, height], dtype=np.float32)
             prompts[camera][person_id] = PersonPrompt(box_xyxy=sightings[row].box_xyxy * scale, mask=masks[row])
         # The masks of a joined id would go on as a second person.
@@ -188,6 +208,22 @@ class RigPeopleTracker:
             for camera in range(len(frames)):
                 self.engine.forget(camera, later)
         return prompts
+
+    def _count_evidence(self, sightings: list[Sighting], live: list[dict[int, Float32[ndarray, "4"]]], plan: IdentityPlan) -> None:
+        """Add one detection pass to :attr:`evidence`."""
+        for later, first in plan.joined.items():
+            old, kept = self.evidence.pop(later, Evidence()), self.evidence.setdefault(first, Evidence())
+            kept.chances, kept.hits, kept.score_sum = kept.chances + old.chances, kept.hits + old.hits, kept.score_sum + old.score_sum
+            kept.cameras |= old.cameras
+        seen: set[tuple[int, int]] = {(camera, plan.joined.get(i, i)) for camera, boxes in enumerate(live) for i in boxes}
+        for row, person_id in plan.assigned.items():
+            entry: Evidence = self.evidence.setdefault(person_id, Evidence())
+            entry.hits += 1
+            entry.score_sum += sightings[row].score
+            entry.cameras.add(sightings[row].camera)
+            seen.add((sightings[row].camera, person_id))
+        for _, person_id in seen:
+            self.evidence.setdefault(person_id, Evidence()).chances += 1
 
     def _overlaps(
         self,
@@ -212,12 +248,12 @@ class RigPeopleTracker:
 
     # ── Output ─────────────────────────────────────────────────────────────
 
-    def _compose(self, frames: Sequence[UInt8[Tensor, "3 _h _w"]], cameras: Sequence[RigCamera] | None) -> FramePeople:
+    def _compose(self, frames: Sequence[UInt8[Tensor, "3 _h _w"]], cameras: Sequence[RigCamera | None]) -> FramePeople:
         """Id images at the frames' own sizes: the strongest mask logit wins a pixel that two people claim."""
         assert self.engine.tracks is not None
         images: list[UInt8[Tensor, "_h _w"]] = []
         for frame, results in zip(frames, self.engine.results, strict=True):
-            size: tuple[int, int] = (int(frame.shape[1]), int(frame.shape[2]))
+            size: tuple[int, int] = (frame.shape[1], frame.shape[2])
             if not results:
                 images.append(torch.zeros(size, dtype=torch.uint8, device=frame.device))
                 continue
@@ -229,13 +265,15 @@ class RigPeopleTracker:
         views: list[dict[int, PersonView]] = [
             {i: PersonView(box_xyxy=box, score=self.engine.tracks[c][i].score) for i, box in camera_boxes.items()} for c, camera_boxes in enumerate(boxes)
         ]
-        positions: dict[int, Float64[ndarray, "3"]] = {}
-        if cameras is not None:
-            fans: dict[int, list[RayFan]] = {}
-            for c, camera_boxes in enumerate(boxes):
-                for i, box in camera_boxes.items():
-                    fans.setdefault(i, []).append(self._fan(box, frames[c], cameras[c]))
-            positions = {i: point for i, person_fans in fans.items() if (point := meeting_point(person_fans)) is not None}
+        fans: dict[int, list[RayFan]] = {}
+        for c, camera_boxes in enumerate(boxes):
+            for i, box in camera_boxes.items():
+                fan: RayFan | None = self._fan(box, frames[c], cameras[c])
+                if fan is not None:
+                    fans.setdefault(i, []).append(fan)
+        positions: dict[int, Float64[ndarray, "3"]] = {
+            i: point for i, person_fans in fans.items() if (point := meeting_point(person_fans)) is not None
+        }
         return FramePeople(frame=self._frames_seen, id_images=images, views=views, positions=positions)
 
 

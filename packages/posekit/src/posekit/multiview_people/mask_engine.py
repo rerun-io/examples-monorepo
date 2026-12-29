@@ -43,6 +43,9 @@ class MaskEngineConfig:
     the golden gate passes with it (see implementation-notes)."""
     sam2_checkpoint: Path | None = None
     """SAM2-family checkpoint path (EfficientTAM via build_sam2_generic*); ``None`` downloads the weights of ``sam2_config``."""
+    hypothesis: Literal["first", "best"] = "first"
+    """Which of SAM 2's three masks of a propagated person is returned: the first in the decoder's order (MAMMA's
+    behaviour), or the one with the highest predicted IoU, which the memories always encode."""
     transient_hold: bool = True
     """Hold the previous mask for a tick when a non-empty mask's area collapses
     suddenly (a single-tick drop well below the rolling-median area) — bridges
@@ -145,8 +148,9 @@ class MaskEngine:
             self._capture_steady_graphs()
             self._graphs.capture = False
 
-    def reset(self) -> None:
-        """Forget all people: the state before the first frame (weights and graphs stay)."""
+    def reset(self, n_cameras: int | None = None) -> None:
+        """Forget all people: the state before the first frame (weights and graphs stay), for another number of cameras if given."""
+        self._n_cameras = self._n_cameras if n_cameras is None else n_cameras
         from sam2.modeling.sam2_forgetful_memory import SAM2ForgetfulObjectMemoryBank
 
         self._states = [
@@ -175,7 +179,10 @@ class MaskEngine:
 
     def forget(self, camera: int, person_id: int) -> None:
         """Drop a person's mask memory in one camera; an unknown person is ignored."""
+        from sam2.modeling.sam2_forgetful_memory import SAM2ForgetfulObjectMemoryBank
+
         bank = self._states[camera].memory_bank
+        assert isinstance(bank, SAM2ForgetfulObjectMemoryBank)
         bank.known_obj_ids.discard(person_id)
         bank.conditional_memories.pop(person_id, None)
         bank.non_conditional_memories.pop(person_id, None)
@@ -213,11 +220,11 @@ class MaskEngine:
         frames: UInt8[torch.Tensor, "c 3 h w"],
         prompts: list[list[SAM2Prompt]],
     ) -> list[dict[int, SAM2Result]]:
-        """One ``forward_batched`` step over every camera, with every mask hypothesis (tracks read hypothesis 0); a
+        """One ``forward_batched`` step over every camera, with every mask hypothesis or only the best (tracks read the first of them); a
         steady step is one CUDA graph replay where captured."""
         # No autocast cast cache with graphs: a graph must not read a cached cast that the region's exit frees.
         with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=self._graphs is None):
-            return self.predictor.forward_batched(states, frame_idx, frames, prompts, [False] * len(states), graphs=self._graphs, best_only=False, one_graph=self.config.graph_capture == "startup")
+            return self.predictor.forward_batched(states, frame_idx, frames, prompts, [False] * len(states), graphs=self._graphs, best_only=self.config.hypothesis == "best", one_graph=self.config.graph_capture == "startup")
 
     def step(
         self, frame_idx: int, frames: UInt8[torch.Tensor, "c 3 h w"], prompts_per_cam: list[dict[int, PersonPrompt]]
