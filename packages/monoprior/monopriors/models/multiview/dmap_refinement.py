@@ -603,9 +603,36 @@ class DMapRefiner:
         # Unload front-end models before the pooled shared-rig BA to keep peak VRAM minimal.
         self.unload()
         torch.cuda.empty_cache()
+
+        # Align every timestamp's initial depth0 and depth_ff into best_poses's world scale so landmarks start consistent.
+        scaled_inputs: list[DenseInputs] = []
+        best_centers: Float64[ndarray, "c 3"] = best_poses[:, :3, 3]
+        for d_t, (ts_pose, _ts_k, ts_kept) in zip(ts_inputs, per_ts_solved, strict=True):
+            overlap_c: Bool[ndarray, "c"] = best_kept & ts_kept
+            scale_t: float = 1.0
+            if int(overlap_c.sum()) >= 2:
+                idx_ov: Int64[ndarray, "_"] = np.flatnonzero(overlap_c)
+                d_ref: Float64[ndarray, "_ _"] = np.linalg.norm(
+                    best_centers[idx_ov, None, :] - best_centers[None, idx_ov, :], axis=-1
+                )
+                ts_c: Float64[ndarray, "_ 3"] = ts_pose[idx_ov, :3, 3]
+                d_ts: Float64[ndarray, "_ _"] = np.linalg.norm(ts_c[:, None, :] - ts_c[None, :, :], axis=-1)
+                tri = np.triu_indices(len(idx_ov), k=1)
+                valid_p = (d_ref[tri] > 1e-6) & (d_ts[tri] > 1e-6)
+                if valid_p.any():
+                    scale_t = float(np.median(d_ref[tri][valid_p] / d_ts[tri][valid_p]))
+            if scale_t != 1.0 and np.isfinite(scale_t) and scale_t > 0.0:
+                d_t = replace(
+                    d_t,
+                    pixel_rc=d_t._stored_rc,
+                    depth0=np.asarray(d_t.depth0, dtype=np.float64) * scale_t,
+                    depth_ff=np.asarray(d_t.depth_ff, dtype=np.float64) * scale_t,
+                )
+            scaled_inputs.append(d_t)
+
         with unified_memory_mem_get_info("cuda"):
             return solve_shared_rig_ba(
-                ts_inputs,
+                scaled_inputs,
                 ts_cam_indices,
                 init_world_T_cam=best_poses,
                 init_intrinsics=best_intrinsics,
