@@ -361,8 +361,9 @@ both = select_people(id_image, [0, 1], grow_px=8)
 ```
 
 An id that the detector supports only weakly over the clip is *doubtful*: a mannequin, a machine or a loose limb, but
-sometimes a real person far away whom one camera sees. The app lists it unticked; the CLI writes it with its mark, or
-leaves it out with `--drop-doubtful`. Motion plays no part, so a person who stands still is not doubtful for that.
+sometimes a real person far away or half hidden (a camera operator scores like a mannequin). So the mark removes nothing:
+the app notes "maybe not a person" and you untick it; the CLI writes it with its mark, or leaves it out with
+`--drop-doubtful`. Motion plays no part, so a person who stands still is not doubtful for that.
 
 ## 360 operator masks (FullCircle)
 

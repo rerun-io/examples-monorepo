@@ -298,7 +298,9 @@ def segment_clip(source: ClipSource, tracker: RigPeopleTracker, *, frames: range
 
 
 def is_person(evidence: Evidence) -> bool:
-    """Whether the detector supports a person over the clip, rather than a mannequin, a machine or a loose limb.
+    """Whether the detector clearly supports a person over the clip, rather than a mannequin or a loose limb.
+
+    False is a doubt, not a verdict: a camera operator with a hidden face has the support of a mannequin.
 
     Nothing here looks at motion, so somebody who stands still stays. The detector must be surer of a person whom no second
     camera confirms.

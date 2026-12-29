@@ -84,11 +84,11 @@ def test_a_run_shows_progress_and_offers_the_people(monkeypatch: pytest.MonkeyPa
     assert slot_is_free()
 
 
-def test_what_is_probably_not_a_person_starts_unticked(monkeypatch: pytest.MonkeyPatch, clip: PeopleClip) -> None:
+def test_a_doubtful_person_is_marked_but_stays_ticked(monkeypatch: pytest.MonkeyPatch, clip: PeopleClip) -> None:
     clip.people[1] = dataclasses.replace(clip.people[1], doubtful=True)
     done = list(start(monkeypatch, QuickRun(clip)))[-1]
-    assert done[4]["value"] == [0]
-    assert [("perhaps not a person" in line, i) for line, i in done[4]["choices"]] == [(False, 0), (True, 1)]
+    assert done[4]["value"] == [0, 1]  # losing a real person is worse than a mask too many
+    assert [("maybe not a person" in line, i) for line, i in done[4]["choices"]] == [(False, 0), (True, 1)]
 
 
 def test_a_run_without_a_segment_asks_for_one() -> None:

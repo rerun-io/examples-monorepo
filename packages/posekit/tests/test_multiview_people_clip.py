@@ -29,8 +29,11 @@ def test_confidence_is_halved_for_a_person_of_one_camera() -> None:
 @pytest.mark.parametrize(
     ("support", "cameras", "expected"),
     [(0.77, 4, True), (0.7, 1, True), (0.51, 1, False), (0.42, 1, False), (0.4, 3, True), (0.19, 2, False)],
-    ids=["person", "person whom one camera sees", "mannequin", "machine", "person hidden much of the time", "loose legs"],
+    ids=["person", "person whom one camera sees", "mannequin", "camera operator whose face is hidden", "person hidden much of the time", "loose legs"],
 )
 def test_the_detector_must_support_a_person_over_the_clip(support: float, cameras: int, expected: bool) -> None:
-    """Measured supports of the YOLO detector; a person is asked for more when no second camera confirms it."""
+    """Measured supports of the YOLO detector; a person is asked for more when no second camera confirms it.
+
+    The operator is a real person with the support of a mannequin: the rule may only mark an id, never remove it.
+    """
     assert is_person(Evidence(chances=40, hits=40, score_sum=support * 40, cameras=set(range(cameras)))) is expected
