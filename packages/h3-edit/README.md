@@ -1,14 +1,18 @@
 # h3-edit
 
-Make a video wider or taller with MiniMax H3 (`packages/minimax-h3`), without ComfyUI. H3 draws what the camera did not see;
-the source keeps its own pixels and its sound.
+Two video tools on MiniMax H3 (`packages/minimax-h3`), without ComfyUI:
+
+- **Outpaint**: make a video wider or taller. H3 draws what the camera did not see.
+- **Remove**: take a masked person out of a video. H3 draws what is behind.
 
 ```bash
 pixi run -e h3-edit --frozen h3-outpaint clip.mp4 --shape 16:9
-pixi run -e h3-edit --frozen h3-edit-app      # the same in the browser
+pixi run -e h3-edit --frozen h3-remove clip.mp4 --mask mask.mp4                      # white where the person is
+pixi run -e h3-edit --frozen h3-remove clip.mp4 --people layer.rrd --camera rig_01/cam_00 --person 1   # posekit's people_masks
+pixi run -e h3-edit --frozen h3-edit-app                     # outpainting in the browser
 ```
 
-Paths are relative to `packages/h3-edit`. The first run downloads up to 94 GB of weights to `$H3_MODELS`
+Paths are relative to `packages/h3-edit`. The first run of a tool downloads up to 94 GB of weights to `$H3_MODELS`
 (default `packages/minimax-h3/data/models`) and prepares a 21 GB file in `~/.cache/minimax-h3`.
 Loading needs 90 GB of free RAM; a run needs 26 GB of free GPU memory.
 
@@ -22,6 +26,25 @@ Loading needs 90 GB of free RAM; a run needs 26 GB of free GPU memory.
 5. The file is H.264 (CRF 14) with AAC sound: picture and sound of the source are encoded again, not copied bit by bit.
 
 `--quality fast` draws in 4 steps with a LoRA, `fine` in 20 steps without it.
+
+## How removal works
+
+**A camera that stands still** needs no model for what it saw at another time (`plate.py`, CPU only):
+
+1. The clean plate is the median of the frames in which the person is away. A second pass leaves their shadows out.
+2. The plate fills the mask, in the light of each frame. Near the person, pixels that are darker than the plate in the same
+   colour are shadow, and the plate replaces them too, with soft edges.
+3. H3 draws only what no frame shows, if that is more than a speck.
+
+**A camera that moves** (`remove.py`):
+
+1. The mask grows by 5 pixels, and the person turns pure green.
+2. H3's Ref2VA transformer with akatz-ai's person-remover LoRA draws windows of 22 frames. A later window sees the last
+   18 finished frames.
+3. Only the pixels in the grown mask change. A window without the person is a copy. Shadows stay, unless the mask covers them.
+
+`--view` overrides the check for a fixed camera. People who are not chosen keep their pixels. What a person carries stays,
+unless the mask covers it. The sound stays as it is.
 
 ## Limits
 

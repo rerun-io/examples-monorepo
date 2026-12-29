@@ -1728,7 +1728,7 @@ cwd = "packages/photo-spin"
 description = "Launch the photo-spin Gradio app: a photo of a person in, a turntable video in an embedded Rerun viewer out"
 
 # ═══════════════════════════════════════════════════════════════════════════
-# h3-edit: outpaint a video with MiniMax H3
+# h3-edit: outpaint a video, or remove a person from it, with MiniMax H3
 # ═══════════════════════════════════════════════════════════════════════════
 [feature.h3-edit]
 platforms = ["linux-64"]
@@ -1746,6 +1746,11 @@ PACKAGE_DIR = "packages/h3-edit"
 cmd = "python tools/outpaint.py"
 cwd = "packages/h3-edit"
 description = "Make a video wider or taller: H3 draws the border (downloads 94 GB of weights once)"
+
+[feature.h3-edit.tasks.h3-remove]
+cmd = "python tools/remove.py"
+cwd = "packages/h3-edit"
+description = "Remove a masked person from a video: H3 draws what is behind (downloads 94 GB of weights once)"
 
 [feature.h3-edit.tasks.h3-edit-app]
 cmd = "python tools/gradio_app.py"
