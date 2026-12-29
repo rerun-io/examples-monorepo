@@ -64,11 +64,13 @@ def main(config: MultiviewPeopleConfig) -> None:
     """Write the layer and print the people and the speed.
 
     Raises:
-        ValueError: Unless exactly one of ``rrd`` and ``dataset`` + ``segment`` names the source.
+        ValueError: Unless exactly one of ``rrd`` and ``dataset`` + ``segment`` names the source, or when a part of a clip is to be registered.
     """
     run: RunStart = start_run(config, source=Path(__file__))
     if (config.rrd is None) == (config.dataset is None or config.segment is None):
         raise ValueError("name the recording with --dataset and --segment, or with --rrd")
+    if config.register and (config.start != 0 or config.end is not None):
+        raise ValueError("--register replaces the segment's layer, so it takes the whole clip: leave out --start and --end")
     if config.rrd is None:
         assert config.dataset is not None and config.segment is not None
         dataset: DatasetEntry = CatalogClient(config.catalog_url).get_dataset(name=config.dataset)

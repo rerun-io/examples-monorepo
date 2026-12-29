@@ -1,9 +1,15 @@
 """The clip runner without models: synchronization, records and the final id table."""
 
+from pathlib import Path
+
 import numpy as np
 import pytest
+import rerun as rr
+from simplecv.segmentation_media import encode_segmentation_png
 
-from posekit.multiview_people.clip import check_synchronized, is_person, person_records
+from posekit.apis.multiview_people import MultiviewPeopleConfig, main
+from posekit.multiview_people.clip import ClipSource, PeopleClip, check_synchronized, is_person, person_records
+from posekit.multiview_people.layer import PersonRecord, segmentation_entity
 from posekit.multiview_people.rig_tracker import Evidence
 
 FRAME_NS: int = 33_333_333
@@ -37,3 +43,30 @@ def test_the_detector_must_support_a_person_over_the_clip(support: float, camera
     The operator is a real person with the support of a mannequin: the rule may only mark an id, never remove it.
     """
     assert is_person(Evidence(chances=40, hits=40, score_sum=support * 40, cameras=set(range(cameras)))) is expected
+
+
+def test_masks_end_where_the_run_ends(tmp_path: Path) -> None:
+    """A run over two of four frames: a latest-at reader finds no mask on the third, not the second frame's."""
+
+    class Camera:
+        name = "rig_01/cam_00"
+
+    source: ClipSource = ClipSource.__new__(ClipSource)
+    source.segment, source.cameras = "clip", [Camera()]  # type: ignore[list-item]
+    source.clocks = {"video_time": (type("Stream", (), {"times": np.arange(4) * np.timedelta64(33, "ms")})(),)}  # type: ignore[dict-item]
+    image = np.ones((8, 8), np.uint8)
+    people = {0: PersonRecord(person=0, frames=2, cameras=("rig_01/cam_00",), confidence=0.9)}
+    clip = PeopleClip(source, range(2), [[encode_segmentation_png(image)] * 2], {}, people, np.arange(256, dtype=np.uint8))
+    saved: Path = clip.write(tmp_path / "clip.rrd")
+    with rr.server.Server(datasets={"d": [str(saved)]}) as server:
+        client = server.client()  # the reader needs it alive
+        wanted = np.arange(4, dtype=np.int64) * 33_000_000
+        view = client.get_dataset("d").filter_contents([segmentation_entity("rig_01/cam_00")])
+        table = view.reader(index="video_time", using_index_values={"clip": wanted}, fill_latest_at=True).to_arrow_table()
+    cells = table.sort_by("video_time").column(f"{segmentation_entity('rig_01/cam_00')}:EncodedSegmentationImage:blob").to_pylist()
+    assert [bool(cell) for cell in cells] == [True, True, False, False]
+
+
+def test_a_part_of_a_clip_is_not_registered(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="whole clip"):
+        main(MultiviewPeopleConfig(output_dir=tmp_path, dataset="d", segment="s", end=30, register=True))

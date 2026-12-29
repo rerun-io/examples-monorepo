@@ -351,6 +351,9 @@ The `people_masks` layer, on every clock of the videos:
 | `/world/<camera>/pinhole/pred/multiview_people` | `AnnotationContext`: names and colours |
 | `/world/pred/multiview_people/people/person_NN` | `Points3D`: centre of the body in metres, empty where fewer than two cameras see it; static `frames`, `cameras`, `confidence`, `doubtful` |
 
+A frame that was not segmented (a run over a part, or a camera that is longer than the others) has no mask, which is not
+the same as an image without people. The app writes a new file for every save.
+
 `select_people` turns an id image into the mask of the people you choose:
 
 ```python
@@ -371,7 +374,10 @@ Known faults:
   carries the other, the legs of the carrier can go to the carried person. For removing *all* people this does no harm;
   for removing one person, check those frames.
 - Right after a crossing or a lift, a mask can be missing in one camera until a detection finds the person again.
-- A person whom only one camera sees gets a mask 10 frames after they appear (two detections must agree).
+- A person whom only one camera sees gets a mask 10 frames after they appear (two detections must agree), and none if they
+  are gone by then.
+- With only two cameras at about the same height, two people can be paired the wrong way round: both pairings can fit the
+  rays. The more similar look decides, which is a good guess and not a proof. A third camera settles it.
 - SAM 3 as detector (`tracker.detector:sam3-person-detector-config`) leaves fewer body pixels without a mask, but mixes
   up ids more often in contact, runs at about half the speed and needs about 7 GB instead of 2.5 GB.
 

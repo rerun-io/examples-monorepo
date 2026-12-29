@@ -70,22 +70,23 @@ def score_people_ids(predicted: UInt8[ndarray, "c f h w"], reference: UInt8[ndar
         return tuple((int(c), int(f), int(r) + 1, int(ref_area[c, f, r])) for c, f, r in np.argwhere(missed))
 
     if n_pred == 1 or n_ref == 1:
-        return PeopleIdScores(int(visible.sum()), 0.0, 0.0, int(visible.sum()), missed_at(visible), 0, (), 0, 0, n_pred - 1)
+        return PeopleIdScores(int(visible.sum()), 0.0, 0.0, int(visible.sum()), missed_at(visible), 0, (), 0, 0, int(pred_area.any(axis=(0, 1)).sum()))
     best: Int64[ndarray, "c f r"] = np.zeros((n_cameras, n_frames, n_ref - 1), dtype=np.int64)
     found: Bool[ndarray, "c f r"] = np.zeros_like(visible)
     for camera in range(n_cameras):
         for frame in range(n_frames):
-            table: Int64[ndarray, "r p"] = np.where(visible[camera, frame, :, None], hit[camera, frame], 0)
+            enough: Bool[ndarray, "r p"] = hit[camera, frame] >= np.maximum(1.0, COVERED_FRACTION * ref_area[camera, frame, :, None])
+            table: Int64[ndarray, "r p"] = np.where(visible[camera, frame, :, None] & enough, hit[camera, frame], 0)
             for person, predicted_id in zip(*linear_sum_assignment(-table), strict=True):
                 best[camera, frame, person] = predicted_id
-                found[camera, frame, person] = table[person, predicted_id] >= max(1.0, COVERED_FRACTION * ref_area[camera, frame, person])
+                found[camera, frame, person] = table[person, predicted_id] > 0
     paired_rows: tuple[ndarray, ndarray] = linear_sum_assignment(-(hit * visible[..., None]).sum(axis=(0, 1)))
     paired: Int64[ndarray, "r"] = np.full(n_ref - 1, -1, dtype=np.int64)
     paired[paired_rows[0]] = paired_rows[1]
 
     union: Int64[ndarray, "c f r p"] = ref_area[..., None] + pred_area[:, :, None, :] - hit
     iou: Float64[ndarray, "c f r p"] = hit / np.maximum(union, 1)
-    paired_iou: Float64[ndarray, "c f r"] = np.where(paired >= 0, iou[:, :, np.arange(n_ref - 1), paired], 0.0)
+    paired_iou: Float64[ndarray, "c f r"] = np.where(found & (best == paired), iou[:, :, np.arange(n_ref - 1), paired], 0.0)
     found_iou: Float64[ndarray, "c f r"] = np.take_along_axis(iou, best[..., None], axis=3)[..., 0]
 
     switches: int = 0

@@ -3,7 +3,8 @@
 The contract for a reader (a person remover above all):
 
 - ``<camera>/pinhole/pred/multiview_people/segmentation``: ``EncodedSegmentationImage``, lossless 8-bit PNG at the size of
-  the video frame; 0 = background, ``n + 1`` = ``person_n``. One row for every video frame, on every clock of the video.
+  the video frame; 0 = background, ``n + 1`` = ``person_n``. One row for every video frame, on every clock of the video. A
+  frame that was not segmented (a run over a part, or a camera that is longer than the others) has no mask: that is not "nobody".
 - ``AnnotationContext`` with the people's names and colours on ``<camera>/pinhole/pred/multiview_people``.
 - ``/world/pred/multiview_people/people/person_NN``: ``Points3D`` (centre of the body, metres), a row per frame, empty
   where fewer than two cameras see the person; static ``PersonRecord`` fields beside it.
@@ -114,6 +115,14 @@ def log_id_images(recording: rr.RecordingStream, camera: str, blobs: Sequence[by
     log_encoded_segmentation_images(recording, segmentation_entity(camera), list(blobs), indexes=list(indexes))
 
 
+def log_unsegmented(recording: rr.RecordingStream, camera: str, count: int, indexes: Sequence[rr.TimeColumn]) -> None:
+    """Mark ``count`` video frames after the end of a run: a viewer or a latest-at reader must not take the last mask for them.
+
+    One mark per frame: the catalog's latest-at fill honours a ``Clear`` only at its own time.
+    """
+    recording.send_columns(segmentation_entity(camera), indexes=list(indexes), columns=rr.Clear.columns(is_recursive=[False] * count))
+
+
 def log_positions(recording: rr.RecordingStream, person: int, positions: Float32[ndarray, "n 3"], indexes: Sequence[rr.TimeColumn]) -> None:
     """A person's 3D track; rows with NaN become empty."""
     known: Bool[ndarray, "n"] = np.isfinite(positions).all(axis=1)
@@ -131,6 +140,14 @@ def log_records(recording: rr.RecordingStream, people: Mapping[int, PersonRecord
 def relabel_all(blobs: Sequence[bytes], table: UInt8[ndarray, "256"], pool: ThreadPoolExecutor) -> list[bytes]:
     """:func:`relabel` for a whole stream."""
     return list(blobs) if np.array_equal(table, np.arange(256)) else list(pool.map(lambda blob: relabel(blob, table), blobs))
+
+
+def grow_mask(mask: Bool[ndarray, "h w"], radius_px: int) -> Bool[ndarray, "h w"]:
+    """All pixels within ``radius_px`` of the mask (OpenCV's ellipse kernel, which
+    ``posekit.ops.people_masks.dilate_mask`` uses for the lens masks, is wider in one direction)."""
+    offsets: ndarray = np.arange(-radius_px, radius_px + 1)
+    disc: UInt8[ndarray, "k k"] = (offsets[:, None] ** 2 + offsets**2 <= radius_px**2).astype(np.uint8)
+    return cv2.dilate(mask.astype(np.uint8), disc) > 0
 
 
 def select_people(
@@ -156,7 +173,6 @@ def select_people(
     table[[person + 1 for person in people]] = True
     mask: Bool[ndarray, "h w"] = table[id_image]
     if grow_px > 0 and mask.any():
-        kernel: ndarray = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * grow_px + 1, 2 * grow_px + 1))
-        grown: Bool[ndarray, "h w"] = cv2.dilate(mask.astype(np.uint8), kernel) > 0
+        grown: Bool[ndarray, "h w"] = grow_mask(mask, grow_px)
         mask = grown & (mask | (id_image == 0)) if protect_others else grown
     return mask

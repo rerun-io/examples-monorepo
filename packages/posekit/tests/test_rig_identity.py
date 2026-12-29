@@ -285,3 +285,39 @@ def test_joined_ids_leave_no_row_behind() -> None:
     plan: IdentityPlan = step(identity, rig, 105, sightings, live)
     assert plan.joined == {1: 0}
     assert set(plan.assigned.values()) == {0} and len(plan.assigned) == 3 and list(identity.people) == [0]
+
+
+def test_two_people_once_seen_side_by_side_are_never_joined() -> None:
+    """All cameras told them apart; later each is left in one camera, and their two rays happen to meet."""
+    rig = Rig(np.array([[4.0, 0.0, 1.6], [0.0, 4.0, 1.6], [-4.0, 0.5, 1.6]]))
+    identity = RigIdentity(RigIdentityConfig())
+    people: dict[int, tuple[float, float]] = {0: (1.0, 0.0), 1: (0.0, 1.0)}
+    sightings, who = see(rig, people)
+    plan: IdentityPlan = step(identity, rig, 0, sightings, [{} for _ in range(3)])
+    ids: dict[int, int] = {person: found.pop() for person, found in ids_of(plan, who).items()}
+    assert ids[0] != ids[1]
+    for alone in ({(0, 1), (1, 0), (2, 0), (2, 1)}, {(0, 0), (1, 1), (2, 0), (2, 1)}):
+        left, who = see(rig, people, hidden=alone)
+        live = [{} for _ in range(3)]
+        for sighting, person in zip(left, who, strict=True):
+            live[sighting.camera][ids[person]] = sighting.box_xyxy
+        for frame in (10, 20, 30, 40):
+            plan = step(identity, rig, frame, left, live)
+            assert not plan.joined and ids_of(plan, who) == {person: {i} for person, i in ids.items()}
+
+
+def test_the_look_decides_between_two_ways_to_pair_boxes() -> None:
+    """Two cameras at one height: the crossed pairs of boxes meet as well as the true ones."""
+    rig = Rig(np.array([[4.0, 0.0, 1.6], [0.0, 4.0, 1.6]]))
+    sightings, who = see(rig, {0: (1.0, 0.0), 1: (0.0, 1.0)})
+    plan: IdentityPlan = step(RigIdentity(RigIdentityConfig()), rig, 0, sightings, [{}, {}])
+    assert all(len(found) == 1 for found in ids_of(plan, who).values())
+
+
+def test_a_stranger_at_the_place_of_someone_who_left_gets_a_new_id() -> None:
+    rig = Rig(RING)
+    identity = RigIdentity(RigIdentityConfig())
+    sightings, who = see(rig, {0: (0.3, 0.2)})
+    first: int = ids_of(step(identity, rig, 0, sightings, [{} for _ in RING]), who)[0].pop()
+    sightings, who = see(rig, {1: (0.3, 0.2)})
+    assert ids_of(step(identity, rig, 10, sightings, [{} for _ in RING]), who)[1] != {first}

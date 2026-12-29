@@ -70,7 +70,7 @@ class Config:
     dataset: str = "dataforge.full.mamma-markerless-iphones"
     """Dataset chosen when the page opens, if the catalog has it."""
     output_dir: Path = Path("data/multiview-people")
-    """Saved layers: ``<output_dir>/<dataset>/<segment>.rrd``."""
+    """Saved layers: ``<output_dir>/<dataset>/<segment>__<time>-<random>.rrd``, a new file for every save."""
     tracker: RigTrackerConfig = field(default_factory=RigTrackerConfig)
     """Detector, identity and mask options."""
     server_name: str = "127.0.0.1"
@@ -134,8 +134,7 @@ def unload_when_idle(minutes: float) -> None:
     """Free the models after ``minutes`` without a run. Call it with the slot held."""
 
     def unload() -> None:
-        if not SLOT.lock.acquire(blocking=False):
-            return  # a run has the models; it starts a new timer at its end
+        SLOT.lock.acquire()  # after a run that is under way; that one has started a newer timer
         try:
             if SLOT.unload is timer:
                 _tracker_slot().clear()
@@ -403,6 +402,8 @@ def _run_in_turn(wanted: RunRequest, config: Config, stop: threading.Event) -> G
                 try:
                     results.append(segment_live(wanted, config.tracker, recording, say))
                 finally:
+                    for tracker in _tracker_slot().values():
+                        tracker.reset()  # the masks and memories of the clip
                     free_gpu()  # before the next job gets its turn
         except RunStopped:
             pass
@@ -410,9 +411,11 @@ def _run_in_turn(wanted: RunRequest, config: Config, stop: threading.Event) -> G
             traceback.print_exc()
             errors.append(error.with_traceback(None))  # the frames would keep video on the GPU
         finally:
-            recording.flush()
-            unload_when_idle(config.idle_minutes)
-            SLOT.lock.release()
+            try:
+                recording.flush()
+                unload_when_idle(config.idle_minutes)
+            finally:
+                SLOT.lock.release()
 
     started: float = time.perf_counter()
     worker: threading.Thread = threading.Thread(target=work, name="multiview-people", daemon=True)
@@ -486,10 +489,11 @@ def show_people(shown: list[int], page: PageResult | None) -> Generator[tuple[An
 
 
 def layer_path(output_dir: Path, page: PageResult) -> Path:
-    """Where a page's layer is saved."""
+    """A new file for every save: another page, or a layer that is already registered, may still use an older one."""
     if Path(page.dataset).name != page.dataset or Path(page.clip.source.segment).name != page.clip.source.segment:
         raise ValueError("dataset and segment names must not contain path separators")
-    return output_dir.resolve() / page.dataset / f"{page.clip.source.segment}.rrd"
+    stamp: str = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+    return output_dir.resolve() / page.dataset / f"{page.clip.source.segment}__{stamp}.rrd"
 
 
 def save_layer(shown: list[int], page: PageResult | None, config: Config) -> tuple[Any, str, Any]:
@@ -555,7 +559,7 @@ def build(config: Config) -> gr.Blocks:
             lambda: (gr.Tabs(selected="outputs"), "Running…", None, gr.update(choices=[], value=[], visible=False), gr.update(value=None, visible=False)),
             outputs=[tabs, summary, page, people, file],
             queue=False,
-        ).then(run, inputs=[url, dataset, segment, cameras], outputs=[viewer, status, summary, page, people], concurrency_limit=MAX_RUNS)
+        ).then(run, inputs=[url, dataset, segment, cameras], outputs=[viewer, status, summary, page, people], concurrency_limit=None)  # no waiting where Stop cannot reach
         stop_button.click(request_stop, queue=False)  # no `cancels`: the cancelled run would write its last status over ours
         people.input(show_people, inputs=[people, page], outputs=[viewer, page, status], show_progress="hidden")
         save_button.click(save, inputs=[people, page], outputs=[page, status, file])

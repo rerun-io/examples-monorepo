@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import TypeAlias
 
 import numpy as np
-from jaxtyping import Bool, Float64, Int64
+from jaxtyping import Bool, Float32, Float64, Int64
 from numpy import ndarray
 
 Unproject: TypeAlias = Callable[[Float64[ndarray, "n 2"]], Float64[ndarray, "n 3"]]
@@ -101,7 +101,9 @@ def meeting_point(fans: Sequence[RayFan], iterations: int = 5) -> Float64[ndarra
     return point
 
 
-def group_rays(fans: Sequence[RayFan], cameras: Sequence[int], *, max_distance_m: float) -> list[RayGroup]:
+def group_rays(
+    fans: Sequence[RayFan], cameras: Sequence[int], *, max_distance_m: float, looks: Float32[ndarray, "n d"] | None = None
+) -> list[RayGroup]:
     """Group boxes of several cameras into people, with no reference camera.
 
     Every pair of boxes from two cameras proposes the point where their rays meet. Cameras at one height make almost any
@@ -113,6 +115,8 @@ def group_rays(fans: Sequence[RayFan], cameras: Sequence[int], *, max_distance_m
         fans: One ray fan per box.
         cameras: The camera of each box.
         max_distance_m: Largest distance of a box's fan to the common point.
+        looks: Unit appearance vector per box. With two cameras at one height, two ways to pair the boxes can fit equally
+            well; the more similar looks win then. A look never forbids a group.
 
     Returns:
         People seen by several cameras, best supported first, then those of one camera.
@@ -141,10 +145,12 @@ def group_rays(fans: Sequence[RayFan], cameras: Sequence[int], *, max_distance_m
     whole: Bool[ndarray, "p"] = ~np.array([fan.cut for fan in fans])[first] & ~np.array([fan.cut for fan in fans])[second]
     heights: Float64[ndarray, "2 p"] = np.maximum(np.stack([angle[first] * along_a, angle[second] * along_b]), 1e-3)
     misfit: Float64[ndarray, "p"] = np.where(whole, np.abs(np.log(heights[0] / heights[1])), 0.5 * np.log(MAX_SIZE_RATIO))
+    look_gap: Float64[ndarray, "p"] = np.zeros(len(first)) if looks is None else 1.0 - (looks[first] * looks[second]).sum(axis=1).astype(np.float64)
     ahead: Bool[ndarray, "p"] = np.minimum(along_a, along_b) >= MIN_DEPTH_M
     near: Bool[ndarray, "p"] = np.linalg.norm(origins[first] + along_a[:, None] * a - points, axis=1) <= max_distance_m
-    distances: Float64[ndarray, "p n"] = _distances_m(points[ahead & near & (misfit <= np.log(MAX_SIZE_RATIO))], origins, directions)
-    misfit = misfit[ahead & near & (misfit <= np.log(MAX_SIZE_RATIO))]
+    fits: Bool[ndarray, "p"] = ahead & near & (misfit <= np.log(MAX_SIZE_RATIO))
+    distances: Float64[ndarray, "p n"] = _distances_m(points[fits], origins, directions)
+    misfit = misfit[fits] + look_gap[fits]
     distances[distances > max_distance_m] = np.inf
 
     n_cameras: int = int(camera_of.max()) + 1

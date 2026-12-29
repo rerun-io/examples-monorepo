@@ -83,3 +83,25 @@ def test_a_hidden_person_is_missed_not_the_person_in_front() -> None:
     predicted[5:15, 10:13] = 1
     scores: PeopleIdScores = _score([[predicted, _image((1, 0), (2, 30))]], [[reference, _image((1, 0), (2, 30))]])
     assert (scores.missed, scores.wrong_id) == (1, 0)
+
+
+def test_a_barely_covered_person_is_missed_with_zero_iou_and_named() -> None:
+    reference, predicted = np.zeros((1, 1, 4, 4), np.uint8), np.zeros((1, 1, 4, 4), np.uint8)
+    reference[0, 0, 0, :4], predicted[0, 0, 0, 0] = 1, 1
+    scores: PeopleIdScores = score_people_ids(predicted, reference, min_area_px=1)
+    assert (scores.missed, scores.mean_iou, scores.missed_at) == (1, 0.0, ((0, 0, 1, 4),))
+
+
+def test_an_id_goes_to_the_person_it_covers_enough() -> None:
+    """29 of 100 pixels of one person and all 20 of another: the second is found, only the first is missed."""
+    reference, predicted = np.zeros((1, 1, 1, 200), np.uint8), np.zeros((1, 1, 1, 200), np.uint8)
+    reference[..., :100], reference[..., 100:120] = 1, 2
+    predicted[..., 71:120] = 5
+    scores: PeopleIdScores = score_people_ids(predicted, reference, min_area_px=1)
+    assert scores.missed_at == ((0, 0, 1, 100),)
+
+
+def test_extra_ids_are_counted_not_numbered() -> None:
+    predicted = np.zeros((1, 1, 4, 4), np.uint8)
+    predicted[..., 0] = 9
+    assert score_people_ids(predicted, np.zeros_like(predicted), min_area_px=1).extra_ids == 1

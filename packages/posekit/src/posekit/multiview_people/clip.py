@@ -80,12 +80,12 @@ class ClipSource:
         """Read the frame index and the calibration.
 
         Raises:
-            ValueError: Without a camera, or when the cameras are not synchronized.
+            ValueError: Without a camera, when the cameras are not synchronized, or when the clocks of a video disagree about its frames.
         """
         if not cameras:
             raise ValueError(f"segment {segment!r} has no calibrated camera with a video")
         entities: list[str] = [c.video_entity for c in cameras]
-        names: list[str] = [c.name for c in dataset.schema().index_columns() if c.name not in LOG_CLOCKS]
+        names: list[str] = sorted((c.name for c in dataset.schema().index_columns() if c.name not in LOG_CLOCKS), key=lambda name: name != timeline)
         if timeline not in names:
             raise ValueError(f"segment {segment!r} has no clock {timeline!r}; it has {names}")
         clocks: dict[str, tuple[StreamIndex, ...]] = {}
@@ -96,6 +96,8 @@ class ClipSource:
                 if name == timeline:
                     raise
                 continue  # a clock of other data in the recording, not of the videos
+            if [len(s.times) for s in clocks[name]] != [len(s.times) for s in clocks.get(timeline, clocks[name])]:
+                raise ValueError(f"segment {segment!r}: the clock {name!r} does not name the same video frames as {timeline!r}")
         streams: tuple[StreamIndex, ...] = clocks[timeline]
         check_synchronized([c.name for c in cameras], [np.asarray(s.t_ns, dtype=np.int64) for s in streams])
         models: dict[str, CatalogCameraCalibration] = read_camera_models(dataset, segment, [c.transform_entity for c in cameras])
@@ -202,6 +204,10 @@ class PeopleClip:
                 for start in range(0, len(blobs), layer.LOG_BATCH):
                     rows = slice(start, start + layer.LOG_BATCH)
                     layer.log_id_images(recording, name, blobs[rows], self.indexes(camera, rows))
+                after = slice(self.frames.stop, None)
+                left: int = min(len(streams[camera].times[after]) for streams in self.source.clocks.values())
+                if left:
+                    layer.log_unsegmented(recording, name, left, [time_column(clock, streams[camera].times[after]) for clock, streams in self.source.clocks.items()])
             for person in people:
                 if person in self.positions:
                     layer.log_positions(recording, person, self.positions[person], self.indexes(0))
@@ -257,7 +263,7 @@ def segment_clip(source: ClipSource, tracker: RigPeopleTracker, *, frames: range
     decoded = PrefetchedChunks(reader, chunks, tracker.device)
     images: list[list[Future[bytes]]] = [[] for _ in names]
     positions: dict[int, Float32[ndarray, "n 3"]] = {}
-    seen: dict[int, int] = {}
+    seen: dict[int, set[int]] = {}
     fixed: list[RigCamera | None] | None = source.rig_at(wanted.start) if all(path is None for path in source.poses) and len(wanted) else None
     start: float = time.perf_counter()
     with ThreadPoolExecutor(ENCODE_THREADS, thread_name_prefix="id-png") as pool:
@@ -272,7 +278,7 @@ def segment_clip(source: ClipSource, tracker: RigPeopleTracker, *, frames: range
                 for camera_images, blob in zip(images, encoded, strict=True):
                     camera_images.append(blob)
                 for person in {i for views in result.views for i in views}:
-                    seen[person] = seen.get(person, 0) + 1
+                    seen.setdefault(person, set()).add(frame)
                 for person, point in result.positions.items():
                     positions.setdefault(person, np.full((len(wanted), 3), np.nan, dtype=np.float32))[frame - wanted.start] = point
                 if on_frame is not None:
@@ -282,12 +288,12 @@ def segment_clip(source: ClipSource, tracker: RigPeopleTracker, *, frames: range
         timing.encode_wait = time.perf_counter() - waited
     timing.total, timing.decode_wait = time.perf_counter() - start, decoded.wait_s
     for later, first in tracker.joined.items():
-        seen[first] = seen.get(first, 0) + seen.pop(later, 0)
+        seen.setdefault(first, set()).update(seen.pop(later, set()))
         track: Float32[ndarray, "n 3"] | None = positions.pop(later, None)
         if track is not None:
             kept: Float32[ndarray, "n 3"] = positions.setdefault(first, np.full_like(track, np.nan))
             positions[first] = np.where(np.isfinite(kept), kept, track)
-    people: dict[int, layer.PersonRecord] = {i: r for i, r in person_records(tracker.evidence, seen, names).items() if tracker.evidence[i].hits}
+    people: dict[int, layer.PersonRecord] = {i: r for i, r in person_records(tracker.evidence, {i: len(frames) for i, frames in seen.items()}, names).items() if tracker.evidence[i].hits}
     table: UInt8[ndarray, "256"] = np.arange(256, dtype=np.uint8)
     for later, first in tracker.joined.items():
         table[later + 1] = first + 1

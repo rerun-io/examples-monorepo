@@ -11,6 +11,8 @@ import numpy as np
 from jaxtyping import Bool, UInt8
 from numpy import ndarray
 
+from posekit.multiview_people.layer import grow_mask
+
 
 @dataclass(frozen=True, slots=True)
 class Coverage:
@@ -26,14 +28,6 @@ class Coverage:
     """Mask pixels (not grown) farther than ``spill_margin_px`` from any reference pixel."""
 
 
-def _grow(mask: Bool[ndarray, "h w"], radius_px: int) -> Bool[ndarray, "h w"]:
-    """The mask dilated by a disc."""
-    if radius_px == 0:
-        return mask
-    kernel: ndarray = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius_px + 1, 2 * radius_px + 1))
-    return cv2.dilate(mask.astype(np.uint8), kernel) > 0
-
-
 def mask_coverage(mask: Bool[ndarray, "h w"], visible: Bool[ndarray, "h w"], *, grow_px: int, spill_margin_px: int = 8) -> Coverage:
     """Compare a mask with the visible person pixels.
 
@@ -46,12 +40,12 @@ def mask_coverage(mask: Bool[ndarray, "h w"], visible: Bool[ndarray, "h w"], *, 
     Returns:
         The image's counts.
     """
-    uncovered: Bool[ndarray, "h w"] = visible & ~_grow(mask, grow_px)
+    uncovered: Bool[ndarray, "h w"] = visible & ~grow_mask(mask, grow_px)
     pieces: UInt8[ndarray, "h w"] = uncovered.astype(np.uint8)
     areas: ndarray = cv2.connectedComponentsWithStats(pieces, connectivity=8)[2][1:, cv2.CC_STAT_AREA]
     return Coverage(
         visible_px=int(visible.sum()),
         uncovered_px=int(uncovered.sum()),
         largest_hole_px=int(areas.max()) if len(areas) else 0,
-        spill_px=int((mask & ~_grow(visible, spill_margin_px)).sum()),
+        spill_px=int((mask & ~grow_mask(visible, spill_margin_px)).sum()),
     )

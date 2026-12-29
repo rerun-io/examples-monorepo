@@ -26,3 +26,12 @@ def test_spill_counts_mask_far_from_people() -> None:
     mask[80:90, 80:90] = True
     result: Coverage = mask_coverage(mask, visible, grow_px=0)
     assert (result.uncovered_px, result.spill_px) == (0, 100)
+
+
+def test_growing_is_the_same_in_all_directions() -> None:
+    """A pixel at (2, 1) or (1, 2) is 2.24 away: outside a margin of 2 px, inside one of 3 px."""
+    for offset in ((2, 1), (1, 2)):
+        mask, visible = np.zeros((9, 9), bool), np.zeros((9, 9), bool)
+        mask[4, 4], visible[4 + offset[0], 4 + offset[1]] = True, True
+        assert mask_coverage(mask, visible, grow_px=2).uncovered_px == 1
+        assert mask_coverage(mask, visible, grow_px=3).uncovered_px == 0

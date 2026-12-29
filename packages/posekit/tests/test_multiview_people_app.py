@@ -163,8 +163,7 @@ def test_unused_models_leave_the_gpu_but_not_during_a_run() -> None:
     with app.SLOT.lock:
         app.unload_when_idle(0.0)
         time.sleep(0.1)
-        assert "tracker" in models
-        app.unload_when_idle(0.001)
+        assert "tracker" in models  # the timer fired while the run was still there, and waits
     deadline: float = time.monotonic() + 5.0
     while "tracker" in models and time.monotonic() < deadline:
         time.sleep(0.01)
@@ -178,7 +177,7 @@ def test_hidden_people_are_not_saved_and_nothing_registers_before_save(tmp_path:
     assert sent and "1 of 2" in line
     config = app.Config(output_dir=tmp_path)
     saved = app.save_layer([1], result, config)[0].saved
-    assert saved == tmp_path / "data" / "clip.rrd"
+    assert saved.parent == tmp_path / "data" and saved.name.startswith("clip__")
     with rr.server.Server(datasets={"d": [str(saved)]}) as server:
         client = server.client()  # the reader needs it alive
         table = client.get_dataset("d").reader(index="video_time").to_arrow_table()
@@ -211,7 +210,7 @@ def test_the_page_has_one_streaming_viewer_and_stop_is_not_queued() -> None:
     assert len(viewers) == 1 and viewers[0].streaming
     events = {function.name: function for function in demo.fns.values()}
     assert not events["request_stop"].queue
-    assert events["run"].concurrency_limit == app.MAX_RUNS
+    assert events["run"].concurrency_limit is None
 
 
 def test_the_saved_layer_may_be_downloaded(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -219,3 +218,34 @@ def test_the_saved_layer_may_be_downloaded(monkeypatch: pytest.MonkeyPatch, tmp_
     monkeypatch.setattr(gr.Blocks, "launch", lambda _demo, **options: served.update(options))
     app.main(app.Config(output_dir=tmp_path / "layers"))
     assert served["allowed_paths"] == [str(tmp_path / "layers")]
+
+
+def test_every_save_is_a_new_file(tmp_path: Path, clip: PeopleClip) -> None:
+    """Two pages with the same segment: the second save must not change what the first page registers."""
+    mine, theirs = (app.PageResult(clip, "rerun+http://nowhere", "data", name) for name in ("mine", "theirs"))
+    config = app.Config(output_dir=tmp_path)
+    first, second = app.save_layer([0, 1], mine, config)[0].saved, app.save_layer([1], theirs, config)[0].saved
+    assert first != second and first.is_file() and mine.saved == first
+
+
+def test_a_failed_cleanup_frees_the_slot(monkeypatch: pytest.MonkeyPatch, clip: PeopleClip) -> None:
+    def fail(_minutes: float) -> None:
+        raise RuntimeError("no more threads")
+
+    monkeypatch.setattr(app, "unload_when_idle", fail)
+    monkeypatch.setattr("threading.excepthook", lambda _args: None)
+    list(start(monkeypatch, QuickRun(clip)))
+    assert slot_is_free()
+
+
+def test_a_run_leaves_no_clip_in_the_tracker(monkeypatch: pytest.MonkeyPatch, clip: PeopleClip) -> None:
+    class Tracker:
+        resets: int = 0
+
+        def reset(self) -> None:
+            self.resets += 1
+
+    tracker = Tracker()
+    monkeypatch.setitem(app._tracker_slot(), "tracker", tracker)
+    list(start(monkeypatch, QuickRun(clip, error=ValueError("broken video"))))
+    assert tracker.resets == 1

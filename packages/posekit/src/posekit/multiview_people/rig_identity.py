@@ -11,11 +11,12 @@ Between detection ticks the masks carry the ids. At a tick:
    person who was away from all cameras (by place while that is fresh, else by a look that clearly fits this person
    best), or a new one. Two cameras make a new person at once, one camera needs ``confirm_ticks``. A person of one camera
    keeps the id with ``Person.position`` None: nothing but the masks supports it. It is joined to another person only
-   when rays and sizes agree ``confirm_ticks`` times in a row, never by look.
+   when rays and sizes agree ``confirm_ticks`` times in a row, never by look, and never when one camera has seen both.
 """
 
 from collections import deque
 from dataclasses import dataclass, field
+from itertools import combinations
 from typing import NamedTuple
 
 import numpy as np
@@ -46,6 +47,8 @@ class RigIdentityConfig:
     """A place this old says nothing any more: only the look can bring the person back."""
     min_score: float = 0.35
     """Lowest score, 0.7 place + 0.3 look, at which a detection goes to a person without a mask in its camera."""
+    place_look: float = 0.65
+    """Cosine similarity below which a detection at the last place of a person who left is somebody else."""
     return_look: float = 0.8
     """Cosine similarity a person needs who comes back without a place."""
     return_margin: float = 0.05
@@ -138,6 +141,8 @@ class RigIdentity:
         """Detection ticks in a row each ``(camera, person)`` mask was contradicted by the other cameras."""
         self._pending: list[tuple[Sighting, int]] = []
         """Detections of one camera that no other camera confirms, with their ticks in a row."""
+        self._apart: set[tuple[int, int]] = set()
+        """Pairs ``(lower id, higher id)`` that one camera detected side by side: two people, never to be joined."""
         self._join_votes: dict[tuple[int, int], int] = {}
         """Detection ticks in a row in which two ids stood in one place."""
 
@@ -278,9 +283,9 @@ class RigIdentity:
             fan: RayFan | None = sightings[rows[0]].fan
             score: float = 0.0
             if person.position is not None and age <= cfg.stale_frames and (position is not None or fan is not None):
-                if position is not None:
+                if position is not None and looks[person_id] >= cfg.place_look:
                     score = self._score(float(np.linalg.norm(position - person.position)), looks[person_id], age)
-                elif fan is not None and looks[person_id] >= cfg.return_look:
+                elif position is None and fan is not None and looks[person_id] >= cfg.return_look:
                     # One ray crosses many places: the look has to fit as well.
                     score = self._score(fan_distance_m(fan, person.position), looks[person_id], age)
             else:
@@ -295,7 +300,7 @@ class RigIdentity:
         """Rule 4: group the free detections; a group is a person who comes back or a new one."""
         seen: list[int] = [row for row in free if sightings[row].fan is not None]
         fans: list[RayFan] = [fan for row in seen if (fan := sightings[row].fan) is not None]
-        groups: list[RayGroup] = group_rays(fans, [sightings[row].camera for row in seen], max_distance_m=self.config.group_distance_m)
+        groups: list[RayGroup] = group_rays(fans, [sightings[row].camera for row in seen], max_distance_m=self.config.group_distance_m, looks=np.stack([sightings[row].appearance for row in seen]) if seen else None)
         singles: list[int] = [row for row in free if sightings[row].fan is None]
         for group in groups:
             rows: list[int] = [seen[i] for i in group.rows]
@@ -316,6 +321,9 @@ class RigIdentity:
 
     def _join_doubles(self, sightings: list[Sighting], live: LiveFans, plan: IdentityPlan) -> None:
         """Join two ids that no camera holds together and whose detections meet in one point, tick after tick."""
+        for camera in range(len(live)):
+            here: list[int] = sorted(person_id for row, person_id in plan.assigned.items() if sightings[row].camera == camera)
+            self._apart |= set(combinations(here, 2))
         held: dict[int, dict[int, RayFan]] = {}
         for row, person_id in plan.assigned.items():
             fan: RayFan | None = sightings[row].fan
@@ -324,7 +332,7 @@ class RigIdentity:
         votes: dict[tuple[int, int], int] = {}
         for first in sorted(held):
             for later in sorted(held):
-                if later <= first or held[first].keys() & held[later].keys() or any(first in fans and later in fans for fans in live):
+                if later <= first or (first, later) in self._apart or held[first].keys() & held[later].keys() or any(first in fans and later in fans for fans in live):
                     continue
                 cameras: list[int] = [*held[first], *held[later]]
                 groups: list[RayGroup] = group_rays([*held[first].values(), *held[later].values()], cameras, max_distance_m=self.config.group_distance_m)
@@ -338,6 +346,7 @@ class RigIdentity:
     def _join(self, later: int, first: int, plan: IdentityPlan) -> None:
         """Two ids are one person: the first keeps everything of the later one."""
         plan.joined[later] = first
+        self._apart = {(min(a, b), max(a, b)) for a, b in ((first if i == later else i, first if j == later else j) for i, j in self._apart)}
         self.people[first].gallery.extend(self.people.pop(later).gallery)
         for row, person_id in plan.assigned.items():
             if person_id == later:
