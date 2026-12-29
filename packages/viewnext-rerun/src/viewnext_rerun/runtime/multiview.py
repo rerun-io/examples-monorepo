@@ -35,6 +35,8 @@ MAX_POSITION_RESIDUAL: Final[float] = 0.1
 """The fitted cameras fix the scale when they miss the given positions by at most this part of the cameras' spread."""
 MAX_ROTATION_RESIDUAL_DEG: Final[float] = 15.0
 """A view turned further than this from its given camera was not recognised; good fits are within about 1 degree."""
+MAX_MISPLACED: Final[float] = 0.1
+"""When the positions do not fix the scale: a view further than this part of the scene's depth from its given camera was not recognised."""
 
 
 Photo: TypeAlias = UInt8[ndarray, "h w 3"]
@@ -103,9 +105,13 @@ class CameraFit:
     """A model's cameras fitted to the given ones."""
 
     scale: float | None
-    """Given units per unit of the model, or None when the cameras move too little to tell."""
+    """Given units per unit of the model, or None when the positions do not fit: the cameras hardly move, or the model misplaced one."""
     rotation_residual_deg: Float64[ndarray, "n"]
     """Per view, the angle between the fitted and the given camera."""
+    turned: Float64[ndarray, "n 3"]
+    """The model's camera positions about their mean, turned into the given world, in the model's units."""
+    given: Float64[ndarray, "n 3"]
+    """The given positions about their mean."""
 
 
 def fit_cameras(estimated: Float64[ndarray, "n 4 4"], given: Float64[ndarray, "n 4 4"]) -> CameraFit:
@@ -124,18 +130,23 @@ def fit_cameras(estimated: Float64[ndarray, "n 4 4"], given: Float64[ndarray, "n
     spread: float = float(np.linalg.norm(target))
     scale: float = float((source * target).sum() / max(float((source**2).sum()), 1e-12))
     fits: bool = scale > 0 and float(np.linalg.norm(scale * source - target)) <= MAX_POSITION_RESIDUAL * spread
-    return CameraFit(scale=scale if fits else None, rotation_residual_deg=np.degrees(np.arccos(np.clip(cosines, -1.0, 1.0))))
+    angles_deg: Float64[ndarray, "n"] = np.degrees(np.arccos(np.clip(cosines, -1.0, 1.0)))
+    return CameraFit(scale=scale if fits else None, rotation_residual_deg=angles_deg, turned=source, given=target)
 
 
 def given_poses(cameras: list[dict[str, Any]], count: int) -> Float64[ndarray, "n 4 4"]:
     """The `c2w` of each camera, checked as the Space checks them (`viewnext.multiview.check_cameras`)."""
     if len(cameras) != count:
         raise ValueError(f"{count} images but {len(cameras)} cameras")
-    poses: list[Float64[ndarray, "..."]] = [np.asarray(camera.get("c2w"), np.float64) for camera in cameras]
+    wrong: str = "each camera needs a 4x4 c2w and a fov_x between 1 and 179 degrees"
+    try:
+        poses: list[Float64[ndarray, "..."]] = [np.asarray(camera.get("c2w"), np.float64) for camera in cameras]
+    except (TypeError, ValueError) as error:
+        raise ValueError(wrong) from error
     for pose, camera in zip(poses, cameras, strict=True):
         fov_x: object = camera.get("fov_x")
         if pose.shape != (4, 4) or not np.isfinite(pose).all() or not isinstance(fov_x, int | float) or not 1 < fov_x < 179:
-            raise ValueError("each camera needs a 4x4 c2w and a fov_x between 1 and 179 degrees")
+            raise ValueError(wrong)
     return np.stack(poses)
 
 
@@ -227,7 +238,13 @@ class StudioMultiView:
         if scale is None:
             scale = moge_over_model(unpack_lift(self.lifter.lift(images[0], float(cameras[0]["fov_x"]), POSED_SIDE)), predictions[0])
         if scale is None:
-            raise ValueError("the cameras hardly move, and the first view has no depth to take the scene's scale from")
+            raise ValueError("the cameras do not fix the scene's scale, and the first view has no depth to take it from")
+        if fit.scale is None:
+            depth: Float32[ndarray, "h w"] = valid_depth(predictions[0])
+            misplaced: Float64[ndarray, "n"] = np.linalg.norm(scale * fit.turned - fit.given, axis=1) / (scale * float(np.median(depth[depth > 0])))
+            worst = int(np.argmax(misplaced))
+            if misplaced[worst] > MAX_MISPLACED:
+                raise ValueError(f"{self.label} does not find view {worst + 1} at its camera (it is {misplaced[worst]:.0%} of the scene's depth away), so the views cannot be solved together")
         source: str = "moge" if fit.scale is None else "cameras"
         return pack_depths([
             self.posed_depth(prediction, scale, self.provenance(predictions, scale_from=source, scale=scale, camera_turn_deg=round(float(turn_deg), 3)))

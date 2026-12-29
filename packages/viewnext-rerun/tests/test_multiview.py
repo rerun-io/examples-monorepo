@@ -224,6 +224,13 @@ def test_views_that_the_model_places_elsewhere_are_refused_by_number() -> None:
         posed(3, [0.0, 0.5, 1.0], FakeMoge([1.0]), FakeModel(turned_view=1))
 
 
+@pytest.mark.parametrize("x_m", [[0.0, 1.0, 0.5], [0.0, -0.5, -1.0], [0.0, 0.0, 0.0]], ids=["swapped", "mirrored", "given ones stand still"])
+def test_views_at_the_wrong_place_are_refused_also_when_they_look_the_right_way(x_m: list[float]) -> None:
+    """The model has the cameras at 0, 0.5 and 1 m; the scale of MoGe-2 would hide that they do not match."""
+    with pytest.raises(ValueError, match="does not find view . at its camera .* away"):
+        posed(3, x_m, FakeMoge([1.0]))
+
+
 def test_a_model_that_takes_known_cameras_gets_them_and_its_depth_is_used_as_it_is() -> None:
     model = FakeModel(units_per_metre=1.0, turned_view=1)  # its own cameras do not matter then
     views = unpack_depths(studio(model, FakeMoge([]), metric=True, takes_known_cameras=True).reconstruct_posed([photo()] * 2, cameras([0.0, 0.5])))
@@ -240,3 +247,5 @@ def test_wrong_cameras_are_refused() -> None:
         studio(FakeModel(), FakeMoge([])).reconstruct_posed([photo()] * 2, cameras([0.0]))
     with pytest.raises(ValueError, match="4x4 c2w"):
         studio(FakeModel(), FakeMoge([])).reconstruct_posed([photo()], [{"c2w": [[1.0]], "fov_x": 50.0}])
+    with pytest.raises(ValueError, match="4x4 c2w"):
+        studio(FakeModel(), FakeMoge([])).reconstruct_posed([photo()], [{"c2w": {"m": 1.0}, "fov_x": 50.0}])
