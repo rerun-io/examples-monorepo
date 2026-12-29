@@ -157,3 +157,21 @@ def test_predict_distorted_undistorts_and_maps_depth_and_confidence_back(monkeyp
     assert float(valid.mean()) > 0.5
     np.testing.assert_allclose(out.depth_original_m[valid], 2.5)
     np.testing.assert_allclose(out.confidence_original[valid], 10.0)
+
+
+def test_zero_coeff_kb4_still_rectifies_equidistant_projection() -> None:
+    """Zero-coefficient KB4 uses equidistant r=f*theta (not pinhole r=f*tan(theta)) and must be rectified."""
+    width, height = 160, 120
+    k_src: Float64[ndarray, "3 3"] = np.array([[80.0, 0.0, 80.5], [0.0, 80.0, 60.5], [0.0, 0.0, 1.0]], dtype=np.float64)
+    cam = DistortedCamera(
+        k_matrix=k_src,
+        width=width,
+        height=height,
+        distortion_model="kannala_brandt",
+        distortion_coeffs=np.zeros(4, dtype=np.float64),
+    )
+    rgb: UInt8[ndarray, "1 h w 3"] = np.zeros((1, height, width, 3), dtype=np.uint8)
+    undistorted: UndistortedRigViews = undistort_rig_views(rgb, [cam], alpha=0.0)
+    # Off-axis corner pixel must NOT map identically (equidistant != perspective).
+    dx: float = abs(float(undistorted.map_x[0, 5, 5]) - 5.0)
+    assert dx > 1.0, f"zero-coeff KB4 was wrongly treated as pinhole identity (dx={dx:.3f} px)"

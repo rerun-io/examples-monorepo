@@ -79,8 +79,18 @@ def _pinhole_rays(k_matrix: Float64[ndarray, "3 3"], width: int, height: int) ->
     return dirs.astype(np.float32)
 
 
-def _has_nonzero_distortion(camera: DistortedCamera) -> bool:
-    if camera.distortion_model == "pinhole" or camera.distortion_coeffs is None or camera.distortion_coeffs.size == 0:
+def _needs_rectification(camera: DistortedCamera) -> bool:
+    """Return True whenever the camera projection is not an exact pinhole.
+
+    Note that Kannala-Brandt fisheye uses equidistant projection (``r = f * theta``) even
+    when all four polynomial coefficients are zero, whereas pinhole uses ``r = f * tan(theta)``,
+    so KB4 cameras must always be rectified.
+    """
+    if camera.distortion_model == "pinhole":
+        return False
+    if camera.distortion_model == "kannala_brandt":
+        return True
+    if camera.distortion_coeffs is None or camera.distortion_coeffs.size == 0:
         return False
     return bool(np.any(np.abs(camera.distortion_coeffs) > 0.0))
 
@@ -104,11 +114,14 @@ def _build_camera_maps(
     grid_y: Float32[ndarray, "h w"]
     grid_x, grid_y = np.meshgrid(np.arange(width, dtype=np.float32), np.arange(height, dtype=np.float32), indexing="xy")
 
-    if not _has_nonzero_distortion(camera):
+    if not _needs_rectification(camera):
         return k_src.copy(), grid_x, grid_y, grid_x.copy(), grid_y.copy()
 
-    assert camera.distortion_coeffs is not None
-    coeffs: Float64[ndarray, "k"] = np.asarray(camera.distortion_coeffs, dtype=np.float64).ravel()
+    coeffs: Float64[ndarray, "k"] = (
+        np.zeros(4, dtype=np.float64)
+        if camera.distortion_coeffs is None or camera.distortion_coeffs.size == 0
+        else np.asarray(camera.distortion_coeffs, dtype=np.float64).ravel()
+    )
     eye_3: Float64[ndarray, "3 3"] = np.eye(3, dtype=np.float64)
 
     # OpenCV remap/undistortPoints operate with pixel indices where pixel (c, r) sits at (c, r);
@@ -205,7 +218,7 @@ def undistort_rig_views(
         imx: Float32[ndarray, "h w"] = built[3]
         imy: Float32[ndarray, "h w"] = built[4]
 
-        if _has_nonzero_distortion(cam):
+        if _needs_rectification(cam):
             out_images[index] = cv2.remap(images[index], mx, my, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
         else:
             out_images[index] = images[index].copy()

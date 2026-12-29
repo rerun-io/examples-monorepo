@@ -212,14 +212,14 @@ def build_solved_cameras(
 
 
 def _needs_wide_angle_calibrator(solved: Any) -> bool:
-    """Return True when no pair of views lies inside upstream ``SigmaCalibrator``'s 60-deg cone."""
+    """Return True when any view has no neighbour inside upstream ``SigmaCalibrator``'s 60-deg cone."""
     from dsolve.geometry import matrix_from_se3_rows
 
     world_T_cam: Float64[ndarray, "s 3 4"] = matrix_from_se3_rows(np.asarray(solved.world_from_cam, dtype=np.float64))
     z_axes: Float64[ndarray, "s 3"] = world_T_cam[:, :3, 2]
     cos_mat: Float64[ndarray, "s s"] = z_axes @ z_axes.T
     np.fill_diagonal(cos_mat, -2.0)
-    return bool(len(z_axes) >= 2 and float(cos_mat.max()) <= 0.5)
+    return bool(len(z_axes) >= 2 and not bool((cos_mat > 0.5).any(axis=1).all()))
 
 
 def _build_wide_angle_calibrator(min_cos: float = -0.5) -> Any:
@@ -285,9 +285,11 @@ def _build_wide_angle_calibrator(min_cos: float = -0.5) -> Any:
                 xw = (xc - tg[i]) @ rg[i]
                 q_sig.append(sig[i, y, x])
                 q_sh.append(shrink[i, y, x])
-                cand = [j for j in np.argsort(np.linalg.norm(centers - centers[i], axis=1)) if j != i and float(z_axes[i] @ z_axes[j]) > min_cos][: self.neighbours]
+                # Prefer upstream 60-deg neighbours when available for this view; otherwise allow up to 120 deg.
+                order_j = np.argsort(np.linalg.norm(centers - centers[i], axis=1))
+                cand = [j for j in order_j if j != i and float(z_axes[i] @ z_axes[j]) > 0.5][: self.neighbours]
                 if not cand:
-                    cand = [j for j in np.argsort(np.linalg.norm(centers - centers[i], axis=1)) if j != i][: self.neighbours]
+                    cand = [j for j in order_j if j != i and float(z_axes[i] @ z_axes[j]) > min_cos][: self.neighbours]
                 for j in cand:
                     kj = k64[j]
                     y_j = xw @ rg[j].T + tg[j]
@@ -568,23 +570,30 @@ class DMapRigDepthPredictor(BaseRigDepthPredictor):
                 fallback_depth: Float32[Tensor, "s h w"] = F.interpolate(
                     torch.from_numpy(start.depth * np.float32(scale_t)).to(self.device)[:, None],
                     size=(height, width),
-                    mode="nearest",
+                    mode="nearest-exact",
                 )[:, 0]
                 zeros: Float32[Tensor, "s h w"] = torch.zeros_like(fallback_depth)
                 return RigDepthPrediction(depth_m=fallback_depth, confidence=zeros, mask=zeros, scale=scale_t)
 
             fused_depth: Float32[Tensor, "s gh gw"] = prep.fusion.depths.to(self.device, dtype=torch.float32)
             fused_sigma: Float32[Tensor, "s gh gw"] = prep.fusion.sigma.to(self.device, dtype=torch.float32)
-            fused_support: Tensor = prep.fusion.n_support.to(self.device)
-            fused_conf: Float32[Tensor, "s gh gw"] = sigma_to_confidence(fused_sigma, fused_depth)
-            fused_mask: Float32[Tensor, "s gh gw"] = (
-                torch.isfinite(fused_depth) & (fused_depth > 0.0) & torch.isfinite(fused_sigma) & (fused_support > 0)
-            ).to(torch.float32)
+            fused_support: Float32[Tensor, "s gh gw"] = prep.fusion.n_support.to(self.device, dtype=torch.float32)
+            valid_fused: Tensor = (
+                torch.isfinite(fused_depth)
+                & (fused_depth > 0.0)
+                & torch.isfinite(fused_sigma)
+                & (fused_sigma > 0.0)
+                & (fused_support > 0.0)
+            )
+            fused_conf: Float32[Tensor, "s gh gw"] = torch.where(
+                valid_fused, sigma_to_confidence(fused_sigma, fused_depth), torch.zeros_like(fused_depth)
+            )
+            fused_mask: Float32[Tensor, "s gh gw"] = valid_fused.to(torch.float32)
 
         if fused_depth.shape[1:] != (height, width):
-            fused_depth = F.interpolate(fused_depth[:, None], size=(height, width), mode="nearest")[:, 0]
-            fused_conf = F.interpolate(fused_conf[:, None], size=(height, width), mode="nearest")[:, 0]
-            fused_mask = F.interpolate(fused_mask[:, None], size=(height, width), mode="nearest")[:, 0]
+            fused_depth = F.interpolate(fused_depth[:, None], size=(height, width), mode="nearest-exact")[:, 0]
+            fused_conf = F.interpolate(fused_conf[:, None], size=(height, width), mode="nearest-exact")[:, 0]
+            fused_mask = F.interpolate(fused_mask[:, None], size=(height, width), mode="nearest-exact")[:, 0]
 
         return RigDepthPrediction(
             depth_m=fused_depth.contiguous(),

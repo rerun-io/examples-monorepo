@@ -35,7 +35,9 @@ def compute_motion_mask(
     """Flag moving foreground pixels by deviation from per-pixel temporal medians.
 
     This is a lightweight fallback when an external segmentation mask (for example from
-    SAM3 or dataset labels) is not supplied.
+    SAM3 or dataset labels) is not supplied. Assumes each background pixel is unoccluded
+    in a majority of timestamps (``T >= 3``); with only 2 differing timestamps, both
+    deviate equally from their midpoint and may be flagged.
 
     Args:
         rgb_frames: Synchronized RGB frames across timestamps, ``UInt8[ndarray, "t s h w 3"]``.
@@ -126,9 +128,12 @@ def _weighted_median_view(
 
     ok: Bool[ndarray, "n"] = (counts >= min_observations) & (total_w > 0.0)
     out_depth: Float32[ndarray, "n"] = np.where(ok, med_depth, np.float32(0.0)).astype(np.float32)
-    # Report mean valid weight as the persistent background confidence (scales cleanly with per-frame confidence).
-    mean_w: Float64[ndarray, "n"] = np.divide(total_w, np.maximum(counts, 1))
-    out_conf: Float32[ndarray, "n"] = np.where(ok, mean_w, 0.0).astype(np.float32)
+    # Report exact median of valid positive weights as the persistent background confidence.
+    w_valid: Float64[ndarray, "t n"] = np.where(valid, w_flat.astype(np.float64), np.nan)
+    med_w: Float64[ndarray, "n"] = np.zeros(n_pix, dtype=np.float64)
+    if ok.any():
+        med_w[ok] = np.nanmedian(w_valid[:, ok], axis=0)
+    out_conf: Float32[ndarray, "n"] = np.where(ok, med_w, 0.0).astype(np.float32)
     return out_depth.reshape(height, width), out_conf.reshape(height, width), counts.reshape(height, width)
 
 
@@ -227,8 +232,16 @@ def apply_persistent_background(
         close_to_bg: Bool[ndarray, "s h w"] = np.abs(depth_m - safe_bg) / safe_bg <= np.float32(depth_rel_tolerance)
         use_bg = has_bg & (missing | close_to_bg)
 
+    safe_conf: Float32[ndarray, "s h w"] = np.where(
+        np.isfinite(confidence) & (confidence > np.float32(0.0)), confidence, np.float32(0.0)
+    ).astype(np.float32)
+    safe_bg_conf: Float32[ndarray, "s h w"] = np.where(
+        np.isfinite(background.confidence) & (background.confidence > np.float32(0.0)),
+        background.confidence,
+        np.float32(0.0),
+    ).astype(np.float32)
     merged_depth: Float32[ndarray, "s h w"] = np.where(use_bg, background.depth_m, depth_m).astype(np.float32)
     merged_conf: Float32[ndarray, "s h w"] = np.where(
-        use_bg, np.maximum(confidence, background.confidence), confidence
+        use_bg, np.maximum(safe_conf, safe_bg_conf), safe_conf
     ).astype(np.float32)
     return merged_depth, merged_conf

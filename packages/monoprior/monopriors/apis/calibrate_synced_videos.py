@@ -29,7 +29,7 @@ from typing import Literal
 import cv2
 import numpy as np
 import open3d as o3d
-from jaxtyping import Float64
+from jaxtyping import Float64, UInt8
 from numpy import ndarray
 from simplecv.camera_orient_utils import rotation_matrix_between
 from simplecv.video_io import MultiVideoReader
@@ -56,6 +56,8 @@ class CalibConfig:
     """Frame index used for single-shot calibration (when ``num_calib_frames == 1``)."""
     num_calib_frames: int = 1
     """Number of synchronized timestamps pooled into ONE shared-rig calibration (1 = single-shot, 10-20 = multi-timestamp shared rig with ``dmap``)."""
+    calib_focal: Literal["held", "shared", "per-photo"] = "held"
+    """Focal-length policy for multi-timestamp shared-rig BA (``held`` locks LoopMap's multi-frame median focals to prevent focal-depth gauge drift)."""
     predictor_config: MultiviewPredictorConfig = field(default_factory=MultiviewPredictorConfig)
     """Construction settings for the selected multi-view backend."""
     geometry_config: MultiviewGeometryConfig = field(default_factory=MultiviewGeometryConfig)
@@ -145,11 +147,11 @@ def main(config: CalibConfig) -> int:
             frame_count=frame_count, num_frames=config.num_calib_frames, ts_idx=config.ts_idx
         )
         print(f"calibrating shared rig across {len(calib_indices)} timestamps: {calib_indices}")
-        framesets: list[list[ndarray]] = [
+        framesets: list[list[UInt8[ndarray, "h w 3"]]] = [
             [cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB) for bgr in reader[idx]] for idx in calib_indices
         ]
         rig_cal = multiview_predictor.backend.refiner.calibrate_rig(
-            framesets, focal="held" if config.predictor_config.dmap.focal == "per-photo" else config.predictor_config.dmap.focal
+            framesets, focal=config.calib_focal
         )
         k_per = [rig_cal.intrinsics[i] for i in range(len(mv))]
         w2c_per = [np.linalg.inv(rig_cal.world_T_cam[i]) for i in range(len(mv))]
