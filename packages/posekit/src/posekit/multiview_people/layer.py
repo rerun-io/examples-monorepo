@@ -51,6 +51,9 @@ class PersonRecord:
     confidence: float
     """0 to 1: how often and how surely the detector finds the person where there is a mask, halved for a person whom
     only one camera of a rig ever saw (no second view confirms the id)."""
+    doubtful: bool = False
+    """The detector supports a person only weakly: a mannequin, a machine or a limb, but also a person far away whom one
+    camera sees. A reader decides."""
 
     @property
     def name(self) -> str:
@@ -121,7 +124,7 @@ def log_positions(recording: rr.RecordingStream, person: int, positions: Float32
 def log_records(recording: rr.RecordingStream, people: Mapping[int, PersonRecord]) -> None:
     """The people's records: static fields on their entities, and the counts as recording properties."""
     for person, record in people.items():
-        recording.log(person_entity(person), rr.AnyValues(frames=record.frames, cameras=list(record.cameras), confidence=record.confidence), static=True)
+        recording.log(person_entity(person), rr.AnyValues(frames=record.frames, cameras=list(record.cameras), confidence=record.confidence, doubtful=record.doubtful), static=True)
     recording.send_property(LAYER, rr.AnyValues(people=len(people), method=METHOD, encoding="8-bit PNG id image at video size: 0 background, n + 1 = person_n"))
 
 

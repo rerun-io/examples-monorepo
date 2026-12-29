@@ -175,10 +175,13 @@ class PeopleClip:
     """The people that remain."""
     table: UInt8[ndarray, "256"]
     """Pixel value of the run -> final pixel value: joined ids are renamed, dropped ones become background."""
-    doubtful: frozenset[int] = frozenset()
-    """Those of ``people`` that are more likely a thing, a limb or a picture (:func:`is_person`); callers leave them out unless a user keeps them."""
     timing: ClipTiming = field(default_factory=ClipTiming)
     """Cost."""
+
+    @property
+    def doubtful(self) -> list[int]:
+        """The people whose record is doubtful."""
+        return [i for i, record in self.people.items() if record.doubtful]
 
     def indexes(self, camera: int, rows: slice = slice(None)) -> list[rr.TimeColumn]:
         """Time columns of a camera's frames on every clock of its video."""
@@ -228,6 +231,7 @@ def person_records(evidence: dict[int, Evidence], seen_frames: dict[int, int], c
             frames=seen_frames.get(person, 0),
             cameras=tuple(cameras[c] for c in sorted(found.cameras)),
             confidence=round(support * (0.5 if alone else 1.0), 3),
+            doubtful=not is_person(found),
         )
     return records
 
@@ -284,14 +288,13 @@ def segment_clip(source: ClipSource, tracker: RigPeopleTracker, *, frames: range
             kept: Float32[ndarray, "n 3"] = positions.setdefault(first, np.full_like(track, np.nan))
             positions[first] = np.where(np.isfinite(kept), kept, track)
     people: dict[int, layer.PersonRecord] = {i: r for i, r in person_records(tracker.evidence, seen, names).items() if tracker.evidence[i].hits}
-    doubtful: frozenset[int] = frozenset(i for i in people if not is_person(tracker.evidence[i]))
     table: UInt8[ndarray, "256"] = np.arange(256, dtype=np.uint8)
     for later, first in tracker.joined.items():
         table[later + 1] = first + 1
     for value in range(1, 256):
         if table[value] and int(table[value]) - 1 not in people:
             table[value] = 0
-    return PeopleClip(source, wanted, blobs, {i: p for i, p in positions.items() if i in people}, people, table, doubtful, timing)
+    return PeopleClip(source, wanted, blobs, {i: p for i, p in positions.items() if i in people}, people, table, timing)
 
 
 def is_person(evidence: Evidence) -> bool:

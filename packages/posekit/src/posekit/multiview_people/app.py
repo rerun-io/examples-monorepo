@@ -425,8 +425,8 @@ def _run_in_turn(wanted: RunRequest, config: Config, stop: threading.Event) -> G
         return
     clip: PeopleClip = results[0]
     page = PageResult(clip, wanted.catalog_url, wanted.dataset, recording_id)
-    people: list[tuple[str, int]] = [(person_line(record) + (" (probably not a person)" if i in clip.doubtful else ""), i) for i, record in clip.people.items()]
-    yield rest, f"Done in {seconds:.0f} s.", summary_table(clip, seconds), page, gr.update(choices=people, value=[i for _, i in people if i not in clip.doubtful], visible=True)
+    people: list[tuple[str, int]] = [(person_line(record) + (" (perhaps not a person)" if record.doubtful else ""), i) for i, record in clip.people.items()]
+    yield rest, f"Done in {seconds:.0f} s.", summary_table(clip, seconds), page, gr.update(choices=people, value=[i for _, i in people if not clip.people[i].doubtful], visible=True)
 
 
 def person_line(record: layer.PersonRecord) -> str:

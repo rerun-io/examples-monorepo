@@ -349,7 +349,7 @@ The `people_masks` layer, on every clock of the videos:
 |---|---|
 | `/world/<camera>/pinhole/pred/multiview_people/segmentation` | `EncodedSegmentationImage` per video frame: 8-bit PNG at video size, 0 = background, `n + 1` = `person_n` |
 | `/world/<camera>/pinhole/pred/multiview_people` | `AnnotationContext`: names and colours |
-| `/world/pred/multiview_people/people/person_NN` | `Points3D`: centre of the body in metres, empty where fewer than two cameras see it; static `frames`, `cameras`, `confidence` |
+| `/world/pred/multiview_people/people/person_NN` | `Points3D`: centre of the body in metres, empty where fewer than two cameras see it; static `frames`, `cameras`, `confidence`, `doubtful` |
 
 `select_people` turns an id image into the mask of the people you choose:
 
@@ -360,8 +360,9 @@ mask = select_people(id_image, [0], grow_px=8)       # person_0 with a margin th
 both = select_people(id_image, [0, 1], grow_px=8)
 ```
 
-An id that the detector supports only weakly over the clip (a mannequin, a machine, a loose limb) is *doubtful*: the app
-lists it unticked, the CLI leaves it out unless `--keep-doubtful`. Motion plays no part, so a person who stands still stays.
+An id that the detector supports only weakly over the clip is *doubtful*: a mannequin, a machine or a loose limb, but
+sometimes a real person far away whom one camera sees. The app lists it unticked; the CLI writes it with its mark, or
+leaves it out with `--drop-doubtful`. Motion plays no part, so a person who stands still is not doubtful for that.
 
 ## 360 operator masks (FullCircle)
 
