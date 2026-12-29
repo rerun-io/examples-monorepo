@@ -146,3 +146,10 @@ def test_the_page_has_one_streaming_viewer_and_stop_is_not_queued() -> None:
     events = {function.name: function for function in demo.fns.values()}
     assert not events["request_stop"].queue
     assert events["run"].concurrency_limit == app.MAX_RUNS
+
+
+def test_the_saved_layer_may_be_downloaded(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    served: dict[str, object] = {}
+    monkeypatch.setattr(gr.Blocks, "launch", lambda _demo, **options: served.update(options))
+    app.main(app.Config(output_dir=tmp_path / "layers"))
+    assert served["allowed_paths"] == [str(tmp_path / "layers")]

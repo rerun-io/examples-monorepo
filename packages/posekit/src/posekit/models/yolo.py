@@ -19,12 +19,16 @@ from posekit.models.base import PersonDetector
 from posekit.predictions import BoxDetections, validate_frames_rgb
 
 
+WEIGHTS_REPO: str = "pablovela5620/mamma-streaming-data"
+"""Hugging Face dataset with ``weights/yolo/<name>``; Ultralytics itself would download into the current directory."""
+
+
 @dataclass(frozen=True, slots=True)
 class YoloDetectorConfig:
     """Ultralytics YOLO person detector configuration."""
 
     weights: Path | str = "yolo12x.pt"
-    """Checkpoint path, or an Ultralytics model name it resolves (and downloads)."""
+    """Checkpoint path, or the name of a checkpoint in :data:`WEIGHTS_REPO` (downloaded once into the Hugging Face cache)."""
     score_thr: float = 0.5
     """Minimum person confidence."""
     dedup_iou: float = 0.75
@@ -41,10 +45,14 @@ class YoloDetector(PersonDetector):
     """Ultralytics YOLO person detector."""
 
     def __init__(self, config: YoloDetectorConfig) -> None:
+        from huggingface_hub import hf_hub_download
         from ultralytics import YOLO
 
         self.config: YoloDetectorConfig = config
-        self.model = YOLO(str(config.weights), verbose=False)
+        weights: Path = Path(config.weights)
+        if weights.parent == Path() and not weights.exists():
+            weights = Path(hf_hub_download(WEIGHTS_REPO, f"weights/yolo/{weights.name}", repo_type="dataset"))
+        self.model = YOLO(str(weights), verbose=False)
         self.model.to(config.device)
 
     @torch.inference_mode()

@@ -1325,6 +1325,16 @@ cmd = "python tools/apps/track_app.py"
 cwd = "packages/posekit"
 description = "Launch the click-to-track video Gradio app (SAM2-streaming/EfficientTAM + Rerun)"
 
+[feature.posekit-yolo.tasks.posekit-multiview-people]
+cmd = "python tools/apps/multiview_people.py"
+cwd = "packages/posekit"
+description = "Segment every person in a segment's synchronized cameras with one id per person, as a people_masks layer (--dataset --segment, or --rrd; --output-dir)"
+
+[feature.posekit-yolo.tasks.posekit-multiview-people-app]
+cmd = "python tools/apps/multiview_people_app.py"
+cwd = "packages/posekit"
+description = "Launch the multi-view people Gradio app: choose a catalog segment, run, hide or keep people, save or register the layer"
+
 [feature.posekit.tasks.posekit-lens-masks]
 cmd = "python tools/apps/lens_masks.py"
 cwd = "packages/posekit"

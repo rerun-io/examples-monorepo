@@ -485,5 +485,6 @@ def main(config: Config) -> None:
         css=APP_CSS,
         head=DARK_HEAD,
         show_error=True,
+        allowed_paths=[str(config.output_dir.resolve())],  # the saved layer is offered as a download
         app_kwargs=rerun_web_assets_kwargs(),
     )
