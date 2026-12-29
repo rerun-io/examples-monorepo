@@ -941,6 +941,8 @@ class MultiviewPredictor:
         if known_cameras is not None:
             if len(known_cameras.world_T_cam) != len(rgb_list):
                 raise ValueError(f"{len(rgb_list)} photos but {len(known_cameras.world_T_cam)} known cameras")
+            if len(known_cameras.intrinsics) != len(rgb_list):
+                raise ValueError(f"{len(rgb_list)} photos but intrinsics for {len(known_cameras.intrinsics)}")
             return self.backend.predict_with_cameras(rgb_list, known_cameras)
         return self.backend.predict_photos(
             rgb_list,

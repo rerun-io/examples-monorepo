@@ -128,6 +128,13 @@ def test_known_cameras_must_fit_the_photos(predictor: MultiviewPredictor) -> Non
         predictor([_photo(), _photo()], known_cameras=cameras)
 
 
+def test_each_photo_needs_its_own_intrinsics(predictor: MultiviewPredictor) -> None:
+    for count in (1, 3):
+        cameras = KnownCameras(world_T_cam=np.tile(np.eye(4), (2, 1, 1)), intrinsics=np.tile(np.eye(3), (count, 1, 1)))
+        with pytest.raises(ValueError, match=f"2 photos but intrinsics for {count}"):
+            predictor([_photo(), _photo()], known_cameras=cameras)
+
+
 def test_missing_weights_name_the_way_out(monkeypatch: pytest.MonkeyPatch) -> None:
     from huggingface_hub.errors import LocalEntryNotFoundError
 
