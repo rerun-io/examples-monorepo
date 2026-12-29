@@ -6,7 +6,6 @@ Between detection ticks the masks carry the ids. At a tick:
    place, mask and look creates swaps there (13-49 % wrong ids on hugging and ballroom boxes in simulation).
 2. It is released only when the masks of the *other* cameras put the person somewhere else, ``contradiction_ticks`` times
    in a row. That repairs a camera whose masks slid onto the wrong person once people part.
-   When two ids have masks on one body, the id whose place the other cameras put elsewhere loses its mask there.
 3. A detection without a mask goes, by place, to a person whom another camera holds.
 4. The other detections are grouped over the cameras by where their rays meet; no camera is a reference. A group is a
    person who was away from all cameras (by place while that is fresh, else by a look that clearly fits this person
@@ -16,7 +15,6 @@ Between detection ticks the masks carry the ids. At a tick:
 """
 
 from collections import deque
-from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
@@ -42,8 +40,6 @@ class RigIdentityConfig:
     """A detection or mask farther than this from a person's place is not that person."""
     contradiction_ticks: int = 2
     """Detection ticks in a row the other cameras must contradict a mask before it is released."""
-    twin_margin_m: float = 0.15
-    """Two ids have masks on one body: the id whose place in the other cameras is this much nearer keeps it."""
     speed_m_per_frame: float = 0.05
     """The gate around a last known place grows by this per frame (1.5 m/s at 30 fps)."""
     stale_frames: int = 60
@@ -140,28 +136,25 @@ class RigIdentity:
         self._next_id: int = 0
         self._strikes: dict[tuple[int, int], int] = {}
         """Detection ticks in a row each ``(camera, person)`` mask was contradicted by the other cameras."""
-        self._twin_strikes: dict[tuple[int, int], int] = {}
-        """Detection ticks in a row each ``(camera, person)`` mask lay on the body of someone else."""
         self._pending: list[tuple[Sighting, int]] = []
         """Detections of one camera that no other camera confirms, with their ticks in a row."""
         self._join_votes: dict[tuple[int, int], int] = {}
         """Detection ticks in a row in which two ids stood in one place."""
 
-    def update(self, frame: int, sightings: list[Sighting], live: LiveFans, twins: Sequence[Sequence[tuple[int, int]]] | None = None) -> IdentityPlan:
+    def update(self, frame: int, sightings: list[Sighting], live: LiveFans) -> IdentityPlan:
         """Give every detection of one frame a person id.
 
         Args:
             frame: Frame index.
             sightings: The detections of all cameras.
             live: Per camera, the rays of each person's non-empty mask on this frame (None without calibration).
-            twins: Per camera, the pairs of people whose masks cover the same pixels.
 
         Returns:
             The assignment, and the masks to release or rename.
         """
         plan = IdentityPlan()
         plan.crowded = {row for row, s in enumerate(sightings) if self._is_crowded(s, sightings)}
-        plan.released = self._contradicted(live) | self._slipped(live, twins or [])
+        plan.released = self._contradicted(live)
         held: LiveFans = [{i: fan for i, fan in fans.items() if (camera, i) not in plan.released} for camera, fans in enumerate(live)]
         for camera in range(len(live)):
             rows: list[int] = [row for row, s in enumerate(sightings) if s.camera == camera]
@@ -223,27 +216,6 @@ class RigIdentity:
                     worst[person_id] = (distance, camera)
         released: set[tuple[int, int]] = {(camera, person_id) for person_id, (_, camera) in worst.items()}
         self._strikes = {key: count for key, count in strikes.items() if key not in released}
-        return released
-
-    def _slipped(self, live: LiveFans, twins: Sequence[Sequence[tuple[int, int]]]) -> set[tuple[int, int]]:
-        """Masks that lie on someone else's body long enough. Where no other camera tells whose body it is, both stay."""
-        cfg: RigIdentityConfig = self.config
-        shared: set[tuple[int, int]] = {(camera, i) for camera, pairs in enumerate(twins) for pair in pairs for i in pair}
-        # A mask that shares its body says nothing about the person's place.
-        clear: LiveFans = [{i: fan for i, fan in fans.items() if (camera, i) not in shared} for camera, fans in enumerate(live)]
-        strikes: dict[tuple[int, int], int] = {}
-        for camera, pairs in enumerate(twins):
-            for pair in pairs:
-                distances: list[float] = []
-                for person_id in pair:
-                    fan: RayFan | None = live[camera].get(person_id)
-                    distance: float | None = None if fan is None else self._held_distance_m(fan, self._others(person_id, camera, clear))
-                    distances.append(np.inf if distance is None else distance)
-                if min(distances) <= cfg.group_distance_m and abs(distances[0] - distances[1]) >= cfg.twin_margin_m:
-                    loser: int = pair[int(np.argmax(distances))]
-                    strikes[camera, loser] = self._twin_strikes.get((camera, loser), 0) + 1
-        released: set[tuple[int, int]] = {key for key, count in strikes.items() if count >= cfg.contradiction_ticks}
-        self._twin_strikes = {key: count for key, count in strikes.items() if key not in released}
         return released
 
     def _keep_masks(self, rows: list[int], sightings: list[Sighting], live: dict[int, RayFan | None], plan: IdentityPlan) -> None:

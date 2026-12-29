@@ -10,7 +10,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from itertools import combinations
 
 import numpy as np
 import torch
@@ -29,8 +28,6 @@ from posekit.multiview_people.tracks import PersonPrompt
 
 OVERLAP_PX: int = 128
 """Side of the masks compared with the detector's masks."""
-TWIN_IOU: float = 0.5
-"""Two masks of one camera that overlap this much lie on one body."""
 BORDER_PX: int = 3
 """A box this close to the frame border counts as cut."""
 MAX_PEOPLE: int = 255
@@ -189,7 +186,7 @@ class RigPeopleTracker:
                     Sighting(camera=camera, box_xyxy=box, score=float(detections.scores[row]), fan=fan, appearance=looks[row], overlaps=overlaps[row])
                 )
                 masks.append(None if squares is None else squares[row])
-        plan: IdentityPlan = self.identity.update(self._frames_seen, sightings, fans, self._twins(live))
+        plan: IdentityPlan = self.identity.update(self._frames_seen, sightings, fans)
         if self.identity.people and max(self.identity.people) >= MAX_PEOPLE:
             raise ValueError(f"more than {MAX_PEOPLE} people in one clip: an id image holds uint8 ids")
         self._count_evidence(sightings, live, plan)
@@ -248,21 +245,6 @@ class RigPeopleTracker:
         union: Float32[Tensor, "n p"] = found.sum(dim=1, keepdim=True) + area - inside
         table: Float32[ndarray, "2 n p"] = torch.stack([inside / union.clamp(min=1.0), inside / area.clamp(min=1.0)]).cpu().numpy()
         return [{i: Overlap(float(table[0, n, p]), float(table[1, n, p])) for p, i in enumerate(ids)} for n in range(len(boxes))]
-
-    def _twins(self, live: list[dict[int, Float32[ndarray, "4"]]]) -> list[list[tuple[int, int]]]:
-        """Per camera, the pairs of ids whose masks cover the same body."""
-        twins: list[list[tuple[int, int]]] = []
-        step: int = self.config.engine_px // OVERLAP_PX
-        for camera, boxes in enumerate(live):
-            pairs: list[tuple[int, int]] = [(a, b) for a, b in combinations(boxes, 2) if box_overlap(boxes[a], boxes[b]).iou >= TWIN_IOU / 2]
-            if not pairs:
-                twins.append([])
-                continue
-            assert self.engine.tracks is not None
-            masks: dict[int, Bool[Tensor, "q q"]] = {i: self.engine.tracks[camera][i].mask[::step, ::step] for pair in pairs for i in pair}
-            iou: Float32[Tensor, "k"] = torch.stack([(masks[a] & masks[b]).sum() / (masks[a] | masks[b]).sum().clamp(min=1) for a, b in pairs])
-            twins.append([pair for pair, value in zip(pairs, iou.tolist(), strict=True) if value >= TWIN_IOU])
-        return twins
 
     # ── Output ─────────────────────────────────────────────────────────────
 

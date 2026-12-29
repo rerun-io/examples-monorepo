@@ -65,12 +65,12 @@ def ids_of(plan: IdentityPlan, who: list[int]) -> dict[int, set[int]]:
     return found
 
 
-def step(identity: RigIdentity, rig: Rig, frame: int, sightings: list[Sighting], live: list[dict[int, Float32[ndarray, "4"]]], twins: list[list[tuple[int, int]]] | None = None) -> IdentityPlan:
+def step(identity: RigIdentity, rig: Rig, frame: int, sightings: list[Sighting], live: list[dict[int, Float32[ndarray, "4"]]]) -> IdentityPlan:
     """One detection tick with the live masks given as boxes."""
     covering: list[Sighting] = [
         replace(s, overlaps={i: box_overlap(box, s.box_xyxy) for i, box in live[s.camera].items()}) for s in sightings
     ]
-    return identity.update(frame, covering, [{i: rig.fan(camera, box) for i, box in boxes.items()} for camera, boxes in enumerate(live)], twins)
+    return identity.update(frame, covering, [{i: rig.fan(camera, box) for i, box in boxes.items()} for camera, boxes in enumerate(live)])
 
 
 def live_boxes(plan: IdentityPlan, sightings: list[Sighting], cameras: int) -> list[dict[int, Float32[ndarray, "4"]]]:
@@ -285,38 +285,3 @@ def test_joined_ids_leave_no_row_behind() -> None:
     plan: IdentityPlan = step(identity, rig, 105, sightings, live)
     assert plan.joined == {1: 0}
     assert set(plan.assigned.values()) == {0} and len(plan.assigned) == 3 and list(identity.people) == [0]
-
-
-def test_a_mask_that_slipped_onto_another_person_is_released() -> None:
-    """One camera sees person 2; that id also got a mask on person 0 in two others. Only the body's own id stays there."""
-    rig = Rig(RING)
-    identity = RigIdentity(RigIdentityConfig())
-    people: dict[int, tuple[float, float]] = {0: (0.0, 0.8), 1: (0.0, -0.8), 2: (2.0, 0.0)}
-    alone: set[tuple[int, int]] = {(camera, 2) for camera in range(1, len(RING))}
-    sightings, who = see(rig, people, hidden=alone)
-    for frame in (0, 5):
-        plan: IdentityPlan = step(identity, rig, frame, sightings, [{} for _ in RING] if frame == 0 else live_boxes(plan, sightings, len(RING)))
-    truth: dict[int, int] = {person: ids.pop() for person, ids in ids_of(plan, who).items()}
-    live = live_boxes(plan, sightings, len(RING))
-    twins: list[list[tuple[int, int]]] = [[] for _ in RING]
-    for camera in (2, 3):
-        live[camera][truth[2]] = live[camera][truth[0]]
-        twins[camera] = [(truth[0], truth[2])]
-    plan = step(identity, rig, 10, sightings, live, twins)
-    assert not plan.released  # one look is not enough
-    plan = step(identity, rig, 15, sightings, live, twins)
-    assert plan.released == {(2, truth[2]), (3, truth[2])}
-    assert {person: ids for person, ids in ids_of(plan, who).items()} == {person: {i} for person, i in truth.items()}
-
-
-def test_two_masks_on_one_body_stay_when_no_place_tells_them_apart() -> None:
-    """A single camera has no places: which of the two ids is right would be a guess."""
-    rig = Rig(RING[:1])
-    identity = RigIdentity(RigIdentityConfig())
-    sightings, _ = see(rig, {0: (0.0, 0.8), 1: (0.0, -0.8)})
-    plan: IdentityPlan = step(identity, rig, 0, sightings, [{}])
-    live = live_boxes(plan, sightings, 1)
-    first, second = sorted(live[0])
-    live[0][second] = live[0][first]
-    for frame in (5, 10, 15):
-        assert not step(identity, rig, frame, sightings, live, [[(first, second)]]).released
