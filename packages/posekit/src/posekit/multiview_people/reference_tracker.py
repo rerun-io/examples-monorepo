@@ -31,7 +31,7 @@ from posekit.multiview_people.reference_identity import (
     order_bootstrap_candidates,
     resolve_epipolar_px,
 )
-from posekit.multiview_people.tracks import CameraTracks
+from posekit.multiview_people.tracks import CameraTracks, PersonPrompt
 
 BOOTSTRAP_MIN_SCORE: float = 0.25
 """Minimum combined CLIP+epipolar score to accept a cross-camera bootstrap match."""
@@ -99,6 +99,10 @@ class MultiViewTracker:
         self._sigma_px: float
         self._max_dist_px: float
         self._sigma_px, self._max_dist_px = resolve_epipolar_px(width, height)
+
+    def _masks(self, frame_idx: int, frames: list[UInt8[torch.Tensor, "3 h w"]], boxes_per_cam: list[dict[int, Float32[ndarray, "4"]]]) -> list[CameraTracks]:
+        prompts: list[dict[int, PersonPrompt]] = [{obj_id: PersonPrompt(box) for obj_id, box in boxes.items()} for boxes in boxes_per_cam]
+        return self.engine.step(frame_idx, torch.stack(frames, dim=0), prompts)
 
     def _fundamental(self, source_idx: int, target_idx: int) -> Float64[ndarray, "3 3"] | None:
         src: PinholeParameters = self.cameras[source_idx]
@@ -177,7 +181,7 @@ class MultiViewTracker:
                 self.bank.append(obj_id, det_feats[col])
 
         self.bootstrapped = True
-        return self.engine.step(frame_idx, torch.stack(frames, dim=0), prompts_per_cam)
+        return self._masks(frame_idx, frames, prompts_per_cam)
 
     # ── Steady state ───────────────────────────────────────────────────────
 
@@ -201,7 +205,7 @@ class MultiViewTracker:
         routine: bool = interval > 0 and frame_idx % interval == 0
         if any_lost or routine:
             prompts_per_cam = self._redetect(frames, reprompt_alive=routine and self.config.reprompt_alive_on_routine)
-        return self.engine.step(frame_idx, torch.stack(frames, dim=0), prompts_per_cam)
+        return self._masks(frame_idx, frames, prompts_per_cam)
 
     def _reference_points(self) -> tuple[int | None, dict[int, Float32[ndarray, "3"]]]:
         """Pick a reference camera + each subject's epipolar reference point.

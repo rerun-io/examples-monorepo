@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass
+from typing import TypeAlias
 
 import numpy as np
 import torch
-from jaxtyping import Float32, UInt8
+from jaxtyping import Bool, Float32, UInt8
 from numpy import ndarray
 
 from posekit.models import ClipIdentityConfig, DetectorConfig, RtDetrDetectorConfig, YoloDetectorConfig, YoloxDetectorConfig
+from posekit.models.sam3_segmenter import Sam3PersonDetectorConfig
 
+PersonDetectorConfig: TypeAlias = DetectorConfig | Sam3PersonDetectorConfig
+"""Any person detector; only SAM 3 gives masks."""
 MAX_BOX_FRAME_FRACTION: float = 0.9
 """Detections whose box covers this much of the frame are dropped: on a near-black frame RT-DETR returns a whole-frame
 "person" (score 0.5-0.7, MammaEval Solo_Dancing frame 0), and a bootstrap on it fits a ghost for seconds. A real
@@ -28,6 +32,8 @@ class PersonDetections:
     """Detector confidence per box."""
     features: Float32[torch.Tensor, "n d"]
     """CLIP appearance embedding of each box (CPU, unnormalized), same order as ``boxes_xyxy``."""
+    masks: Bool[torch.Tensor, "n h w"] | None = None
+    """Instance masks in the same order, from a detector that makes them."""
 
     def __len__(self) -> int:
         return int(self.boxes_xyxy.shape[0])
@@ -57,7 +63,7 @@ def bbox_iou_xyxy(box_a: Float32[ndarray, "4"], box_b: Float32[ndarray, "4"]) ->
 class PersonFinder:
     """Person detector and appearance encoder over all cameras."""
 
-    def __init__(self, detector: DetectorConfig, device: str) -> None:
+    def __init__(self, detector: PersonDetectorConfig, device: str) -> None:
         """Load both models on ``device``."""
         self.detector = place_detector(detector, device).setup()
         self.encoder = ClipIdentityConfig(device=device).setup()
@@ -77,17 +83,25 @@ class PersonFinder:
         for cam_idx in range(len(frames)):
             rows: ndarray = np.flatnonzero((cams == cam_idx) & plausible)
             rows = rows[np.argsort(-scores[rows], kind="stable")]
-            detections.append(PersonDetections(boxes_xyxy=xyxy[rows], scores=scores[rows], features=features[torch.as_tensor(rows, dtype=torch.long)]))
+            order: torch.Tensor = torch.as_tensor(rows, dtype=torch.long)
+            detections.append(
+                PersonDetections(
+                    boxes_xyxy=xyxy[rows],
+                    scores=scores[rows],
+                    features=features[order],
+                    masks=None if boxes.masks is None else boxes.masks[order.to(boxes.masks.device)],
+                )
+            )
         return detections
 
 
-def place_detector(detector: DetectorConfig, device: str) -> DetectorConfig:
+def place_detector(detector: PersonDetectorConfig, device: str) -> PersonDetectorConfig:
     """``detector`` on the tracker's ``device``: the torch detectors' ``device`` and the ONNX backend's ordinal (a TensorRT
     backend runs on the current device). The detector config's own default is ``cuda``, which differs from an
     indexed tracker device and would put weights and frames on different GPUs."""
     from trtkit.backends import OnnxBackendConfig
 
-    if isinstance(detector, RtDetrDetectorConfig | YoloDetectorConfig):
+    if isinstance(detector, RtDetrDetectorConfig | YoloDetectorConfig | Sam3PersonDetectorConfig):
         return dataclasses.replace(detector, device=device)
     target: torch.device = torch.device(device)
     if isinstance(detector, YoloxDetectorConfig) and isinstance(detector.backend, OnnxBackendConfig) and target.type == "cuda":

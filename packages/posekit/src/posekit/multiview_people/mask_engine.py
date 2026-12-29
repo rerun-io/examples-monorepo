@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import torch
@@ -23,7 +24,7 @@ from sam2.modeling.sam2_result import SAM2Result
 from sam2.sam2_generic_video_predictor import SAM2GenericVideoPredictorState
 
 from posekit.models.sam2_video import SAM2_VARIANT_CONFIGS, SAM2_VARIANT_WEIGHTS
-from posekit.multiview_people.tracks import CameraTracks, TrackedObject
+from posekit.multiview_people.tracks import CameraTracks, PersonPrompt, TrackedObject
 
 LOST_TICKS_BEFORE_REPROMPT: int = 5
 """Consecutive empty-mask ticks before a camera is eligible for re-prompting."""
@@ -71,6 +72,10 @@ class MaskEngineConfig:
     ~1200 eager launches; outputs identical to the eager path. Graphs are
     captured at construction only (one object per camera); prompt and
     re-detect ticks, and signatures not captured then, stay eager."""
+    graph_capture: Literal["startup", "lazy"] = "startup"
+    """When graphs are captured. ``startup``: in the constructor for one person per camera, then frozen, for a caller with
+    threads that synchronise the device (mamma's fit). ``lazy``: each module on the second use of an input layout, so
+    any number of people is replayed; no other thread may synchronise the whole device meanwhile."""
     cuda_graph_max_conditional: int = 4
     """Prompted (conditional) memories each object attends to, the most recent (SAM 2 ``max_cond_frames_in_attn``;
     the bank stores only those), and graphs are captured at construction for 1..N of them: one per prompt tick
@@ -130,7 +135,9 @@ class MaskEngine:
             fused_rope.ENABLED = fused_rope.triton is not None
         self.reset()
         self._graphs: GraphCache | None = None
-        if config.cuda_graph:
+        if config.cuda_graph and config.graph_capture == "lazy":
+            self._graphs = GraphCache()
+        elif config.cuda_graph:
             # Captured now, before the caller starts worker threads (mamma's fit): a capture cannot overlap one, CUDA
             # rejects that thread's torch.cuda.synchronize() while any stream captures (in every capture mode) and
             # the error invalidates the capture too. Later signatures stay eager.
@@ -163,6 +170,18 @@ class MaskEngine:
         """Consecutive ticks the previous mask has been held for an object."""
         self.tracks: list[CameraTracks] | None = None
         """The masks of the last frame; None before the first."""
+        self.results: list[dict[int, SAM2Result]] = [{} for _ in range(self._n_cameras)]
+        """The predictor's output of the last frame, with the mask logits behind ``tracks``."""
+
+    def forget(self, camera: int, person_id: int) -> None:
+        """Drop a person's mask memory in one camera; an unknown person is ignored."""
+        bank = self._states[camera].memory_bank
+        bank.known_obj_ids.discard(person_id)
+        bank.conditional_memories.pop(person_id, None)
+        bank.non_conditional_memories.pop(person_id, None)
+        for kept in (self.lost_ticks, self._area_hist, self._held_ticks, self.results, self.tracks or []):
+            if kept:
+                kept[camera].pop(person_id, None)
 
     def _capture_steady_graphs(self) -> None:
         """Run a synthetic stream through ``forward_batched`` so the steady tick's graphs are captured.
@@ -198,10 +217,10 @@ class MaskEngine:
         steady step is one CUDA graph replay where captured."""
         # No autocast cast cache with graphs: a graph must not read a cached cast that the region's exit frees.
         with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=self._graphs is None):
-            return self.predictor.forward_batched(states, frame_idx, frames, prompts, [False] * len(states), graphs=self._graphs, best_only=False, one_graph=True)
+            return self.predictor.forward_batched(states, frame_idx, frames, prompts, [False] * len(states), graphs=self._graphs, best_only=False, one_graph=self.config.graph_capture == "startup")
 
     def step(
-        self, frame_idx: int, frames: UInt8[torch.Tensor, "c 3 h w"], prompts_per_cam: list[dict[int, Float32[ndarray, "4"]]]
+        self, frame_idx: int, frames: UInt8[torch.Tensor, "c 3 h w"], prompts_per_cam: list[dict[int, PersonPrompt]]
     ) -> list[CameraTracks]:
         """Masks of every person on one synchronized frame.
 
@@ -212,16 +231,25 @@ class MaskEngine:
         Args:
             frame_idx: Frame index; the memories are selected by their distance to it.
             frames: One RGB frame per camera, all of one size.
-            prompts_per_cam: Per camera, the pixel box of each person to start or re-anchor.
+            prompts_per_cam: Per camera, the people to start or re-anchor.
 
         Returns:
             Per camera, one track per person it follows.
         """
         prompts: list[list[SAM2Prompt]] = [
-            [SAM2Prompt(obj_id=obj_id, boxes=torch.as_tensor(box, device=self.device).reshape(1, 4)) for obj_id, box in cam_prompts.items()]
+            [
+                SAM2Prompt(
+                    obj_id=obj_id,
+                    boxes=torch.as_tensor(prompt.box_xyxy, device=self.device).reshape(1, 4),
+                    # A binary mask as saturated logits; SAM 2 resizes it to its own prompt grid.
+                    masks_logits=None if prompt.mask is None else torch.where(prompt.mask, 10.0, -10.0)[None],
+                )
+                for obj_id, prompt in cam_prompts.items()
+            ]
             for cam_prompts in prompts_per_cam
         ]
-        self.tracks = self._tracks_from_results(self._forward_batched(self._states, frame_idx, frames, prompts))
+        self.results = self._forward_batched(self._states, frame_idx, frames, prompts)
+        self.tracks = self._tracks_from_results(self.results)
         return self.tracks
 
     def _resolve_track(

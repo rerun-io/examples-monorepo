@@ -1,12 +1,14 @@
 """Person ids from 3D positions over all cameras: pure numpy, simulated people on a ring rig."""
 
+from dataclasses import replace
+
 import numpy as np
 from jaxtyping import Float32, Float64
 from numpy import ndarray
 from test_person_rays import RING, look_at
 
 from posekit.multiview_people.rays import RayFan, box_fan
-from posekit.multiview_people.rig_identity import IdentityPlan, RigIdentity, RigIdentityConfig, Sighting
+from posekit.multiview_people.rig_identity import IdentityPlan, RigIdentity, RigIdentityConfig, Sighting, box_overlap
 
 FOCAL, WIDTH, HEIGHT = 500.0, 1280, 720
 
@@ -63,6 +65,14 @@ def ids_of(plan: IdentityPlan, who: list[int]) -> dict[int, set[int]]:
     return found
 
 
+def step(identity: RigIdentity, rig: Rig, frame: int, sightings: list[Sighting], live: list[dict[int, Float32[ndarray, "4"]]]) -> IdentityPlan:
+    """One detection tick with the live masks given as boxes."""
+    covering: list[Sighting] = [
+        replace(s, overlaps={i: box_overlap(box, s.box_xyxy) for i, box in live[s.camera].items()}) for s in sightings
+    ]
+    return identity.update(frame, covering, [{i: rig.fan(camera, box) for i, box in boxes.items()} for camera, boxes in enumerate(live)])
+
+
 def live_boxes(plan: IdentityPlan, sightings: list[Sighting], cameras: int) -> list[dict[int, Float32[ndarray, "4"]]]:
     """What a perfect mask tracker would hold after the plan: the assigned boxes."""
     live: list[dict[int, Float32[ndarray, "4"]]] = [{} for _ in range(cameras)]
@@ -75,7 +85,7 @@ def test_first_look_gives_one_id_per_person_in_all_cameras() -> None:
     """No reference camera: a person that the first cameras do not see gets an id too."""
     rig = Rig(RING)
     sightings, who = see(rig, {0: (0.5, 0.2), 1: (-0.6, -0.4), 2: (0.1, 1.2)}, hidden={(0, 2), (1, 2), (2, 0)})
-    plan: IdentityPlan = RigIdentity(RigIdentityConfig()).update(0, sightings, [{} for _ in RING])
+    plan: IdentityPlan = step(RigIdentity(RigIdentityConfig()), rig, 0, sightings, [{} for _ in RING])
     ids = ids_of(plan, who)
     assert all(len(v) == 1 for v in ids.values()) and len(set.union(*ids.values())) == 3
     assert len(plan.assigned) == len(sightings)
@@ -87,30 +97,64 @@ def test_ids_hold_while_people_cross() -> None:
     identity = RigIdentity(RigIdentityConfig())
     live: list[dict[int, Float32[ndarray, "4"]]] = [{} for _ in RING]
     seen: dict[int, set[int]] = {}
-    for step in range(21):
-        x: float = -1.0 + 0.1 * step
+    for tick in range(21):
+        x: float = -1.0 + 0.1 * tick
         sightings, who = see(rig, {0: (x, 0.15), 1: (-x, -0.15)})
-        plan: IdentityPlan = identity.update(step * 5, sightings, live)
-        for person, ids in ids_of(plan, who).items():
+        # The mask tracker holds the ids of the last plan on the boxes of this frame.
+        live = [{next(iter(seen[p])): rig.box(c, xy) for p, xy in ((0, (x, 0.15)), (1, (-x, -0.15)))} for c in range(len(RING))] if seen else live
+        plan: IdentityPlan = step(identity, rig, tick * 5, sightings, live)
+        assert not plan.released
+        clean: IdentityPlan = IdentityPlan(assigned={row: i for row, i in plan.assigned.items() if row not in plan.crowded})
+        for person, ids in ids_of(clean, who).items():
             seen.setdefault(person, set()).update(ids)
-        live = live_boxes(plan, sightings, len(RING))
     assert len(seen[0]) == len(seen[1]) == 1 and seen[0] != seen[1]
 
 
 def test_masks_swapped_in_one_camera_are_swapped_back() -> None:
-    """The mask tracker of one camera exchanged two people; the other cameras' positions put it right."""
+    """The mask tracker of one camera exchanged two people; the other cameras put it right, after a second look."""
     rig = Rig(RING)
     identity = RigIdentity(RigIdentityConfig())
-    people: dict[int, tuple[float, float]] = {0: (0.0, 0.6), 1: (0.0, -0.6)}
+    people: dict[int, tuple[float, float]] = {0: (0.0, 0.8), 1: (0.0, -0.8)}
     sightings, who = see(rig, people)
-    plan: IdentityPlan = identity.update(0, sightings, [{} for _ in RING])
+    plan: IdentityPlan = step(identity, rig, 0, sightings, [{} for _ in RING])
     truth: dict[int, set[int]] = ids_of(plan, who)
     live = live_boxes(plan, sightings, len(RING))
     first, second = sorted(live[3])
     live[3] = {first: live[3][second], second: live[3][first]}
-    plan = identity.update(5, sightings, live)
+    plan = step(identity, rig, 5, sightings, live)
+    assert not plan.released  # one contradiction is not enough
+    plan = step(identity, rig, 10, sightings, live)
+    assert plan.released == {(3, first), (3, second)}
     assert ids_of(plan, who) == truth
-    assert {(3, first), (3, second)} <= plan.restart
+
+
+def test_contact_never_moves_an_id() -> None:
+    """Two people in like clothes hug and turn; noisy boxes, and one box where they coincide: no id moves."""
+    rig = Rig(RING[:4])
+    identity = RigIdentity(RigIdentityConfig())
+    rng = np.random.default_rng(0)
+    live: list[dict[int, Float32[ndarray, "4"]]] = [{} for _ in range(4)]
+    truth: dict[int, int] = {}
+    for tick in range(40):
+        angle: float = 0.15 * tick
+        reach: float = 0.8 if tick < 3 else 0.12
+        people = {0: (reach * np.cos(angle), reach * np.sin(angle)), 1: (-reach * np.cos(angle), -reach * np.sin(angle))}
+        sightings, who = see(rig, people)
+        kept: list[int] = [
+            row
+            for row, s in enumerate(sightings)
+            if not any(o.camera == s.camera and box_overlap(o.box_xyxy, s.box_xyxy).iou > 0.75 for o in sightings[:row])
+        ]
+        noisy = [
+            replace(sightings[row], box_xyxy=sightings[row].box_xyxy + rng.normal(0.0, 4.0, 4).astype(np.float32), appearance=look(0)) for row in kept
+        ]
+        live = [{person_id: rig.box(c, people[person]) for person_id, person in truth.items()} for c in range(4)] if tick else live
+        plan = step(identity, rig, tick * 5, noisy, live)
+        assert not plan.released and not plan.joined
+        for row, person_id in plan.assigned.items():
+            if row not in plan.crowded:  # a crowded box anchors no mask
+                assert truth.setdefault(person_id, who[kept[row]]) == who[kept[row]]
+    assert len(truth) == 2
 
 
 def test_a_person_who_enters_later_or_was_hidden_gets_a_mask_in_every_camera() -> None:
@@ -118,10 +162,10 @@ def test_a_person_who_enters_later_or_was_hidden_gets_a_mask_in_every_camera() -
     rig = Rig(RING)
     identity = RigIdentity(RigIdentityConfig())
     sightings, who = see(rig, {0: (0.5, 0.0)}, hidden={(4, 0)})
-    plan: IdentityPlan = identity.update(0, sightings, [{} for _ in RING])
+    plan: IdentityPlan = step(identity, rig, 0, sightings, [{} for _ in RING])
     known: int = ids_of(plan, who)[0].pop()
     sightings, who = see(rig, {0: (0.5, 0.1), 1: (-0.8, 0.0)})
-    plan = identity.update(5, sightings, live_boxes(plan, *[see(rig, {0: (0.5, 0.0)}, hidden={(4, 0)})[0]], len(RING)))
+    plan = step(identity, rig, 5, sightings, live_boxes(plan, *[see(rig, {0: (0.5, 0.0)}, hidden={(4, 0)})[0]], len(RING)))
     ids = ids_of(plan, who)
     assert ids[0] == {known} and len(ids[1]) == 1 and ids[1] != {known}
     assert len(plan.assigned) == 12
@@ -132,14 +176,14 @@ def test_a_person_who_comes_back_keeps_the_id() -> None:
     rig = Rig(RING)
     identity = RigIdentity(RigIdentityConfig())
     sightings, who = see(rig, {0: (0.5, 0.0), 1: (-0.8, 0.0)})
-    plan: IdentityPlan = identity.update(0, sightings, [{} for _ in RING])
+    plan: IdentityPlan = step(identity, rig, 0, sightings, [{} for _ in RING])
     truth: dict[int, set[int]] = ids_of(plan, who)
     alone, who_alone = see(rig, {1: (-0.8, 0.0)})
     for tick in range(5, 300, 5):
-        plan = identity.update(tick, alone, live_boxes(plan, alone if tick > 5 else sightings, len(RING)))
+        plan = step(identity, rig, tick, alone, live_boxes(plan, alone if tick > 5 else sightings, len(RING)))
         assert ids_of(plan, who_alone)[1] == truth[1]
     both, who_both = see(rig, {0: (1.5, 1.5), 1: (-0.8, 0.0)})
-    plan = identity.update(300, both, live_boxes(plan, alone, len(RING)))
+    plan = step(identity, rig, 300, both, live_boxes(plan, alone, len(RING)))
     assert ids_of(plan, who_both) == truth
 
 
@@ -148,11 +192,11 @@ def test_one_camera_keeps_ids_by_mask_and_look() -> None:
     rig = Rig(RING[:1])
     identity = RigIdentity(RigIdentityConfig())
     sightings, who = see(rig, {0: (0.0, 0.9)})
-    plan: IdentityPlan = identity.update(0, sightings, [{}])
+    plan: IdentityPlan = step(identity, rig, 0, sightings, [{}])
     first: int = plan.assigned[0]
     live = live_boxes(plan, sightings, 1)
     sightings, who = see(rig, {0: (0.0, 1.0), 1: (0.0, -1.0)})
-    plan = identity.update(5, sightings, live)
+    plan = step(identity, rig, 5, sightings, live)
     ids = ids_of(plan, who)
     assert ids[0] == {first} and len(ids[1]) == 1 and ids[1] != {first}
 
@@ -164,9 +208,80 @@ def test_two_ids_of_one_person_are_joined() -> None:
     sightings, _ = see(rig, {0: (0.3, 0.0)}, hidden={(1, 0), (2, 0)})
     live: list[dict[int, Float32[ndarray, "4"]]] = [{}, {}, {}]
     for tick in (0, 5, 10):
-        plan: IdentityPlan = identity.update(tick, sightings, live)
+        plan: IdentityPlan = step(identity, rig, tick, sightings, live)
         live = live_boxes(plan, sightings, 3)
     first: int = next(iter(live[0]))
     sightings, _ = see(rig, {0: (0.3, 0.0)})
-    plan = identity.update(15, sightings, live)
+    plan = step(identity, rig, 15, sightings, live)
     assert set(plan.assigned.values()) == {first} and len(plan.assigned) == 3
+
+
+def test_two_cameras_are_enough_for_new_people_and_late_entry() -> None:
+    """With two cameras the rays only have to meet; the ids still agree between them."""
+    rig = Rig(RING[:2])
+    identity = RigIdentity(RigIdentityConfig())
+    sightings, who = see(rig, {0: (0.5, 0.6), 1: (-0.7, -0.5)}, hidden={(1, 1)})
+    plan: IdentityPlan = step(identity, rig, 0, sightings, [{}, {}])
+    assert len(ids_of(plan, who)[0]) == 1
+    live = live_boxes(plan, sightings, 2)
+    sightings, who = see(rig, {0: (0.5, 0.6), 1: (-0.7, -0.5)})
+    plan = step(identity, rig, 5, sightings, live)
+    ids = ids_of(plan, who)
+    assert len(ids[0]) == len(ids[1]) == 1 and ids[0] != ids[1]
+
+
+def test_a_crowded_box_does_not_teach_the_look() -> None:
+    """A box that shows two people is marked, and the galleries stay clean."""
+    rig = Rig(RING)
+    identity = RigIdentity(RigIdentityConfig())
+    sightings, who = see(rig, {0: (0.0, 0.8), 1: (0.0, -0.8)})
+    plan: IdentityPlan = step(identity, rig, 0, sightings, [{} for _ in RING])
+    before: list[int] = [len(person.gallery) for person in identity.people.values()]
+    close = {0: (0.0, 0.05), 1: (0.0, -0.05)}
+    ids: dict[int, int] = {who[row]: person_id for row, person_id in plan.assigned.items()}
+    sightings, _ = see(rig, close)
+    plan = step(identity, rig, 5, sightings, [{ids[p]: rig.box(c, xy) for p, xy in close.items()} for c in range(len(RING))])
+    assert plan.crowded == set(range(len(sightings)))
+    assert [len(person.gallery) for person in identity.people.values()] == before
+
+
+def test_a_stranger_beside_a_hidden_person_does_not_take_the_id() -> None:
+    """Someone else, half a metre from where a person was last seen, gets a new id."""
+    rig = Rig(RING)
+    identity = RigIdentity(RigIdentityConfig())
+    sightings, _ = see(rig, {0: (0.0, 0.0)})
+    step(identity, rig, 0, sightings, [{} for _ in RING])
+    sightings, _ = see(rig, {1: (0.0, 0.58)})
+    plan: IdentityPlan = step(identity, rig, 5, [replace(s, appearance=np.eye(8, dtype=np.float32)[7]) for s in sightings], [{} for _ in RING])
+    assert set(plan.assigned.values()) == {1}
+
+
+def test_one_camera_people_are_confirmed_late_and_never_joined_by_guess() -> None:
+    """Held by one camera for a long time, then seen by a second: the rays meet and the id stays one."""
+    rig = Rig(RING[:3])
+    identity = RigIdentity(RigIdentityConfig())
+    hidden: set[tuple[int, int]] = {(1, 0), (2, 0)}
+    alone, _ = see(rig, {0: (0.3, 0.4)}, hidden=hidden)
+    live: list[dict[int, Float32[ndarray, "4"]]] = [{}, {}, {}]
+    for tick in range(0, 100, 5):
+        plan: IdentityPlan = step(identity, rig, tick, alone, live)
+        live = live_boxes(plan, alone, 3)
+    assert identity.people[0].position is None
+    seen, _ = see(rig, {0: (0.3, 0.4)}, hidden={(2, 0)})
+    plan = step(identity, rig, 100, [replace(s, appearance=look(4)) if s.camera == 1 else s for s in seen], live)
+    assert set(plan.assigned.values()) == {0} and identity.people[0].position is not None
+
+
+def test_joined_ids_leave_no_row_behind() -> None:
+    """One person under two ids in two cameras, and a detection of the later id elsewhere: every row gets the first id."""
+    rig = Rig(RING[:3])
+    identity = RigIdentity(RigIdentityConfig())
+    sightings, _ = see(rig, {0: (0.3, 0.4)})
+    live: list[dict[int, Float32[ndarray, "4"]]] = [{0: sightings[0].box_xyxy}, {1: sightings[1].box_xyxy}, {}]
+    for person_id in (0, 1):
+        assert identity._add(0, None) == person_id
+        identity.people[person_id].gallery.append(look(0))
+    assert not step(identity, rig, 100, sightings, live).joined  # once could be chance
+    plan: IdentityPlan = step(identity, rig, 105, sightings, live)
+    assert plan.joined == {1: 0}
+    assert set(plan.assigned.values()) == {0} and len(plan.assigned) == 3 and list(identity.people) == [0]
