@@ -1,0 +1,172 @@
+{
+  "instances": [
+    {
+      "object_id": "room_floor",
+      "design_id": "room_shell",
+      "category": "room_floor",
+      "pose_pos_m": [
+        0,
+        0,
+        0
+      ],
+      "yaw_rad": 0.755,
+      "movable": false,
+      "params": {
+        "part": "floor"
+      }
+    },
+    {
+      "object_id": "room_ceiling",
+      "design_id": "room_shell",
+      "category": "room_ceiling",
+      "pose_pos_m": [
+        0,
+        0,
+        0
+      ],
+      "yaw_rad": 0.755,
+      "movable": false,
+      "params": {
+        "part": "ceiling"
+      }
+    },
+    {
+      "object_id": "wall_north",
+      "design_id": "room_shell",
+      "category": "wall_north",
+      "pose_pos_m": [
+        0,
+        0,
+        0
+      ],
+      "yaw_rad": 0.755,
+      "movable": false,
+      "params": {
+        "part": "wall_north"
+      }
+    },
+    {
+      "object_id": "wall_south",
+      "design_id": "room_shell",
+      "category": "wall_south",
+      "pose_pos_m": [
+        0,
+        0,
+        0
+      ],
+      "yaw_rad": 0.755,
+      "movable": false,
+      "params": {
+        "part": "wall_south"
+      }
+    },
+    {
+      "object_id": "wall_east",
+      "design_id": "room_shell",
+      "category": "wall_east",
+      "pose_pos_m": [
+        0,
+        0,
+        0
+      ],
+      "yaw_rad": 0.755,
+      "movable": false,
+      "params": {
+        "part": "wall_east"
+      }
+    },
+    {
+      "object_id": "wall_west",
+      "design_id": "room_shell",
+      "category": "wall_west",
+      "pose_pos_m": [
+        0,
+        0,
+        0
+      ],
+      "yaw_rad": 0.755,
+      "movable": false,
+      "params": {
+        "part": "wall_west"
+      }
+    },
+    {
+      "object_id": "whiteboard_01",
+      "design_id": "whiteboard",
+      "category": "whiteboard",
+      "pose_pos_m": [
+        -1.356725,
+        2.842692,
+        0
+      ],
+      "yaw_rad": 0.721,
+      "movable": true,
+      "params": {}
+    },
+    {
+      "object_id": "door_01",
+      "design_id": "door",
+      "category": "door",
+      "pose_pos_m": [
+        0.2792542635174642,
+        5.904996320011412,
+        0
+      ],
+      "yaw_rad": 0.755,
+      "movable": false,
+      "params": {}
+    },
+    {
+      "object_id": "curtain_01",
+      "design_id": "curtain",
+      "category": "curtain",
+      "pose_pos_m": [
+        -2.5258333566462037,
+        -2.218872882448062,
+        0
+      ],
+      "yaw_rad": 0.755,
+      "movable": false,
+      "params": {}
+    },
+    {
+      "object_id": "white_board_01",
+      "design_id": "white_board",
+      "category": "white_board",
+      "pose_pos_m": [
+        2.051538754436857,
+        -3.2600528751913935,
+        0
+      ],
+      "yaw_rad": 0.755,
+      "movable": true,
+      "params": {}
+    },
+    {
+      "object_id": "white_board_02",
+      "design_id": "white_board",
+      "category": "white_board",
+      "pose_pos_m": [
+        1.3669635038451307,
+        -3.9042242237294014,
+        0
+      ],
+      "yaw_rad": 0.755,
+      "movable": true,
+      "params": {}
+    },
+    {
+      "object_id": "wet_floor_sign_01",
+      "design_id": "wet_floor_sign",
+      "category": "wet_floor_sign",
+      "pose_pos_m": [
+        -0.789103,
+        3.363081,
+        0
+      ],
+      "yaw_rad": -0.14500000000000002,
+      "movable": true,
+      "params": {}
+    }
+  ]
+}

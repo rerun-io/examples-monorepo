@@ -1,0 +1,295 @@
+{
+  "instances": [
+    {
+      "object_id": "camera_tripod_01",
+      "design_id": "camera_tripod",
+      "category": "camera_tripod",
+      "pose_pos_m": [
+        0.042469916879300657,
+        3.029569588720809,
+        0.0
+      ],
+      "yaw_rad": 0.0,
+      "movable": false,
+      "params": {}
+    },
+    {
+      "object_id": "camera_tripod_02",
+      "design_id": "camera_tripod",
+      "category": "camera_tripod",
+      "pose_pos_m": [
+        -0.0454911042507887,
+        -3.0305693264049403,
+        0.0
+      ],
+      "yaw_rad": 3.142,
+      "movable": false,
+      "params": {}
+    },
+    {
+      "object_id": "camera_tripod_03",
+      "design_id": "camera_tripod",
+      "category": "camera_tripod",
+      "pose_pos_m": [
+        2.97646684087694,
+        -0.27735761069402676,
+        0.0
+      ],
+      "yaw_rad": -1.61,
+      "movable": false,
+      "params": {}
+    },
+    {
+      "object_id": "camera_tripod_04",
+      "design_id": "camera_tripod",
+      "category": "camera_tripod",
+      "pose_pos_m": [
+        -2.973445653505452,
+        0.2783573483781591,
+        0.0
+      ],
+      "yaw_rad": 1.473,
+      "movable": false,
+      "params": {}
+    },
+    {
+      "object_id": "cardboard_box_01",
+      "design_id": "cardboard_box",
+      "category": "cardboard_box",
+      "pose_pos_m": [
+        -3.1464565,
+        2.1472334,
+        0.75
+      ],
+      "yaw_rad": 0.755,
+      "movable": true,
+      "params": {
+        "size": [
+          0.75,
+          0.49,
+          0.23
+        ],
+        "open_top": false
+      }
+    },
+    {
+      "object_id": "cardboard_box_02",
+      "design_id": "cardboard_box",
+      "category": "cardboard_box",
+      "pose_pos_m": [
+        -2.5856874,
+        2.6749057,
+        0.75
+      ],
+      "yaw_rad": 0.755,
+      "movable": true,
+      "params": {
+        "size": [
+          0.59,
+          0.52,
+          0.4
+        ],
+        "open_top": true
+      }
+    },
+    {
+      "object_id": "cardboard_box_03",
+      "design_id": "cardboard_box",
+      "category": "cardboard_box",
+      "pose_pos_m": [
+        -3.05436,
+        2.151507,
+        0
+      ],
+      "yaw_rad": 0.738,
+      "movable": true,
+      "params": {
+        "size": [
+          0.6,
+          0.56,
+          0.44
+        ],
+        "open_top": false
+      }
+    },
+    {
+      "object_id": "cardboard_box_04",
+      "design_id": "cardboard_box",
+      "category": "cardboard_box",
+      "pose_pos_m": [
+        -2.493818,
+        2.555386,
+        0
+      ],
+      "yaw_rad": 0.738,
+      "movable": true,
+      "params": {
+        "size": [
+          0.55,
+          0.63,
+          0.43
+        ],
+        "open_top": true
+      }
+    },
+    {
+      "object_id": "monitor_01",
+      "design_id": "monitor",
+      "category": "monitor",
+      "pose_pos_m": [
+        3.029707,
+        3.78461,
+        0.76
+      ],
+      "yaw_rad": -0.805,
+      "movable": true,
+      "params": {}
+    },
+    {
+      "object_id": "monitor_02",
+      "design_id": "monitor",
+      "category": "monitor",
+      "pose_pos_m": [
+        3.356731,
+        1.510879,
+        0.76
+      ],
+      "yaw_rad": 0.935,
+      "movable": true,
+      "params": {}
+    },
+    {
+      "object_id": "monitor_03",
+      "design_id": "monitor",
+      "category": "monitor",
+      "pose_pos_m": [
+        5.322723,
+        0.092825,
+        0.76
+      ],
+      "yaw_rad": 3.655,
+      "movable": true,
+      "params": {}
+    },
+    {
+      "object_id": "pc_tower_01",
+      "design_id": "pc_tower",
+      "category": "pc_tower",
+      "pose_pos_m": [
+        3.0192176915113813,
+        -1.4174359002313603,
+        0.0
+      ],
+      "yaw_rad": 3.88,
+      "movable": true,
+      "params": {}
+    },
+    {
+      "object_id": "pc_tower_02",
+      "design_id": "pc_tower",
+      "category": "pc_tower",
+      "pose_pos_m": [
+        2.627868,
+        3.365295,
+        0
+      ],
+      "yaw_rad": -0.8150000000000001,
+      "movable": true,
+      "params": {}
+    },
+    {
+      "object_id": "dumbbell_01",
+      "design_id": "small_props",
+      "category": "dumbbell",
+      "pose_pos_m": [
+        3.068026,
+        1.555029,
+        0.76
+      ],
+      "yaw_rad": 2.325,
+      "movable": true,
+      "params": {
+        "kind": "dumbbell"
+      }
+    },
+    {
+      "object_id": "kettle_01",
+      "design_id": "small_props",
+      "category": "kettle",
+      "pose_pos_m": [
+        2.578048,
+        -1.9955371,
+        0.75
+      ],
+      "yaw_rad": 0.755,
+      "movable": true,
+      "params": {
+        "kind": "kettle"
+      }
+    },
+    {
+      "object_id": "bowl_01",
+      "design_id": "small_props",
+      "category": "bowl",
+      "pose_pos_m": [
+        2.3304357,
+        -2.2285353,
+        0.75
+      ],
+      "yaw_rad": 0.755,
+      "movable": true,
+      "params": {
+        "kind": "bowl",
+        "red": false
+      }
+    },
+    {
+      "object_id": "bowl_02",
+      "design_id": "small_props",
+      "category": "bowl",
+      "pose_pos_m": [
+        4.037033,
+        2.247146,
+        0.76
+      ],
+      "yaw_rad": 0.755,
+      "movable": true,
+      "params": {
+        "kind": "bowl",
+        "red": true
+      }
+    },
+    {
+      "object_id": "bottle_01",
+      "design_id": "small_props",
+      "category": "bottle",
+      "pose_pos_m": [
+        2.7746813,
+        -1.8105092,
+        0.75
+      ],
+      "yaw_rad": 0.755,
+      "movable": true,
+      "params": {
+        "kind": "bottle",
+        "spray": true
+      }
+    },
+    {
+      "object_id": "bottle_02",
+      "design_id": "small_props",
+      "category": "bottle",
+      "pose_pos_m": [
+        3.925213,
+        2.059539,
+        0.76
+      ],
+      "yaw_rad": 0.755,
+      "movable": true,
+      "params": {
+        "kind": "bottle",
+        "spray": false
+      }
+    }
+  ]
+}

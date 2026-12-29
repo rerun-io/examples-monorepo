@@ -1,0 +1,279 @@
+{
+  "instances": [
+    {
+      "object_id": "wall_table_01",
+      "design_id": "wall_table",
+      "category": "wall_table",
+      "pose_pos_m": [
+        -2.866072,
+        2.41107,
+        0.0
+      ],
+      "yaw_rad": 0.755,
+      "movable": true,
+      "params": {
+        "width": 1.71,
+        "depth": 0.72
+      }
+    },
+    {
+      "object_id": "wall_table_02",
+      "design_id": "wall_table",
+      "category": "wall_table",
+      "pose_pos_m": [
+        -1.660783,
+        3.545222,
+        0.0
+      ],
+      "yaw_rad": 0.755,
+      "movable": true,
+      "params": {
+        "width": 1.56,
+        "depth": 0.72
+      }
+    },
+    {
+      "object_id": "wall_table_03",
+      "design_id": "wall_table",
+      "category": "wall_table",
+      "pose_pos_m": [
+        2.907035,
+        -1.878203,
+        0.0
+      ],
+      "yaw_rad": 3.896592653589793,
+      "movable": true,
+      "params": {
+        "width": 1.8,
+        "depth": 0.75
+      }
+    },
+    {
+      "object_id": "workstation_desk_01",
+      "design_id": "workstation_desk",
+      "category": "workstation_desk",
+      "pose_pos_m": [
+        2.654923,
+        4.022385,
+        0
+      ],
+      "yaw_rad": -0.805,
+      "movable": true,
+      "params": {
+        "width": 1.65,
+        "depth": 0.75
+      }
+    },
+    {
+      "object_id": "workstation_desk_02",
+      "design_id": "workstation_desk",
+      "category": "workstation_desk",
+      "pose_pos_m": [
+        3.606087,
+        2.033872,
+        0
+      ],
+      "yaw_rad": 0.763,
+      "movable": true,
+      "params": {
+        "width": 1.89,
+        "depth": 0.75
+      }
+    },
+    {
+      "object_id": "workstation_desk_03",
+      "design_id": "workstation_desk",
+      "category": "workstation_desk",
+      "pose_pos_m": [
+        5.226783,
+        0.194783,
+        0
+      ],
+      "yaw_rad": 3.885,
+      "movable": true,
+      "params": {
+        "width": 1.78,
+        "depth": 0.75
+      }
+    },
+    {
+      "object_id": "drawer_credenza_01",
+      "design_id": "drawer_credenza",
+      "category": "drawer_credenza",
+      "pose_pos_m": [
+        1.959797,
+        4.892443,
+        0
+      ],
+      "yaw_rad": -0.8150000000000001,
+      "movable": true,
+      "params": {}
+    },
+    {
+      "object_id": "office_chair_01",
+      "design_id": "office_chair",
+      "category": "office_chair",
+      "pose_pos_m": [
+        1.984078,
+        3.597101,
+        0
+      ],
+      "yaw_rad": 2.025,
+      "movable": true,
+      "params": {}
+    },
+    {
+      "object_id": "office_chair_02",
+      "design_id": "office_chair",
+      "category": "office_chair",
+      "pose_pos_m": [
+        2.437561,
+        2.225039,
+        0
+      ],
+      "yaw_rad": 2.565,
+      "movable": true,
+      "params": {}
+    },
+    {
+      "object_id": "office_chair_03",
+      "design_id": "office_chair",
+      "category": "office_chair",
+      "pose_pos_m": [
+        3.116548,
+        2.685448,
+        0
+      ],
+      "yaw_rad": 3.7849999999999997,
+      "movable": true,
+      "params": {}
+    },
+    {
+      "object_id": "office_chair_04",
+      "design_id": "office_chair",
+      "category": "office_chair",
+      "pose_pos_m": [
+        4.347943,
+        1.537333,
+        0
+      ],
+      "yaw_rad": 2.705,
+      "movable": true,
+      "params": {}
+    },
+    {
+      "object_id": "wood_chair_01",
+      "design_id": "wood_chair",
+      "category": "wood_chair",
+      "pose_pos_m": [
+        1.03557,
+        4.765618,
+        0.0
+      ],
+      "yaw_rad": 2.5142918860102843,
+      "movable": true,
+      "params": {}
+    },
+    {
+      "object_id": "office_chair_05",
+      "design_id": "office_chair",
+      "category": "office_chair",
+      "movable": true,
+      "params": {},
+      "pose_pos_m": [
+        4.453647,
+        0.593232,
+        0
+      ],
+      "yaw_rad": 1.855
+    },
+    {
+      "object_id": "chair_jacket_01",
+      "design_id": "accessory",
+      "category": "chair_jacket",
+      "movable": true,
+      "params": {
+        "kind": "chair_jacket"
+      },
+      "pose_pos_m": [
+        1.984078,
+        3.597101,
+        0
+      ],
+      "yaw_rad": 2.025
+    },
+    {
+      "object_id": "wood_chair_02",
+      "design_id": "wood_chair",
+      "category": "wood_chair",
+      "movable": true,
+      "params": {},
+      "pose_pos_m": [
+        -0.05054,
+        4.154172,
+        0
+      ],
+      "yaw_rad": 0.575
+    },
+    {
+      "object_id": "backpack_01",
+      "design_id": "accessory",
+      "category": "backpack",
+      "movable": true,
+      "params": {
+        "kind": "backpack"
+      },
+      "pose_pos_m": [
+        3.367072,
+        2.083586,
+        0
+      ],
+      "yaw_rad": 0.255
+    },
+    {
+      "object_id": "small_bin_01",
+      "design_id": "accessory",
+      "category": "small_bin",
+      "movable": true,
+      "params": {
+        "kind": "small_bin"
+      },
+      "pose_pos_m": [
+        3.891808,
+        2.124224,
+        0
+      ],
+      "yaw_rad": 0.755
+    },
+    {
+      "object_id": "floor_box_01",
+      "design_id": "accessory",
+      "category": "floor_box",
+      "movable": true,
+      "params": {
+        "kind": "floor_box"
+      },
+      "pose_pos_m": [
+        2.836333,
+        -2.109506,
+        0
+      ],
+      "yaw_rad": 0.815
+    },
+    {
+      "object_id": "plant_01",
+      "design_id": "accessory",
+      "category": "plant",
+      "movable": true,
+      "params": {
+        "kind": "plant"
+      },
+      "pose_pos_m": [
+        4.894333,
+        -0.269088,
+        0.76
+      ],
+      "yaw_rad": 3.755
+    }
+  ]
+}

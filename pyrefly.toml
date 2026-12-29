@@ -74,6 +74,9 @@ project-includes = [
     "packages/k1-stereo/k1_stereo/**/*",
     "packages/k1-stereo/tools/**/*",
     "packages/k1-stereo/tests/**/*",
+    "packages/simtwin/simtwin/**/*",
+    "packages/simtwin/tools/**/*",
+    "packages/simtwin/tests/**/*",
 ]
 project-excludes = [
     "**/node_modules",
@@ -157,6 +160,7 @@ search-path = [
     "packages/viewnext-rerun/src",
     "packages/live-splat",
     "packages/k1-stereo",
+    "packages/simtwin",
     # Vendored sam2 fork is installed editable; pyrefly can't follow the
     # __editable__ finder, so resolve `sam2.*` from the source tree directly.
     "packages/sam2-streaming",
@@ -231,6 +235,7 @@ site-package-path = [
     ".pixi/envs/fdanyone-rerun-dev/lib/python3.12/site-packages",
     ".pixi/envs/viewnext-rerun-dev/lib/python3.12/site-packages",
     ".pixi/envs/k1-stereo-dev/lib/python3.12/site-packages",
+    ".pixi/envs/simtwin-dev/lib/python3.12/site-packages",
 ]
 
 python-interpreter-path = ".pixi/envs/dev/bin/python"

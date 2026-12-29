@@ -4926,6 +4926,78 @@ viewnext-run = { cmd = "python tools/demos/run.py", cwd = "packages/viewnext-rer
 viewnext-compare = { cmd = "python tools/demos/compare.py", cwd = "packages/viewnext-rerun" }
 
 # ═══════════════════════════════════════════════════════════════════════════
+# simtwin
+# ═══════════════════════════════════════════════════════════════════════════
+[feature.simtwin]
+platforms = ["linux-64", "linux-aarch64"]
+
+[feature.simtwin.dependencies]
+python = "3.12.*"
+numpy = "*"
+scipy = "*"
+py-opencv = "*"
+av = "*"
+pillow = "*"
+h5py = "*"
+pyyaml = "*"
+pyserde = ">=0.31.2"
+tomli-w = ">=1.2,<2"
+orjson = { version = ">=3.13.0", build-number = ">=2" }
+jaxtyping = "*"
+tyro = ">=0.9.1,<0.10"
+trimesh = "*"
+pandas = ">=2"
+pyarrow = "*"
+tqdm = "*"
+rtree = "*"
+pytorch-cpu = ">=2.8.0"
+# CPU-only lane restates `common`'s rerun-sdk pin.
+rerun-sdk = { version = "0.46.*", channel = "https://prefix.dev/conda-forge" }
+
+[feature.simtwin.pypi-dependencies]
+datafusion = "==54.0.0"
+mujoco = ">=3.2.0"
+coacd = ">=1.0.5"
+clarabel = ">=0.9.0"
+py-soma-x = "==0.3.0"
+exoego-schema = { path = "packages/exoego-schema", editable = true }
+simtwin = { path = "packages/simtwin", editable = true }
+
+[feature.simtwin.activation.env]
+PACKAGE_DIR = "packages/simtwin"
+PYREFLY_TARGET = "simtwin"
+
+[feature.simtwin.tasks.simtwin-room-evidence]
+cmd = "python tools/room_evidence.py"
+cwd = "packages/simtwin"
+description = "Fuse multi-view plates, depth cloud, planes, room-sharing stats, and object inventory"
+
+[feature.simtwin.tasks.simtwin-person]
+cmd = "python tools/person.py"
+cwd = "packages/simtwin"
+description = "Reconstruct clothed SOMA-X person template, texture, and per-frame track"
+
+[feature.simtwin.tasks.simtwin-compile-scene]
+cmd = "python tools/compile_scene.py"
+cwd = "packages/simtwin"
+description = "Compile Blender room object programs, align to room cloud, and render CPU views"
+
+[feature.simtwin.tasks.simtwin-physics]
+cmd = "python tools/physics.py"
+cwd = "packages/simtwin"
+description = "Build hollow bin collider, compile MuJoCo MJCF, run physical verification and replay"
+
+[feature.simtwin.tasks.simtwin-build-layer]
+cmd = "python tools/build_layer.py"
+cwd = "packages/simtwin"
+description = "Write simtwin Rerun layer, blueprint, and optimized merged recording"
+
+[feature.simtwin.tasks.simtwin-build-page]
+cmd = "python tools/build_page.py"
+cwd = "packages/simtwin"
+description = "Build the visual-first HTML results page for the reconstructed episode"
+
+# ═══════════════════════════════════════════════════════════════════════════
 # Environments
 # ═══════════════════════════════════════════════════════════════════════════
 [environments]
@@ -5698,3 +5770,5 @@ k1-stereo-dev = { features = [
     "ffmpeg",
 ], solve-group = "k1-stereo", no-default-feature = true }
 k1-stereo-cross = { features = ["k1-stereo-cross", "ffmpeg"], no-default-feature = true }
+simtwin = { features = ["simtwin", "ffmpeg"], solve-group = "simtwin", no-default-feature = true }
+simtwin-dev = { features = ["simtwin", "dev", "ffmpeg"], solve-group = "simtwin", no-default-feature = true }

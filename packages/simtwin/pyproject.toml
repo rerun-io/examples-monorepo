@@ -1,0 +1,71 @@
+[project]
+name = "simtwin"
+version = "0.1.0"
+description = "Reconstruct multi-view human-object interaction captures into simulation-ready scenes (Blender, MuJoCo, Rerun)"
+requires-python = ">=3.12"
+dependencies = [
+    "exoego-schema",
+    "numpy",
+    "scipy",
+    "pyserde",
+    "orjson",
+    "tomli-w",
+    "jaxtyping",
+    "tyro",
+    "rerun-sdk",
+    "pyarrow",
+    "trimesh",
+    "pillow",
+    "h5py",
+    "pyyaml",
+    "av",
+    "mujoco",
+    "coacd",
+    "clarabel",
+]
+
+[tool.uv.sources]
+exoego-schema = { path = "../exoego-schema", editable = true }
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["simtwin"]
+
+[tool.pytest.ini_options]
+beartype_packages = ["simtwin"]
+filterwarnings = ["error::pytest_beartype.roar.PytestBeartypeOptionPackagesWarning"]
+markers = [
+    "integration: needs downloaded dataset assets, Blender, or headless rendering (run: pixi run -e simtwin-dev tests-integration)",
+    "golden: reference comparison against stored ground truth (run: pixi run -e simtwin-dev tests-golden)",
+]
+addopts = "-m 'not integration and not golden'"
+
+[tool.ruff]
+line-length = 150
+
+[tool.ruff.lint]
+select = ["E", "F", "UP", "B", "SIM", "I"]
+ignore = [
+    "E501",   # Line too long
+    "F722",   # jaxtyping forward annotation false positive
+    "F821",   # jaxtyping forward annotation false positive
+    "UP037",  # Remove quotes false positive with jaxtyping
+    "UP040",  # Beartype requires TypeAlias, not PEP 695 type
+    "UP046",  # PEP 695 type parameters
+    "UP047",  # PEP 695 generic functions
+]
+
+[tool.vulture]
+paths = ["simtwin", "tests", "tools"]
+exclude = ["*/.pixi/*", "*/__pycache__/*", "*/build/*", "*/dist/*", "*/node_modules/*", "*_blender_*.py"]
+sort_by_size = true
+min_confidence = 80
+ignore_names = [
+    "pytestmark",
+    "main",
+    "exc",
+    "traceback",
+]
