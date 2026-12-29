@@ -95,6 +95,19 @@ def test_a_mistake_in_the_folder_is_named(studio: Path, folder: Path, toml: str,
         example_routes(folder, studio / "templates")
 
 
+def test_an_empty_scene_file_is_named(studio: Path, folder: Path) -> None:
+    (folder / "red-room.viewnext.json").write_bytes(b"")
+    with pytest.raises(ValueError, match="red-room.viewnext.json is empty"):
+        example_routes(folder, studio / "templates")
+
+
+@pytest.mark.parametrize("text", ['[{"title": "Church"}]', '{"id": "church"}', "[{"])
+def test_a_wrong_list_of_the_space_is_named(studio: Path, folder: Path, text: str) -> None:
+    (studio / "templates" / "templates.json").write_text(text)
+    with pytest.raises(ValueError, match="templates.json"):
+        example_routes(folder, studio / "templates")
+
+
 def test_a_folder_without_a_list_is_an_error(studio: Path, tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="examples.toml"):
         example_routes(tmp_path / "missing", studio / "templates")

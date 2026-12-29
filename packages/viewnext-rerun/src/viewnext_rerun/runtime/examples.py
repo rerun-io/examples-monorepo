@@ -8,6 +8,7 @@ from tomllib import TOMLDecodeError
 from typing import Any
 
 from serde import SerdeError, coerce, serde
+from serde.json import from_json
 from serde.toml import from_toml
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
@@ -48,6 +49,14 @@ class SceneList:
     scene: list[LocalScene]
 
 
+@serde
+@dataclass(frozen=True, slots=True)
+class SpaceScene:
+    """What we need of an entry of the Space's own `templates.json`; the page gets the entry as it is."""
+
+    id: str
+
+
 def _file_route(path: str, file: Path) -> Route:
     files: StaticFiles = StaticFiles(directory=file.parent)
 
@@ -72,15 +81,19 @@ def example_routes(folder: Path, space_templates: Path) -> list[BaseRoute]:
         space_templates: The Space's `studio/templates`.
 
     Raises:
-        ValueError: When the list cannot be read, names a scene twice, or a scene's file is missing.
+        ValueError: When a list cannot be read, names a scene twice, or a scene's file is missing or empty.
     """
     source: Path = folder / LIST_NAME
     try:
         scenes: list[LocalScene] = from_toml(SceneList, source.read_text()).scene
     except (OSError, SerdeError, TOMLDecodeError, ValueError) as error:
         raise ValueError(f"{source}: {error}") from error
-    own: list[dict[str, Any]] = json.loads((space_templates / "templates.json").read_text())
-    taken: set[str] = {example["id"] for example in own}
+    space_list: Path = space_templates / "templates.json"
+    try:
+        taken: set[str] = {example.id for example in from_json(list[SpaceScene], space_list.read_text())}
+    except (SerdeError, ValueError) as error:
+        raise ValueError(f"{space_list}: {error}") from error
+    own: list[dict[str, Any]] = json.loads(space_list.read_text())
     routes: list[BaseRoute] = []
     for scene in scenes:
         if scene.id in taken:
@@ -90,6 +103,8 @@ def example_routes(folder: Path, space_templates: Path) -> list[BaseRoute]:
             file: Path = folder / f"{scene.id}{saved}"
             if required and not file.is_file():
                 raise ValueError(f"{source}: {file.name} is missing")
+            if required and not file.stat().st_size:
+                raise ValueError(f"{source}: {file.name} is empty")
             routes.append(_file_route(f"/studio/templates/{scene.id}{asked}", file))
     listed: list[dict[str, Any]] = [{key: value for key, value in asdict(scene).items() if value is not None} for scene in scenes]
 
