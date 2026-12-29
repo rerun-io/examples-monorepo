@@ -6,12 +6,16 @@ Nothing is written to the catalog but by the Register button.
 """
 
 import functools
+import gc
+import os
+import subprocess
 import sys
 import threading
 import time
 import traceback
 import uuid
-from collections.abc import Collection, Generator, Sequence
+from collections.abc import Callable, Collection, Generator, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeAlias
@@ -20,6 +24,7 @@ import gradio as gr
 import numpy as np
 import rerun as rr
 import rerun.blueprint as rrb
+import torch
 from gradio_rerun import Rerun
 from rerun.catalog import CatalogClient, DatasetEntry
 from simplecv.app_theme import APP_CSS, DARK_HEAD, app_title, run_table
@@ -72,6 +77,10 @@ class Config:
     """Interface on which Gradio listens."""
     server_port: int | None = None
     """HTTP port; by default the first free one from 7860."""
+    gpu_lock: Path | None = None
+    """On a shared GPU host: a lock file held (flock) around each run and never while the app is idle."""
+    idle_minutes: float = 10.0
+    """The models leave the GPU when no run has used them for this long; the next run loads them again."""
 
 
 class RunStopped(Exception):
@@ -85,6 +94,8 @@ class _RunSlot:
         self.lock: threading.Lock = threading.Lock()
         self.stops: set[tuple[str | None, threading.Event]] = set()
         """The page and the stop event of every open run, so that Stop ends only runs of the page that pressed it."""
+        self.unload: threading.Timer | None = None
+        """Frees the models when it fires; every run starts a new one at its end."""
 
 
 SLOT: _RunSlot = _RunSlot()
@@ -117,6 +128,60 @@ def load_tracker(config: RigTrackerConfig) -> RigPeopleTracker:
     if "tracker" not in slot:
         slot["tracker"] = RigPeopleTracker(1, config)
     return slot["tracker"]
+
+
+def unload_when_idle(minutes: float) -> None:
+    """Free the models after ``minutes`` without a run. Call it with the slot held."""
+
+    def unload() -> None:
+        if not SLOT.lock.acquire(blocking=False):
+            return  # a run has the models; it starts a new timer at its end
+        try:
+            if SLOT.unload is timer:
+                _tracker_slot().clear()
+                free_gpu()
+        finally:
+            SLOT.lock.release()
+
+    if SLOT.unload is not None:
+        SLOT.unload.cancel()
+    timer: threading.Timer = threading.Timer(minutes * 60.0, unload)
+    timer.daemon = True
+    SLOT.unload = timer
+    timer.start()
+
+
+def free_gpu() -> None:
+    """Give memory that nothing uses back to the other programs on the GPU."""
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
+@contextmanager
+def gpu_turn(lock: Path | None, say: Callable[[str], None]) -> Iterator[None]:
+    """Hold the machine's GPU lock; while others have it, stand in its queue and say so.
+
+    The ``flock`` program waits on our open file, so the lock is ours when it ends. Unlike polling, that keeps a place in the
+    queue, and unlike a blocking call in this thread, ``say`` can end the wait by raising.
+    """
+    if lock is None:
+        yield
+        return
+    file: int = os.open(lock, os.O_RDWR | os.O_CREAT, 0o664)
+    try:
+        queue: subprocess.Popen[bytes] = subprocess.Popen(["flock", "--exclusive", str(file)], pass_fds=[file])
+        try:
+            while queue.poll() is None:
+                say("Waiting for the GPU: another job has it")
+                time.sleep(PUMP_SECONDS)
+        finally:
+            queue.kill()
+            queue.wait()
+        if queue.returncode != 0:
+            raise RuntimeError(f"cannot lock {lock}: flock ended with {queue.returncode}")
+        yield
+    finally:
+        os.close(file)
 
 
 # ── Pickers ────────────────────────────────────────────────────────────────
@@ -314,8 +379,14 @@ def _run_in_turn(wanted: RunRequest, config: Config, stop: threading.Event) -> G
         lines.append(line)
 
     def work() -> None:
+        nonlocal started
         try:
-            results.append(segment_live(wanted, config.tracker, recording, say))
+            with gpu_turn(config.gpu_lock, say):
+                started = time.perf_counter()
+                try:
+                    results.append(segment_live(wanted, config.tracker, recording, say))
+                finally:
+                    free_gpu()  # before the next job gets its turn
         except RunStopped:
             pass
         except Exception as error:
@@ -323,15 +394,16 @@ def _run_in_turn(wanted: RunRequest, config: Config, stop: threading.Event) -> G
             errors.append(error.with_traceback(None))  # the frames would keep video on the GPU
         finally:
             recording.flush()
+            unload_when_idle(config.idle_minutes)
             SLOT.lock.release()
 
+    started: float = time.perf_counter()
     worker: threading.Thread = threading.Thread(target=work, name="multiview-people", daemon=True)
     while not SLOT.lock.acquire(timeout=PUMP_SECONDS):
         if stop.is_set():
             yield b"", "Stopped.", skip, skip, skip
             return
         yield b"", "Waiting for the previous run to end…", skip, skip, skip
-    started: float = time.perf_counter()
     try:
         worker.start()
     except BaseException:

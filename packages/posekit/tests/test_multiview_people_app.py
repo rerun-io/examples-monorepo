@@ -1,5 +1,7 @@
 """The multi-view people app without a GPU: progress, Stop per page, hiding, saving, registering."""
 
+import fcntl
+import os
 import time
 from collections.abc import Generator
 from pathlib import Path
@@ -110,6 +112,50 @@ def test_stop_ends_only_the_runs_of_its_page(monkeypatch: pytest.MonkeyPatch, cl
     app.request_stop(page("first"))
     assert str(list(running)[-1][1]).startswith("Stopped after")
     assert slot_is_free() and app.SLOT.stops == set()
+
+
+def test_a_run_waits_for_the_gpu_and_frees_it_at_its_end(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, clip: PeopleClip) -> None:
+    lock: Path = tmp_path / "gpu.lock"
+    other: int = os.open(lock, os.O_RDWR | os.O_CREAT)
+    fcntl.flock(other, fcntl.LOCK_EX)
+    quick = QuickRun(clip)
+    monkeypatch.setattr(app, "segment_live", quick)
+    steps = app.run_app("rerun+http://nowhere", "data", "clip", ["rig_01/cam_00"], app.Config(gpu_lock=lock), page("mine"))
+    waiting: list[str] = [str(next(steps)[1]) for _ in range(5)]
+    assert "Waiting for the GPU" in waiting[-1] and not quick.seen
+    os.close(other)
+    assert str(list(steps)[-1][1]).startswith("Done")
+    mine: int = os.open(lock, os.O_RDWR)
+    fcntl.flock(mine, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    os.close(mine)
+
+
+def test_stop_leaves_the_queue_for_the_gpu(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, clip: PeopleClip) -> None:
+    lock: Path = tmp_path / "gpu.lock"
+    other: int = os.open(lock, os.O_RDWR | os.O_CREAT)
+    fcntl.flock(other, fcntl.LOCK_EX)
+    quick = QuickRun(clip)
+    monkeypatch.setattr(app, "segment_live", quick)
+    steps = app.run_app("rerun+http://nowhere", "data", "clip", ["rig_01/cam_00"], app.Config(gpu_lock=lock), page("mine"))
+    next(steps)
+    app.request_stop(page("mine"))
+    assert str(list(steps)[-1][1]).startswith("Stopped after") and not quick.seen
+    os.close(other)
+    assert slot_is_free()
+
+
+def test_unused_models_leave_the_gpu_but_not_during_a_run() -> None:
+    models = app._tracker_slot()
+    models["tracker"] = None  # type: ignore[assignment]
+    with app.SLOT.lock:
+        app.unload_when_idle(0.0)
+        time.sleep(0.1)
+        assert "tracker" in models
+        app.unload_when_idle(0.001)
+    deadline: float = time.monotonic() + 5.0
+    while "tracker" in models and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert "tracker" not in models
 
 
 def test_hidden_people_are_not_saved_and_nothing_registers_before_save(tmp_path: Path, clip: PeopleClip) -> None:
