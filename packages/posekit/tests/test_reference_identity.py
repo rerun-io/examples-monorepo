@@ -145,9 +145,9 @@ def test_bootstrap_order_rig_distance_separates_well_seen_bystanders() -> None:
 
 def test_detector_goes_to_the_tracker_device() -> None:
     """The detector config's own default device ('cuda') must not override an indexed tracker device."""
-    from posekit.models import RtDetrDetectorConfig, YoloDetectorConfig, YoloxDetectorConfig
     from trtkit.backends import OnnxBackendConfig
 
+    from posekit.models import RtDetrDetectorConfig, YoloDetectorConfig, YoloxDetectorConfig
     from posekit.multiview_people.detection import place_detector
 
     placed_rtdetr = place_detector(RtDetrDetectorConfig(), "cuda:1")
@@ -162,9 +162,9 @@ def test_detector_goes_to_the_tracker_device() -> None:
 def test_whole_frame_boxes_are_not_people() -> None:
     """A box covering the whole frame (RT-DETR on a near-black frame) is dropped; a person box in the same batch is kept."""
     import torch
-    from posekit.predictions import BoxDetections
 
     from posekit.multiview_people.detection import PersonFinder
+    from posekit.predictions import BoxDetections
 
     h, w = 60, 80
     boxes = BoxDetections(
