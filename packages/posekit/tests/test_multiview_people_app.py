@@ -62,7 +62,7 @@ def page(name: str) -> gr.Request:
 def start(monkeypatch: pytest.MonkeyPatch, quick: QuickRun, name: str = "mine") -> Generator[app.RunYield, None, None]:
     monkeypatch.setattr(app, "segment_live", quick)
     monkeypatch.setattr(app, "PUMP_SECONDS", 0.02)
-    return app.run_app("rerun+http://nowhere", "data", "clip", ["rig_01/cam_00"], app.Config(), page(name))
+    return app.run_app("rerun+http://nowhere:1", "data", "clip", ["rig_01/cam_00"], app.Config(), page(name))
 
 
 def slot_is_free() -> bool:
@@ -76,7 +76,7 @@ def test_a_run_shows_progress_and_offers_the_people(monkeypatch: pytest.MonkeyPa
     quick = QuickRun(clip)
     clip.timing.total = 1.0
     *progress, done = list(start(monkeypatch, quick))
-    assert quick.seen == [app.RunRequest("rerun+http://nowhere", "data", "clip", ("rig_01/cam_00",))]
+    assert quick.seen == [app.RunRequest("rerun+http://nowhere:1", "data", "clip", ("rig_01/cam_00",))]
     assert any(str(step[1]).startswith("Frame 1 of 2") for step in progress)
     assert any(step[0] for step in [*progress, done])
     assert str(done[1]).startswith("Done in") and done[3].clip is clip
@@ -121,7 +121,7 @@ def test_a_run_waits_for_the_gpu_and_frees_it_at_its_end(monkeypatch: pytest.Mon
     fcntl.flock(other, fcntl.LOCK_EX)
     quick = QuickRun(clip)
     monkeypatch.setattr(app, "segment_live", quick)
-    steps = app.run_app("rerun+http://nowhere", "data", "clip", ["rig_01/cam_00"], app.Config(gpu_lock=lock), page("mine"))
+    steps = app.run_app("rerun+http://nowhere:1", "data", "clip", ["rig_01/cam_00"], app.Config(gpu_lock=lock), page("mine"))
     waiting: list[str] = [str(next(steps)[1]) for _ in range(5)]
     assert "Waiting for the GPU: 1 job ahead" in waiting[-1] and not quick.seen
     os.close(other)
@@ -149,7 +149,7 @@ def test_stop_leaves_the_queue_for_the_gpu(monkeypatch: pytest.MonkeyPatch, tmp_
     fcntl.flock(other, fcntl.LOCK_EX)
     quick = QuickRun(clip)
     monkeypatch.setattr(app, "segment_live", quick)
-    steps = app.run_app("rerun+http://nowhere", "data", "clip", ["rig_01/cam_00"], app.Config(gpu_lock=lock), page("mine"))
+    steps = app.run_app("rerun+http://nowhere:1", "data", "clip", ["rig_01/cam_00"], app.Config(gpu_lock=lock), page("mine"))
     next(steps)
     app.request_stop(page("mine"))
     assert str(list(steps)[-1][1]).startswith("Stopped after") and not quick.seen
@@ -171,7 +171,7 @@ def test_unused_models_leave_the_gpu_but_not_during_a_run() -> None:
 
 
 def test_hidden_people_are_not_saved_and_nothing_registers_before_save(tmp_path: Path, clip: PeopleClip) -> None:
-    result = app.PageResult(clip, "rerun+http://nowhere", "data", "recording")
+    result = app.PageResult(clip, "rerun+http://nowhere:1", "data", "recording")
     assert app.register_saved(result) == "Save the layer first."
     ((sent, result, line),) = list(app.show_people([1], result))
     assert sent and "1 of 2" in line
@@ -204,6 +204,47 @@ def test_register_goes_to_a_catalog_only_through_the_button(tmp_path: Path, clip
         assert any(c.entity_path == layer.segmentation_entity("rig_01/cam_00") for c in columns)
 
 
+def test_the_pickers_say_loading_then_what_is_there(tmp_path: Path) -> None:
+    """A dataset whose cameras have no video: the page says so as soon as the segment is chosen."""
+    base: Path = tmp_path / "base.rrd"
+    with rr.RecordingStream("base", recording_id="clip") as recording:
+        recording.save(base)
+        recording.log("world/rig_01/cam_00", rr.Transform3D(translation=[0.0, 0.0, 0.0]), static=True)
+        recording.log("world/rig_01/cam_00/pinhole", rr.Pinhole(focal_length=100.0, width=64, height=48), static=True)
+    with rr.server.Server(datasets={"data": [str(base)]}) as server:
+        loading, done = list(app.list_datasets(server.url(), "data"))
+        assert loading[3].startswith("Loading") and loading[0]["value"] is None and done[0]["value"] == "data"
+        segments, _ = app.list_segments(server.url(), "data")
+        assert segments["value"] == "clip"
+        cameras, line = app.list_cameras(server.url(), "data", "clip")
+        assert cameras["choices"] == [] and line == "This segment cannot be used: no video on any camera."
+        _, line = app.list_cameras(server.url(), "data", "gone")
+        assert isinstance(line, str) and "annot" in line
+
+
+def test_a_wrong_address_is_a_line_on_the_page() -> None:
+    assert "host:port" in list(app.list_datasets("nowhere", "data"))[-1][3]
+
+
+def test_a_remote_catalog_needs_the_file_too(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, clip: PeopleClip) -> None:
+    result = app.PageResult(clip, "rerun+http://192.0.2.1:51235", "data", "recording")
+    result, line, _ = app.save_layer([0, 1], result, app.Config(output_dir=tmp_path))
+    assert app.REMOTE in line
+
+    def refuse(*_args: object) -> None:
+        raise RuntimeError("no such file\n- detail")
+
+    monkeypatch.setattr(app, "CatalogClient", refuse)
+    line = app.register_saved(result)
+    assert line.startswith("Not registered: no such file.") and app.REMOTE in line
+
+
+def test_the_page_offers_the_configured_catalogs_and_takes_others() -> None:
+    demo = app.build(app.Config(catalog_url="rerun+http://a:1", catalogs=("rerun+http://b:2", "rerun+http://a:1")))
+    box = next(block for block in demo.blocks.values() if isinstance(block, gr.Dropdown) and block.label == "Catalog")
+    assert [value for _, value in box.choices] == ["rerun+http://a:1", "rerun+http://b:2"] and box.allow_custom_value
+
+
 def test_the_page_has_one_streaming_viewer_and_stop_is_not_queued() -> None:
     demo = app.build(app.Config())
     viewers: list[Rerun] = [block for block in demo.blocks.values() if isinstance(block, Rerun)]
@@ -222,7 +263,7 @@ def test_the_saved_layer_may_be_downloaded(monkeypatch: pytest.MonkeyPatch, tmp_
 
 def test_every_save_is_a_new_file(tmp_path: Path, clip: PeopleClip) -> None:
     """Two pages with the same segment: the second save must not change what the first page registers."""
-    mine, theirs = (app.PageResult(clip, "rerun+http://nowhere", "data", name) for name in ("mine", "theirs"))
+    mine, theirs = (app.PageResult(clip, "rerun+http://nowhere:1", "data", name) for name in ("mine", "theirs"))
     config = app.Config(output_dir=tmp_path)
     first, second = app.save_layer([0, 1], mine, config)[0].saved, app.save_layer([1], theirs, config)[0].saved
     assert first != second and first.is_file() and mine.saved == first

@@ -29,12 +29,13 @@ from gradio_rerun import Rerun
 from rerun.catalog import CatalogClient, DatasetEntry
 from simplecv.app_theme import APP_CSS, DARK_HEAD, app_title, run_table
 from simplecv.catalog_layers import register_layer
-from simplecv.catalog_rig_layout import CatalogCamera
+from simplecv.catalog_rig_layout import CatalogCamera, catalog_components
 from simplecv.catalog_video_reader import CatalogVideoReader, relay_video
 from simplecv.rerun_log_utils import log_pinhole
 from simplecv.rerun_web_assets import rerun_web_assets_kwargs
 
 from posekit.multiview_people import layer
+from posekit.multiview_people.catalogs import catalog_address, dataset_names, is_on_this_machine, segment_problem
 from posekit.multiview_people.clip import ClipSource, PeopleClip, default_cameras, segment_cameras, segment_clip
 from posekit.multiview_people.rig_tracker import FramePeople, RigPeopleTracker, RigTrackerConfig
 
@@ -66,7 +67,9 @@ class Config:
     """Serve the multi-view people app."""
 
     catalog_url: str = "rerun+http://127.0.0.1:51235"
-    """Catalog offered when the page opens."""
+    """Catalog chosen when the page opens."""
+    catalogs: tuple[str, ...] = ()
+    """More catalogs for the list on the page. Any other address can be typed there."""
     dataset: str = "dataforge.full.mamma-markerless-iphones"
     """Dataset chosen when the page opens, if the catalog has it."""
     output_dir: Path = Path("data/multiview-people")
@@ -203,32 +206,56 @@ def gpu_turn(lock: Path | None, say: Callable[[str], None]) -> Iterator[None]:
 # ── Pickers ────────────────────────────────────────────────────────────────
 
 
-def list_datasets(url: str, preferred: str) -> tuple[dict[str, object], str]:
-    """The datasets of a catalog, for the first picker."""
+READ_ERRORS: tuple[type[Exception], ...] = (ConnectionError, RuntimeError, ValueError, LookupError, OSError)
+"""What a catalog that went away, or a dataset that is gone, raises."""
+
+
+def list_datasets(url: str | None, preferred: str) -> Generator[tuple[dict[str, object], dict[str, object], dict[str, object], str], None, None]:
+    """The datasets of a catalog, for the first picker; first empties all pickers, which still show another catalog."""
+    empty: dict[str, object] = gr.update(choices=[], value=None)
+    yield empty, empty, gr.update(choices=[], value=[]), f"Loading {url}…"
     try:
-        names: list[str] = sorted(CatalogClient(url.strip()).dataset_names())
-    except (ConnectionError, RuntimeError, ValueError, OSError) as error:
-        return gr.update(choices=[], value=None), f"No catalog at {url}: {error}"
+        names: list[str] = dataset_names(catalog_address(url or ""))
+    except (ConnectionError, ValueError) as error:
+        yield empty, gr.skip(), gr.skip(), str(error)
+        return
     chosen: str | None = preferred if preferred in names else (names[0] if names else None)
-    return gr.update(choices=names, value=chosen), f"{len(names)} datasets. Choose a segment, then press Run."
+    yield gr.update(choices=names, value=chosen), gr.skip(), gr.skip(), f"{len(names)} datasets. Choose a segment, then press Run."
 
 
-def list_segments(url: str, dataset: str | None) -> dict[str, object]:
-    """The segments of a dataset, for the second picker."""
-    if not dataset:
-        return gr.update(choices=[], value=None)
-    segments: list[str] = sorted(CatalogClient(url.strip()).get_dataset(name=dataset).segment_ids())
-    return gr.update(choices=segments, value=segments[0] if segments else None)
+def list_segments(url: str | None, dataset: str | None) -> tuple[dict[str, object], dict[str, object] | str]:
+    """The segments of a dataset, for the second picker, and what is wrong with the dataset."""
+    if not url or not dataset:
+        return gr.update(choices=[], value=None), gr.skip()
+    try:
+        segments: list[str] = sorted(CatalogClient(catalog_address(url)).get_dataset(name=dataset).segment_ids())
+    except READ_ERRORS as error:
+        return gr.update(choices=[], value=None), f"Cannot read this dataset: {str(error).splitlines()[0]}"
+    return gr.update(choices=segments, value=segments[0] if segments else None), gr.skip() if segments else "This dataset has no segments."
 
 
-def list_cameras(url: str, dataset: str | None, segment: str | None) -> dict[str, object]:
-    """The calibrated cameras of a segment; the fixed ones are chosen, spread over the rig when there are many."""
-    if not dataset or not segment:
-        return gr.update(choices=[], value=[])
-    cameras: list[CatalogCamera] = segment_cameras(CatalogClient(url.strip()).get_dataset(name=dataset), segment)
+def list_cameras(url: str | None, dataset: str | None, segment: str | None) -> tuple[dict[str, object], dict[str, object] | str]:
+    """The calibrated cameras of a segment, and why it cannot be used if so.
+
+    The fixed cameras are chosen, spread over the rig when there are many.
+    """
+    if not url or not dataset or not segment:
+        return gr.update(choices=[], value=[]), gr.skip()
+    try:
+        entry: DatasetEntry = CatalogClient(catalog_address(url)).get_dataset(name=dataset)
+        cameras: list[CatalogCamera] = segment_cameras(entry, segment)
+        problem: str | None = segment_problem(catalog_components(entry.filter_segments(segment).schema()))
+    except READ_ERRORS as error:
+        return gr.update(choices=[], value=[]), f"Cannot read this segment: {str(error).splitlines()[0]}"
     fixed: list[str] = [c.name for c in default_cameras(cameras)]
     spread: list[int] = np.linspace(0, len(fixed), MAX_DEFAULT_CAMERAS, endpoint=False).astype(int).tolist()
-    return gr.update(choices=[c.name for c in cameras], value=fixed if len(fixed) <= MAX_DEFAULT_CAMERAS else [fixed[i] for i in spread])
+    chosen: list[str] = fixed if len(fixed) <= MAX_DEFAULT_CAMERAS else [fixed[i] for i in spread]
+    line: str = f"Ready: {len(chosen)} of {len(cameras)} cameras chosen. Press Run."
+    if problem is not None and cameras:
+        line = f"This segment has {problem.removeprefix('only ')}: people get ids in that camera, but nothing checks them against a second one."
+    elif problem is not None:
+        line = f"This segment cannot be used: {problem}."
+    return gr.update(choices=[c.name for c in cameras], value=chosen), line
 
 
 # ── The live recording ─────────────────────────────────────────────────────
@@ -373,7 +400,7 @@ def run_app(
     stop: threading.Event = threading.Event()
     SLOT.stops.add((request.session_hash, stop))
     try:
-        yield from _run_in_turn(RunRequest(url.strip(), dataset, segment, tuple(cameras)), config, stop)
+        yield from _run_in_turn(RunRequest(catalog_address(url), dataset, segment, tuple(cameras)), config, stop)
     finally:
         stop.set()  # a closed page ends this generator: its worker stops at the next frame and frees the slot
         SLOT.stops.discard((request.session_hash, stop))
@@ -503,15 +530,24 @@ def save_layer(shown: list[int], page: PageResult | None, config: Config) -> tup
         return None, "Run a segment first.", gr.skip()
     hidden: Collection[int] = [i for i in page.clip.people if i not in shown]
     page.saved = page.clip.write(layer_path(config.output_dir, page), without=hidden)
-    return page, f"Saved {page.saved} ({page.saved.stat().st_size / 1e6:.1f} MB). It is not on the catalog yet.", gr.update(value=str(page.saved), visible=True)
+    line: str = f"Saved {page.saved} ({page.saved.stat().st_size / 1e6:.1f} MB). It is not on the catalog yet."
+    if not is_on_this_machine(page.catalog_url):
+        line += f" {REMOTE}"
+    return page, line, gr.update(value=str(page.saved), visible=True)
+
+
+REMOTE: str = "This catalog runs on another machine: Register works only if that machine can read the file under the same path."
 
 
 def register_saved(page: PageResult | None) -> str:
     """Register the saved file as the segment's ``people_masks`` layer: the only write to a catalog."""
     if page is None or page.saved is None:
         return "Save the layer first."
-    dataset: DatasetEntry = CatalogClient(page.catalog_url).get_dataset(name=page.dataset)
-    register_layer(dataset, [page.saved], layer.LAYER)
+    try:
+        register_layer(CatalogClient(page.catalog_url).get_dataset(name=page.dataset), [page.saved], layer.LAYER)
+    except READ_ERRORS as error:
+        why: str = "" if is_on_this_machine(page.catalog_url) else f" {REMOTE}"
+        return f"Not registered: {str(error).splitlines()[0]}.{why}"
     return f"Registered as layer {layer.LAYER} of {page.clip.source.segment}."
 
 
@@ -523,7 +559,13 @@ def build(config: Config) -> gr.Blocks:
             with gr.Column(scale=1, min_width=360, elem_id="left-column"):
                 with gr.Tabs(selected="input") as tabs:
                     with gr.Tab("Input", id="input"):
-                        url: gr.Textbox = gr.Textbox(label="Catalog", value=config.catalog_url)
+                        url: gr.Dropdown = gr.Dropdown(
+                            label="Catalog",
+                            info="Choose one, or type host:port and press Enter",
+                            choices=list(dict.fromkeys([config.catalog_url, *config.catalogs])),
+                            value=config.catalog_url,
+                            allow_custom_value=True,
+                        )
                         dataset: gr.Dropdown = gr.Dropdown(label="Dataset", choices=[], filterable=True)
                         segment: gr.Dropdown = gr.Dropdown(label="Segment", choices=[], filterable=True)
                         cameras: gr.CheckboxGroup = gr.CheckboxGroup(label="Cameras", choices=[])
@@ -544,8 +586,8 @@ def build(config: Config) -> gr.Blocks:
                 )
         page: gr.State = gr.State(None)
 
-        def datasets(address: str) -> tuple[dict[str, object], str]:
-            return list_datasets(address, config.dataset)
+        def datasets(address: str | None) -> Generator[tuple[dict[str, object], dict[str, object], dict[str, object], str], None, None]:
+            yield from list_datasets(address, config.dataset)
 
         def run(address: str, name: str | None, clip: str | None, chosen: list[str], request: gr.Request) -> Generator[RunYield, None, None]:
             yield from run_app(address, name, clip, chosen, config, request)
@@ -553,9 +595,10 @@ def build(config: Config) -> gr.Blocks:
         def save(shown: list[int], result: PageResult | None) -> tuple[Any, str, Any]:
             return save_layer(shown, result, config)
 
-        gr.on([demo.load, url.submit], datasets, inputs=url, outputs=[dataset, status])
-        dataset.change(list_segments, inputs=[url, dataset], outputs=segment)
-        segment.change(list_cameras, inputs=[url, dataset, segment], outputs=cameras)
+        # `change` comes with a choice, with Enter and when the field is left. Only the last of several addresses counts.
+        gr.on([demo.load, url.change], datasets, inputs=url, outputs=[dataset, segment, cameras, status], trigger_mode="always_last")
+        dataset.change(list_segments, inputs=[url, dataset], outputs=[segment, status])
+        segment.change(list_cameras, inputs=[url, dataset, segment], outputs=[cameras, status])
         run_button.click(  # the result of the last run goes: this one can fail
             lambda: (gr.Tabs(selected="outputs"), "Running…", None, gr.update(choices=[], value=[], visible=False), gr.update(value=None, visible=False)),
             outputs=[tabs, summary, page, people, file],
