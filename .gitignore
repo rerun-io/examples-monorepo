@@ -128,6 +128,7 @@ packages/gsplat-rust-renderer/data/
 packages/depth-video-viewer/data/
 packages/dpvo/data/
 packages/vistadream/data/
+packages/minimax-h3/data/
 packages/slam-rs/data/
 packages/*/outputs/
 packages/*/checkpoints/
