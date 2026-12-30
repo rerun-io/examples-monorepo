@@ -16,7 +16,7 @@ import traceback
 import uuid
 from collections.abc import Callable, Collection, Generator, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, TypeAlias
 
@@ -126,10 +126,11 @@ def _tracker_slot() -> dict[str, RigPeopleTracker]:
 
 
 def load_tracker(config: RigTrackerConfig) -> RigPeopleTracker:
-    """The models of this process, loaded by the first run."""
+    """The models of this process, loaded by the first run; the identity options are this run's."""
     slot: dict[str, RigPeopleTracker] = _tracker_slot()
     if "tracker" not in slot:
         slot["tracker"] = RigPeopleTracker(1, config)
+    slot["tracker"].config = config
     return slot["tracker"]
 
 
@@ -348,6 +349,7 @@ class RunRequest:
     dataset: str
     segment: str
     cameras: tuple[str, ...]
+    people: int | None = None
 
 
 def segment_live(request: RunRequest, config: RigTrackerConfig, recording: rr.RecordingStream, say: Any) -> PeopleClip:
@@ -359,7 +361,7 @@ def segment_live(request: RunRequest, config: RigTrackerConfig, recording: rr.Re
     live = LiveView(recording, source, range(source.n_frames))
     live.open()
     say("Loading the models")
-    tracker: RigPeopleTracker = load_tracker(config)
+    tracker: RigPeopleTracker = load_tracker(replace(config, identity=replace(config.identity, people=request.people or config.identity.people)))
 
     def on_frame(result: FramePeople, blobs: list[bytes]) -> None:
         live.frame(result, blobs)
@@ -390,17 +392,20 @@ RunYield: TypeAlias = tuple[Any, Update, Update, Any, Any]
 
 
 def run_app(
-    url: str, dataset: str | None, segment: str | None, cameras: list[str], config: Config, request: gr.Request
+    url: str, dataset: str | None, segment: str | None, cameras: list[str], count: int | None, config: Config, request: gr.Request
 ) -> Generator[RunYield, None, None]:
     """Segment the chosen clip in a worker thread and pump the recording into the viewer until it ends."""
     skip: dict[str, object] = gr.skip()
     if not dataset or not segment or not cameras:
         yield None, "Choose a dataset, a segment and at least one camera first.", skip, skip, skip
         return
+    if count is not None and count < 1:
+        yield None, "The number of people must be 1 or more, or empty.", skip, skip, skip
+        return
     stop: threading.Event = threading.Event()
     SLOT.stops.add((request.session_hash, stop))
     try:
-        yield from _run_in_turn(RunRequest(catalog_address(url), dataset, segment, tuple(cameras)), config, stop)
+        yield from _run_in_turn(RunRequest(catalog_address(url), dataset, segment, tuple(cameras), count), config, stop)
     finally:
         stop.set()  # a closed page ends this generator: its worker stops at the next frame and frees the slot
         SLOT.stops.discard((request.session_hash, stop))
@@ -473,7 +478,8 @@ def _run_in_turn(wanted: RunRequest, config: Config, stop: threading.Event) -> G
     clip: PeopleClip = results[0]
     page = PageResult(clip, wanted.catalog_url, wanted.dataset, recording_id)
     people: list[tuple[str, int]] = [(person_line(record) + (" (maybe not a person)" if record.doubtful else ""), i) for i, record in clip.people.items()]
-    yield rest, f"Done in {seconds:.0f} s.", summary_table(clip, seconds), page, gr.update(choices=people, value=[i for _, i in people], visible=True)
+    checks: str = f" **{len(clip.warnings)} to check**, see the People tab." if clip.warnings else ""
+    yield rest, f"Done in {seconds:.0f} s.{checks}", summary_table(clip, seconds), page, gr.update(choices=people, value=[i for _, i in people], visible=True)
 
 
 def person_line(record: layer.PersonRecord) -> str:
@@ -569,6 +575,9 @@ def build(config: Config) -> gr.Blocks:
                         dataset: gr.Dropdown = gr.Dropdown(label="Dataset", choices=[], filterable=True)
                         segment: gr.Dropdown = gr.Dropdown(label="Segment", choices=[], filterable=True)
                         cameras: gr.CheckboxGroup = gr.CheckboxGroup(label="Cameras", choices=[])
+                        count: gr.Number = gr.Number(
+                            label="People in view, bystanders and camera crew included (empty = find out)", value=None, precision=0, minimum=1
+                        )
                     with gr.Tab("People", id="outputs"):
                         summary: gr.Markdown = gr.Markdown("No run yet.", elem_id="run-summary")
                         people: gr.CheckboxGroup = gr.CheckboxGroup(label="Show and save", choices=[], visible=False)
@@ -589,8 +598,8 @@ def build(config: Config) -> gr.Blocks:
         def datasets(address: str | None) -> Generator[tuple[dict[str, object], dict[str, object], dict[str, object], str], None, None]:
             yield from list_datasets(address, config.dataset)
 
-        def run(address: str, name: str | None, clip: str | None, chosen: list[str], request: gr.Request) -> Generator[RunYield, None, None]:
-            yield from run_app(address, name, clip, chosen, config, request)
+        def run(address: str, name: str | None, clip: str | None, chosen: list[str], known: int | None, request: gr.Request) -> Generator[RunYield, None, None]:
+            yield from run_app(address, name, clip, chosen, known, config, request)
 
         def save(shown: list[int], result: PageResult | None) -> tuple[Any, str, Any]:
             return save_layer(shown, result, config)
@@ -603,7 +612,7 @@ def build(config: Config) -> gr.Blocks:
             lambda: (gr.Tabs(selected="outputs"), "Running…", None, gr.update(choices=[], value=[], visible=False), gr.update(value=None, visible=False)),
             outputs=[tabs, summary, page, people, file],
             queue=False,
-        ).then(run, inputs=[url, dataset, segment, cameras], outputs=[viewer, status, summary, page, people], concurrency_limit=None)  # no waiting where Stop cannot reach
+        ).then(run, inputs=[url, dataset, segment, cameras, count], outputs=[viewer, status, summary, page, people], concurrency_limit=None)  # no waiting where Stop cannot reach
         stop_button.click(request_stop, queue=False)  # no `cancels`: the cancelled run would write its last status over ours
         people.input(show_people, inputs=[people, page], outputs=[viewer, page, status], show_progress="hidden")
         save_button.click(save, inputs=[people, page], outputs=[page, status, file])

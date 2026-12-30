@@ -399,3 +399,33 @@ def test_a_half_hidden_person_of_one_camera_does_not_get_a_second_id() -> None:
     for frame in (20, 30, 40):
         step(identity, rig, frame, [part], live)
     assert list(identity.people) == [0]
+
+
+def test_a_known_number_of_people_allows_no_further_id() -> None:
+    """Two people, then a third body in all cameras and a figure in one: with two people known, neither gets an id."""
+    rig = Rig(RING)
+    pair: dict[int, tuple[float, float]] = {0: (0.0, 0.8), 1: (0.0, -0.8)}
+    sightings, who = see(rig, pair)
+    more, others = see(rig, {**pair, 2: (1.4, 0.0), 3: (-1.0, 2.4)}, {(camera, 3) for camera in range(1, len(RING))})
+    for known, ids in ((2, 2), (3, 3), (None, 4)):
+        identity = RigIdentity(RigIdentityConfig(people=known))
+        plan: IdentityPlan = step(identity, rig, 0, sightings, [{} for _ in RING])
+        truth: dict[int, set[int]] = ids_of(plan, who)
+        for frame in (10, 20, 30):
+            live = live_boxes(plan, sightings if frame == 10 else more, len(RING))
+            plan = step(identity, rig, frame, more, live)
+            assert all(plan.assigned[row] in identity.people for row in plan.assigned)
+        assert set(identity.surplus) == ({*range(len(RING))} if known == 2 else {0} if known == 3 else set())
+        assert len(identity.people) == ids and {p: ids_of(plan, others)[p] for p in (0, 1)} == truth
+
+
+def test_a_known_person_may_come_back_when_the_number_is_reached() -> None:
+    """The limit is on new ids only."""
+    rig = Rig(RING)
+    identity = RigIdentity(RigIdentityConfig(people=2))
+    both, who = see(rig, {0: (0.5, 0.0), 1: (-0.8, 0.0)})
+    plan: IdentityPlan = step(identity, rig, 0, both, [{} for _ in RING])
+    truth: dict[int, set[int]] = ids_of(plan, who)
+    alone, _ = see(rig, {1: (-0.8, 0.0)})
+    plan = step(identity, rig, 10, alone, live_boxes(plan, both, len(RING)))
+    assert ids_of(step(identity, rig, 20, both, live_boxes(plan, alone, len(RING))), who) == truth

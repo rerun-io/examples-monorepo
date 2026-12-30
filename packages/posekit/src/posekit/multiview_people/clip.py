@@ -26,6 +26,7 @@ from torch import Tensor
 
 from posekit.multiview_people import layer
 from posekit.multiview_people.lens import RigCamera, camera_from_catalog
+from posekit.multiview_people.rig_identity import Surplus
 from posekit.multiview_people.rig_tracker import Evidence, FramePeople, RigPeopleTracker
 from posekit.multiview_people.shared_body import FrameBoxes, Repairs, SharedBody, plan_repairs
 
@@ -37,6 +38,8 @@ MIN_SUPPORT: float = 0.3
 """Mean detector confidence over the clip (a miss counts 0) that an id seen by two or more cameras needs to be a person."""
 MIN_SUPPORT_ALONE: float = 0.6
 """The same for an id that one camera sees."""
+MIN_SURPLUS: int = 3
+"""Detection passes with somebody beyond the given number before the clip says so; one or two are a loose box."""
 LOG_CLOCKS: frozenset[str] = frozenset({"log_time", "log_tick"})
 """Clocks of the logging process, not of the data."""
 
@@ -182,6 +185,10 @@ class PeopleClip:
     """Cost."""
     moved: list[SharedBody] = field(default_factory=list)
     """Stretches in which one id slid onto the body of another: those pixels get the other's id."""
+    surplus: dict[int, Surplus] = field(default_factory=dict)
+    """Camera -> people beyond the number that was given; they have no mask."""
+    given: int | None = None
+    """The number of people that was given."""
     shared: list[SharedBody] = field(default_factory=list)
     """Where two ids lie on one body and nothing decides whose it is: whoever removes one of them has to look at the other."""
 
@@ -200,10 +207,14 @@ class PeopleClip:
 
     @property
     def warnings(self) -> list[str]:
-        """A line per stretch of :attr:`shared`."""
+        """What somebody has to look at, a line each: people beyond the given number, and two ids on one body."""
         name: dict[int, str] = {i: record.name for i, record in self.people.items()}
         start: int = self.frames.start
         return [
+            f"you said {self.given}, but {self.source.cameras[camera].name} sees another person from frame {start + s.first} on, who has no mask"
+            for camera, s in sorted(self.surplus.items())
+            if s.passes >= MIN_SURPLUS
+        ] + [
             f"{name[s.extra]} covers the same body as {name[s.person]} in {self.source.cameras[s.camera].name}, frames {start + s.first} to {start + s.last}"
             for s in self.shared
         ]
@@ -330,8 +341,9 @@ def segment_clip(source: ClipSource, tracker: RigPeopleTracker, *, frames: range
     for value in range(1, 256):
         if table[value] and int(table[value]) - 1 not in people:
             table[value] = 0
+    surplus: dict[int, Surplus] = {camera: Surplus(s.first, s.passes) for camera, s in tracker.identity.surplus.items()}
     moved, shared = ([s for s in stretches if s.person in people and s.extra in people] for stretches in (repairs.moved, repairs.open))
-    return PeopleClip(source, wanted, blobs, {i: p for i, p in positions.items() if i in people}, people, table, timing, moved, shared)
+    return PeopleClip(source, wanted, blobs, {i: p for i, p in positions.items() if i in people}, people, table, timing, moved, surplus, tracker.config.identity.people, shared)
 
 
 def is_person(evidence: Evidence) -> bool:

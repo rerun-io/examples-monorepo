@@ -62,7 +62,7 @@ def page(name: str) -> gr.Request:
 def start(monkeypatch: pytest.MonkeyPatch, quick: QuickRun, name: str = "mine") -> Generator[app.RunYield, None, None]:
     monkeypatch.setattr(app, "segment_live", quick)
     monkeypatch.setattr(app, "PUMP_SECONDS", 0.02)
-    return app.run_app("rerun+http://nowhere:1", "data", "clip", ["rig_01/cam_00"], app.Config(), page(name))
+    return app.run_app("rerun+http://nowhere:1", "data", "clip", ["rig_01/cam_00"], None, app.Config(), page(name))
 
 
 def slot_is_free() -> bool:
@@ -92,7 +92,7 @@ def test_a_doubtful_person_is_marked_but_stays_ticked(monkeypatch: pytest.Monkey
 
 
 def test_a_run_without_a_segment_asks_for_one() -> None:
-    (step,) = list(app.run_app("url", "data", None, [], app.Config(), page("mine")))
+    (step,) = list(app.run_app("url", "data", None, [], None, app.Config(), page("mine")))
     assert "Choose" in str(step[1])
 
 
@@ -121,7 +121,7 @@ def test_a_run_waits_for_the_gpu_and_frees_it_at_its_end(monkeypatch: pytest.Mon
     fcntl.flock(other, fcntl.LOCK_EX)
     quick = QuickRun(clip)
     monkeypatch.setattr(app, "segment_live", quick)
-    steps = app.run_app("rerun+http://nowhere:1", "data", "clip", ["rig_01/cam_00"], app.Config(gpu_lock=lock), page("mine"))
+    steps = app.run_app("rerun+http://nowhere:1", "data", "clip", ["rig_01/cam_00"], None, app.Config(gpu_lock=lock), page("mine"))
     waiting: list[str] = [str(next(steps)[1]) for _ in range(5)]
     assert "Waiting for the GPU: 1 job ahead" in waiting[-1] and not quick.seen
     os.close(other)
@@ -149,7 +149,7 @@ def test_stop_leaves_the_queue_for_the_gpu(monkeypatch: pytest.MonkeyPatch, tmp_
     fcntl.flock(other, fcntl.LOCK_EX)
     quick = QuickRun(clip)
     monkeypatch.setattr(app, "segment_live", quick)
-    steps = app.run_app("rerun+http://nowhere:1", "data", "clip", ["rig_01/cam_00"], app.Config(gpu_lock=lock), page("mine"))
+    steps = app.run_app("rerun+http://nowhere:1", "data", "clip", ["rig_01/cam_00"], None, app.Config(gpu_lock=lock), page("mine"))
     next(steps)
     app.request_stop(page("mine"))
     assert str(list(steps)[-1][1]).startswith("Stopped after") and not quick.seen
@@ -290,3 +290,25 @@ def test_a_run_leaves_no_clip_in_the_tracker(monkeypatch: pytest.MonkeyPatch, cl
     monkeypatch.setitem(app._tracker_slot(), "tracker", tracker)
     list(start(monkeypatch, QuickRun(clip, error=ValueError("broken video"))))
     assert tracker.resets == 1
+
+
+@pytest.mark.parametrize(("typed", "known"), [(None, None), (3, 3)])
+def test_the_number_of_people_reaches_the_run(monkeypatch: pytest.MonkeyPatch, clip: PeopleClip, typed: int | None, known: int | None) -> None:
+    quick = QuickRun(clip)
+    monkeypatch.setattr(app, "segment_live", quick)
+    list(app.run_app("rerun+http://nowhere:1", "data", "clip", ["rig_01/cam_00"], typed, app.Config(), page("mine")))
+    assert quick.seen[0].people == known
+
+
+def test_a_number_below_one_is_refused() -> None:
+    (step,) = list(app.run_app("rerun+http://nowhere:1", "data", "clip", ["rig_01/cam_00"], 0, app.Config(), page("mine")))
+    assert "1 or more" in str(step[1])
+
+
+def test_the_next_run_forgets_the_number(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The loaded models stay; the number belongs to one run."""
+
+    monkeypatch.setitem(app._tracker_slot(), "tracker", app.RigPeopleTracker.__new__(app.RigPeopleTracker))
+    default = app.Config().tracker
+    app.load_tracker(dataclasses.replace(default, identity=dataclasses.replace(default.identity, people=2)))
+    assert app.load_tracker(default).config.identity.people is None

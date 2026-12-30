@@ -10,6 +10,7 @@ from simplecv.segmentation_media import encode_segmentation_png
 from posekit.apis.multiview_people import MultiviewPeopleConfig, main
 from posekit.multiview_people.clip import ClipSource, PeopleClip, check_synchronized, is_person, person_records
 from posekit.multiview_people.layer import PersonRecord, segmentation_entity
+from posekit.multiview_people.rig_identity import Surplus
 from posekit.multiview_people.rig_tracker import Evidence
 from posekit.multiview_people.shared_body import SharedBody
 
@@ -94,3 +95,14 @@ def test_a_moved_stretch_changes_only_its_camera_and_frames() -> None:
     clip = PeopleClip(source, range(5), [[], []], {}, {}, np.arange(256, dtype=np.uint8), moved=moved)
     assert [int(clip.table_at(1, row)[5]) for row in range(5)] == [5, 5, 2, 2, 5]
     assert int(clip.table_at(0, 2)[5]) == 5 and int(clip.table_at(1, 2)[2]) == 2
+
+
+def test_people_beyond_the_given_number_are_named_not_dropped_in_silence() -> None:
+    class Camera:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    source: ClipSource = ClipSource.__new__(ClipSource)
+    source.cameras = [Camera("rig_01/cam_00"), Camera("rig_03/cam_00")]  # type: ignore[list-item]
+    clip = PeopleClip(source, range(5, 90), [[], []], {}, {}, np.arange(256, dtype=np.uint8), given=2, surplus={0: Surplus(40), 1: Surplus(10, passes=8)})
+    assert clip.warnings == ["you said 2, but rig_03/cam_00 sees another person from frame 15 on, who has no mask"]

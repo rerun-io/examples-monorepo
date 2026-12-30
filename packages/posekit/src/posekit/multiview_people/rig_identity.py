@@ -34,6 +34,9 @@ from posekit.multiview_people.rays import RayFan, RayGroup, fan_distance_m, grou
 class RigIdentityConfig:
     """Gates of the identity decisions (metres and frames)."""
 
+    people: int | None = None
+    """How many people the clip shows, if you know it: everybody in view, bystanders too. The first so many get an id, those
+    whom most cameras see before the others, and nobody after them. None finds the number."""
     crowd_iou: float = 0.3
     """Two boxes of one camera that overlap this much are crowded."""
     min_mask_cover: float = 0.5
@@ -118,6 +121,16 @@ class IdentityPlan:
     """Ids that turned out to be another, older person: ``{later id: first id}``."""
 
 
+@dataclass(slots=True)
+class Surplus:
+    """Somebody beyond the known number of people, in one camera."""
+
+    first: int
+    """First frame of such a detection."""
+    passes: int = 1
+    """Detection passes with one."""
+
+
 def box_overlap(live: Float32[ndarray, "4"], detection: Float32[ndarray, "4"]) -> Overlap:
     """The overlap of two boxes, for detectors without masks."""
     width: float = max(0.0, min(float(live[2]), float(detection[2])) - max(float(live[0]), float(detection[0])))
@@ -148,6 +161,8 @@ class RigIdentity:
         """Pairs ``(lower id, higher id)`` that one camera detected side by side: two people, never to be joined."""
         self._join_votes: dict[tuple[int, int], int] = {}
         """Detection ticks in a row in which two ids stood in one place."""
+        self.surplus: dict[int, Surplus] = {}
+        """Camera -> people without an id there, because the known number was reached."""
         self._second_views: dict[tuple[int, int], int] = {}
         """Detection ticks in a row in which one ray put a person of one camera on a free box of ``(camera, person)``."""
 
@@ -370,14 +385,18 @@ class RigIdentity:
             if group.position is None:
                 singles += rows
                 continue
-            back: int | None = self._returning(frame, rows, group.position, sightings, live, plan)
-            person_id: int = self._add(frame, group.position) if back is None else back
-            plan.assigned |= dict.fromkeys(rows, person_id)
+            person_id: int | None = self._returning(frame, rows, group.position, sightings, live, plan)
+            if person_id is None and self._complete:
+                self._count_surplus(frame, {sightings[row].camera for row in rows if row not in explained})
+            elif person_id is None:
+                person_id = self._add(frame, group.position)
+            if person_id is not None:
+                plan.assigned |= dict.fromkeys(rows, person_id)
         waiting: list[int] = []
         for row in singles:
             if row in explained or self._on_undetected_mask(sightings[row], sightings, plan):
                 continue
-            back = self._returning(frame, [row], None, sightings, live, plan)
+            back: int | None = self._returning(frame, [row], None, sightings, live, plan)
             if back is None:
                 waiting.append(row)
             else:
@@ -426,11 +445,28 @@ class RigIdentity:
             seen: int = 1 + max(
                 (n for old, n in self._pending if old.camera == sighting.camera and box_overlap(old.box_xyxy, sighting.box_xyxy).iou >= 0.3), default=0
             )
-            if n_cameras == 1 or seen >= self.config.confirm_ticks:
+            if self._complete:
+                pending.append((sighting, seen))
+                if seen >= self.config.confirm_ticks:
+                    self._count_surplus(frame, {sighting.camera})
+            elif n_cameras == 1 or seen >= self.config.confirm_ticks:
                 plan.assigned[row] = self._add(frame, None)
             else:
                 pending.append((sighting, seen))
         self._pending = pending
+
+    @property
+    def _complete(self) -> bool:
+        """Everybody whom the clip is known to show has an id."""
+        return self.config.people is not None and len(self.people) >= self.config.people
+
+    def _count_surplus(self, frame: int, cameras: set[int]) -> None:
+        """Remember where people were seen who get no id."""
+        for camera in cameras:
+            if camera in self.surplus:
+                self.surplus[camera].passes += 1
+            else:
+                self.surplus[camera] = Surplus(first=frame)
 
     def _add(self, frame: int, position: Float64[ndarray, "3"] | None) -> int:
         """Start a person."""
