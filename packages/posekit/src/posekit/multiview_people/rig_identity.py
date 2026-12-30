@@ -7,7 +7,8 @@ Between detection ticks the masks carry the ids. At a tick:
 2. It is released only when the masks of the *other* cameras put the person somewhere else, ``contradiction_ticks`` times
    in a row. That repairs a camera whose masks slid onto the wrong person once people part.
 3. A detection without a mask goes, by place, to a person whom another camera holds; if its box also shows somebody else,
-   two other cameras must hold that person.
+   two other cameras must hold that person. Somebody who has a mask here but no detection takes part: the box of a half
+   hidden body covers too little of the mask for rule 1.
 4. The other detections are grouped over the cameras by where their rays meet; no camera is a reference. A group is a
    person who was away from all cameras (by place while that is fresh, else by a look that clearly fits this person
    best), or a new one. Two cameras make a new person at once, one camera needs ``confirm_ticks``. A person of one camera
@@ -253,8 +254,9 @@ class RigIdentity:
         return score if score >= cfg.min_score else 0.0
 
     def _find_known(self, rows: list[int], sightings: list[Sighting], live: LiveFans, camera: int, plan: IdentityPlan) -> None:
-        """Rule 3: free detections of one camera to people whom other cameras hold."""
-        others: dict[int, list[RayFan]] = {i: fans for i in self.people if i not in live[camera] and (fans := self._others(i, camera, live))}
+        """Rule 3: free detections of one camera to people whom other cameras hold and who have no detection in this one."""
+        taken: set[int] = {person_id for row, person_id in plan.assigned.items() if sightings[row].camera == camera}
+        others: dict[int, list[RayFan]] = {i: fans for i in self.people if i not in taken and (fans := self._others(i, camera, live))}
         if not rows or not others:
             return
         ids: list[int] = list(others)
@@ -262,8 +264,10 @@ class RigIdentity:
         for p, person_id in enumerate(ids):
             for d, row in enumerate(rows):
                 fan: RayFan | None = sightings[row].fan
-                if row in plan.crowded and len(others[person_id]) < 2:
-                    continue  # the box also shows somebody else, and one ray crosses many bodies
+                if len(others[person_id]) < 2 and (row in plan.crowded or person_id in live[camera]):
+                    continue  # one ray crosses many bodies: too weak against a box or a mask that says something else
+                if row in plan.crowded and person_id in live[camera]:
+                    continue  # the mask knows better than a box that also shows somebody else
                 distance: float | None = None if fan is None else self._held_distance_m(fan, others[person_id])
                 if distance is not None:
                     score[p, d] = self._score(distance, self._look(self.people[person_id], sightings[row]), age=0)
