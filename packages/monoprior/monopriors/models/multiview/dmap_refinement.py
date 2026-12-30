@@ -49,11 +49,11 @@ from monopriors.models.multiview.multiview_predictor import LOOPMAP_CHECKPOINT_R
 RigCalibFocal = Literal["held", "shared", "per-photo"]
 
 
-def dmap_config(focal: DMapFocal, *, memory: Literal["auto", "default", "lean", "offload"] = "auto", feature_cache_gib: float = 2.0) -> Config:
+def dmap_config(focal: DMapFocal, compute: Compute | None = None) -> Config:
     """DMap's defaults, except that our cameras are pinholes and a free principal point drifts when there are few photos."""
     return Config(
         camera=Camera(model="PINHOLE", principal_point="held", turn="off", sharing="per-image" if focal == "per-photo" else "auto"),
-        compute=Compute(memory=memory, feature_cache_gib=feature_cache_gib),
+        compute=compute or Compute(),
     )
 
 
@@ -757,7 +757,7 @@ class DMapRefiner:
                 photos_dir.mkdir()
                 for name, rgb in zip(names, rgb_list, strict=True):
                     Image.fromarray(rgb).save(photos_dir / name)
-                scene = resolve_scene(dmap_config(cfg_focal, memory=memory), photo_headers(photos_dir))
+                scene = resolve_scene(dmap_config(cfg_focal, Compute(memory=memory, feature_cache_gib=2.0)), photo_headers(photos_dir))
                 canvas_wh: tuple[int, int] = scene.photos.frame.details()["canvas_wh"]
                 held_bytes: int = sum(
                     tensor.nbytes for model in self._models.values() for tensor in (*model.parameters(), *model.buffers())

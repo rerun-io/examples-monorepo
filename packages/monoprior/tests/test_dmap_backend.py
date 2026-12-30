@@ -15,6 +15,7 @@ from conftest import integration, requires_cuda
 pytest.importorskip("dmap", reason="DMap is installed only in the monoprior environments")
 pytest.importorskip("loopmap", reason="LoopMap is installed only in the monoprior environments")
 
+from dmap.config import Compute  # noqa: E402
 from dmap.pipeline.presets import PipelinePreset  # noqa: E402
 from dmap.pipeline.scene import FrontEnd  # noqa: E402
 
@@ -261,6 +262,12 @@ def test_dmap_solves_one_focal_length_per_camera_or_one_for_all(focal: DMapFocal
     scene = resolve_scene(dmap_config(focal), photos)
 
     assert len(set(scene.photos.labels)) == cameras
+
+
+@pytest.mark.parametrize("focal", ["shared", "per-photo"])
+def test_ordinary_photos_keep_dmaps_own_memory_settings(focal: DMapFocal) -> None:
+    """The smaller cache is for the calibration of a rig, which runs DMap once for each timestamp."""
+    assert dmap_config(focal).compute == Compute()
 
 
 class SmallCard:
