@@ -23,9 +23,11 @@ from monopriors.models.multiview.multiview_predictor import (
     MultiviewPredictorConfig,
     is_multiview_model_name,
 )
+from starlette.routing import BaseRoute
 
 from viewnext_rerun.download import models_dir
 from viewnext_rerun.kernels.attention import UPSTREAM_ATTENTION, install_sdpa
+from viewnext_rerun.runtime.examples import example_routes
 from viewnext_rerun.runtime.fast_route import FAST_ROUTES, adapt_fast_caption, caption_dit_swap, hook_vae_decode_profile, with_step_cache
 from viewnext_rerun.runtime.geometry import GeometryModels, LoadedGeometry, OfferedModel, install_geometry_routes
 from viewnext_rerun.runtime.hub import LocalHub
@@ -62,6 +64,8 @@ class ServeConfig:
     """`VIEWNEXT_PRELOAD_CAPTION=1`: load the fast route's caption models at start, not on the first new photo."""
     geometry: str = DEFAULT_GEOMETRY
     """`VIEWNEXT_GEOMETRY`: the model for several photos when a request names none."""
+    examples: Path | None = None
+    """`VIEWNEXT_EXAMPLES`: a folder with your own scenes for the example picker; unset or empty adds none."""
 
     @staticmethod
     def from_env(env: Mapping[str, str], gpu_total_bytes: int, gpu_capability: tuple[int, int]) -> "ServeConfig":
@@ -77,6 +81,7 @@ class ServeConfig:
             offload_budget_bytes=round(float(gib) * GIB) if gib else OFFLOAD_BUDGET_BYTES,
             preload_caption=preload == "1",
             geometry=geometry,
+            examples=Path(examples) if (examples := env.get("VIEWNEXT_EXAMPLES", "").strip()) else None,
         )
 
 
@@ -267,6 +272,8 @@ def main() -> None:
     os.environ.setdefault("DEMO_DATA", str(data))
     started: float = time.time()
     config: ServeConfig = ServeConfig.from_env(os.environ, torch.cuda.get_device_properties(0).total_memory, torch.cuda.get_device_capability(0))
+    # Before the models load, so that a mistake in the folder shows at once.
+    local_examples: list[BaseRoute] = example_routes(config.examples, space_dir() / "studio" / "templates") if config.examples else []
     without_safety_checker(sys.modules)
     # The fast route is measured pixel-exact with the SDPA kernel only; the other routes keep upstream's.
     attention: str = install_sdpa() if config.route in FAST_ROUTES else UPSTREAM_ATTENTION
@@ -285,6 +292,7 @@ def main() -> None:
         adapt_fast(app, models, memory, preload_caption=config.preload_caption)
     install_geometry(app, memory, config.geometry, parked=config.route != "bf16-resident")
     localize(app.app, device=local_device(torch.cuda.get_device_name(0), config.route))
+    app.app.router.routes[:0] = local_examples
     print(f"viewnext-rerun: app loaded in {time.time() - started:.0f} s, startup {app.STARTUP}", flush=True)
     print(f"Running on local URL: http://127.0.0.1:{port}", flush=True)
     uvicorn.run(app.app, host="127.0.0.1", port=port, proxy_headers=True, forwarded_allow_ips="127.0.0.1")
