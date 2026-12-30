@@ -124,6 +124,8 @@ class SecondLook:
     """``(frame, camera, id of the mask)`` -> the person, where it differs from that id."""
     doubts: list[Doubt] = field(default_factory=list)
     """Where to look, by first frame."""
+    crowded: bool = False
+    """More than ``MAX_PEOPLE`` people at once: nothing was compared, and every frame is in doubt."""
 
 
 def bodies_on(views: Sequence[Mapping[int, MaskView]]) -> list[Body]:
@@ -367,7 +369,8 @@ def look_again(frames: Frames, looks: Sequence[LookSample], *, people: int | Non
             del part.bodies[people:]
     if n_people > MAX_PEOPLE:
         everybody: set[int] = {i for cameras in frames for views in cameras for i in views}
-        result.doubts.append(Doubt(0, len(frames) - 1, tuple(sorted(everybody))))  # not compared: say so
+        result.doubts.append(Doubt(0, len(frames) - 1, tuple(sorted(everybody))))
+        result.crowded = True
     if n_people < 2 or n_people > MAX_PEOPLE:
         return result
     belief: list[dict[Assignment, float]] = _believe(parts, n_people, looks)

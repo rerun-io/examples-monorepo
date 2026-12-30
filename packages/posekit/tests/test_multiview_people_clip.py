@@ -104,9 +104,18 @@ def test_people_beyond_the_given_number_are_named_not_dropped_in_silence() -> No
             self.name = name
 
     source: ClipSource = ClipSource.__new__(ClipSource)
-    source.cameras = [Camera("rig_01/cam_00"), Camera("rig_03/cam_00")]  # type: ignore[list-item]
-    clip = PeopleClip(source, range(5, 90), [[], []], {}, {}, np.arange(256, dtype=np.uint8), given=2, surplus={0: Surplus(40), 1: Surplus(10, passes=8)})
+    source.cameras = [Camera("rig_01/cam_00"), Camera("rig_03/cam_00"), Camera("rig_04/cam_00")]  # type: ignore[list-item]
+    clip = PeopleClip(source, range(5, 90), [[], [], []], {}, {}, np.arange(256, dtype=np.uint8), given=2, surplus={0: Surplus(40), 1: Surplus(10, passes=8)})
     assert clip.warnings == ["you said 2, but rig_03/cam_00 sees what looks like another person from frame 15 on, without a mask"]
+    clip.surplus[2] = Surplus(0, passes=9)
+    assert len(clip.warnings) == 1 and "the number 2 is too low: 2 of 3 cameras" in clip.warnings[0]
+
+
+def test_a_crowd_gets_one_line_not_a_list() -> None:
+    source: ClipSource = ClipSource.__new__(ClipSource)
+    source.cameras = []
+    clip = PeopleClip(source, range(9), [], {}, {}, np.arange(256, dtype=np.uint8), doubts=[Doubt(0, 8, tuple(range(8)))], crowded=True)
+    assert clip.warnings == ["more than 6 people at once: ids were not checked, and people who meet can have each other's id"]
 
 
 def test_a_second_look_renames_single_images_and_marks_frames_in_the_file(tmp_path: Path) -> None:
@@ -122,7 +131,7 @@ def test_a_second_look_renames_single_images_and_marks_frames_in_the_file(tmp_pa
     people = {i: PersonRecord(person=i, frames=4, cameras=("rig_01/cam_00",), confidence=0.9) for i in (0, 1)}
     clip = PeopleClip(source, range(4), [[encode_segmentation_png(image)] * 4], {}, people, np.arange(256, dtype=np.uint8))
     clip.names, clip.doubts = {(0, row): {0: 1, 1: 0} for row in (2, 3)}, [Doubt(1, 2, (0, 1))]
-    assert clip.warnings == ["who is who is not certain in frames 1 to 2: person_00, person_01"]
+    assert clip.warnings == ["people overlap in frames 1 to 2, look at their ids there: person_00, person_01"]
     saved: Path = clip.write(tmp_path / "clip.rrd", without=[1])
     with rr.server.Server(datasets={"d": [str(saved)]}) as server:
         client = server.client()  # the reader needs it alive

@@ -29,7 +29,7 @@ from posekit.multiview_people.lens import RigCamera, camera_from_catalog
 from posekit.multiview_people.rays import meeting_point
 from posekit.multiview_people.rig_identity import Surplus
 from posekit.multiview_people.rig_tracker import Evidence, FramePeople, PersonView, RigPeopleTracker
-from posekit.multiview_people.second_look import Doubt, LookSample, MaskView, SecondLook, look_again
+from posekit.multiview_people.second_look import MAX_PEOPLE, Doubt, LookSample, MaskView, SecondLook, look_again
 from posekit.multiview_people.shared_body import FrameBoxes, Repairs, SharedBody, plan_repairs
 
 DECODE_CHUNK: int = 15
@@ -195,6 +195,8 @@ class PeopleClip:
     """``(camera, row)`` -> ids that a second look at the clip gave to somebody else there: ``{id: person}``."""
     doubts: list[Doubt] = field(default_factory=list)
     """Stretches in which it is not clear who is who, in rows of the run."""
+    crowded: bool = False
+    """Too many people at once to look at the ids a second time."""
     shared: list[SharedBody] = field(default_factory=list)
     """Where two ids lie on one body and nothing decides whose it is: whoever removes one of them has to look at the other."""
 
@@ -230,12 +232,20 @@ class PeopleClip:
         """What somebody has to look at, a line each: people beyond the given number, and two ids on one body."""
         name: dict[int, str] = {i: record.name for i, record in self.people.items()}
         start: int = self.frames.start
-        return [
+        more: list[str] = [
             f"you said {self.given}, but {self.source.cameras[camera].name} sees what looks like another person from frame {start + s.first} on, without a mask"
             for camera, s in sorted(self.surplus.items())
             if s.passes >= MIN_SURPLUS
-        ] + [
-            f"who is who is not certain in frames {start + d.first} to {start + d.last}: {', '.join(name[i] for i in d.people if i in name)}"
+        ]
+        if 2 * len(more) > len(self.source.cameras) > 1:
+            more = [
+                f"the number {self.given} is too low: {len(more)} of {len(self.source.cameras)} cameras see more people. Ids and masks are not reliable; "
+                "count everybody in view again, or leave the number empty"
+            ]
+        if self.crowded:
+            return [*more, f"more than {MAX_PEOPLE} people at once: ids were not checked, and people who meet can have each other's id"]
+        return more + [
+            f"people overlap in frames {start + d.first} to {start + d.last}, look at their ids there: {', '.join(name[i] for i in d.people if i in name)}"
             for d in self.doubts
         ] + [
             f"{name[s.extra]} covers the same body as {name[s.person]} in {self.source.cameras[s.camera].name}, frames {start + s.first} to {start + s.last}"
@@ -392,7 +402,7 @@ def _apply_names(
     result: SecondLook = look_again(
         [[{i: view for i, view in views.items() if i in likely} for views in cameras] for cameras in masks], named, people=clip.given
     )
-    clip.doubts = result.doubts
+    clip.doubts, clip.crowded = result.doubts, result.crowded
     for (row, camera, mask), person in result.names.items():
         clip.names.setdefault((camera, row), {})[mask] = person
     for (camera, row), changes in clip.names.items():

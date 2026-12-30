@@ -92,4 +92,4 @@ def test_two_masks_that_meet_by_chance_are_no_third_person() -> None:
 def test_a_crowd_that_is_not_compared_is_marked_as_a_whole() -> None:
     circle: Path2D = {n: (2.0 * float(np.cos(n * 0.9)), 2.0 * float(np.sin(n * 0.9))) for n in range(7)}
     result: SecondLook = look_again(*film([circle] * 40, [{n: n for n in range(7)}] * 40))
-    assert not result.names and [(d.first, d.last) for d in result.doubts] == [(0, 39)]
+    assert not result.names and result.crowded and [(d.first, d.last) for d in result.doubts] == [(0, 39)]
