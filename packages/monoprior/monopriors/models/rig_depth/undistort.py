@@ -18,6 +18,11 @@ from numpy import ndarray
 
 DistortionModelName: TypeAlias = Literal["pinhole", "brown_conrady", "kannala_brandt"]
 
+INVERSE_CRITERIA: tuple[int, int, float] = (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 200, 1e-6)
+"""When OpenCV stops inverting the lens formula. Its default of 5 steps leaves errors of up to 2 px under strong distortion."""
+MAX_ROUND_TRIP_PX: float = 0.1
+"""A source pixel whose pinhole position does not lead back to it within this distance has no depth."""
+
 
 @dataclass(frozen=True, slots=True)
 class DistortedCamera:
@@ -137,7 +142,7 @@ def _build_camera_maps(
         k_new_cv: Float64[ndarray, "3 3"] = np.asarray(k_new_cv_raw, dtype=np.float64)
         map_x_raw, map_y_raw = cv2.initUndistortRectifyMap(k_cv, coeffs, eye_3, k_new_cv, (width, height), cv2.CV_32FC1)
         inv_pts_n12: Float64[ndarray, "n 1 2"] = np.asarray(
-            cv2.undistortPoints(pts_n12, k_cv, coeffs, R=eye_3, P=k_new_cv), dtype=np.float64
+            cv2.undistortPoints(pts_n12, k_cv, coeffs, R=eye_3, P=k_new_cv, criteria=INVERSE_CRITERIA), dtype=np.float64
         )
     elif camera.distortion_model == "kannala_brandt":
         kb4: Float64[ndarray, "4"] = coeffs[:4]
@@ -162,10 +167,15 @@ def _build_camera_maps(
         & (inv_hw2[..., 1] >= 0.0)
         & (inv_hw2[..., 1] <= float(height - 1))
     )
-    inv_map_x: Float32[ndarray, "h w"] = np.where(inv_ok, inv_hw2[..., 0], -1.0).astype(np.float32)
-    inv_map_y: Float32[ndarray, "h w"] = np.where(inv_ok, inv_hw2[..., 1], -1.0).astype(np.float32)
     map_x: Float32[ndarray, "h w"] = np.asarray(map_x_raw, dtype=np.float32)
     map_y: Float32[ndarray, "h w"] = np.asarray(map_y_raw, dtype=np.float32)
+    # OpenCV does not say where the inversion failed: go back through the forward maps and compare.
+    there: Float32[ndarray, "h w 2"] = np.where(inv_ok[..., None], inv_hw2, -1.0).astype(np.float32)
+    back_x: Float32[ndarray, "h w"] = cv2.remap(map_x, there[..., 0], there[..., 1], cv2.INTER_LINEAR)
+    back_y: Float32[ndarray, "h w"] = cv2.remap(map_y, there[..., 0], there[..., 1], cv2.INTER_LINEAR)
+    inv_ok &= np.hypot(back_x - grid_x, back_y - grid_y) <= MAX_ROUND_TRIP_PX
+    inv_map_x: Float32[ndarray, "h w"] = np.where(inv_ok, there[..., 0], np.float32(-1.0))
+    inv_map_y: Float32[ndarray, "h w"] = np.where(inv_ok, there[..., 1], np.float32(-1.0))
     return k_new, map_x, map_y, inv_map_x, inv_map_y
 
 

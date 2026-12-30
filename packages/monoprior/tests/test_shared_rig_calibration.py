@@ -2,7 +2,7 @@
 
 import numpy as np
 import pytest
-from jaxtyping import Float64
+from jaxtyping import Float64, Int64
 from numpy import ndarray
 from scipy.spatial.transform import Rotation
 
@@ -185,6 +185,38 @@ def test_solve_shared_rig_ba_recovers_poses_and_focals_across_moving_timestamps(
     for c in range(num_cams):
         angle_deg = float(np.degrees(Rotation.from_matrix(result_held.world_T_cam[c, :3, :3].T @ poses_true[c, :3, :3]).magnitude()))
         assert angle_deg < 0.15
+
+
+def test_a_camera_without_links_keeps_its_start_and_does_not_disturb_the_others() -> None:
+    """Camera 0 is the usual anchor of the world, so without links it would leave the linked cameras with no anchor and no scale."""
+    linked_poses: Float64[ndarray, "3 4 4"] = np.tile(np.eye(4, dtype=np.float64), (3, 1, 1))
+    linked_poses[1, :3, :3] = Rotation.from_euler("y", -10.0, degrees=True).as_matrix()
+    linked_poses[1, :3, 3] = np.array([0.45, 0.05, 0.05])
+    linked_poses[2, :3, :3] = Rotation.from_euler("y", -20.0, degrees=True).as_matrix()
+    linked_poses[2, :3, 3] = np.array([0.90, -0.05, 0.15])
+    k: Float64[ndarray, "3 3"] = np.array([[92.0, 0.0, 60.0], [0.0, 92.0, 48.0], [0.0, 0.0, 1.0]])
+    inputs: DenseInputs = _make_synthetic_timestamp(
+        poses_true=linked_poses, ks_true=np.tile(k, (3, 1, 1)), img_wh=(120, 96), grid_hw=(10, 12),
+        depth_base_m=2.0, slope_x=0.3, slope_y=-0.2, loopmap_scale=1.0, t_idx=0,
+    )  # fmt: skip
+    start: Float64[ndarray, "3 4 4"] = linked_poses.copy()
+    start[1:, :3, 3] += np.array([[0.07, -0.04, 0.05], [-0.06, 0.05, -0.04]])
+    stray: Float64[ndarray, "1 4 4"] = np.eye(4)[None].copy()
+    stray[0, :3, 3] = np.array([-7.0, 3.0, 5.0])
+
+    def solve(poses: Float64[ndarray, "c 4 4"], cameras: Int64[ndarray, "3"]) -> RigCalibrationResult:
+        return solve_shared_rig_ba(
+            [inputs], [cameras], init_world_T_cam=poses, init_intrinsics=np.tile(k, (len(poses), 1, 1)),
+            image_size_wh=np.tile(np.array([[120, 96]]), (len(poses), 1)), device="cpu",
+        )  # fmt: skip
+
+    without: RigCalibrationResult = solve(start, np.array([0, 1, 2]))
+    result: RigCalibrationResult = solve(np.concatenate([stray, start]), np.array([1, 2, 3]))
+
+    assert result.refined.tolist() == [False, True, True, True]
+    np.testing.assert_array_equal(result.world_T_cam[0], stray[0])
+    np.testing.assert_allclose(result.world_T_cam[1:], without.world_T_cam, atol=1e-12)
+    np.testing.assert_allclose(result.intrinsics, np.tile(k, (4, 1, 1)))
 
 
 def test_robust_average_rig_recovers_true_rig_across_sim3_gauges_and_outlier() -> None:

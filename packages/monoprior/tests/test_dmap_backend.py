@@ -126,19 +126,24 @@ def test_unified_memory_mem_get_info_reports_host_available_only_on_integrated_g
 
     # Discrete GPU: context manager is a no-op.
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _dev: SimpleNamespace(is_integrated=0))
-    with dmap_refinement.unified_memory_mem_get_info("cuda"):
+    with dmap_refinement.unified_memory_mem_get_info():
         assert torch.cuda.mem_get_info() == (1 * gib, 128 * gib)
 
     # Integrated GPU: reports cgroup-capped host_available, supports nested/exception exit and device= kwarg.
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _dev: SimpleNamespace(is_integrated=1))
-    with dmap_refinement.unified_memory_mem_get_info("cuda"):
+    with dmap_refinement.unified_memory_mem_get_info():
         assert torch.cuda.mem_get_info(device=0) == (40 * gib, 128 * gib)
-        with pytest.raises(RuntimeError, match="boom"), dmap_refinement.unified_memory_mem_get_info("cuda"):
+        with pytest.raises(RuntimeError, match="boom"), dmap_refinement.unified_memory_mem_get_info():
             assert torch.cuda.mem_get_info() == (40 * gib, 128 * gib)
             raise RuntimeError("boom")
         # Outer context still holds the patch cleanly after inner context exited on exception.
         assert torch.cuda.mem_get_info() == (40 * gib, 128 * gib)
+
+    # A cgroup limit below the machine's free memory counts too.
+    monkeypatch.setattr("dsolve.compiler.host_memory.host_available", lambda: gib // 2)
+    with dmap_refinement.unified_memory_mem_get_info():
+        assert torch.cuda.mem_get_info() == (gib // 2, 128 * gib)
     assert torch.cuda.mem_get_info is fake_mem_get_info
 
 
@@ -354,6 +359,15 @@ def test_loopmaps_geometry_does_not_outlive_a_failed_call(small_card: SmallCard)
         small_card.reconstruct(photos=3)
 
     assert small_card.trunk.start is None
+
+
+def test_a_rig_whose_photo_size_changes_is_refused_by_timestamp_and_camera(small_card: SmallCard) -> None:
+    large, small = np.zeros((96, 128, 3), np.uint8), np.zeros((48, 64, 3), np.uint8)
+
+    with pytest.raises(ValueError, match="timestamp 1, camera 1 is 64x48, but 128x96 at timestamp 0"):
+        small_card.refiner.calibrate_rig([[large, large], [large, small]])
+
+    assert small_card.loads == []
 
 
 def test_the_trunk_keeps_loopmaps_geometry_off_the_gpu(small_card: SmallCard, monkeypatch: pytest.MonkeyPatch) -> None:

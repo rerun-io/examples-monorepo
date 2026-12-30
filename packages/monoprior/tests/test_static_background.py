@@ -134,3 +134,16 @@ def test_static_background_confidence_is_median_and_sanitizes_nan() -> None:
     merged_d, merged_c = apply_persistent_background(nan_depth, nan_conf, bg)
     assert float(merged_d[0, 0, 0]) == pytest.approx(2.0)
     assert float(merged_c[0, 0, 0]) == pytest.approx(2.0)
+
+
+def test_the_background_brings_its_own_confidence() -> None:
+    """The confidence of a depth that the background replaces says nothing about the background."""
+    background = StaticBackgroundResult(np.full((1, 1, 2), 2.0, np.float32), np.full((1, 1, 2), 3.0, np.float32), np.ones((1, 1, 2), np.int64))
+    foreground: Bool[ndarray, "1 1 2"] = np.array([[[False, True]]])
+
+    depth, confidence = apply_persistent_background(
+        np.full((1, 1, 2), 9.0, np.float32), np.full((1, 1, 2), 50.0, np.float32), background, foreground
+    )
+
+    assert depth.tolist() == [[[2.0, 9.0]]]
+    assert confidence.tolist() == [[[3.0, 50.0]]]

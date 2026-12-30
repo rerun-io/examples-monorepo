@@ -241,7 +241,5 @@ def apply_persistent_background(
         np.float32(0.0),
     ).astype(np.float32)
     merged_depth: Float32[ndarray, "s h w"] = np.where(use_bg, background.depth_m, depth_m).astype(np.float32)
-    merged_conf: Float32[ndarray, "s h w"] = np.where(
-        use_bg, np.maximum(safe_conf, safe_bg_conf), safe_conf
-    ).astype(np.float32)
+    merged_conf: Float32[ndarray, "s h w"] = np.where(use_bg, safe_bg_conf, safe_conf)
     return merged_depth, merged_conf

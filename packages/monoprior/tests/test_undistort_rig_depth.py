@@ -95,6 +95,25 @@ def test_distorted_camera_undistort_and_depth_back_mapping_preserves_3d_plane(
     assert float(mapped_conf[0][~valid].max(initial=0.0)) == 0.0
 
 
+@pytest.mark.parametrize("k1", [-0.3, 0.4])
+def test_the_way_back_to_the_source_pixels_is_exact_under_strong_distortion(k1: float) -> None:
+    """Each source pixel that has a pinhole position must return to itself through the lens formula."""
+    width, height, focal = 160, 120, 95.0
+    k_src: Float64[ndarray, "3 3"] = np.array([[focal, 0.0, 80.0], [0.0, focal, 60.0], [0.0, 0.0, 1.0]])
+    cam = DistortedCamera(k_src, width, height, "brown_conrady", np.array([k1, 0.0, 0.0, 0.0]))
+
+    views: UndistortedRigViews = undistort_rig_views(np.zeros((1, height, width, 3), dtype=np.uint8), [cam], alpha=1.0)
+
+    found: Bool[ndarray, "h w"] = views.inv_map_x[0] >= 0.0
+    assert float(found.mean()) > 0.65  # at k1 = -0.3 the formula folds back, and no ray reaches the corners
+    x: Float64[ndarray, "n"] = (views.inv_map_x[0][found] + 0.5 - views.k_pinhole[0, 0, 2]) / views.k_pinhole[0, 0, 0]
+    y: Float64[ndarray, "n"] = (views.inv_map_y[0][found] + 0.5 - views.k_pinhole[0, 1, 2]) / views.k_pinhole[0, 1, 1]
+    lens: Float64[ndarray, "n"] = 1.0 + k1 * (x**2 + y**2)
+    rows, cols = np.nonzero(found)
+    error_px: Float64[ndarray, "n"] = np.hypot(focal * x * lens + 80.0 - (cols + 0.5), focal * y * lens + 60.0 - (rows + 0.5))
+    assert float(error_px.max()) < 0.05
+
+
 def test_pinhole_camera_is_exact_identity_in_undistort_and_remap() -> None:
     width, height = 64, 48
     k_src: Float64[ndarray, "3 3"] = np.array([[50.0, 0.0, 32.5], [0.0, 50.0, 24.5], [0.0, 0.0, 1.0]], dtype=np.float64)

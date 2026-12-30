@@ -1,0 +1,45 @@
+diff --git a/src/dmap/depth/calibrate.py b/src/dmap/depth/calibrate.py
+--- a/src/dmap/depth/calibrate.py
++++ b/src/dmap/depth/calibrate.py
+@@ -328,6 +328,7 @@ def sample_pairs(
+     depth_storage: str = "float32",
+     observed_only: bool = False,
+     min_query: int = MIN_QUERY,
++    lone_view_cos: float | None = None,
+ ) -> CalPairs:
+     """Draw query pixels using `rng` in view order and form cross-view depth-
+     difference pairs.
+@@ -404,11 +405,10 @@ def sample_pairs(
+         Xw = (Xc - ti) @ Ri
+         q_sig.append(sig[i, y, x])
+         q_sh.append(shrink[i, y, x])
+-        cand = [
+-            j
+-            for j in np.argsort(np.linalg.norm(C - C[i], axis=1))
+-            if j != i and Z[i] @ Z[j] > 0.5
+-        ][:neighbours]
++        near = [j for j in np.argsort(np.linalg.norm(C - C[i], axis=1)) if j != i]
++        cand = [j for j in near if Z[i] @ Z[j] > 0.5][:neighbours]
++        if not cand and lone_view_cos is not None:
++            cand = [j for j in near if Z[i] @ Z[j] > lone_view_cos][:neighbours]
+         for j in cand:
+             Rj, tj, Kj = Rg[j].clone(), tg[j].clone(), K64[j]
+             Y = Xw @ Rj.T + tj
+@@ -625,6 +625,9 @@ class SigmaCalibrator:
+     map_precision: str = "float32"
+     min_query: int = MIN_QUERY
+     views_per_piece: int | None = None
++    #: least cosine between the viewing axes of a view and its neighbours when none is
++    #: within 60 degrees of it (None: such a view has no pairs)
++    lone_view_cos: float | None = None
+ 
+     def __post_init__(self):
+         for value in (
+@@ -652,6 +655,7 @@ class SigmaCalibrator:
+             depth_storage=self.depth_storage,
+             observed_only=observed_only,
+             min_query=self.min_query,
++            lone_view_cos=self.lone_view_cos,
+         )
+ 
+     def fit(self, cal_pairs: CalPairs) -> CalParams:

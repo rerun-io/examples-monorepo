@@ -1,12 +1,14 @@
 """Synthetic-scene and contract tests for DMapRigDepthPredictor (CPU-runnable via dsolve)."""
 
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
-from jaxtyping import Float32, Float64, UInt8
+from jaxtyping import Bool, Float32, Float64, Int64, UInt8
 from numpy import ndarray
+from scipy.spatial.transform import Rotation
 from simplecv.camera_parameters import Extrinsics, Intrinsics, PinholeParameters
 
 pytest.importorskip("dmap", reason="DMap is installed only in the monoprior environments")
@@ -150,101 +152,96 @@ class _PassthroughCpuFuser:
         )
 
 
-def test_solve_frozen_rig_depth_recovers_known_depth_on_synthetic_cpu_scene(tmp_path) -> None:
-    """End-to-end upstream solve_frozen -> SigmaCalibrator -> PerViewPriorScaler -> DepthBlender on synthetic cameras."""
-    img_w, img_h = 80, 64
-    grid_h, grid_w = 16, 20
-    rays, ks, fixed_poses = _synthetic_pinhole_rig(width=img_w, height=img_h, fx=60.0, fy=60.0, xs_m=(0.0, 0.4, 0.8))
-    num_views: int = len(fixed_poses)
-
-    # Non-trivial sloped 3D plane Z(x_w) = 2.0 + 0.3 * x_w (in metres) so calibration + depth are well conditioned.
+def _solve_plane(
+    *,
+    ks: Float64[ndarray, "s 3 3"],
+    world_T_cam: Float64[ndarray, "s 4 4"],
+    normal: tuple[float, float, float],
+    offset: float,
+    noise_px: float,
+    folder: Path,
+) -> tuple[FrozenSolve, DensePrepResult, Float32[ndarray, "s gh gw"]]:
+    """Solve cameras that see the plane ``normal . x = offset``, with a depth prior 15 % too small, on the CPU."""
+    img_w, img_h, grid_h, grid_w, pred_scale = 80, 64, 16, 20, 2.0
+    num_views: int = len(ks)
     ys, xs = np.meshgrid(np.arange(grid_h) + 0.5, np.arange(grid_w) + 0.5, indexing="ij")
-    u_src = xs * img_w / grid_w
-    v_src = ys * img_h / grid_h
-    true_depths: Float32[ndarray, "3 16 20"] = np.empty((num_views, grid_h, grid_w), dtype=np.float32)
-    for v in range(num_views):
-        fx, cx = ks[v, 0, 0], ks[v, 0, 2]
-        rx = (u_src - cx) / fx
-        # Z = 2.0 + 0.3 * (fixed_x + rx * Z) => Z * (1 - 0.3 * rx) = 2.0 + 0.3 * fixed_x
-        true_depths[v] = ((2.0 + 0.3 * fixed_poses[v, 0, 3]) / (1.0 - 0.3 * rx)).astype(np.float32)
+    pixels: Float64[ndarray, "gh gw 3"] = np.stack([xs * img_w / grid_w, ys * img_h / grid_h, np.ones_like(xs)], axis=-1)
+    rays: Float64[ndarray, "s gh gw 3"] = np.einsum("sij,sjk,hwk->shwi", world_T_cam[:, :3, :3], np.linalg.inv(ks), pixels)
+    centres: Float64[ndarray, "s 3"] = world_T_cam[:, :3, 3]
+    depths: Float64[ndarray, "s gh gw"] = (offset - centres @ np.array(normal))[:, None, None] / (rays @ np.array(normal))
+    points: Float64[ndarray, "s gh gw 3"] = centres[:, None, None] + depths[..., None] * rays
 
-    edges = np.array([[i, j] for i in range(num_views) for j in range(num_views) if i != j], dtype=np.int64)
-    warp = np.zeros((len(edges), grid_h, grid_w, 2), dtype=np.float32)
-    cert = np.zeros((len(edges), grid_h, grid_w), dtype=np.float32)
-    for e_idx, (src, tgt) in enumerate(edges):
-        fx_s, fy_s, cx_s, cy_s = ks[src, 0, 0], ks[src, 1, 1], ks[src, 0, 2], ks[src, 1, 2]
-        fx_t, fy_t, cx_t, cy_t = ks[tgt, 0, 0], ks[tgt, 1, 1], ks[tgt, 0, 2], ks[tgt, 1, 2]
-        z_s = true_depths[src].astype(np.float64)
-        x_w = (u_src - cx_s) / fx_s * z_s + fixed_poses[src, 0, 3]
-        y_w = (v_src - cy_s) / fy_s * z_s + fixed_poses[src, 1, 3]
-        x_t = x_w - fixed_poses[tgt, 0, 3]
-        y_t = y_w - fixed_poses[tgt, 1, 3]
-        u_t = fx_t * x_t / z_s + cx_t
-        v_t = fy_t * y_t / z_s + cy_t
-        warp[e_idx, ..., 0] = 2.0 * u_t / img_w - 1.0
-        warp[e_idx, ..., 1] = 2.0 * v_t / img_h - 1.0
-        inside = (u_t >= 0) & (u_t < img_w) & (v_t >= 0) & (v_t < img_h)
-        cert[e_idx] = np.where(inside, 0.95, 0.0)
+    edges: Int64[ndarray, "e 2"] = np.array([[i, j] for i in range(num_views) for j in range(num_views) if i != j], dtype=np.int64)
+    rng = np.random.default_rng(0)
+    warp: Float32[ndarray, "e gh gw 2"] = np.zeros((len(edges), grid_h, grid_w, 2), dtype=np.float32)
+    certainty: Float32[ndarray, "e gh gw"] = np.zeros((len(edges), grid_h, grid_w), dtype=np.float32)
+    for index, (src, tgt) in enumerate(edges):
+        seen: Float64[ndarray, "gh gw 3"] = (points[src] - centres[tgt]) @ world_T_cam[tgt, :3, :3] @ ks[tgt].T
+        uv: Float64[ndarray, "gh gw 2"] = seen[..., :2] / seen[..., 2:] + rng.normal(0.0, noise_px, (grid_h, grid_w, 2))
+        warp[index] = 2.0 * uv / (img_w, img_h) - 1.0
+        certainty[index] = 0.95 * ((seen[..., 2] > 0) & (uv >= 0).all(-1) & (uv < (img_w, img_h)).all(-1))
 
-    # LoopMap gives wrong arbitrary scale (0.5x) + slight spatial distortion on depth prior.
-    pred_scale: float = 2.0
-    init_poses: Float64[ndarray, "3 4 4"] = fixed_poses.copy()
+    init_poses: Float64[ndarray, "s 4 4"] = world_T_cam.copy()
     init_poses[:, :3, 3] /= pred_scale
-    loopmap_depth: Float32[ndarray, "3 16 20"] = (true_depths / pred_scale * 0.85).astype(np.float32)
-
-    names = tuple(f"{i:06d}.bmp" for i in range(num_views))
-    size_wh = np.tile(np.array([[img_w, img_h]], dtype=np.float64), (num_views, 1))
+    names: tuple[str, ...] = tuple(f"{i:06d}.bmp" for i in range(num_views))
+    size_wh: Int64[ndarray, "s 2"] = np.tile(np.array([[img_w, img_h]], dtype=np.int64), (num_views, 1))
     output = FrontEndOutput(
         names=names,
         store_hw=(grid_h, grid_w),
         edges=edges,
         warp=warp,
-        certainty=cert,
-        depth=loopmap_depth,
-        depth_conf=np.ones_like(loopmap_depth),
+        certainty=certainty,
+        depth=(depths / pred_scale * 0.85).astype(np.float32),
+        depth_conf=np.ones_like(depths, dtype=np.float32),
         map_names=names,
-        image_size_wh=size_wh.astype(np.int64),
-        crop_ltwh=np.concatenate([np.zeros((num_views, 2), dtype=np.int64), size_wh.astype(np.int64)], axis=1),
-        sparse_dir=tmp_path,
+        image_size_wh=size_wh,
+        crop_ltwh=np.concatenate([np.zeros_like(size_wh), size_wh], axis=1),
+        sparse_dir=folder,
         gate=(edges[:, 0], edges[:, 1]),
         rs_omega=None,
         codec_floor=None,
         store_contract=None,
     )
-
-    recovered_k = pinhole_intrinsics_from_rays(rays)
-    scale = scale_from_camera_centers(fixed_poses, init_poses)
+    scale: float = scale_from_camera_centers(world_T_cam, init_poses)
     assert scale == pytest.approx(pred_scale, rel=1e-6)
     solved = build_solved_cameras(
-        names=names,
-        fixed_world_T_cam=fixed_poses,
-        init_world_T_cam=init_poses,
-        intrinsics=recovered_k,
-        image_size_wh=size_wh,
+        names=names, fixed_world_T_cam=world_T_cam, init_world_T_cam=init_poses, intrinsics=ks, image_size_wh=size_wh.astype(np.float64)
     )
-    assert solved.world_from_cam.shape == (num_views, 12)
-    np.testing.assert_allclose(solved.world_from_cam, se3_rows_from_matrix(fixed_poses))
-
-    cpu_preset = replace(frozen_preset("PINHOLE"), solver=replace(frozen_preset("PINHOLE").solver, scope="global"))
-    cpu_solver = DenseSolver(cpu_preset, device="cpu")
-    fs: FrozenSolve
-    prep: DensePrepResult
+    np.testing.assert_allclose(solved.world_from_cam, se3_rows_from_matrix(world_T_cam))
+    preset = replace(frozen_preset("PINHOLE"), solver=replace(frozen_preset("PINHOLE").solver, scope="global"))
     fs, prep = solve_frozen_rig_depth(
-        output,
-        solved=solved,
-        scale=scale,
-        device="cpu",
-        solver=cpu_solver,
-        preset=cpu_preset,
-        fuser=_PassthroughCpuFuser(),
+        output, solved=solved, scale=scale, device="cpu", solver=DenseSolver(preset, device="cpu"), preset=preset, fuser=_PassthroughCpuFuser()
     )
+    return fs, prep, depths.astype(np.float32)
+
+
+def test_solve_frozen_rig_depth_recovers_known_depth_on_synthetic_cpu_scene(tmp_path: Path) -> None:
+    """End-to-end upstream solve_frozen -> SigmaCalibrator -> PerViewPriorScaler -> DepthBlender on synthetic cameras."""
+    rays, _, poses = _synthetic_pinhole_rig(width=80, height=64, fx=60.0, fy=60.0, xs_m=(0.0, 0.4, 0.8))
+
+    fs, prep, truth = _solve_plane(
+        ks=pinhole_intrinsics_from_rays(rays), world_T_cam=poses, normal=(-0.3, 0.0, 1.0), offset=2.0, noise_px=0.0, folder=tmp_path
+    )
+
     assert isinstance(fs.bank, FrozenBank)
-    pred_depth: Float32[ndarray, "3 16 20"] = prep.fusion.depths.detach().cpu().numpy()
-    # Evaluate on interior pixels with >= 2 target observations.
-    observed = fs.bank.n >= 1
+    observed: Bool[ndarray, "s gh gw"] = fs.bank.n >= 1
     assert observed.sum() > 200
-    median_err_m: float = float(np.median(np.abs(pred_depth[observed] - true_depths[observed])))
-    assert median_err_m < 0.02, f"expected <2 cm median error on synthetic scene, got {median_err_m * 100:.2f} cm"
+    assert float(np.median(np.abs(prep.fusion.depths.numpy(force=True)[observed] - truth[observed]))) < 0.02
+
+
+def test_cameras_90_degrees_apart_are_solved(tmp_path: Path) -> None:
+    """A studio rig that looks inward has no two cameras within the 60 degrees that DMap asks for by default."""
+    poses: Float64[ndarray, "2 4 4"] = np.tile(np.eye(4), (2, 1, 1))
+    for view, yaw_deg in enumerate((-45.0, 45.0)):
+        poses[view, :3, :3] = Rotation.from_euler("y", yaw_deg, degrees=True).as_matrix()
+        poses[view, :3, 3] = -2.0 * poses[view, :3, 2]
+    ks: Float64[ndarray, "2 3 3"] = np.tile(np.array([[240.0, 0.0, 40.0], [0.0, 240.0, 32.0], [0.0, 0.0, 1.0]]), (2, 1, 1))
+
+    fs, prep, truth = _solve_plane(ks=ks, world_T_cam=poses, normal=(0.0, 0.0, 1.0), offset=0.0, noise_px=0.1, folder=tmp_path)
+
+    observed: Bool[ndarray, "s gh gw"] = fs.bank.n >= 1
+    assert observed.sum() > 100
+    assert float(np.median(np.abs(prep.fusion.depths.numpy(force=True)[observed] - truth[observed]))) < 0.02
 
 
 def test_dmap_rig_predictor_rejects_missing_poses_and_fisheye_cam_types(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -262,42 +259,3 @@ def test_dmap_rig_predictor_rejects_missing_poses_and_fisheye_cam_types(monkeypa
 
     with pytest.raises(ValueError, match="at least two"):
         predictor(images[:1], rays[:1], np.array([1], dtype=np.int64), poses[:1])
-
-
-def test_wide_angle_inward_rig_detector_triggers_for_90_deg_studio_cameras() -> None:
-    """90-degree inward studio rigs (like FORM-HOI) trigger the wide-angle sigma calibrator."""
-    from scipy.spatial.transform import Rotation
-
-    from monopriors.models.rig_depth.dmap_rig import _needs_wide_angle_calibrator
-
-    # Four cameras at corners pointing inward at 90 degrees to each adjacent neighbour.
-    poses_inward: Float64[ndarray, "4 4 4"] = np.tile(np.eye(4, dtype=np.float64), (4, 1, 1))
-    for i, yaw_deg in enumerate((0.0, 90.0, 180.0, 270.0)):
-        poses_inward[i, :3, :3] = Rotation.from_euler("y", yaw_deg, degrees=True).as_matrix()
-        poses_inward[i, :3, 3] = -2.0 * poses_inward[i, :3, 2]
-    ks: Float64[ndarray, "4 3 3"] = np.tile(np.array([[100.0, 0.0, 40.0], [0.0, 100.0, 30.0], [0.0, 0.0, 1.0]]), (4, 1, 1))
-    size_wh: Float64[ndarray, "4 2"] = np.tile(np.array([[80.0, 60.0]]), (4, 1))
-    solved_inward = build_solved_cameras(
-        names=("0", "1", "2", "3"),
-        fixed_world_T_cam=poses_inward,
-        init_world_T_cam=poses_inward,
-        intrinsics=ks,
-        image_size_wh=size_wh,
-    )
-    assert _needs_wide_angle_calibrator(solved_inward)
-
-    # Parallel forward-facing cameras do NOT trigger the wide-angle override.
-    _, ks_par, poses_par = _synthetic_pinhole_rig(width=80, height=60, xs_m=(0.0, 0.4, 0.8))
-    solved_par = build_solved_cameras(
-        names=("0", "1", "2"),
-        fixed_world_T_cam=poses_par,
-        init_world_T_cam=poses_par,
-        intrinsics=ks_par,
-        image_size_wh=np.tile(np.array([[80.0, 60.0]]), (3, 1)),
-    )
-    assert not _needs_wide_angle_calibrator(solved_par)
-
-    from monopriors.models.rig_depth.dmap_rig import _build_wide_angle_calibrator
-
-    cal = _build_wide_angle_calibrator()
-    assert callable(cal.prepare_pairs)

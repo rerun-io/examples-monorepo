@@ -141,6 +141,7 @@ def main(config: CalibConfig) -> int:
     mv = geo.mv_pred_list
     if config.num_calib_frames > 1:
         from monopriors.models.multiview.multiview_predictor import DMapBackend
+        from monopriors.models.rig_depth.dmap_rig import scale_from_camera_centers
 
         assert isinstance(multiview_predictor.backend, DMapBackend)
         calib_indices: list[int] = sample_sync_indices(
@@ -153,16 +154,14 @@ def main(config: CalibConfig) -> int:
         rig_cal = multiview_predictor.backend.refiner.calibrate_rig(
             framesets, focal=config.calib_focal
         )
+        for name, refined in zip(cam_names, rig_cal.refined, strict=True):
+            if not refined:
+                print(f"  {name}: no link to another camera at any timestamp; it keeps LoopMap's average camera")
         k_per = [rig_cal.intrinsics[i] for i in range(len(mv))]
         w2c_per = [np.linalg.inv(rig_cal.world_T_cam[i]) for i in range(len(mv))]
         # Scale single-shot depth map to match the shared rig's baseline scale for MoGe-v2 alignment.
-        c_mv: Float64[ndarray, "c 3"] = np.array([p.pinhole_param.extrinsics.world_t_cam for p in mv], dtype=np.float64)
-        c_rig: Float64[ndarray, "c 3"] = rig_cal.world_T_cam[:, :3, 3]
-        i_idx, j_idx = np.triu_indices(len(mv), k=1)
-        d_mv = np.linalg.norm(c_mv[i_idx] - c_mv[j_idx], axis=-1)
-        d_rig = np.linalg.norm(c_rig[i_idx] - c_rig[j_idx], axis=-1)
-        ok_b = (d_mv > 1e-6) & (d_rig > 1e-6)
-        rig_over_mv: float = float(np.median(d_rig[ok_b] / d_mv[ok_b])) if ok_b.any() else 1.0
+        mv_world_T_cam: Float64[ndarray, "c 4 4"] = np.stack([p.pinhole_param.extrinsics.world_T_cam for p in mv]).astype(np.float64)
+        rig_over_mv: float = scale_from_camera_centers(rig_cal.world_T_cam, mv_world_T_cam, min_baseline_m=1e-6)
         for p in mv:
             p.depth_map = (p.depth_map * np.float32(rig_over_mv)).astype(np.float32)
     else:

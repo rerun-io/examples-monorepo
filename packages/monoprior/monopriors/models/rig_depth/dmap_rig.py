@@ -9,19 +9,15 @@ per-view prior scaling -> Cauchy IRLS blend -> projective multi-view fusion).
 
 from __future__ import annotations
 
-import gc
-import tempfile
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
-from pathlib import Path
-from typing import Any, Literal, TypeAlias
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from jaxtyping import Bool, Float32, Float64, Int64, UInt8
 from numpy import ndarray
-from PIL import Image
 from torch import Tensor
 
 from monopriors.models.rig_depth.base_rig_depth import (
@@ -35,6 +31,9 @@ from monopriors.models.rig_depth.undistort import (
     remap_depth_to_original,
     undistort_rig_views,
 )
+
+if TYPE_CHECKING:
+    from monopriors.models.multiview.dmap_refinement import SceneGeometry
 
 DMapMemoryMode: TypeAlias = Literal["auto", "default", "lean", "offload"]
 DMapBaStride: TypeAlias = Literal[1, 2, 4]
@@ -139,7 +138,7 @@ def scale_from_camera_centers(
     """Estimate metric scene scale from pairwise camera-centre baseline ratios.
 
     Computes ``median_{i < j} ||C_i^fixed - C_j^fixed|| / ||C_i^pred - C_j^pred||``,
-    which is robust to an occasional misplaced predicted camera when ``s >= 3``.
+    One misplaced predicted camera does not move the median when ``s >= 5``.
 
     Args:
         fixed_world_T_cam: Caller-supplied fixed camera-to-world poses, ``Float64[ndarray, "s 4 4"]``.
@@ -211,127 +210,6 @@ def build_solved_cameras(
     )
 
 
-def _needs_wide_angle_calibrator(solved: Any) -> bool:
-    """Return True when any view has no neighbour inside upstream ``SigmaCalibrator``'s 60-deg cone."""
-    from dsolve.geometry import matrix_from_se3_rows
-
-    world_T_cam: Float64[ndarray, "s 3 4"] = matrix_from_se3_rows(np.asarray(solved.world_from_cam, dtype=np.float64))
-    z_axes: Float64[ndarray, "s 3"] = world_T_cam[:, :3, 2]
-    cos_mat: Float64[ndarray, "s s"] = z_axes @ z_axes.T
-    np.fill_diagonal(cos_mat, -2.0)
-    return bool(len(z_axes) >= 2 and not bool((cos_mat > 0.5).any(axis=1).all()))
-
-
-def _build_wide_angle_calibrator(min_cos: float = -0.5) -> Any:
-    """Build a ``SigmaCalibrator`` subclass that accepts wide-angle inward studio rigs (up to 120 deg).
-
-    Upstream ``dmap.depth.calibrate.sample_pairs`` restricts neighbour views to ``Z[i] @ Z[j] > 0.5``
-    (60 degrees), which rejects 90-degree inward room-capture rigs such as FORM-HOI. This subclass
-    only relaxes the neighbour cosine gate when the rig has no 60-degree pairs, leaving every other
-    step of upstream sigma calibration, blending, and fusion untouched.
-    """
-    from dmap.depth.calibrate import (
-        CalPairs,
-        SigmaCalibrator,
-        bilinear,
-        k_and_shrink,
-        query_cells,
-        working_dtype,
-    )
-    from dsolve import Refusal, Refused
-
-    class _WideAngleSigmaCalibrator(SigmaCalibrator):
-        def prepare_pairs(self, bank: Any, rng: np.random.Generator, *, observed_only: bool = False) -> CalPairs:
-            k_val, sig, shrink = k_and_shrink(bank, views_per_piece=self.views_per_piece)
-            dt_bank, dev = bank.depths, bank.device
-            dtype = working_dtype(self.pair_precision)
-            storage_dtype = working_dtype(self.depth_storage)
-            n_views, h_grid, w_grid = dt_bank.shape
-            r64 = bank.R.astype(self.pair_precision)
-            t64 = bank.t.astype(self.pair_precision)
-            k64 = bank.K.astype(self.pair_precision)
-            size64 = bank.image_size.astype(self.pair_precision)
-            okt = query_cells(bank, sig, observed_only=observed_only)
-            ok = okt.cpu().numpy()
-            cam = bank.camera
-            reach = None if cam is None else cam.reach(bank.image_size)
-            centers = -np.einsum("nji,nj->ni", r64, t64)
-            z_axes = r64[:, 2, :]
-            q_per_view: int = int(np.ceil(self.per_scene / n_views))
-            draws = [rng.choice(np.flatnonzero(ok[i]), min(q_per_view, int(ok[i].sum())), replace=False) for i in range(n_views)]
-            lens = np.asarray([len(d) for d in draws], dtype=np.int64)
-            if int(lens.sum()) == 0 or (observed_only and int(lens.sum()) < max(self.min_query, 1)):
-                raise Refused([Refusal("data", "calibrate.sample_pairs", f"n_query={int(lens.sum())}", "too few query pixels", "provide valid depth")])
-            offs = np.concatenate([[0], np.cumsum(lens)])
-            allidx = np.concatenate(draws)
-            yx = torch.as_tensor(np.stack([allidx // w_grid, allidx % w_grid]), device=dev)
-            rg = torch.as_tensor(r64, device=dev)
-            tg = torch.as_tensor(t64, device=dev)
-            q_sig, q_sh, masks, vals, qi = [], [], [], [], []
-            for i in range(n_views):
-                y = yx[0, offs[i] : offs[i + 1]]
-                x = yx[1, offs[i] : offs[i + 1]]
-                base = int(offs[i])
-                d = dt_bank[i, y, x].to(dtype)
-                u = (x.to(dtype) + 0.5) * size64[i, 0] / w_grid
-                v = (y.to(dtype) + 0.5) * size64[i, 1] / h_grid
-                ki = k64[i]
-                if cam is None:
-                    xc = torch.stack([(u - ki[0, 2]) / ki[0, 0] * d, (v - ki[1, 2]) / ki[1, 1] * d, d], -1)
-                    oki = torch.ones_like(d, dtype=torch.bool)
-                else:
-                    rx, ry, oki = cam.lift(i, u, v)
-                    xc = torch.stack([rx * d, ry * d, d], -1)
-                xw = (xc - tg[i]) @ rg[i]
-                q_sig.append(sig[i, y, x])
-                q_sh.append(shrink[i, y, x])
-                # Prefer upstream 60-deg neighbours when available for this view; otherwise allow up to 120 deg.
-                order_j = np.argsort(np.linalg.norm(centers - centers[i], axis=1))
-                cand = [j for j in order_j if j != i and float(z_axes[i] @ z_axes[j]) > 0.5][: self.neighbours]
-                if not cand:
-                    cand = [j for j in order_j if j != i and float(z_axes[i] @ z_axes[j]) > min_cos][: self.neighbours]
-                for j in cand:
-                    kj = k64[j]
-                    y_j = xw @ rg[j].T + tg[j]
-                    z_j = y_j[:, 2]
-                    if cam is None:
-                        gx = (kj[0, 0] * y_j[:, 0] / z_j + kj[0, 2]) * w_grid / size64[j, 0] - 0.5
-                        gy = (kj[1, 1] * y_j[:, 1] / z_j + kj[1, 2]) * h_grid / size64[j, 1] - 0.5
-                        okp = torch.ones_like(z_j, dtype=torch.bool)
-                    else:
-                        pu, pv, okp = cam.project(j, y_j[:, 0], y_j[:, 1], z_j, reach)
-                        gx = pu * w_grid / size64[j, 0] - 0.5
-                        gy = pv * h_grid / size64[j, 1] - 0.5
-                    dj, okj = bilinear(dt_bank[j], gx, gy, 0.02, storage_dtype)
-                    okj &= (z_j > 0) & okp & oki
-                    nx = gx.round().long().clamp(0, w_grid - 1)
-                    ny = gy.round().long().clamp(0, h_grid - 1)
-                    sj = sig[j, ny, nx].to(dtype)
-                    okj &= okt[j, ny, nx]
-                    t_ji = t64[j] - r64[j] @ r64[i].T @ t64[i]
-                    a = 1.0 - t_ji[2] / z_j
-                    delta = torch.log(z_j) - torch.log(dj)
-                    masks.append(okj)
-                    vals.append(torch.stack([a, delta, sj, shrink[j, ny, nx].to(dtype)]))
-                    qi.append(base + np.arange(int(lens[i])))
-            if not masks:
-                raise Refused([Refusal("data", "calibrate.sample_pairs", f"views={n_views}, pairs=0", "no compatible neighbour views", "provide >=2 overlapping views")])
-            q_dict = {"sig": torch.cat(q_sig).cpu().numpy().astype(np.float64), "sh": torch.cat(q_sh).cpu().numpy().astype(np.float64)}
-            m_all = torch.cat(masks)
-            v_all = torch.cat(vals, 1)[:, m_all].cpu().numpy()
-            p_dict: dict[str, Any] = {
-                "qi": np.concatenate(qi)[m_all.cpu().numpy()].astype(np.int64),
-                **{key: v_all[row].astype(np.float64) for row, key in enumerate(("a", "delta", "sig_j", "sh_j"))},
-            }
-            p_dict["in_gate"] = np.abs(p_dict["delta"]) < self.gate
-            n_pairs = len(p_dict["delta"])
-            if n_pairs == 0 or not bool(p_dict["in_gate"].any()):
-                raise Refused([Refusal("data", "calibrate.sample_pairs", f"n_pairs={n_pairs}", "no in-gate cross-view pairs", "check scene overlap and depths")])
-            return CalPairs(q_dict, p_dict, float(k_val), len(q_dict["sig"]), n_pairs, float(100 * (1 - p_dict["in_gate"].mean())), observed_only)
-
-    return _WideAngleSigmaCalibrator()
-
-
 def solve_frozen_rig_depth(
     output: Any,
     *,
@@ -360,6 +238,7 @@ def solve_frozen_rig_depth(
     Returns:
         Upstream ``(FrozenSolve, DensePrepResult)`` pair.
     """
+    from dmap.depth.calibrate import SigmaCalibrator
     from dmap.depth.frozen import FrontEndSource, run_frozen_dense
     from dmap.depth.fusion import DepthFuser, FusionConfig
     from dmap.depth.scene import frozen_solver
@@ -367,14 +246,14 @@ def solve_frozen_rig_depth(
     source = FrontEndSource(output, preset=preset, device=device, solved=solved, scale=scale)
     active_solver = solver if solver is not None else frozen_solver(solved.camera_model, device)
     active_fuser = fuser if fuser is not None else DepthFuser(FusionConfig(visibility=visibility), time_stages=False)
-    calibrator: Any | None = _build_wide_angle_calibrator() if _needs_wide_angle_calibrator(solved) else None
     fs, res = run_frozen_dense(
         source,  # pyrefly: ignore  # bad-argument-type — upstream FrontEndSource.names property vs MatchSource protocol
         np.random.default_rng(0),
         solver=active_solver,
         views_per_solve=views_per_solve,
         device=device,
-        calibrator=calibrator,
+        # A studio rig with cameras 90 degrees apart (FORM-HOI) has no pair within DMap's own limit of 60 degrees.
+        calibrator=SigmaCalibrator(lone_view_cos=-0.5),
         fuser=active_fuser,
     )
     return fs, res
@@ -416,21 +295,11 @@ class DMapRigDepthPredictor(BaseRigDepthPredictor):
             raise ValueError(
                 "DMapRigDepthPredictor requires a CUDA GPU (DMap's matcher and projective fuser use Triton kernels)"
             )
-        from dsolve.compiler.kernel.backend import cuda_arch, prepare_lowering
-
-        from monopriors.models.multiview.dmap_refinement import CheckpointFiles, checkpoint_files
+        from monopriors.models.multiview.dmap_refinement import DMapFrontEnd
 
         self.config: DMapRigConfig = config or DMapRigConfig()
         self.device: torch.device = torch.device(device)
-        files: CheckpointFiles = checkpoint_files(local_files_only=self.config.local_files_only)
-        from dmap.matcher.weights import REGISTRY
-
-        self._links = tempfile.TemporaryDirectory(prefix="dmap-rig-weights-")
-        trunk: Path = Path(self._links.name) / REGISTRY["loopmap"].filename
-        trunk.symlink_to(files.trunk.resolve())
-        self._files: CheckpointFiles = replace(files, trunk=trunk)
-        self._models: dict[object, torch.nn.Module] = {}
-        prepare_lowering(cuda_arch(self.device))
+        self._front_end: DMapFrontEnd = DMapFrontEnd(local_files_only=self.config.local_files_only)
 
     def _dmap_config(self) -> Any:
         from dmap.config import Camera, Compute, Config, Matching
@@ -488,69 +357,29 @@ class DMapRigDepthPredictor(BaseRigDepthPredictor):
             images.detach().cpu().numpy() if isinstance(images, Tensor) else np.asarray(images, dtype=np.uint8)
         )
 
-        from dmap.pipeline.reconstruct import photo_headers
-        from dmap.pipeline.resolution import resolve_scene
-        from dmap.pipeline.scene import FrontEnd, fit_photos, load_front_end, run_front_end
+        from dmap.pipeline.scene import run_front_end
         from dsolve import Refused
 
-        from monopriors.models.multiview.dmap_refinement import (
-            LoopMapWithStart,
-            SceneGeometry,
-            unified_memory_mem_get_info,
-        )
-
-        dev_str: str = str(self.device)
-        with unified_memory_mem_get_info(self.device), tempfile.TemporaryDirectory(prefix="dmap-rig-photos-") as folder:
-            root: Path = Path(folder)
-            photos_dir: Path = root / "photos"
-            photos_dir.mkdir()
-            names: tuple[str, ...] = tuple(f"{index:06d}.bmp" for index in range(num_views))
-            for name, rgb in zip(names, rgb_np, strict=True):
-                Image.fromarray(rgb).save(photos_dir / name)
-
-            scene = resolve_scene(self._dmap_config(), photo_headers(photos_dir))
-            canvas_wh: tuple[int, int] = scene.photos.frame.details()["canvas_wh"]
-            held_bytes: int = sum(
-                tensor.nbytes for model in self._models.values() for tensor in (*model.parameters(), *model.buffers())
+        use_hr: bool = self.config.hr_refine
+        with self._front_end.scene(rgb_np, self._dmap_config()) as scene:
+            output, record = run_front_end(
+                scene.front_end,
+                scene.pipeline,
+                scene.folder / "photos",
+                "",
+                scene.folder / "init",
+                frame=scene.resolved.photos.frame,
+                dense=use_hr,
+                store_grid=not use_hr,
             )
-            pipeline = fit_photos(
-                scene.pipeline, LoopMapWithStart, [(num_views, canvas_wh)], None, dev_str, held_bytes=held_bytes
-            )
-            front_end: FrontEnd = load_front_end(
-                pipeline,
-                trunk_weights=self._files.trunk,
-                matcher_weights=self._files.matcher,
-                refiner_weights=self._files.refiner,
-                refiner_compile="fused",
-                device=dev_str,
-                trunk=f"{LoopMapWithStart.__module__}:{LoopMapWithStart.__name__}",
-                held=self._models,
-            )
-            trunk = front_end.trunk
-            assert isinstance(trunk, LoopMapWithStart)
-            try:
-                use_hr: bool = self.config.hr_refine
-                output, record = run_front_end(
-                    front_end,
-                    pipeline,
-                    photos_dir,
-                    "",
-                    root / "init",
-                    frame=scene.photos.frame,
-                    device=dev_str,
-                    dense=use_hr,
-                    store_grid=not use_hr,
-                )
-                assert trunk.start is not None
-                start: SceneGeometry = trunk.start
-            finally:
-                trunk.start = None
+            assert scene.trunk.start is not None
+            start: SceneGeometry = scene.trunk.start
 
-            dense_output = record.dense if (self.config.hr_refine and record.dense is not None) else output
+            dense_output = record.dense if (use_hr and record.dense is not None) else output
             scale_t: float = scale_from_camera_centers(fixed_world_T_cam, start.world_T_cam)
             size_wh: Float64[ndarray, "s 2"] = np.tile(np.array([[float(width), float(height)]], dtype=np.float64), (num_views, 1))
             solved = build_solved_cameras(
-                names=names,
+                names=tuple(scene.names),
                 fixed_world_T_cam=fixed_world_T_cam,
                 init_world_T_cam=start.world_T_cam,
                 intrinsics=fixed_k,
@@ -561,7 +390,6 @@ class DMapRigDepthPredictor(BaseRigDepthPredictor):
                     dense_output,
                     solved=solved,
                     scale=scale_t,
-                    device=dev_str,
                     views_per_solve=self.config.views_per_solve,
                     visibility=self.config.visibility,
                 )
@@ -647,12 +475,8 @@ class DMapRigDepthPredictor(BaseRigDepthPredictor):
 
     def unload(self) -> None:
         """Free loaded front-end models from GPU memory; the next call reloads them."""
-        self._models.clear()
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        self._front_end.unload()
 
     def close(self) -> None:
         """Release GPU memory and temporary checkpoint symlink folder."""
-        self.unload()
-        self._links.cleanup()
+        self._front_end.close()
