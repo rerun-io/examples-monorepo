@@ -54,20 +54,13 @@ class Plate:
     """Where the person was away for long enough, or only a speck is missing."""
 
 
-def _median(video: UInt8[Tensor, "k 3 h w"], away: Bool[Tensor, "k h w"]) -> Plate:
+def _plate(video: UInt8[Tensor, "k 3 h w"], away: Bool[Tensor, "k h w"], bright: bool = False) -> Plate:
+    """The median of the frames that show each pixel. ``bright``: a high value instead, so that a place that lies in the shadow for most of
+    the time counts as lit."""
     rows: list[Tensor] = []
     for top in range(0, video.shape[2], ROWS):
-        part: Float32[Tensor, "k 3 rows w"] = video[:, :, top : top + ROWS].float()
-        rows.append(part.masked_fill(~away[:, None, top : top + ROWS], math.nan).nanmedian(dim=0).values)
-    return Plate(torch.cat(rows, dim=1).nan_to_num(0).byte(), away.sum(dim=0) >= FEWEST)
-
-
-def _brighter(video: UInt8[Tensor, "k 3 h w"], away: Bool[Tensor, "k h w"]) -> Plate:
-    """The brightest quarter instead of the middle: a place that lies in the shadow for most of the time counts as lit."""
-    rows: list[Tensor] = []
-    for top in range(0, video.shape[2], ROWS):
-        part: Float32[Tensor, "k 3 rows w"] = video[:, :, top : top + ROWS].float()
-        rows.append(part.masked_fill(~away[:, None, top : top + ROWS], math.nan).nanquantile(0.85, dim=0))
+        part: Float32[Tensor, "k 3 rows w"] = video[:, :, top : top + ROWS].float().masked_fill(~away[:, None, top : top + ROWS], math.nan)
+        rows.append(part.nanquantile(0.85, dim=0) if bright else part.nanmedian(dim=0).values)
     return Plate(torch.cat(rows, dim=1).nan_to_num(0).byte(), away.sum(dim=0) >= FEWEST)
 
 
@@ -79,8 +72,8 @@ def clean_plate(video: UInt8[Tensor, "n 3 h w"], person: Bool[Tensor, "n h w"], 
     chosen: Tensor = torch.linspace(0, len(video) - 1, min(len(video), MOST)).round().long()
     frames, people = video[chosen], person[chosen]
     away: Bool[Tensor, "k h w"] = ~grown(people, margin)
-    lit: Bool[Tensor, "k h w"] = away & (shadow_of(frames, _brighter(frames, away), people) < 0.2)
-    first, second = _median(frames, away), _median(frames, lit)
+    lit: Bool[Tensor, "k h w"] = away & (shadow_of(frames, _plate(frames, away, bright=True), people) < 0.2)
+    first, second = _plate(frames, away), _plate(frames, lit)
     level: UInt8[Tensor, "3 h w"] = torch.where(second.seen, second.picture, first.picture)
     # The solved plate passes smoothly over places that nobody saw; for small ones that is good enough, and saves a model.
     labels, count = ndimage.label(~first.seen.numpy())
@@ -178,7 +171,6 @@ def fill_from_plate(
     person: Bool[Tensor, "n h w"],
     plate: Plate,
     keep: Bool[Tensor, "n h w"] | None = None,
-    shadows: bool = True,
 ) -> tuple[UInt8[Tensor, "n 3 h w"], Bool[Tensor, "n h w"]]:
     """Put the plate where the person and the shadow are, in the light of each frame.
 
@@ -187,7 +179,6 @@ def fill_from_plate(
         person: The mask as it came; it grows here as in :func:`h3_edit.remove.remove_person`.
         plate: From :func:`clean_plate`.
         keep: Other people, whose pixels stay.
-        shadows: Whether the shadow goes too.
 
     Returns:
         The frames, and what is left for H3: parts of the hole that no frame shows.
@@ -201,7 +192,7 @@ def fill_from_plate(
             continue
         picture: Float[Tensor, "3 h w"] = frame.float() / 255
         lit: Float[Tensor, "3 h w"] = _exposure(picture, plate, hole | others)
-        alpha: Float[Tensor, "h w"] = _shadow(picture, lit, plate.seen, hole, others) if shadows else torch.zeros(hole.shape)
+        alpha: Float[Tensor, "h w"] = _shadow(picture, lit, plate.seen, hole, others)
         alpha = torch.where(hole, 1.0, alpha) * (plate.seen & ~others)
         error: Float[Tensor, "3 h w"] = picture - lit
         valid: Tensor = ~hole & ~others & (alpha < 0.01) & plate.seen & (error.abs().amax(dim=0) < MAX_TONE)
@@ -222,13 +213,14 @@ def is_fixed(video: UInt8[Tensor, "n 3 h w"], person: Bool[Tensor, "n h w"]) -> 
 
     A clip that is too dark or too noisy to tell counts as moving, where H3 draws and nothing relies on the plate.
     """
-    chosen: list[int] = torch.linspace(0, len(video) - 1, min(len(video), 12)).round().long().tolist()
-    plate: Plate = _median(video[chosen], ~grown(person[chosen], GROW))
+    chosen: Tensor = torch.linspace(0, len(video) - 1, min(len(video), 12)).round().long()
+    frames, away = video[chosen], ~grown(person[chosen], GROW)
+    plate: Plate = _plate(frames, away)
     of_plate: Float[Tensor, "h w"] = _fine(plate.picture)
     most: float = 3 * float(of_plate[plate.seen].abs().mean()) if plate.seen.any() else 0.0  # so that the edge of a shadow does not outweigh the scene
     likeness: list[float] = []
-    for index in chosen:
-        fair: Bool[Tensor, "h w"] = ~grown(person[index : index + 1], GROW)[0] & plate.seen
-        ours, theirs = of_plate[fair].clamp(-most, most), _fine(video[index])[fair].clamp(-most, most)
+    for frame, shown in zip(frames, away, strict=True):
+        fair: Bool[Tensor, "h w"] = shown & plate.seen
+        ours, theirs = of_plate[fair].clamp(-most, most), _fine(frame)[fair].clamp(-most, most)
         likeness.append(float(ours @ theirs / (ours.norm() * theirs.norm()).clamp_min(1e-6)))
     return sorted(likeness)[len(likeness) // 2] > SAME_DETAIL

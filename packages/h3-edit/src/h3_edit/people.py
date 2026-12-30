@@ -29,8 +29,6 @@ class PeopleMasks:
     """Where the chosen people are."""
     others: Bool[Tensor, "n h w"]
     """Where everybody else is; a removal must not touch them."""
-    people: list[int]
-    """All numbers in these frames."""
 
 
 def blob_of(cell: pa.Scalar) -> bytes | None:
@@ -73,4 +71,4 @@ def read_people(layer: Path, camera: str, people: Collection[int] | None, first:
         if person not in present:
             raise ValueError(f"There is no person {person} in these frames; there are {', '.join(map(str, present)) or 'none'}.")
     chosen: Bool[Tensor, "n h w"] = torch.from_numpy(np.isin(ids, [person + 1 for person in wanted]))
-    return PeopleMasks(chosen, torch.from_numpy(ids > 0) & ~chosen, present)
+    return PeopleMasks(chosen, torch.from_numpy(ids > 0) & ~chosen)

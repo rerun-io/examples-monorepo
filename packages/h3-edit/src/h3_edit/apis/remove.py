@@ -1,4 +1,4 @@
-"""Remove a masked person from one video file: the run that the command line and the app share."""
+"""Remove a masked person from one video file: the command line."""
 
 import time
 from collections.abc import Iterator
@@ -15,9 +15,8 @@ from minimax_h3.layout import CLIP_FRAMES
 from simplecv.rerun_log_utils import RerunTyroConfig
 from torch import Tensor
 
-from h3_edit.models import Models
-from h3_edit.outpaint import OnStage, Part
-from h3_edit.parts import write_parts
+from h3_edit.models import Models, OnStage
+from h3_edit.parts import Part, gpu_parts, write_parts
 from h3_edit.people import PeopleMasks, read_people
 from h3_edit.plate import clean_plate, fill_from_plate, is_fixed
 from h3_edit.remove import remove_person
@@ -26,8 +25,6 @@ from h3_edit.video import Video, read_video
 
 View: TypeAlias = Literal["auto", "fixed", "moving"]
 """Whether the camera stands still; ``auto`` looks at the video."""
-MAX_FRAMES: int = 1500
-"""A minute at 24 fps."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,8 +61,8 @@ class RemoveConfig:
         if self.people is not None:
             return read_people(self.people, self.camera, self.person or None, self.first_frame, count)
         assert self.mask is not None
-        chosen: Bool[Tensor, "n h w"] = read_video(self.mask, MAX_FRAMES).frames.amax(dim=1) > 127
-        return PeopleMasks(chosen, torch.zeros_like(chosen), [0])
+        chosen: Bool[Tensor, "n h w"] = read_video(self.mask).frames.amax(dim=1) > 127
+        return PeopleMasks(chosen, torch.zeros_like(chosen))
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,7 +90,7 @@ def run(config: RemoveConfig, models: Models, on_stage: OnStage) -> Path:
         ValueError: If a video cannot be read or is too long, or the mask does not fit.
     """
     on_stage("Reading the video")
-    video: Video = read_video(config.video, MAX_FRAMES)
+    video: Video = read_video(config.video)
     height, width = video.frames.shape[2:]
     if width % 2 or height % 2:
         raise ValueError(f"The video is {width}x{height}; both sides must be even.")
@@ -107,14 +104,12 @@ def run(config: RemoveConfig, models: Models, on_stage: OnStage) -> Path:
     if config.view == "fixed" or (config.view == "auto" and is_fixed(frames, masks.chosen | masks.others)):
         on_stage("The camera stands still: taking the background from the other frames")
         frames, left = fill_from_plate(frames, masks.chosen, clean_plate(frames, masks.chosen | masks.others), keep=masks.others)
-    if not left.any():
-        parts: Iterator[Part] = (Part(start, frames[start : start + CLIP_FRAMES]) for start in range(0, len(frames), CLIP_FRAMES))
-        write_parts(parts, path, (width, height), video, config.video, on_stage, gpu=False)
-        return path
-    if not models.loaded:
-        on_stage("Loading the video model, only for the first video")
-    fetch("ref2va", [PERSON_REMOVER])
-    parts = remove_person(models.remover, frames, left, seed=config.seed, keep=masks.others, on_stage=on_stage)
+    parts: Iterator[Part] = (Part(start, frames[start : start + CLIP_FRAMES]) for start in range(0, len(frames), CLIP_FRAMES))
+    if left.any():
+        if not models.loaded:
+            on_stage("Loading the video model, only for the first video")
+        fetch("ref2va", [PERSON_REMOVER])
+        parts = gpu_parts(remove_person(models.remover, frames, left, seed=config.seed, keep=masks.others, on_stage=on_stage), on_stage)
     write_parts(parts, path, (width, height), video, config.video, on_stage)
     return path
 

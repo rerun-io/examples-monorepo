@@ -149,8 +149,3 @@ def test_windows_without_the_person_are_copied(calls: list[dict[str, Any]]) -> N
     assert len(calls) == 1  # only the last window
     assert calls[0]["conditions"][0] == (-17.0, 5)  # with the source before it as its history
     assert torch.equal(video[:50], source[:50])
-
-
-def test_a_mask_of_another_size_is_an_error() -> None:
-    with pytest.raises(ValueError, match="mask"):
-        next(remove_person(FakeH3(), torch.zeros(5, 3, 64, 64, dtype=torch.uint8), torch.zeros(4, 64, 64, dtype=torch.bool), seed=0))

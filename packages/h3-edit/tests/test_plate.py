@@ -203,6 +203,6 @@ def test_a_speck_needs_no_model(room: UInt8[Tensor, "3 h w"]) -> None:
     person[:, 12:14, 12:14] = True
     person[:, 40:90, 40:90] = True
     video = torch.where(person[:, None], 0, video)
-    filled, left = fill_from_plate(video, person, clean_plate(video, person, margin=1), shadows=False)
+    filled, left = fill_from_plate(video, person, clean_plate(video, person, margin=1))
     assert (filled[0].float() - room.float()).abs()[:, 12:14, 12:14].max() < 25
     assert not left[:, :30].any() and left[:, 41:89, 41:89].all()

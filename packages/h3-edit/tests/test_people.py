@@ -36,7 +36,6 @@ def layer(tmp_path: Path) -> Path:
 
 def test_one_person_and_the_others(layer: Path) -> None:
     masks: PeopleMasks = read_people(layer, CAMERA, [0], first=4, count=5)
-    assert masks.people == [0, 1]
     assert masks.chosen.shape == (5, 20, 40) and masks.chosen.sum(dim=(1, 2)).tolist() == [100] * 5
     assert masks.others.sum(dim=(1, 2)).tolist() == [0, 0, 100, 100, 100]
     assert masks.chosen[2, 5:15, 6:16].all()

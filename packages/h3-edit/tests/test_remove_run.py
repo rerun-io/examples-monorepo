@@ -14,7 +14,7 @@ from h3_edit import parts as parts_module
 from h3_edit.apis import remove as remove_api
 from h3_edit.apis.remove import RemoveConfig
 from h3_edit.models import Models
-from h3_edit.outpaint import Part
+from h3_edit.parts import Part
 from h3_edit.video import VideoWriter, read_video
 
 
@@ -63,6 +63,12 @@ def test_a_removal_reads_the_mask_and_writes_the_file(monkeypatch: pytest.Monkey
         path: Path = remove_api.run(config, Models(), lambda _line: None)
     assert read_video(path).frames.shape == (30, 3, 64, 96)
     assert seen[0].shape == (30, 64, 96) and seen[0][:, 16:48, 16:48].all() and seen[0].sum() == 30 * 32 * 32
+
+
+def test_a_mask_of_another_length_is_an_error(tmp_path: Path) -> None:
+    clip, mask = white_box(tmp_path / "in.mp4", 30, slice(0, 64)), white_box(tmp_path / "mask.mp4", 29, slice(16, 48))
+    with pytest.raises(ValueError, match="The mask has.*29"):
+        remove_api.run(RemoveConfig(clip, mask, output_dir=tmp_path), Models(), lambda _line: None)
 
 
 def test_a_fixed_camera_needs_no_model(tmp_path: Path) -> None:
