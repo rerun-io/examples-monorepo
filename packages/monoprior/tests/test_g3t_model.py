@@ -605,7 +605,7 @@ def test_vggt_backend_preserves_existing_up_estimation_and_common_contract(monke
     model = FakeVGGT()
     orientation_calls: list[tuple[str, str]] = []
 
-    def load_vggt(_model_class: type[VGGT], repo_id: str, *, local_files_only: bool) -> FakeVGGT:
+    def load_vggt(_model_class: type[VGGT], repo_id: str, *, revision: str, local_files_only: bool) -> FakeVGGT:
         assert repo_id == "facebook/VGGT-1B"
         assert local_files_only is True
         return model

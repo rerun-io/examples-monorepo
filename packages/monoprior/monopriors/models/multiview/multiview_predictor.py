@@ -45,6 +45,9 @@ LoopMapMemoryEfficient: TypeAlias = Literal["auto", "on", "offload", "low_vram",
 MULTIVIEW_MODEL_NAMES: tuple[str, ...] = get_args(MultiviewModelName)
 IMAGE_PREPROCESSING_MODES: tuple[str, ...] = get_args(ImagePreprocessingMode)
 
+GIB: int = 2**30
+VGGT_REPO_ID: str = "facebook/VGGT-1B"
+VGGT_CHECKPOINT_REVISION: str = "860abec7937da0a4c03c41d3c269c366e82abdf9"
 G3T_REPO_ID: str = "thatbrguy/g3t"
 G3T_CHECKPOINT_REVISION: str = "c55e91a04f1cbbad67359072536351201fd19e8b"
 LOOPMAP_REPO_ID: str = "facebook/loopmap"
@@ -154,12 +157,74 @@ class MultiviewPredictorKey:
     """The selected backend's own load-time settings (``MultiviewBackend.load_settings``)."""
 
 
+@contextmanager
+def _checkpoint_access(label: str, repo_id: str, revision: str) -> Generator[None]:
+    """Turn a failed checkpoint lookup into an error that names the checkpoint and the way out."""
+    from huggingface_hub.errors import LocalEntryNotFoundError, RepositoryNotFoundError
+
+    try:
+        yield
+    except (RepositoryNotFoundError, LocalEntryNotFoundError) as error:  # GatedRepoError is a RepositoryNotFoundError
+        raise CheckpointUnavailableError(
+            f"Could not load the {label} checkpoint {repo_id}@{revision[:7]}: "
+            "it is gated, or not in the local Hugging Face cache (offline or local_files_only). "
+            f"Request access at https://huggingface.co/{repo_id} if it asks for that, run `hf auth login`, and download it once. "
+            f"{OTHER_BACKEND_HINT}"
+        ) from error
+
+
+def _fetch_checkpoint(label: str, repo_id: str, revision: str, *, local_files_only: bool) -> None:
+    """Bring a checkpoint into the shared Hugging Face cache; a pinned one that is there needs no network."""
+    import huggingface_hub
+
+    with _checkpoint_access(label, repo_id, revision):
+        for filename in ("config.json", "model.safetensors"):
+            huggingface_hub.hf_hub_download(repo_id, filename, revision=revision, local_files_only=local_files_only)
+
+
 class MultiviewBackend(ABC):
-    """Model adapter that owns checkpoint loading, decoding, and world convention."""
+    """Model adapter that owns checkpoint loading, decoding, and world convention.
+
+    The class states what a consumer has to know to offer the model and to share a GPU with it, so no consumer needs to
+    know which backend it holds.
+    """
+
+    label: ClassVar[str]
+    """Display name."""
+    metric: ClassVar[bool] = False
+    """Whether depth and camera positions are in metres; otherwise the scene's scale is arbitrary."""
+    gpu_peaks_gib: ClassVar[dict[int, float]]
+    """Measured peak of the GPU memory that PyTorch reserves, weights included, by number of photos (3:4 photos, RTX 5090)."""
+
+    @classmethod
+    def gpu_bytes(cls, num_photos: int) -> int:
+        """Free GPU memory to have before a run on ``num_photos``, weights included: the measured peak and a tenth more.
+
+        Between two measured numbers of photos the peak is interpolated; above the largest one it keeps growing at the last rate.
+        """
+        counts: list[int] = sorted(cls.gpu_peaks_gib)
+        peaks: list[float] = [cls.gpu_peaks_gib[count] for count in counts]
+        peak: float = float(np.interp(num_photos, counts, peaks))
+        if num_photos > counts[-1]:
+            peak += (num_photos - counts[-1]) * (peaks[-1] - peaks[-2]) / (counts[-1] - counts[-2])
+        return round(1.1 * peak * GIB)
+
+    @classmethod
+    @abstractmethod
+    def fetch_weights(cls, *, local_files_only: bool = False) -> None:
+        """Bring the checkpoints into the shared caches without loading them.
+
+        Raises:
+            CheckpointUnavailableError: When a checkpoint is gated, or neither cached nor reachable.
+        """
 
     @abstractmethod
     def __init__(self, config: "MultiviewPredictorConfig") -> None:
         """Load the model that ``config`` selects."""
+
+    @abstractmethod
+    def to(self, device: Literal["cuda", "cpu"]) -> None:
+        """Leave the GPU ("cpu") and come back ("cuda"); a backend that cannot wait on the CPU drops its models and loads them in its next run."""
 
     @classmethod
     def load_settings(cls, config: "MultiviewPredictorConfig") -> Hashable:
@@ -198,9 +263,9 @@ class MultiviewBackend(ABC):
         )
         return oriented_world_T_cam_b34
 
-    @abstractmethod
     def close(self) -> None:
-        """Release model-owned accelerator memory."""
+        """Release model-owned accelerator memory for good."""
+        self.to("cpu")
 
 
 class ResizedBatchBackend(MultiviewBackend):
@@ -353,12 +418,20 @@ def _camera_extrinsics_from_world_poses(
 class VGGTBackend(ResizedBatchBackend):
     """VGGT adapter that estimates up from cameras and returns the common contract."""
 
+    label = "VGGT"
+    gpu_peaks_gib = {2: 9.0, 4: 10.6, 8: 14.5, 30: 21.2}
+
+    @classmethod
+    def fetch_weights(cls, *, local_files_only: bool = False) -> None:
+        _fetch_checkpoint(cls.label, VGGT_REPO_ID, VGGT_CHECKPOINT_REVISION, local_files_only=local_files_only)
+
     def __init__(self, config: MultiviewPredictorConfig) -> None:
         self.device: Literal["cuda", "cpu"] = config.device
         self.dtype: torch.dtype = _inference_dtype(config.device)
-        self.model: VGGT = VGGT.from_pretrained(
-            "facebook/VGGT-1B", local_files_only=config.local_files_only
-        ).to(config.device)
+        with _checkpoint_access(self.label, VGGT_REPO_ID, VGGT_CHECKPOINT_REVISION):
+            self.model: VGGT = VGGT.from_pretrained(
+                VGGT_REPO_ID, revision=VGGT_CHECKPOINT_REVISION, local_files_only=config.local_files_only
+            ).to(config.device)
         self.model.eval()
 
     def _run_and_decode(
@@ -380,12 +453,19 @@ class VGGTBackend(ResizedBatchBackend):
             intrinsics=intrinsic_b33,
         )
 
-    def close(self) -> None:
-        self.model.cpu()
+    def to(self, device: Literal["cuda", "cpu"]) -> None:
+        self.model.to(device)
 
 
 class G3TBackend(ResizedBatchBackend):
     """G3T adapter that preserves predicted gravity and normalizes it to +Z up."""
+
+    label = "G3T"
+    gpu_peaks_gib = {2: 7.0, 4: 8.5, 8: 11.8, 30: 18.3}
+
+    @classmethod
+    def fetch_weights(cls, *, local_files_only: bool = False) -> None:
+        _fetch_checkpoint(cls.label, G3T_REPO_ID, G3T_CHECKPOINT_REVISION, local_files_only=local_files_only)
 
     @classmethod
     def load_settings(cls, config: "MultiviewPredictorConfig") -> Hashable:
@@ -395,11 +475,12 @@ class G3TBackend(ResizedBatchBackend):
     def __init__(self, config: MultiviewPredictorConfig) -> None:
         self.device: Literal["cuda", "cpu"] = config.device
         self.dtype: torch.dtype = _inference_dtype(config.device)
-        self.model: G3T = G3T.from_pretrained(
-            G3T_REPO_ID,
-            revision=G3T_CHECKPOINT_REVISION,
-            local_files_only=config.local_files_only,
-        ).to(config.device)
+        with _checkpoint_access(self.label, G3T_REPO_ID, G3T_CHECKPOINT_REVISION):
+            self.model: G3T = G3T.from_pretrained(
+                G3T_REPO_ID,
+                revision=G3T_CHECKPOINT_REVISION,
+                local_files_only=config.local_files_only,
+            ).to(config.device)
         self.model.eval()
         self._compiled_model: Callable[[Tensor], dict[str, Tensor]] | None = None
         self._warmed_input_shapes: set[tuple[int, int, int]] = set()
@@ -470,8 +551,8 @@ class G3TBackend(ResizedBatchBackend):
         )
         return canonical_world_T_cam_b34
 
-    def close(self) -> None:
-        self.model.cpu()
+    def to(self, device: Literal["cuda", "cpu"]) -> None:
+        self.model.to(device)
 
 
 class LoopMapBackend(ResizedBatchBackend):
@@ -481,8 +562,14 @@ class LoopMapBackend(ResizedBatchBackend):
     masks depth edges instead.
     """
 
+    label = "LoopMap"
+    gpu_peaks_gib = {2: 2.3, 4: 2.8, 8: 3.6, 30: 4.8}
     input_size: ClassVar[int] = 512
     patch_size: ClassVar[int] = 16
+
+    @classmethod
+    def fetch_weights(cls, *, local_files_only: bool = False) -> None:
+        _fetch_checkpoint(cls.label, LOOPMAP_REPO_ID, LOOPMAP_CHECKPOINT_REVISION, local_files_only=local_files_only)
 
     @classmethod
     def load_settings(cls, config: "MultiviewPredictorConfig") -> Hashable:
@@ -491,10 +578,9 @@ class LoopMapBackend(ResizedBatchBackend):
 
     def __init__(self, config: MultiviewPredictorConfig) -> None:
         # Imported here so environments without LoopMap (exo-calib, vistadream) still import this module.
-        from huggingface_hub.errors import LocalEntryNotFoundError, RepositoryNotFoundError
         from loopmap import AcceleratedInference, LoopMapper
 
-        try:
+        with _checkpoint_access(self.label, LOOPMAP_REPO_ID, LOOPMAP_CHECKPOINT_REVISION):
             self.mapper: LoopMapper = LoopMapper.from_pretrained(
                 LOOPMAP_REPO_ID,
                 revision=LOOPMAP_CHECKPOINT_REVISION,
@@ -503,13 +589,6 @@ class LoopMapBackend(ResizedBatchBackend):
                 accelerate=config.loopmap.accelerate,
                 memory_efficient=config.loopmap.memory_efficient,
             )
-        except (RepositoryNotFoundError, LocalEntryNotFoundError) as error:  # GatedRepoError is a RepositoryNotFoundError
-            raise CheckpointUnavailableError(
-                f"Could not load the LoopMap checkpoint {LOOPMAP_REPO_ID}@{LOOPMAP_CHECKPOINT_REVISION[:7]}: "
-                "it is gated, or not in the local Hugging Face cache (offline or local_files_only). "
-                f"Request access at https://huggingface.co/{LOOPMAP_REPO_ID}, run `hf auth login`, and download it once. "
-                f"{OTHER_BACKEND_HINT}"
-            ) from error
         # LoopMapper resolves "auto" at construction and keeps the result on its model.
         accelerated: object = getattr(self.mapper.model, "accelerated_inference", None)
         resolved_backend: str = accelerated.backend if isinstance(accelerated, AcceleratedInference) else "off"
@@ -558,9 +637,9 @@ class LoopMapBackend(ResizedBatchBackend):
             valid_mask=rearrange(valid_mask, "num_cams h w -> 1 num_cams h w"),
         )
 
-    def close(self) -> None:
-        # LoopMapper has no public release call; moving its model off the GPU is what VGGT and G3T do too.
-        self.mapper.model.cpu()
+    def to(self, device: Literal["cuda", "cpu"]) -> None:
+        # LoopMapper has no public call for this; moving its model is what VGGT and G3T do too.
+        self.mapper.model.to(device)
 
 
 def refinement_note(mv_preds: list[MultiviewPred]) -> str:
@@ -569,6 +648,28 @@ def refinement_note(mv_preds: list[MultiviewPred]) -> str:
         return f"LoopMap only: {mv_preds[0].loopmap_only}."
     left_out: list[str] = [f"camera_{index} (photo {index + 1})" for index, mv_pred in enumerate(mv_preds) if mv_pred.camera_refined is False]
     return f"DMap could not link {', '.join(left_out)} to the other photos: not refined, LoopMap's camera is kept." if left_out else ""
+
+
+@contextmanager
+def _dmap_access() -> Generator[None]:
+    """Turn a missing DMap, or one of its checkpoints that is missing, into an error that names the way out."""
+    from urllib.error import URLError
+
+    from huggingface_hub.errors import RepositoryNotFoundError
+
+    try:
+        yield
+    except ModuleNotFoundError as error:
+        if error.name != "dmap":
+            raise
+        raise BackendUnavailableError("The dmap backend is not installed in this environment: use loopmap.") from error
+    except (RepositoryNotFoundError, FileNotFoundError, URLError) as error:  # LocalEntryNotFoundError is a FileNotFoundError
+        raise CheckpointUnavailableError(
+            f"Could not load the checkpoints of the dmap backend: {error} "
+            "If it is one of DMap's, loopmap works without it: --predictor-config.model-name loopmap. "
+            f"If it is LoopMap's ({LOOPMAP_REPO_ID}), it is gated: request access on Hugging Face and run `hf auth login`. "
+            f"{OTHER_BACKEND_HINT}"
+        ) from error
 
 
 class DMapBackend(MultiviewBackend):
@@ -581,34 +682,31 @@ class DMapBackend(MultiviewBackend):
     the two is loaded at a time: a GPU that is too small for DMap must still hold LoopMap.
     """
 
+    label = "LoopMap + DMap"
+    gpu_peaks_gib = {2: 6.5, 4: 8.3, 8: 9.2, 30: 10.3}
+
+    @classmethod
+    def fetch_weights(cls, *, local_files_only: bool = False) -> None:
+        with _dmap_access():
+            from monopriors.models.multiview.dmap_refinement import checkpoint_files
+
+            checkpoint_files(local_files_only=local_files_only)
+
     @classmethod
     def load_settings(cls, config: "MultiviewPredictorConfig") -> Hashable:
         """LoopMap's own, for the sets that DMap cannot refine."""
         return LoopMapBackend.load_settings(config)
 
     def __init__(self, config: MultiviewPredictorConfig) -> None:
-        from huggingface_hub.errors import RepositoryNotFoundError
-
         if config.device != "cuda" or not torch.cuda.is_available():
             raise BackendUnavailableError(
                 "The dmap backend needs a CUDA GPU: DMap's matcher exists only as Triton kernels. "
                 "Use loopmap: --predictor-config.model-name loopmap."
             )
-        try:
+        with _dmap_access():
             from monopriors.models.multiview import dmap_refinement
-        except ModuleNotFoundError as error:
-            if error.name != "dmap":
-                raise
-            raise ModuleNotFoundError("The dmap backend is installed only in the monoprior environments: use loopmap.", name="dmap") from error
-        try:
+
             self.refiner: dmap_refinement.DMapRefiner = dmap_refinement.DMapRefiner(local_files_only=config.local_files_only)
-        except (RepositoryNotFoundError, FileNotFoundError) as error:  # as in LoopMapBackend; LocalEntryNotFoundError is a FileNotFoundError
-            raise CheckpointUnavailableError(
-                f"Could not load the checkpoints of the dmap backend: {error} "
-                "If it is one of DMap's, loopmap works without it: --predictor-config.model-name loopmap. "
-                f"If it is LoopMap's ({LOOPMAP_REPO_ID}), it is gated: request access on Hugging Face and run `hf auth login`. "
-                f"{OTHER_BACKEND_HINT}"
-            ) from error
         self._loopmap: LoopMapBackend | None = None
         """LoopMap alone, while the last set was one that DMap could not refine."""
 
@@ -683,6 +781,12 @@ class DMapBackend(MultiviewBackend):
             mv_pred.loopmap_only = scene.loopmap_only
         return mv_preds
 
+    def to(self, device: Literal["cuda", "cpu"]) -> None:
+        """DMap picks its memory settings from the photos and the free GPU memory, so its models load again in the next run."""
+        if device == "cpu":
+            self._loopmap = None
+            self.refiner.unload()
+
     def close(self) -> None:
         self._loopmap = None
         self.refiner.close()
@@ -720,6 +824,10 @@ class MultiviewPredictor:
             center_method=center_method,
             config=self.config,
         )
+
+    def to(self, device: Literal["cuda", "cpu"]) -> None:
+        """Leave the GPU ("cpu") between runs, or come back to it ("cuda") before the next one."""
+        self.backend.to(device)
 
     def close(self) -> None:
         """Release this predictor's backend resources."""

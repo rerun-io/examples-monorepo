@@ -130,8 +130,8 @@ def test_the_page_says_that_the_model_loads_and_then_that_it_runs(monkeypatch: p
 
     first, second = ([str(status) for _, status in load_with_status(config, num_photos=3)] for _ in range(2))
 
-    assert first == ["Loading the model: dmap…", "Running dmap on 3 photos…"]
-    assert second == ["Running dmap on 3 photos…"]
+    assert first == ["Loading the model: LoopMap + DMap…", "Running LoopMap + DMap on 3 photos…"]
+    assert second == ["Running LoopMap + DMap on 3 photos…"]
 
 
 def test_a_model_that_does_not_load_says_why(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -164,5 +164,5 @@ def test_a_run_of_the_geometry_app_ends_with_the_scene(monkeypatch: pytest.Monke
 
     pieces, statuses = zip(*multiview_geometry_ui.multiview_geometry_fn(uuid.uuid4(), request), strict=True)
 
-    assert statuses == ("Loading the model: dmap…", "Running dmap on 2 photos…", "Multiview geometry complete")
+    assert statuses == ("Loading the model: LoopMap + DMap…", "Running LoopMap + DMap on 2 photos…", "Multiview geometry complete")
     assert isinstance(pieces[-1], bytes) and len(pieces[-1]) < 12_000_000

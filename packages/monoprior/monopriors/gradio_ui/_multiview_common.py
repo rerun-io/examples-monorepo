@@ -6,6 +6,7 @@ from typing import Final
 import gradio as gr
 
 from monopriors.models.multiview.multiview_predictor import (
+    BACKENDS,
     MULTIVIEW_MODEL_NAMES,
     ImagePreprocessingMode,
     MultiviewModelName,
@@ -13,6 +14,8 @@ from monopriors.models.multiview.multiview_predictor import (
     is_multiview_model_name,
 )
 
+MULTIVIEW_CHOICES: Final[list[tuple[str, str]]] = [(backend.label, name) for name, backend in BACKENDS.items()]
+"""Label and value of each model in the apps' dropdown."""
 MULTIVIEW_EXAMPLE_SCENES: Final[tuple[tuple[str, str], ...]] = (
     ("car_landscape_12", "Car landscape"),
     ("bench", "Bench"),
