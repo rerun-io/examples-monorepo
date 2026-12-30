@@ -34,17 +34,18 @@ Loading needs 90 GB of free RAM; a run needs 26 GB of free GPU memory.
 1. The clean plate is the median of the frames in which the person is away. A second pass leaves their shadows out.
 2. The plate fills the mask, in the light of each frame. Near the person, pixels that are darker than the plate in the same
    colour are shadow, and the plate replaces them too, with soft edges.
-3. H3 draws only what no frame shows, if that is more than a speck.
+3. H3 draws only what hardly any frame shows (fewer than 5 of up to 150 frames), if that is more than a speck. So a clip of less than
+   5 frames always needs H3.
 
 **A camera that moves** (`remove.py`):
 
-1. The mask grows by 5 pixels, and the person turns pure green.
+1. The mask grows by 5 pixels of the picture that H3 draws (15 pixels of a 4K video, which is drawn smaller), and the person turns pure green.
 2. H3's Ref2VA transformer with akatz-ai's person-remover LoRA draws windows of 22 frames. A later window sees the last
    18 finished frames.
 3. Only the pixels in the grown mask change. A window without the person is a copy. Shadows stay, unless the mask covers them.
 
 `--view` overrides the check for a fixed camera. People who are not chosen keep their pixels. What a person carries stays,
-unless the mask covers it. The sound stays as it is.
+unless the mask covers it. As with outpainting, the file is encoded again: H.264 (CRF 14) and AAC sound.
 
 ## Limits
 

@@ -53,6 +53,14 @@ def test_a_large_video_is_made_smaller() -> None:
     assert work.inner_width / work.inner_height == pytest.approx(16 / 9, rel=0.003)
 
 
+@pytest.mark.parametrize("size", [(640, 16), (16, 640), (60000, 40)])
+def test_a_video_that_is_too_narrow_is_refused(size: tuple[int, int]) -> None:
+    """Its mirrored border would be wider than itself."""
+    with pytest.raises(ValueError, match="narrow"):
+        work_size(size)
+    assert work_size((640, 32)).height == 32
+
+
 def test_a_smooth_error_is_continued_into_the_hole() -> None:
     ys, xs = torch.meshgrid(torch.linspace(0, 1, 96), torch.linspace(0, 1, 128), indexing="ij")
     error: torch.Tensor = (0.07 * xs - 0.03 * ys)[None, None].expand(1, 3, -1, -1)

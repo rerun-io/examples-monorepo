@@ -60,9 +60,15 @@ class WorkSize:
 
 
 def work_size(size: tuple[int, int], max_pixels: int = MAX_PIXELS) -> WorkSize:
-    """The video's own size where it fits, else a smaller one; filled up to whole tokens."""
+    """The video's own size where it fits, else a smaller one; filled up to whole tokens.
+
+    Raises:
+        ValueError: If one side is less than a token.
+    """
     scale: float = min(1.0, math.sqrt(max_pixels / (size[0] * size[1])))
     width, height = round(size[0] * scale), round(size[1] * scale)
+    if min(width, height) < TOKEN:
+        raise ValueError(f"The video is too narrow for H3: {size[0]}x{size[1]}; it would be drawn at {width}x{height}, and a side needs {TOKEN} pixels.")
     return WorkSize(-(-width // TOKEN) * TOKEN, -(-height // TOKEN) * TOKEN, width, height)
 
 
