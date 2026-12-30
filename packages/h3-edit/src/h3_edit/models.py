@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import IO, Self
+from typing import IO, Self, TypeAlias
 
 import torch
 from minimax_h3.download import FL2V_TURBO, Snapshot, h3_files, lora_path
@@ -16,6 +16,8 @@ from minimax_h3.model import H3
 from minimax_h3.weights import Lora, Task
 from trtkit.streaming import release_pinned
 
+OnStage: TypeAlias = Callable[[str], None]
+"""Called with one line at the start of every stage and step; what it raises ends the run."""
 GPU_NEED_GB: float = 26.0
 """Free GPU memory that a run needs."""
 
@@ -37,18 +39,6 @@ def free_gpu_gb() -> float:
     return (torch.cuda.mem_get_info()[0] + torch.cuda.memory_reserved() - torch.cuda.memory_allocated()) / 2**30
 
 
-def require_free_gpu(free_gb: float) -> None:
-    """Stop with one clear line, before anything is loaded.
-
-    Raises:
-        GpuBusyError: If a run does not fit.
-    """
-    if free_gb < GPU_NEED_GB:
-        raise GpuBusyError(
-            f"The GPU is too full: this run needs {GPU_NEED_GB:.0f} GB and {free_gb:.1f} GB are free. Close other GPU programs and try again."
-        )
-
-
 def require_free_ram() -> None:
     """Stop with one clear line before the models are loaded.
 
@@ -67,7 +57,7 @@ def free_gpu() -> None:
 
 
 @contextmanager
-def gpu_turn(on_stage: Callable[[str], None]) -> Generator[None]:
+def gpu_turn(on_stage: OnStage) -> Generator[None]:
     """Hold the lock file ``$H3_GPU_LOCK`` for one window, if it is set: programs that share the card take turns with it.
 
     Between two windows all models are in RAM, so another program gets a free GPU.

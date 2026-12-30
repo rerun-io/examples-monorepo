@@ -64,34 +64,19 @@ def last(updates: Iterator[Any]) -> Any:
     return list(updates)[-1]
 
 
-def test_a_finished_run_gives_the_file(clip: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, folders: AppFiles) -> None:
-    result: Path = tmp_path / "result.mp4"
-    monkeypatch.setattr(module, "run", lambda config, models, on_stage: result)
-    result.write_bytes(b"made up")
-    values: list[Any] = [update[2].get("value") for update in run_app(clip, *SETTINGS, request=PAGE)]
-    (shown,) = [Path(value) for value in values if value]
-    assert shown.read_bytes() == b"made up" and shown.name == "result.mp4"
-    assert shown.is_relative_to(folders.cache)  # Gradio shows no other file, and the folder of the results stays closed
+def test_a_finished_run_gives_the_file(clip: str, monkeypatch: pytest.MonkeyPatch, folders: AppFiles) -> None:
+    """The result stays in a private folder of its own; the page gets a copy, because Gradio shows files of its cache only."""
 
-
-def test_a_result_gets_a_private_folder_of_its_own(clip: str, monkeypatch: pytest.MonkeyPatch, folders: AppFiles) -> None:
     def fake(config: Any, _models: Any, _on_stage: Any) -> Path:
         (config.output_dir / "video.mp4").write_bytes(b"made up")
         return config.output_dir / "video.mp4"
 
     monkeypatch.setattr(module, "run", fake)
-    list(run_app(clip, *SETTINGS, request=PAGE))
+    values: list[Any] = [update[2].get("value") for update in run_app(clip, *SETTINGS, request=PAGE)]
+    (shown,) = [Path(value) for value in values if value]
+    assert shown.read_bytes() == b"made up" and shown.name == "video.mp4" and shown.is_relative_to(folders.cache)
     (run,) = folders.results.iterdir()
     assert (run / "video.mp4").is_file() and run.stat().st_mode & 0o777 == 0o700 and folders.results.stat().st_mode & 0o777 == 0o700
-
-
-def test_a_run_without_a_result_leaves_no_folder(clip: str, monkeypatch: pytest.MonkeyPatch, folders: AppFiles) -> None:
-    def broken(*_: Any) -> Path:
-        raise ValueError("no good")
-
-    monkeypatch.setattr(module, "run", broken)
-    list(run_app(clip, *SETTINGS, request=PAGE))
-    assert not list(folders.results.iterdir())
 
 
 def test_an_upload_that_is_gone_is_said_in_words(tmp_path: Path) -> None:
@@ -100,12 +85,13 @@ def test_an_upload_that_is_gone_is_said_in_words(tmp_path: Path) -> None:
     assert "again" in show_plan(gone, *SETTINGS)[1] and "again" in last(run_app(gone, *SETTINGS, request=PAGE))[1]
 
 
-def test_an_error_reaches_the_page(clip: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_an_error_reaches_the_page_and_leaves_no_folder(clip: str, monkeypatch: pytest.MonkeyPatch, folders: AppFiles) -> None:
     def broken(*_: Any) -> Path:
         raise ValueError("no good")
 
     monkeypatch.setattr(module, "run", broken)
     assert "no good" in last(run_app(clip, *SETTINGS, request=PAGE))[1]
+    assert not list(folders.results.iterdir())
 
 
 def test_stop_ends_the_run_of_its_own_page_only(clip: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -160,20 +146,17 @@ def test_a_run_that_cannot_start_is_not_counted_as_open(clip: str, monkeypatch: 
 
 def test_a_closed_page_does_not_keep_the_models_in_the_ram(clip: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """The step that still runs can take longer than the wait for the release; so the wait begins again when the worker ends."""
-    going_on, waits = threading.Event(), []
+    going_on, ended, waits = threading.Event(), threading.Event(), []
 
     def long_step(*_: Any) -> Path:
         going_on.wait(10)
         raise ValueError("ended")
 
     monkeypatch.setattr(module, "run", long_step)
-    monkeypatch.setattr(module, "release_when_idle", lambda: waits.append(module.SLOT.lock.locked()))
+    monkeypatch.setattr(module, "release_when_idle", lambda: (waits.append(module.SLOT.lock.locked()), going_on.is_set() and ended.set()))
     updates = run_app(clip, *SETTINGS, request=PAGE)
     next(updates)
     updates.close()
     assert waits == [True]
     going_on.set()
-    for thread in threading.enumerate():
-        if thread.name.startswith("h3-edit-2"):
-            thread.join(10)
-    assert waits == [True, False]
+    assert ended.wait(10) and waits == [True, False]

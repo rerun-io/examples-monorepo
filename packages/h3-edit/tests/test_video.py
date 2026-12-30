@@ -30,9 +30,10 @@ def test_a_video_is_all_its_frames(clip: Path) -> None:
     assert video.fps == pytest.approx(30.0, abs=1e-3)
 
 
-def test_too_long_a_video_is_refused_before_it_is_read(clip: Path) -> None:
+def test_too_long_a_video_is_refused_before_it_is_read(clip: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("h3_edit.video.MAX_FRAMES", 59)
     with pytest.raises(ValueError, match="60 frames"):
-        read_video(clip, max_frames=59)
+        read_video(clip)
 
 
 def test_a_video_too_large_for_the_ram_is_refused_before_it_is_read(clip: Path, monkeypatch: pytest.MonkeyPatch) -> None:

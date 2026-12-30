@@ -15,7 +15,7 @@ GROUND: int = 46
 
 def preview(frame: UInt8[Tensor, "3 h w"], margins: Margins) -> UInt8[ndarray, "th tw 3"]:
     """The first frame at its place in the result; the part to draw is hatched."""
-    height, width = frame.shape[1] + margins.top + margins.bottom, frame.shape[2] + margins.left + margins.right
+    width, height = margins.around((frame.shape[2], frame.shape[1]))
     scale: float = min(1.0, LONGEST_SIDE / max(height, width))
     ys, xs = torch.meshgrid(torch.arange(max(1, round(height * scale))), torch.arange(max(1, round(width * scale))), indexing="ij")
     picture: UInt8[Tensor, "th tw 3"] = (GROUND + 14 * ((xs + ys) % 16 < 8)).byte()[:, :, None].repeat(1, 1, 3)

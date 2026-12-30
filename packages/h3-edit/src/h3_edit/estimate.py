@@ -2,13 +2,11 @@
 
 import math
 
-from minimax_h3.layout import whole_frames
+from minimax_h3.layout import CELL, CLIP_FRAMES, CLIP_TOKENS, PATCH
 
-from h3_edit.canvas import Canvas
-from h3_edit.outpaint import Settings
-from h3_edit.windows import Window, plan_windows, window_frames
+from h3_edit.outpaint import Plan
 
-ROWS_PER_FRAME: float = 5 / 17 / 4
+ROWS_PER_FRAME: float = CLIP_TOKENS / CLIP_FRAMES / PATCH**2
 """Tokens per cell of the canvas and frame."""
 TEXT_ROWS: int = 1000
 """About what the prompt and its picture need."""
@@ -20,17 +18,16 @@ VAE_SECONDS: float = 1.6e-7
 """Seconds per pixel to encode or decode."""
 
 
-def run_seconds(canvas: Canvas, frames: int, settings: Settings) -> tuple[int, float]:
-    """The number of windows and the seconds of a run, with the models loaded."""
-    cells: int = canvas.width * canvas.height
-    count: int = whole_frames(frames)
-    windows: list[Window] = plan_windows(count, settings.window or window_frames(cells), settings.stride)
-    seconds: float = VAE_SECONDS * count * canvas.source_width * canvas.source_height * 256
-    for window in windows:
+def run_seconds(plan: Plan, steps: int) -> float:
+    """The seconds of a run, with the models loaded."""
+    cells: int = plan.canvas.width * plan.canvas.height
+    count: int = plan.windows[-1].start + plan.windows[-1].frames
+    seconds: float = VAE_SECONDS * count * plan.canvas.source_width * plan.canvas.source_height * CELL**2
+    for window in plan.windows:
         rows: float = window.frames * cells * ROWS_PER_FRAME + TEXT_ROWS
-        new: int = window.frames - window.first_new_token * 17 // 5
-        seconds += len(settings.steps) * (LINEAR_SECONDS * rows + SQUARE_SECONDS * rows**2) + 2 * VAE_SECONDS * new * cells * 256 + 2
-    return len(windows), seconds
+        new: int = window.frames - window.first_new_token * CLIP_FRAMES // CLIP_TOKENS
+        seconds += steps * (LINEAR_SECONDS * rows + SQUARE_SECONDS * rows**2) + 2 * VAE_SECONDS * new * cells * CELL**2 + 2
+    return seconds
 
 
 def spoken(seconds: float) -> str:

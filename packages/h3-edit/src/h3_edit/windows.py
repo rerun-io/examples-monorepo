@@ -47,19 +47,14 @@ def window_frames(cells: int) -> int:
     raise ValueError(f"A picture of {cells * CELL**2 / 1e6:.1f} megapixels is too large for H3.")
 
 
-def plan_windows(frames: int, window: int, stride: int | None = None) -> list[Window]:
-    """Cover ``frames`` (17n + 5) with windows that move on by ``stride`` frames; the last one ends with the video.
+def plan_windows(frames: int, window: int) -> list[Window]:
+    """Cover ``frames`` (17n + 5) with windows.
 
-    Without a ``stride`` they overlap by :data:`OVERLAP` frames, the last two by more, because the last one ends with the video. Few windows are better: each one is another generation.
-
-    Raises:
-        ValueError: If ``stride`` is not a multiple of 17 or leaves no overlap.
+    They overlap by :data:`OVERLAP` frames, the last two by more, because the last one ends with the video. Few windows are better: each one
+    is another generation.
     """
-    stride = window - OVERLAP if stride is None else stride
-    if stride % CLIP_FRAMES or not 0 < stride <= window - 5:
-        raise ValueError(f"A stride is a multiple of {CLIP_FRAMES} and at most the window less 5 frames, not {stride} for {window}.")
     length: int = min(window, frames)
-    starts: list[int] = sorted({*range(0, frames - length + 1, stride), frames - length})
+    starts: list[int] = sorted({*range(0, frames - length + 1, window - OVERLAP), frames - length})
     windows: list[Window] = []
     done: int = 0
     for start in starts:

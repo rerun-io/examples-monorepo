@@ -9,8 +9,7 @@ import torch
 
 from h3_edit import parts as module
 from h3_edit.models import GpuBusyError
-from h3_edit.outpaint import Part
-from h3_edit.parts import write_parts
+from h3_edit.parts import Part, gpu_parts, write_parts
 from h3_edit.video import Video, read_video
 
 FRAMES: torch.Tensor = torch.full((30, 3, 48, 64), 90, dtype=torch.uint8)
@@ -26,7 +25,7 @@ def write(path: Path, free: list[float], lines: list[str]) -> None:
     with pytest.MonkeyPatch.context() as patch, rr.RecordingStream("test"):
         patch.setattr(module, "free_gpu_gb", lambda: free.pop(0) if len(free) > 1 else free[0])
         patch.setattr(module, "RETRY_SECONDS", 0.01)
-        write_parts(drawn(), path, (64, 48), Video(FRAMES, 24.0), path, lines.append)
+        write_parts(gpu_parts(drawn(), lines.append), path, (64, 48), Video(FRAMES, 24.0), path, lines.append)
 
 
 @pytest.fixture(autouse=True)

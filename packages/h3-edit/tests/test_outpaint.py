@@ -9,12 +9,14 @@ from typing import Any
 import pytest
 import torch
 from minimax_h3.denoise import Prompt
-from minimax_h3.layout import Condition, video_length
+from minimax_h3.layout import video_length
 from minimax_h3.model import H3
 
 from h3_edit import outpaint as module
-from h3_edit.canvas import Margins
-from h3_edit.outpaint import Part, Settings, observed_tokens, outpaint
+from h3_edit.canvas import Margins, fit_canvas
+from h3_edit.outpaint import Plan, observed_tokens, outpaint
+from h3_edit.parts import Part
+from h3_edit.windows import plan_windows
 
 
 class FakeVae:
@@ -58,8 +60,9 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     """H3 draws mid grey everywhere, and keeps what it must keep."""
     seen: list[dict[str, Any]] = []
 
-    def fake(_transformer: None, _prompt: Prompt, conditions: list[Condition], frames: int, noise: Any, _steps: Any, known: Any, on_step: Any) -> Any:
-        seen.append({"conditions": conditions, "frames": frames, "known": known, "noise": noise})
+    def fake(_transformer: None, _prompt: Prompt, conditions: list[Any], frames: int, noise: Any, _steps: Any, known: Any, on_step: Any) -> Any:
+        assert not conditions
+        seen.append({"known": known, "noise": noise})
         on_step(1, 1)
         return torch.where(known.keep[None], known.latents, torch.full_like(known.latents, 0.5)), noise.audio
 
@@ -67,11 +70,15 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     return seen
 
 
+def small_plan(margins: Margins) -> Plan:
+    """100 frames of 192x160, drawn at their own size in short windows."""
+    return Plan(margins, fit_canvas((192, 160), margins, max_pixels=10**6, small_pixels=0), plan_windows(107, 56))
+
+
 def test_the_result_has_the_asked_size_and_the_sources_pixels(calls: list[dict[str, Any]]) -> None:
     source: torch.Tensor = torch.randint(0, 256, (100, 3, 160, 192), dtype=torch.uint8, generator=torch.Generator().manual_seed(0))
     h3: FakeH3 = FakeH3()
-    settings: Settings = Settings(window=56, max_pixels=10**6, small_pixels=0)
-    parts: list[Part] = list(outpaint(h3, source, Margins(40, 0, 70, 10), "a street", seed=1, settings=settings))
+    parts: list[Part] = list(outpaint(h3, source, small_plan(Margins(40, 0, 70, 10)), "a street", seed=1, steps=[]))
     video: torch.Tensor = torch.cat([part.frames for part in parts])
     assert video.shape == (100, 3, 170, 302)
     assert [part.start for part in parts] == [0, *torch.tensor([len(part.frames) for part in parts]).cumsum(0)[:-1].tolist()]
@@ -83,19 +90,14 @@ def test_the_result_has_the_asked_size_and_the_sources_pixels(calls: list[dict[s
 def test_each_window_knows_the_source_and_the_window_before(calls: list[dict[str, Any]]) -> None:
     source: torch.Tensor = torch.full((100, 3, 160, 192), 255, dtype=torch.uint8)
     h3: FakeH3 = FakeH3()
-    settings: Settings = Settings(window=56, repeat_known=True, max_pixels=10**6, small_pixels=0)
-    list(outpaint(h3, source, Margins(40, 0, 70, 0), "", seed=1, settings=settings))
+    list(outpaint(h3, source, small_plan(Margins(40, 0, 70, 0)), "", seed=1, steps=[]))
     first, second = calls[0], calls[1]
     # 40 px are 3 cells (2.5, made odd), 70 px are 5; the source keeps 1 cell free next to them
     assert first["known"].keep.shape == (17, 10, 20)
     assert first["known"].keep[0, 0].nonzero().flatten().tolist() == list(range(4, 14))
-    assert len(first["conditions"]) == 1
-    assert (first["conditions"][0].left, first["conditions"][0].top) == (4, 0)
-    assert first["conditions"][0].latents.shape == (24, 17, 10, 10)
     # 22 frames are finished: 7 latent frames of the whole canvas
     assert second["known"].keep[:7].all() and not second["known"].keep[7].all()
     assert second["known"].latents[0, 0, 0, 0] == 0.5 and second["known"].latents[0, 0, 0, 5] == 1.0
-    assert second["conditions"][1].latents.shape == (24, 7, 10, 20)
     # the noise is one long draw, so an overlap has the same noise in both windows
     assert torch.equal(first["noise"].video[:, 10:], second["noise"].video[:, :7])
 
@@ -119,7 +121,7 @@ def test_a_finished_part_leaves_nothing_on_the_gpu(calls: list[dict[str, Any]], 
 
     monkeypatch.setattr(FakeVae, "round_trip", seen)
     source: torch.Tensor = torch.full((100, 3, 160, 192), 255, dtype=torch.uint8)
-    run: Iterator[Part] = outpaint(FakeH3(), source, Margins(40, 0, 70, 0), "", seed=1, settings=Settings(window=56, max_pixels=10**6, small_pixels=0))
+    run: Iterator[Part] = outpaint(FakeH3(), source, small_plan(Margins(40, 0, 70, 0)), "", seed=1, steps=[])
     next(run)
     gc.collect()
     assert len(decoded) == 1 and decoded[0]() is None

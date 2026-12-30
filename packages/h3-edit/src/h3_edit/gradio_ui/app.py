@@ -27,12 +27,12 @@ from numpy import ndarray
 from simplecv.app_theme import APP_CSS, DARK_HEAD, app_title, run_table
 from simplecv.rerun_web_assets import rerun_web_assets_kwargs
 
-from h3_edit.apis.outpaint import MAX_FRAMES, OutpaintConfig, Quality, Shape, run, settings_of
-from h3_edit.canvas import Margins, fit_canvas
+from h3_edit.apis.outpaint import OutpaintConfig, Quality, Shape, run, steps_for
 from h3_edit.estimate import run_seconds, spoken
 from h3_edit.gradio_ui.files import RESULTS, AppFiles, private_folder
 from h3_edit.gradio_ui.preview import preview
 from h3_edit.models import Models, free_gpu
+from h3_edit.outpaint import Plan, plan_run
 from h3_edit.rerun_log import TIMELINE
 from h3_edit.video import read_start
 
@@ -145,18 +145,15 @@ def show_plan(
     config: OutpaintConfig = config_of(video, shape, place, left, right, top, bottom, prompt, seed, quality)
     try:
         start, count = read_start(config.video)
-        if count > MAX_FRAMES:
-            return None, f"The video has {count} frames; at most {MAX_FRAMES} are possible."
         height, width = start.frames.shape[2:]
-        margins: Margins = config.margins((width, height))
-        picture: UInt8[ndarray, "h w 3"] = preview(start.frames[0], margins)
-        windows, seconds = run_seconds(fit_canvas((width, height), margins), count, settings_of(quality))
+        plan: Plan = plan_run((width, height), count, config.margins((width, height)))
     except ValueError as error:
         return None, str(error)
-    size: str = f"{width + margins.left + margins.right} × {height + margins.top + margins.bottom}"
-    parts: str = "in one part" if windows == 1 else f"in {windows} parts"
+    size: str = " × ".join(map(str, plan.margins.around((width, height))))
+    parts: str = "in one part" if len(plan.windows) == 1 else f"in {len(plan.windows)} parts"
+    seconds: float = run_seconds(plan, len(steps_for(quality)))
     load: str = "" if models().loaded else " The first run also loads the model, about 1 min."
-    return picture, f"{width} × {height} → {size}, {count} frames {parts}: about {spoken(seconds)}.{load}"
+    return preview(start.frames[0], plan.margins), f"{width} × {height} → {size}, {count} frames {parts}: about {spoken(seconds)}.{load}"
 
 
 def run_app(

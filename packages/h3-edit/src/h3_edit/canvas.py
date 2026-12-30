@@ -32,6 +32,10 @@ class Margins:
         if min(self.left, self.top, self.right, self.bottom) < 0:
             raise ValueError("A margin cannot be negative.")
 
+    def around(self, size: tuple[int, int]) -> tuple[int, int]:
+        """Width and height of the result for a source of ``size``."""
+        return size[0] + self.left + self.right, size[1] + self.top + self.bottom
+
 
 @dataclass(frozen=True, slots=True)
 class Canvas:
@@ -99,7 +103,7 @@ def fit_canvas(size: tuple[int, int], margins: Margins, max_pixels: int = MAX_PI
     Raises:
         ValueError: If there is nothing to add, H3 cannot draw the shape, or the result is too large.
     """
-    width, height = size[0] + margins.left + margins.right, size[1] + margins.top + margins.bottom
+    width, height = margins.around(size)
     if (width, height) == size:
         raise ValueError("Add a margin on at least one side.")
     if max(width / height, height / width) > MAX_ASPECT:

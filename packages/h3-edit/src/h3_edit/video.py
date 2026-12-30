@@ -8,10 +8,14 @@ from pathlib import Path
 from types import TracebackType
 from typing import IO, Self
 
+import torch
 from jaxtyping import UInt8
+from minimax_h3.layout import CLIP_FRAMES
 from simplecv.video_io import open_decoder
 from torch import Tensor
 
+MAX_FRAMES: int = 1500
+"""A minute at 24 fps."""
 MAX_BYTES: int = 12 * 10**9
 """Largest video in RAM: 80 seconds of 1080p or 16 seconds of 4K, at 24 and 30 fps."""
 QUALITY: int = 14
@@ -28,13 +32,13 @@ class Video:
     """Frames per second, the mean of a video whose rate varies."""
 
 
-def _read(path: Path, max_frames: int | None, only: int | None) -> tuple[Video, int]:
+def _read(path: Path, only: int | None) -> tuple[Video, int]:
     """The first ``only`` frames of a file (None: all), and how many it has."""
     try:
         decoder = open_decoder(path, "cpu")
         count: int = len(decoder)
-        if max_frames is not None and count > max_frames:
-            raise ValueError(f"The video has {count} frames; at most {max_frames} are possible.")
+        if count > MAX_FRAMES:
+            raise ValueError(f"The video has {count} frames; at most {MAX_FRAMES} are possible.")
         height, width = decoder.metadata.height or 0, decoder.metadata.width or 0
         if only is None and count * height * width * 3 > MAX_BYTES:
             raise ValueError(f"The video is too large: {count} frames of {width}x{height}. Cut it, or make it smaller.")
@@ -47,22 +51,33 @@ def _read(path: Path, max_frames: int | None, only: int | None) -> tuple[Video, 
     return Video(batch.data.permute(0, 3, 1, 2), fps), count
 
 
-def read_video(path: Path, max_frames: int | None = None) -> Video:
+def read_video(path: Path) -> Video:
     """All frames of a file.
 
     Raises:
-        ValueError: If the file is no video, is too large, or has more than ``max_frames`` frames.
+        ValueError: If the file is no video, is too large, or has more than :data:`MAX_FRAMES` frames.
     """
-    return _read(path, max_frames, None)[0]
+    return _read(path, None)[0]
 
 
 def read_start(path: Path) -> tuple[Video, int]:
     """The first frame of a file, and how many it has.
 
     Raises:
-        ValueError: If the file is no video.
+        ValueError: If the file is no video, or has more than :data:`MAX_FRAMES` frames.
     """
-    return _read(path, None, 1)
+    return _read(path, 1)
+
+
+def resized(frames: UInt8[Tensor, "n 3 h w"], height: int, width: int, device: torch.device) -> UInt8[Tensor, "n 3 h2 w2"]:
+    """Frames in another size, in RAM."""
+    if frames.shape[2:] == (height, width):
+        return frames
+    parts: list[Tensor] = [
+        torch.nn.functional.interpolate(part.to(device).float(), (height, width), mode="bicubic", antialias=True).clamp(0, 255).round().byte().cpu()
+        for part in frames.split(CLIP_FRAMES)
+    ]
+    return torch.cat(parts)
 
 
 class VideoWriter:

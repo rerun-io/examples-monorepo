@@ -8,13 +8,13 @@ from typing import Annotated, Literal, TypeAlias
 import rerun as rr
 import tyro
 from minimax_h3.download import FL2V_TURBO, fetch
-from minimax_h3.sampler import Schedule, euler, res_multistep
+from minimax_h3.sampler import Schedule, Step, euler, res_multistep
 from simplecv.rerun_log_utils import RerunTyroConfig
 
-from h3_edit.canvas import Margins, fit_canvas, margins_for
-from h3_edit.models import Models
-from h3_edit.outpaint import OnStage, Settings, outpaint
-from h3_edit.parts import write_parts
+from h3_edit.canvas import Margins, margins_for
+from h3_edit.models import Models, OnStage
+from h3_edit.outpaint import Plan, outpaint, plan_run
+from h3_edit.parts import gpu_parts, write_parts
 from h3_edit.rerun_log import blueprint, log_frames
 from h3_edit.video import Video, read_video
 
@@ -22,8 +22,6 @@ Quality: TypeAlias = Literal["fast", "fine"]
 """``fast`` draws in 4 steps with a LoRA; ``fine`` in 20 without."""
 Shape: TypeAlias = Literal["16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "margins"]
 """Width to height of the result; ``margins`` takes the four margins instead."""
-MAX_FRAMES: int = 1500
-"""A minute at 24 fps."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,11 +70,9 @@ class RunConfig:
     """The Rerun viewer or file that shows the run."""
 
 
-def settings_of(quality: Quality) -> Settings:
-    """How H3 draws."""
-    if quality == "fast":
-        return Settings(steps=euler(Schedule.linear(4, 6.0)))
-    return Settings(steps=res_multistep(Schedule.linear(20, 12.0)))
+def steps_for(quality: Quality) -> list[Step]:
+    """The sampler; for ``fine`` the reference tool's."""
+    return euler(Schedule.linear(4, 6.0)) if quality == "fast" else res_multistep(Schedule.linear(20, 12.0))
 
 
 def run(config: OutpaintConfig, models: Models, on_stage: OnStage) -> Path:
@@ -87,20 +83,18 @@ def run(config: OutpaintConfig, models: Models, on_stage: OnStage) -> Path:
         ValueError: If the video cannot be read, is too long, or the shape adds nothing or too much.
     """
     on_stage("Reading the video")
-    video: Video = read_video(config.video, MAX_FRAMES)
+    video: Video = read_video(config.video)
     height, width = video.frames.shape[2:]
-    margins: Margins = config.margins((width, height))
-    fit_canvas((width, height), margins)  # a shape that is not possible stops here, before the models load
+    plan: Plan = plan_run((width, height), len(video.frames), config.margins((width, height)))  # an impossible shape stops here, before the models load
     rr.send_blueprint(blueprint())
     log_frames("source", video.frames, 0, video.fps)
     path: Path = config.output_dir / f"{config.video.stem}-{config.shape.replace(':', 'x')}-seed{config.seed}.mp4"
-    size: tuple[int, int] = (width + margins.left + margins.right, height + margins.top + margins.bottom)
     if not models.loaded:
         on_stage("Loading the video model, only for the first video")
     painter = models.painter
     painter.use_loras(config.quality == "fast")
-    parts = outpaint(painter, video.frames, margins, config.prompt, config.seed, settings_of(config.quality), on_stage)
-    write_parts(parts, path, size, video, config.video, on_stage)
+    parts = outpaint(painter, video.frames, plan, config.prompt, config.seed, steps_for(config.quality), on_stage)
+    write_parts(gpu_parts(parts, on_stage), path, plan.margins.around((width, height)), video, config.video, on_stage)
     return path
 
 
