@@ -42,8 +42,11 @@ Loading needs 90 GB of free RAM; a run needs 26 GB of free GPU memory.
 
 ## Files that the app keeps
 
-Results go to `data/app-runs/`, one folder per run. Uploads go to Gradio's folder (`$GRADIO_TEMP_DIR`, default
-`/tmp/gradio`). The app deletes neither.
+- **Results** go to `~/h3-edit-results` (`--results` changes it), one folder per run. New folders are private (mode 700). The app
+  never deletes a result.
+- **Uploads**, and the copies of videos that the page shows, go to `~/.cache/h3-edit-app`, which belongs to
+  this app alone. The app deletes them 24 hours after their last run; it looks every 10 minutes, and at every start for what an earlier
+  app left. While the app is off, nothing is deleted.
 
 ## Shared GPU
 

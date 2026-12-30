@@ -11,6 +11,7 @@ import torch
 
 from h3_edit.gradio_ui import app as module
 from h3_edit.gradio_ui.app import build, release_when_idle, request_stop, run_app, show_plan
+from h3_edit.gradio_ui.files import AppFiles
 from h3_edit.video import VideoWriter
 
 
@@ -21,6 +22,14 @@ def page(name: str) -> gr.Request:
 
 
 PAGE: gr.Request = page("page")
+
+
+@pytest.fixture(autouse=True)
+def folders(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> AppFiles:
+    """No test touches the home folder."""
+    files: AppFiles = AppFiles(tmp_path / "results", tmp_path / "cache")
+    monkeypatch.setattr(module, "FILES", files)
+    return files
 
 
 @pytest.fixture(scope="module")
@@ -54,12 +63,40 @@ def last(updates: Iterator[Any]) -> Any:
     return list(updates)[-1]
 
 
-def test_a_finished_run_gives_the_file(clip: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_a_finished_run_gives_the_file(clip: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, folders: AppFiles) -> None:
     result: Path = tmp_path / "result.mp4"
-    result.touch()
     monkeypatch.setattr(module, "run", lambda config, models, on_stage: result)
-    files: list[Any] = [update[2].get("value") for update in run_app(clip, *SETTINGS, request=PAGE)]
-    assert str(result) in files
+    result.write_bytes(b"made up")
+    values: list[Any] = [update[2].get("value") for update in run_app(clip, *SETTINGS, request=PAGE)]
+    (shown,) = [Path(value) for value in values if value]
+    assert shown.read_bytes() == b"made up" and shown.name == "result.mp4"
+    assert shown.is_relative_to(folders.cache)  # Gradio shows no other file, and the folder of the results stays closed
+
+
+def test_a_result_gets_a_private_folder_of_its_own(clip: str, monkeypatch: pytest.MonkeyPatch, folders: AppFiles) -> None:
+    def fake(config: Any, _models: Any, _on_stage: Any) -> Path:
+        (config.output_dir / "video.mp4").write_bytes(b"made up")
+        return config.output_dir / "video.mp4"
+
+    monkeypatch.setattr(module, "run", fake)
+    list(run_app(clip, *SETTINGS, request=PAGE))
+    (run,) = folders.results.iterdir()
+    assert (run / "video.mp4").is_file() and run.stat().st_mode & 0o777 == 0o700 and folders.results.stat().st_mode & 0o777 == 0o700
+
+
+def test_a_run_without_a_result_leaves_no_folder(clip: str, monkeypatch: pytest.MonkeyPatch, folders: AppFiles) -> None:
+    def broken(*_: Any) -> Path:
+        raise ValueError("no good")
+
+    monkeypatch.setattr(module, "run", broken)
+    list(run_app(clip, *SETTINGS, request=PAGE))
+    assert not list(folders.results.iterdir())
+
+
+def test_an_upload_that_is_gone_is_said_in_words(tmp_path: Path) -> None:
+    """The page was open for more than a day."""
+    gone: str = str(tmp_path / "cache/gone.mp4")
+    assert "again" in show_plan(gone, *SETTINGS)[1] and "again" in last(run_app(gone, *SETTINGS, request=PAGE))[1]
 
 
 def test_an_error_reaches_the_page(clip: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -94,6 +131,7 @@ def test_other_programs_see_when_the_app_is_used(clip: str, monkeypatch: pytest.
     state: Path = tmp_path / "state"
     monkeypatch.setenv("H3_APP_STATE", str(state))
     seen: list[str] = []
+    (tmp_path / "result.mp4").touch()
     monkeypatch.setattr(module, "run", lambda *_: seen.append(state.read_text()) or tmp_path / "result.mp4")
     list(run_app(clip, *SETTINGS, request=PAGE))
     assert seen == ["running"] and state.read_text() == "idle"

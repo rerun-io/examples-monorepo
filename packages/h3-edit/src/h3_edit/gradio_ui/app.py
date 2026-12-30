@@ -4,6 +4,7 @@ A run is :func:`h3_edit.apis.outpaint.run`, the command line's code. This module
 pump that moves the recording's bytes into the viewer, as in photo-spin's app.
 """
 
+import contextlib
 import functools
 import os
 import sys
@@ -29,6 +30,7 @@ from simplecv.rerun_web_assets import rerun_web_assets_kwargs
 from h3_edit.apis.outpaint import MAX_FRAMES, OutpaintConfig, Quality, Shape, run, settings_of
 from h3_edit.canvas import Margins, fit_canvas
 from h3_edit.estimate import run_seconds, spoken
+from h3_edit.gradio_ui.files import RESULTS, AppFiles, private_folder
 from h3_edit.gradio_ui.preview import preview
 from h3_edit.models import Models, free_gpu
 from h3_edit.rerun_log import TIMELINE
@@ -37,8 +39,6 @@ from h3_edit.video import read_start
 # Beartype runs only under pytest; its violations must not become a message in the page.
 BeartypeException: tuple[type[Exception], ...] = (sys.modules["beartype.roar"].BeartypeException,) if "beartype.roar" in sys.modules else ()
 
-RUNS_DIR: Path = Path(__file__).resolve().parents[3] / "data" / "app-runs"
-"""One folder per run. The app deletes nothing."""
 MAX_RUNS: int = 8
 """Runs that are open at once: one works, the others wait."""
 PUMP_SECONDS: float = 0.2
@@ -46,6 +46,7 @@ PUMP_SECONDS: float = 0.2
 IDLE_SECONDS: float = 600.0
 """After this time without a run the models leave the RAM (45 GB)."""
 READY: str = "Drop or paste a video, choose a shape, then press Run."
+GONE: str = "This video is no longer here: uploads are deleted after a day. Drop or paste it again."
 DESCRIPTION: str = (
     app_title("Video Outpaint") + "\n\n"
     "Make a video wider or taller: MiniMax H3 draws what the camera did not see. The source keeps its own pixels and its sound. "
@@ -68,6 +69,8 @@ class Config:
     """Interface on which Gradio listens."""
     server_port: int | None = None
     """HTTP port; by default the first free one from 7860."""
+    results: Path = RESULTS
+    """Folder for the finished videos, one folder per run. The app never deletes them."""
 
 
 class RunStopped(Exception):
@@ -86,6 +89,8 @@ class _RunSlot:
 
 
 SLOT: _RunSlot = _RunSlot()
+FILES: AppFiles = AppFiles()
+"""The folders of this process; :func:`main` sets them."""
 
 
 @functools.cache
@@ -123,7 +128,7 @@ def config_of(
 ) -> OutpaintConfig:
     """The widgets' values as a run's settings."""
     margins: list[int] = [max(0, int(value or 0)) for value in (left, right, top, bottom)]
-    folder: Path = RUNS_DIR / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+    folder: Path = FILES.results.expanduser() / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
     return OutpaintConfig(Path(video), shape, float(place), *margins, prompt=prompt.strip(), seed=int(seed or 0), quality=quality, output_dir=folder)
 
 
@@ -135,6 +140,8 @@ def show_plan(
         note_state("idle")
     if video is None:
         return None, READY
+    if not Path(video).is_file():
+        return None, GONE
     config: OutpaintConfig = config_of(video, shape, place, left, right, top, bottom, prompt, seed, quality)
     try:
         start, count = read_start(config.video)
@@ -169,11 +176,16 @@ def run_app(
     if video is None:
         yield None, "Choose a video first.", gr.skip(), gr.skip()
         return
+    if not Path(video).is_file():
+        yield None, GONE, gr.skip(), gr.skip()
+        return
     stop: threading.Event = threading.Event()
     SLOT.stops.add((request.session_hash, stop))
     note_state("running")
+    FILES.used(Path(video))
+    config: OutpaintConfig = config_of(video, shape, place, left, right, top, bottom, prompt, seed, quality)
     try:
-        yield from _run_in_turn(config_of(video, shape, place, left, right, top, bottom, prompt, seed, quality), stop)
+        yield from _run_in_turn(config, stop)
     finally:
         stop.set()  # a closed page ends this generator: its worker stops at the next step and frees the slot
         SLOT.stops.discard((request.session_hash, stop))
@@ -205,12 +217,16 @@ def _run_in_turn(config: OutpaintConfig, stop: threading.Event) -> Generator[Run
     def work() -> None:
         try:
             try:
+                private_folder(private_folder(config.output_dir.parent) / config.output_dir.name)
                 with recording:
                     results.append(run(config, models(), on_stage))
             except RunStopped:
                 pass
             except Exception as error:
                 failed(error)
+            with contextlib.suppress(OSError):  # the folder holds a result
+                config.output_dir.rmdir()
+            FILES.used(config.video)
             free_gpu()  # after the except blocks: a live error holds on to what its frames hold
             recording.flush()
         except Exception as error:
@@ -245,7 +261,7 @@ def _run_in_turn(config: OutpaintConfig, stop: threading.Event) -> Generator[Run
         yield rest, f"Stopped after {seconds:.0f} s.", skip, "Stopped."
         return
     rows: list[tuple[str, str]] = [("Video", config.video.name), ("Shape", config.shape), ("Seed", str(config.seed)), ("Elapsed", f"{seconds:.0f} s")]
-    yield rest, f"Done in {seconds:.0f} s.", gr.update(value=str(results[0]), visible=True), run_table(rows)
+    yield rest, f"Done in {seconds:.0f} s.", gr.update(value=str(FILES.for_page(results[0])), visible=True), run_table(rows)
     # A separate step: the finished frames must reach the viewer before the command to play.
     yield dict(set_time(TIMELINE, duration=0.0, play=True)), skip, skip, skip
 
@@ -304,6 +320,9 @@ def build() -> gr.Blocks:
 
 def main(config: Config) -> None:
     """Serve the app, one run at a time."""
+    global FILES
+    FILES = AppFiles(config.results)
+    FILES.prepare()
     fetch("fl2va", [FL2V_TURBO])
     demo: gr.Blocks = build()
     demo.queue(max_size=MAX_RUNS)
