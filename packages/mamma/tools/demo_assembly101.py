@@ -11,20 +11,21 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import tyro
+from posekit.multiview_people.reference_tracker import TrackerConfig
 from simplecv.rerun_log_utils import RerunTyroConfig
 
 from mamma.datasets.assembly101 import load_assembly101_sequence
 from mamma.datasets.sequence import MultiViewSequence
 from mamma.engine.pipeline import PipelineStats, build_streaming_pipeline
+from mamma.engine.presets import mamma_tracker
 from mamma.fitting.window_fitter import FitterConfig
-from mamma.tracking.tracker import TrackerConfig
 
 
 @dataclass
 class DemoConfig:
     rr_config: RerunTyroConfig
     """Rerun viewer/save/connect behavior."""
-    tracker: TrackerConfig = field(default_factory=lambda: TrackerConfig(expected_subjects=1))
+    tracker: TrackerConfig = field(default_factory=lambda: mamma_tracker(expected_subjects=1))
     """Tracker settings (single subject at the bench)."""
     fitter: FitterConfig = field(default_factory=FitterConfig)
     """Sliding-window SMPL-X fitter settings."""

@@ -29,7 +29,7 @@ from jaxtyping import Bool, Float, Int64, UInt8
 from torch import Tensor, nn
 
 from posekit.artifacts import DEFAULT_ONNX_CACHE_DIR
-from posekit.models.base import PromptableSegmenter, SegmentationPrompts
+from posekit.models.base import PersonDetector, PromptableSegmenter, SegmentationPrompts
 from posekit.predictions import BoxDetections, validate_frames_rgb
 
 ENGINE_BATCH: int = 2
@@ -299,4 +299,35 @@ class Sam3Segmenter(PromptableSegmenter):
         )
 
 
-__all__ = ("Sam3Segmenter", "Sam3SegmenterConfig")
+@dataclass(frozen=True, slots=True)
+class Sam3PersonDetectorConfig:
+    """SAM 3 with the prompt "person" as a :class:`PersonDetector` whose detections carry instance masks."""
+
+    score_threshold: float = 0.5
+    """Minimum instance confidence."""
+    backend: Literal["torch", "tensorrt"] = "tensorrt"
+    """:attr:`Sam3SegmenterConfig.backend`; the torch backend runs under float16 autocast."""
+    device: str = "cuda"
+    """Inference device."""
+
+    def setup(self) -> "Sam3PersonDetector":
+        """Load the model (TensorRT engines are built once per machine)."""
+        return Sam3PersonDetector(self)
+
+
+class Sam3PersonDetector(PersonDetector):
+    """All people in a frame batch, each with a mask."""
+
+    def __init__(self, config: Sam3PersonDetectorConfig) -> None:
+        self.segmenter: Sam3Segmenter = Sam3SegmenterConfig(
+            device=config.device, score_threshold=config.score_threshold, dtype="float16", backend=config.backend
+        ).setup()
+        self.prompts: SegmentationPrompts = SegmentationPrompts(frame_indices=torch.zeros(0, dtype=torch.int64), text="person")
+        self.segmenter.prepare("person")
+
+    def __call__(self, frames_rgb: UInt8[Tensor, "b h w 3"]) -> BoxDetections:
+        """Detect and segment people across a frame batch."""
+        return self.segmenter(frames_rgb, self.prompts)
+
+
+__all__ = ("Sam3PersonDetector", "Sam3PersonDetectorConfig", "Sam3Segmenter", "Sam3SegmenterConfig")

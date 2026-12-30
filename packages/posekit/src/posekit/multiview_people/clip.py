@@ -1,0 +1,315 @@
+"""Segment the people of one catalog segment: read cameras and videos, track, and keep the result until ids are final.
+
+Ids can still change while a clip runs: two ids prove to be one person, or an id turns out to be a thing. So id images
+stay in memory as PNGs (a few kB each) and :meth:`PeopleClip.write` stores them under their final ids.
+"""
+
+import time
+from collections.abc import Callable, Collection, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+import rerun as rr
+from jaxtyping import Float32, Float64, Int64, UInt8
+from numpy import ndarray
+from rerun.catalog import DatasetEntry
+from simplecv.catalog_calibration import CatalogCameraCalibration, RigPoses, read_camera_models, read_rig_poses
+from simplecv.catalog_layers import atomic_recording
+from simplecv.catalog_rig_layout import CatalogCamera, catalog_components, parse_rig_layout
+from simplecv.catalog_video_decode import PrefetchedChunks
+from simplecv.catalog_video_reader import CatalogVideoReader, StreamIndex, read_video_index
+from simplecv.run_record import RunStart, write_run_record
+from simplecv.segmentation_media import encode_segmentation_png
+from torch import Tensor
+
+from posekit.multiview_people import layer
+from posekit.multiview_people.lens import RigCamera, camera_from_catalog
+from posekit.multiview_people.rig_tracker import Evidence, FramePeople, RigPeopleTracker
+
+DECODE_CHUNK: int = 15
+"""Frames per camera and decoder call."""
+ENCODE_THREADS: int = 6
+"""PNG encoders; zlib releases the GIL."""
+MIN_SUPPORT: float = 0.3
+"""Mean detector confidence over the clip (a miss counts 0) that an id seen by two or more cameras needs to be a person."""
+MIN_SUPPORT_ALONE: float = 0.6
+"""The same for an id that one camera sees."""
+LOG_CLOCKS: frozenset[str] = frozenset({"log_time", "log_tick"})
+"""Clocks of the logging process, not of the data."""
+
+OnFrame = Callable[[FramePeople, list[bytes]], None]
+"""Called after every frame with the result and its id PNGs, one per camera; raise in it to stop the clip."""
+
+
+def segment_cameras(dataset: DatasetEntry, segment: str) -> list[CatalogCamera]:
+    """The calibrated video cameras of a segment, fixed ones first (a worn camera sees its wearer's hands, not the wearer)."""
+    cameras = parse_rig_layout(catalog_components(dataset.filter_segments(segment).schema())).cameras
+    return sorted((c for c in cameras if c.has_calibration), key=lambda c: c.rig_is_moving)
+
+
+def default_cameras(cameras: Sequence[CatalogCamera]) -> list[CatalogCamera]:
+    """All fixed cameras; without one, all."""
+    return [c for c in cameras if not c.rig_is_moving] or list(cameras)
+
+
+@dataclass(slots=True)
+class ClipSource:
+    """The cameras and synchronized videos of one segment."""
+
+    dataset: DatasetEntry
+    """Dataset that holds the segment."""
+    segment: str
+    """Segment id, which is the recording id of its layers."""
+    cameras: list[CatalogCamera]
+    """The cameras to use."""
+    timeline: str
+    """Clock on which the frames are read."""
+    streams: tuple[StreamIndex, ...]
+    """Frame times per camera on ``timeline``."""
+    clocks: dict[str, tuple[StreamIndex, ...]]
+    """Frame times per camera on every clock of the videos."""
+    calibrations: list[CatalogCameraCalibration]
+    """Calibration per camera; its pose is ``cam_T_rig`` for a moving rig."""
+    poses: list[RigPoses | None]
+    """The rig's path per camera, for a moving rig."""
+
+    @classmethod
+    def open(cls, dataset: DatasetEntry, segment: str, cameras: Sequence[CatalogCamera], timeline: str = "video_time") -> "ClipSource":
+        """Read the frame index and the calibration.
+
+        Raises:
+            ValueError: Without a camera, when the cameras are not synchronized, or when the clocks of a video disagree about its frames.
+        """
+        if not cameras:
+            raise ValueError(f"segment {segment!r} has no calibrated camera with a video")
+        entities: list[str] = [c.video_entity for c in cameras]
+        names: list[str] = sorted((c.name for c in dataset.schema().index_columns() if c.name not in LOG_CLOCKS), key=lambda name: name != timeline)
+        if timeline not in names:
+            raise ValueError(f"segment {segment!r} has no clock {timeline!r}; it has {names}")
+        clocks: dict[str, tuple[StreamIndex, ...]] = {}
+        for name in names:
+            try:
+                clocks[name] = read_video_index(dataset, segment, entities, name)
+            except ValueError:
+                if name == timeline:
+                    raise
+                continue  # a clock of other data in the recording, not of the videos
+            if [len(s.times) for s in clocks[name]] != [len(s.times) for s in clocks.get(timeline, clocks[name])]:
+                raise ValueError(f"segment {segment!r}: the clock {name!r} does not name the same video frames as {timeline!r}")
+        streams: tuple[StreamIndex, ...] = clocks[timeline]
+        check_synchronized([c.name for c in cameras], [np.asarray(s.t_ns, dtype=np.int64) for s in streams])
+        models: dict[str, CatalogCameraCalibration] = read_camera_models(dataset, segment, [c.transform_entity for c in cameras])
+        view = dataset.filter_segments(segment)
+        paths: dict[str, RigPoses] = {
+            c.rig: read_rig_poses(view, f"/world/{c.rig}", timeline, where=segment) for c in cameras if c.rig_is_moving
+        }
+        return cls(dataset, segment, list(cameras), timeline, streams, clocks, [models[c.transform_entity] for c in cameras], [paths.get(c.rig) for c in cameras])
+
+    @property
+    def n_frames(self) -> int:
+        """Frames that every camera has."""
+        return min(len(stream.times) for stream in self.streams)
+
+    def rig_at(self, frame: int) -> list[RigCamera | None]:
+        """The calibrated cameras at one frame; None for a camera on a rig without a pose near that time."""
+        return [self._camera_at(camera, frame) for camera in range(len(self.cameras))]
+
+    def _camera_at(self, camera: int, frame: int) -> RigCamera | None:
+        path: RigPoses | None = self.poses[camera]
+        if path is None:
+            return camera_from_catalog(self.calibrations[camera])
+        times: Int64[ndarray, "n"] = np.asarray(self.streams[camera].t_ns, dtype=np.int64)
+        stamps: Int64[ndarray, "p"] = np.asarray(path.t_ns, dtype=np.int64)
+        if not len(stamps):
+            return None
+        near: int = int(np.abs(stamps - times[frame]).argmin())
+        if abs(int(stamps[near]) - int(times[frame])) > int(np.median(np.diff(times))):
+            return None
+        rig_T_cam: Float64[ndarray, "4 4"] = np.asarray(self.calibrations[camera].pinhole.extrinsics.world_T_cam, dtype=np.float64)
+        return camera_from_catalog(self.calibrations[camera], path.world_from_rig()[near] @ rig_T_cam)
+
+
+def check_synchronized(names: Sequence[str], times_ns: Sequence[Int64[ndarray, "_n"]]) -> None:
+    """Frame ``i`` must be the same moment in every camera.
+
+    Raises:
+        ValueError: When a camera's frame is half a frame period or more away from the first camera's.
+    """
+    count: int = min(len(t) for t in times_ns)
+    if count < 2:
+        return
+    period: float = float(np.median(np.diff(times_ns[0][:count])))
+    for name, times in zip(names, times_ns, strict=True):
+        worst: int = int(np.abs(times[:count] - times_ns[0][:count]).max())
+        if worst >= period / 2:
+            raise ValueError(f"camera {name} is up to {worst / 1e6:.0f} ms away from {names[0]} (a frame is {period / 1e6:.0f} ms): the videos are not synchronized")
+
+
+@dataclass(slots=True)
+class ClipTiming:
+    """Where the time of a clip went, seconds."""
+
+    total: float = 0.0
+    """First frame wanted to last id PNG ready."""
+    decode_wait: float = 0.0
+    """Waiting for video frames."""
+    track: float = 0.0
+    """Detection, identity and masks."""
+    encode_wait: float = 0.0
+    """Waiting for PNG encoders after the last frame."""
+
+
+@dataclass(slots=True)
+class PeopleClip:
+    """The segmented people of one segment."""
+
+    source: ClipSource
+    """What was segmented."""
+    frames: range
+    """Frame indices."""
+    images: list[list[bytes]]
+    """Id PNGs ``[camera][frame]`` under the ids of the run (``table`` gives the final ones)."""
+    positions: dict[int, Float32[ndarray, "n 3"]]
+    """3D centre per person and frame; NaN where unknown."""
+    people: dict[int, layer.PersonRecord]
+    """The people that remain."""
+    table: UInt8[ndarray, "256"]
+    """Pixel value of the run -> final pixel value: joined ids are renamed, dropped ones become background."""
+    timing: ClipTiming = field(default_factory=ClipTiming)
+    """Cost."""
+
+    @property
+    def doubtful(self) -> list[int]:
+        """The people whose record is doubtful."""
+        return [i for i, record in self.people.items() if record.doubtful]
+
+    def indexes(self, camera: int, rows: slice = slice(None)) -> list[rr.TimeColumn]:
+        """Time columns of a camera's frames on every clock of its video."""
+        return [time_column(name, streams[camera].times[self.frames.start : self.frames.stop][rows]) for name, streams in self.source.clocks.items()]
+
+    def write(self, path: Path, run: RunStart | None = None, *, without: Collection[int] = ()) -> Path:
+        """Write the ``people_masks`` layer file (atomically), all people or all but some, and return its path."""
+        names: list[str] = [c.name for c in self.source.cameras]
+        people: dict[int, layer.PersonRecord] = {i: record for i, record in self.people.items() if i not in without}
+        table: UInt8[ndarray, "256"] = np.where(np.isin(self.table, [i + 1 for i in without]), 0, self.table).astype(np.uint8)
+        with (
+            ThreadPoolExecutor(ENCODE_THREADS) as pool,
+            atomic_recording(path, application_id="posekit", recording_id=self.source.segment, send_properties=False, optimize=True) as recording,
+        ):
+            layer.log_people(recording, names, people)
+            for camera, name in enumerate(names):
+                blobs: list[bytes] = layer.relabel_all(self.images[camera], table, pool)
+                for start in range(0, len(blobs), layer.LOG_BATCH):
+                    rows = slice(start, start + layer.LOG_BATCH)
+                    layer.log_id_images(recording, name, blobs[rows], self.indexes(camera, rows))
+                after = slice(self.frames.stop, None)
+                left: int = min(len(streams[camera].times[after]) for streams in self.source.clocks.values())
+                if left:
+                    layer.log_unsegmented(recording, name, left, [time_column(clock, streams[camera].times[after]) for clock, streams in self.source.clocks.items()])
+            for person in people:
+                if person in self.positions:
+                    layer.log_positions(recording, person, self.positions[person], self.indexes(0))
+            layer.log_records(recording, people)
+            if run is not None:
+                write_run_record(recording, run.finish(layer.LAYER, self.source.segment))
+        return path
+
+
+def time_column(name: str, times: ndarray) -> rr.TimeColumn:
+    """A time column of the clock's own kind."""
+    if np.issubdtype(times.dtype, np.timedelta64):
+        return rr.TimeColumn(name, duration=times)
+    if np.issubdtype(times.dtype, np.datetime64):
+        return rr.TimeColumn(name, timestamp=times)
+    return rr.TimeColumn(name, sequence=times)
+
+
+def person_records(evidence: dict[int, Evidence], seen_frames: dict[int, int], cameras: Sequence[str]) -> dict[int, layer.PersonRecord]:
+    """A record per person from the detector's evidence."""
+    records: dict[int, layer.PersonRecord] = {}
+    for person, found in sorted(evidence.items()):
+        support: float = found.score_sum / max(found.chances, 1)
+        alone: bool = len(cameras) > 1 and len(found.cameras) < 2
+        records[person] = layer.PersonRecord(
+            person=person,
+            frames=seen_frames.get(person, 0),
+            cameras=tuple(cameras[c] for c in sorted(found.cameras)),
+            confidence=round(support * (0.5 if alone else 1.0), 3),
+            doubtful=not is_person(found),
+        )
+    return records
+
+
+def segment_clip(source: ClipSource, tracker: RigPeopleTracker, *, frames: range | None = None, on_frame: OnFrame | None = None) -> PeopleClip:
+    """Segment the people of a clip.
+
+    Args:
+        source: The cameras and videos.
+        tracker: Loaded models; its state is reset for these cameras.
+        frames: Consecutive frame indices; all by default.
+        on_frame: Called after every frame, for a live view or to stop.
+
+    Returns:
+        Id images, 3D tracks and the people.
+    """
+    wanted: range = range(source.n_frames) if frames is None else range(frames.start, min(frames.stop, source.n_frames))
+    names: list[str] = [c.name for c in source.cameras]
+    tracker.reset(len(names))
+    timing = ClipTiming()
+    reader = CatalogVideoReader(source.dataset, source.segment, source.streams, source.timeline)
+    chunks: list[list[int]] = [list(wanted[i : i + DECODE_CHUNK]) for i in range(0, len(wanted), DECODE_CHUNK)]
+    decoded = PrefetchedChunks(reader, chunks, tracker.device)
+    images: list[list[Future[bytes]]] = [[] for _ in names]
+    positions: dict[int, Float32[ndarray, "n 3"]] = {}
+    seen: dict[int, set[int]] = {}
+    fixed: list[RigCamera | None] | None = source.rig_at(wanted.start) if all(path is None for path in source.poses) and len(wanted) else None
+    start: float = time.perf_counter()
+    with ThreadPoolExecutor(ENCODE_THREADS, thread_name_prefix="id-png") as pool:
+        for chunk, batches in zip(chunks, decoded, strict=True):
+            planar: list[UInt8[Tensor, "n 3 h w"]] = [batch.permute(0, 3, 1, 2) for batch in batches]
+            for row, frame in enumerate(chunk):
+                began: float = time.perf_counter()
+                result: FramePeople = tracker.step([batch[row] for batch in planar], fixed if fixed is not None else source.rig_at(frame))
+                host: list[UInt8[ndarray, "_h _w"]] = [image.cpu().numpy() for image in result.id_images]
+                timing.track += time.perf_counter() - began
+                encoded: list[Future[bytes]] = [pool.submit(encode_segmentation_png, image) for image in host]
+                for camera_images, blob in zip(images, encoded, strict=True):
+                    camera_images.append(blob)
+                for person in {i for views in result.views for i in views}:
+                    seen.setdefault(person, set()).add(frame)
+                for person, point in result.positions.items():
+                    positions.setdefault(person, np.full((len(wanted), 3), np.nan, dtype=np.float32))[frame - wanted.start] = point
+                if on_frame is not None:
+                    on_frame(result, [blob.result() for blob in encoded])
+        waited: float = time.perf_counter()
+        blobs: list[list[bytes]] = [[blob.result() for blob in camera] for camera in images]
+        timing.encode_wait = time.perf_counter() - waited
+    timing.total, timing.decode_wait = time.perf_counter() - start, decoded.wait_s
+    for later, first in tracker.joined.items():
+        seen.setdefault(first, set()).update(seen.pop(later, set()))
+        track: Float32[ndarray, "n 3"] | None = positions.pop(later, None)
+        if track is not None:
+            kept: Float32[ndarray, "n 3"] = positions.setdefault(first, np.full_like(track, np.nan))
+            positions[first] = np.where(np.isfinite(kept), kept, track)
+    people: dict[int, layer.PersonRecord] = {i: r for i, r in person_records(tracker.evidence, {i: len(frames) for i, frames in seen.items()}, names).items() if tracker.evidence[i].hits}
+    table: UInt8[ndarray, "256"] = np.arange(256, dtype=np.uint8)
+    for later, first in tracker.joined.items():
+        table[later + 1] = first + 1
+    for value in range(1, 256):
+        if table[value] and int(table[value]) - 1 not in people:
+            table[value] = 0
+    return PeopleClip(source, wanted, blobs, {i: p for i, p in positions.items() if i in people}, people, table, timing)
+
+
+def is_person(evidence: Evidence) -> bool:
+    """Whether the detector clearly supports a person over the clip, rather than a mannequin or a loose limb.
+
+    False is a doubt, not a verdict: a camera operator with a hidden face has the support of a mannequin.
+
+    Nothing here looks at motion, so somebody who stands still stays. The detector must be surer of a person whom no second
+    camera confirms.
+    """
+    support: float = evidence.score_sum / max(evidence.chances, 1)
+    return support >= (MIN_SUPPORT if len(evidence.cameras) > 1 else MIN_SUPPORT_ALONE)

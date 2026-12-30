@@ -19,17 +19,17 @@ import numpy as np
 import torch
 import tyro
 from numpy import ndarray
+from posekit.multiview_people.reference_tracker import TrackerConfig
+from posekit.multiview_people.tracks import CameraTracks
 from simplecv.rerun_log_utils import RerunTyroConfig
 
 from mamma.datasets.mamma_npz import load_mamma_sequence
 from mamma.datasets.sequence import MultiViewSequence
 from mamma.engine.pipeline import ResultCollector, StreamingPipeline, build_streaming_pipeline
-from mamma.engine.presets import PresetName, get_preset
-from mamma.engine.types import CameraTracks
+from mamma.engine.presets import PresetName, get_preset, mamma_tracker
 from mamma.fitting.stage import TickFitOutput
 from mamma.fitting.window_fitter import FitResult, FitterConfig
 from mamma.landmarks.estimator import CameraLandmarks
-from mamma.tracking.tracker import TrackerConfig
 
 
 class _DumpCollector(ResultCollector):
@@ -95,7 +95,7 @@ class DumpConfig:
     preset: PresetName | None = None
     """When set ('quality'|'fast'), overrides tracker/fitter/resize/hires_crops
     with that preset's operating point (tracker/fitter flags below are ignored)."""
-    tracker: TrackerConfig = field(default_factory=lambda: TrackerConfig(expected_subjects=1))
+    tracker: TrackerConfig = field(default_factory=lambda: mamma_tracker(expected_subjects=1))
     """Tracker settings; running_jumping is single-subject."""
     fitter: FitterConfig = field(default_factory=lambda: FitterConfig(emit_stride=1))
     """Window fitter settings (emit every frame for full-coverage comparison)."""

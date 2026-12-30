@@ -9,8 +9,8 @@ import numpy as np
 import torch
 from jaxtyping import Float32, Float64
 from numpy import ndarray
+from posekit.multiview_people.tracks import CameraTracks
 
-from mamma.engine.types import CameraTracks
 from mamma.landmarks.config import DEFAULT_MAMMANET_CONFIG, MammaNetConfig
 from mamma.landmarks.crops import box_geometry, gpu_crop_frame, gpu_mask_crop_batch, to_device_f32, unproject_joints2d
 from mamma.landmarks.mammanet import MammaNet, load_mammanet

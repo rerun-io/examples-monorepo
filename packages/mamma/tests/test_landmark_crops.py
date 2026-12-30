@@ -9,8 +9,8 @@ import pytest
 import torch
 from jaxtyping import Float32, Float64, UInt8
 from numpy import ndarray
+from posekit.multiview_people.tracks import CameraTracks, TrackedObject
 
-from mamma.engine.types import CameraTracks, TrackedObject
 from mamma.landmarks.config import DEFAULT_MAMMANET_CONFIG
 from mamma.landmarks.crops import box_geometry, gpu_crop_batch
 from mamma.landmarks.estimator import LandmarkEstimator

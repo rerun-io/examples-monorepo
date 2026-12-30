@@ -326,6 +326,64 @@ H.264 input passes through unchanged. HEVC input in MP4 or MOV is transcoded to 
 using the GPU when available, so browsers can decode it. Other codecs depend on Rerun
 `Mp4Reader` support; MPEG-4 Part 2 (`mp4v`) is not supported and fails at load.
 
+## Multi-view people masks
+
+`posekit.multiview_people` finds every person in synchronized, calibrated cameras without a click, and gives each one the
+same id in all cameras and all frames. A person detector looks at every 10th frame; one batched EfficientTAM engine
+follows all people in all cameras between those frames; an id belongs to a place in 3D, where the rays of the cameras
+meet (`rig_identity`), so there is no reference camera and two people in the same clothes stay apart. Moving rigs, mixed
+image sizes and a single camera work too. MAMMA uses the same engine with its own identity rule (`reference_tracker`).
+
+```bash
+pixi run -e posekit --frozen posekit-multiview-people --dataset <dataset> --segment <segment> --output-dir <dir>
+# --register puts the layer on the catalog; --rrd <base.rrd> reads a file instead; --cameras, --start and --end choose a part
+pixi run -e posekit --frozen posekit-multiview-people-app        # Gradio: choose a segment, Run, tick the people, Save
+```
+
+On a shared GPU, give the app `--gpu-lock <file>`: a run stands in the queue of that `flock` file. Models that no run has
+used for 10 minutes (`--idle-minutes`) leave the GPU. Only the Register button writes to the catalog.
+
+The `people_masks` layer, on every clock of the videos:
+
+| Entity | Content |
+|---|---|
+| `/world/<camera>/pinhole/pred/multiview_people/segmentation` | `EncodedSegmentationImage` per video frame: 8-bit PNG at video size, 0 = background, `n + 1` = `person_n` |
+| `/world/<camera>/pinhole/pred/multiview_people` | `AnnotationContext`: names and colours |
+| `/world/pred/multiview_people/people/person_NN` | `Points3D`: centre of the body in metres, empty where fewer than two cameras see it; static `frames`, `cameras`, `confidence`, `doubtful` |
+
+A frame that was not segmented (a run over a part, or a camera that is longer than the others) has an empty
+blob, which is not the same as an image without people. The app writes a new file for every save.
+
+`select_people` turns an id image into the mask of the people you choose:
+
+```python
+from posekit.multiview_people.layer import select_people
+
+mask = select_people(id_image, [0], grow_px=8)       # person_0 with a margin that stays off the other people
+both = select_people(id_image, [0, 1], grow_px=8)
+```
+
+An id that the detector supports only weakly over the clip is *doubtful*: a mannequin, a machine or a loose limb, but
+sometimes a real person far away or half hidden (a camera operator scores like a mannequin). So the mark removes nothing:
+the app notes "maybe not a person" and you untick it; the CLI writes it with its mark, or leaves it out with
+`--drop-doubtful`. Motion plays no part, so a person who stands still is not doubtful for that.
+
+Known faults:
+
+- In close contact, a limb can get the other person's id, above all when both wear the same trousers: when one person
+  carries the other, the legs of the carrier can go to the carried person. For removing *all* people this does no harm;
+  for removing one person, check those frames.
+- Two ids can lie on one body in one camera: the id of a person whom at most one other camera sees also lands on
+  somebody else, and the two flicker over that body, or the wrong one covers it. Seen on the acting people of four of nine
+  clips, for 45 to 130 frames. Look at ids that come up late or in few cameras before you remove one person.
+- Right after a crossing or a lift, a mask can be missing in one camera until a detection finds the person again.
+- A person whom only one camera sees gets a mask 10 frames after they appear (two detections must agree), and none if they
+  are gone by then.
+- With only two cameras at about the same height, two people can be paired the wrong way round: both pairings can fit the
+  rays. The more similar look decides, which is a good guess and not a proof. A third camera settles it.
+- SAM 3 as detector (`tracker.detector:sam3-person-detector-config`) leaves fewer body pixels without a mask, but mixes
+  up ids more often in contact, runs at about half the speed and needs about 7 GB instead of 2.5 GB.
+
 ## 360 operator masks (FullCircle)
 
 `posekit.models.fullcircle` masks the person holding a 360 camera, the method of FullCircle

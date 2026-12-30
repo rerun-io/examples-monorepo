@@ -18,17 +18,18 @@ import numpy as np
 import tyro
 from jaxtyping import Float32
 from numpy import ndarray
+from posekit.multiview_people.reference_tracker import TrackerConfig
+from posekit.multiview_people.tracks import CameraTracks
 from simplecv.rerun_log_utils import RerunTyroConfig
 
 from mamma.datasets.mamma_npz import load_mamma_sequence
 from mamma.datasets.sequence import MultiViewSequence
 from mamma.engine.pipeline import ResultCollector, StreamingPipeline, build_streaming_pipeline
-from mamma.engine.types import CameraTracks
+from mamma.engine.presets import mamma_tracker
 from mamma.eval.dynamic_reference import load_reference
 from mamma.fitting.stage import TickFitOutput
 from mamma.fitting.window_fitter import FitterConfig
 from mamma.landmarks.estimator import CameraLandmarks
-from mamma.tracking.tracker import TrackerConfig
 
 
 class _FitsOnlyCollector(ResultCollector):
@@ -52,7 +53,7 @@ class _FitsOnlyCollector(ResultCollector):
 class ValidateDynamicConfig:
     rr_config: RerunTyroConfig
     """Rerun behavior (defaults headless-friendly; pass --rr-config.save to keep an RRD)."""
-    tracker: TrackerConfig = field(default_factory=lambda: TrackerConfig(expected_subjects=1))
+    tracker: TrackerConfig = field(default_factory=lambda: mamma_tracker(expected_subjects=1))
     """Tracker settings; running_jumping is single-subject."""
     fitter: FitterConfig = field(default_factory=lambda: FitterConfig(emit_stride=1))
     """Window fitter settings (emit every frame — the comparison needs fresh meshes)."""

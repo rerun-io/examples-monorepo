@@ -1,4 +1,4 @@
-"""Shared per-tick data types for the streaming engine."""
+"""What goes into the mask engine and comes out: prompts, and one mask, box and score per person id."""
 
 from __future__ import annotations
 
@@ -25,3 +25,13 @@ class TrackedObject:
 
 CameraTracks = dict[int, TrackedObject]
 """Per-person tracks in one camera, keyed by ``obj_id``."""
+
+
+@dataclass(slots=True)
+class PersonPrompt:
+    """Where a person is in one camera's frame: starts the person's mask or re-anchors it."""
+
+    box_xyxy: Float32[ndarray, "4"]
+    """Box in the engine's pixels."""
+    mask: Bool[torch.Tensor, "s s"] | None = None
+    """The person's mask on a square frame, when the detector gives one. It separates people whose boxes coincide."""

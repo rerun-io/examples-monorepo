@@ -19,13 +19,13 @@ import rerun as rr
 import torch
 from jaxtyping import Float32, UInt8
 from numpy import ndarray
+from posekit.multiview_people.tracks import CameraTracks
 from simplecv.camera_parameters import PinholeParameters
 from simplecv.rerun_custom_types import Points2DWithConfidence
 from simplecv.rerun_log_utils import log_pinhole
 from simplecv.video_encoder import VideoCodecChoice, VideoEncoder
 
 from mamma.datasets.sequence import MultiViewSequence
-from mamma.engine.types import CameraTracks
 from mamma.fitting.window_fitter import FitResult
 from mamma.landmarks.estimator import CameraLandmarks
 from mamma.viz.blueprint import WORLD_TAG, camera_entity, default_blueprint, pinhole_entity
