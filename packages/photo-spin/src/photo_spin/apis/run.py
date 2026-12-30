@@ -15,6 +15,7 @@ import tyro
 from jaxtyping import UInt8
 from numpy import ndarray
 from PIL import Image, ImageOps
+from simplecv.gpu_memory import free_gpu_gb
 from simplecv.rerun_log_utils import RerunTyroConfig
 from simplecv.video_encoder import encode_h264
 
@@ -24,7 +25,7 @@ from photo_spin.matte import CutOut, composite, cut_out
 from photo_spin.rerun_log import log_photo, log_reference, log_scene, log_video_part, save_scene
 from photo_spin.results import Made, Masks, Results, SceneFile, VideoKey
 from photo_spin.scene import Scene, solve_scene
-from photo_spin.spin import Models, Orientation, Reference, draw, follow_body, free_gpu_gb, png, reference_picture, require_free_gpu
+from photo_spin.spin import Models, Orientation, Reference, draw, follow_body, png, reference_picture, require_free_gpu
 from photo_spin.steps import StepName, Steps, plan_line, resolve
 
 WHITE: tuple[int, int, int] = (255, 255, 255)

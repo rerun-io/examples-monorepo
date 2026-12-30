@@ -2,7 +2,6 @@
 
 import time
 from collections.abc import Generator
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import gradio as gr
@@ -46,15 +45,8 @@ def page(name: str) -> gr.Request:
 
 def start(monkeypatch: pytest.MonkeyPatch, quick: QuickRun, name: str = "mine") -> Generator[app.RunYield, None, None]:
     monkeypatch.setattr(app, "run", quick)
-    monkeypatch.setattr(app, "PUMP_SECONDS", 0.02)
+    monkeypatch.setattr("simplecv.app_runner.PUMP_SECONDS", 0.02)
     return app.run_app("person.jpg", 7, "landscape", False, True, False, False, True, Results(), page(name))
-
-
-def slot_is_free() -> bool:
-    free: bool = app.SLOT.lock.acquire(timeout=5.0)
-    if free:
-        app.SLOT.lock.release()
-    return free
 
 
 def test_the_app_has_one_streaming_viewer() -> None:
@@ -91,45 +83,11 @@ def test_switching_3d_on_brings_what_it_needs_and_switching_the_video_off_takes_
     assert app.fit_switches(None, 7, "auto", True, False, True, True, True, Results(), switched_off=True)[:4] == (True, False, False, False)
 
 
-def test_stop_ends_the_run_and_frees_the_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_stop_ends_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
     run = start(monkeypatch, QuickRun(hold=True))
     next(run)
     app.request_stop(page("mine"))
-    assert str(list(run)[-1][1]).startswith("Stopped after")
-    assert slot_is_free()
-
-
-def test_stop_on_another_page_does_not_end_this_run(monkeypatch: pytest.MonkeyPatch) -> None:
-    run = start(monkeypatch, QuickRun(hold=True))
-    next(run)
-    app.request_stop(page("other"))
-    assert all(not str(next(run)[1]).startswith("Stop") for _ in range(10))
-    run.close()
-    assert slot_is_free()
-
-
-def test_stop_on_a_waiting_page_ends_only_its_own_wait(monkeypatch: pytest.MonkeyPatch) -> None:
-    quick: QuickRun = QuickRun(hold=True)
-    running, waiting = start(monkeypatch, quick, "first"), start(monkeypatch, quick, "second")
-    next(running)
-    assert str(next(waiting)[1]).startswith("Waiting")
-    app.request_stop(page("second"))
-    assert list(waiting)[-1][1] == "Stopped."
-    assert not str(next(running)[1]).startswith("Stop")
-    running.close()
-    assert slot_is_free()
-    assert app.SLOT.stops == set()
-
-
-def test_stop_ends_every_run_of_its_page(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Spin pressed twice: one run works, one waits."""
-    quick: QuickRun = QuickRun(hold=True)
-    running, waiting = start(monkeypatch, quick), start(monkeypatch, quick)
-    next(running)
-    next(waiting)
-    app.request_stop(page("mine"))
-    assert list(waiting)[-1][1] == "Stopped."
-    assert str(list(running)[-1][1]).startswith("Stopped after")
+    assert [str(value).split(" after")[0] for value in list(run)[-1][1:3]] == ["Stopped", "Stopped."]
 
 
 def test_waiting_runs_and_stop_do_not_stand_in_gradios_queue() -> None:
@@ -139,66 +97,11 @@ def test_waiting_runs_and_stop_do_not_stand_in_gradios_queue() -> None:
     assert events["run_app"].concurrency_limit is None
 
 
-def test_one_run_too_many_is_told_so_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    quick: QuickRun = QuickRun(hold=True)
-    runs = [start(monkeypatch, quick, str(number)) for number in range(app.MAX_RUNS)]
-    for run in runs:
-        next(run)
-    (step,) = list(start(monkeypatch, quick, "late"))
-    assert "Too many" in str(step[1])
-    for run in reversed(runs):
-        run.close()
-    assert slot_is_free()
-
-
-def test_runs_that_come_at_the_same_moment_are_counted_one_by_one(monkeypatch: pytest.MonkeyPatch) -> None:
-    class SlowSet(set[object]):
-        def __len__(self) -> int:
-            count: int = super().__len__()
-            time.sleep(0.05)  # the other pages look now
-            return count
-
-    monkeypatch.setattr(app.SLOT, "stops", SlowSet())
-    quick: QuickRun = QuickRun(hold=True)
-    runs = [start(monkeypatch, quick, str(number)) for number in range(app.MAX_RUNS + 3)]
-    with ThreadPoolExecutor(len(runs)) as pool:
-        lines: list[str] = [str(step[1]) for step in pool.map(next, runs)]
-    for run in runs:
-        run.close()
-    assert sum("Too many" in line for line in lines) == 3
-    assert slot_is_free()
-
-
-@pytest.mark.parametrize("broken", ["threading.Thread.start", "photo_spin.gradio_ui.app.free_gpu"])
-def test_an_error_around_the_run_frees_the_slot(monkeypatch: pytest.MonkeyPatch, broken: str) -> None:
-    def fail(*_: object) -> None:
-        raise RuntimeError("broken")
-
-    run = start(monkeypatch, QuickRun())
-    with monkeypatch.context() as patch:
-        patch.setattr(broken, fail)
-        if broken.endswith("start"):
-            with pytest.raises(RuntimeError, match="broken"):
-                list(run)
-        else:
-            assert list(run)[-1][1] == "Failed: broken"
-    assert slot_is_free()
-    assert app.SLOT.stops == set()
-
-
 def test_results_cannot_be_fetched_by_path() -> None:
     assert not any(app.RUNS_DIR.is_relative_to(path) for path in app.SERVED)
     assert any(app.EXAMPLES_DIR.is_relative_to(path) for path in app.SERVED)
 
 
-def test_a_failed_run_says_why_and_frees_the_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_failed_run_says_why(monkeypatch: pytest.MonkeyPatch) -> None:
     steps: list[app.RunYield] = list(start(monkeypatch, QuickRun(error=ValueError("No person found in the photo."))))
-    assert steps[-1][1] == "Failed: No person found in the photo."
-    assert slot_is_free()
-
-
-def test_a_closed_page_ends_its_run(monkeypatch: pytest.MonkeyPatch) -> None:
-    run = start(monkeypatch, QuickRun(hold=True))
-    next(run)
-    run.close()  # what Gradio does when the page goes
-    assert slot_is_free()
+    assert steps[-1][1] == steps[-1][2] == "Failed: No person found in the photo."

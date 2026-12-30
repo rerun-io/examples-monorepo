@@ -9,11 +9,12 @@ import pytest
 import rerun as rr
 import torch
 from minimax_h3.download import h3_files, models_dir
+from simplecv.gpu_memory import free_gpu_gb
 
 from photo_spin.apis.download import BIREFNET, CONTROL, EXAMPLES_DIR, REF2V_TURBO, SOUND_VAE
 from photo_spin.apis.run import RunResult, SpinConfig, run
 from photo_spin.results import Results
-from photo_spin.spin import FOLLOW_NEED_GB, Models, free_gpu_gb
+from photo_spin.spin import FOLLOW_NEED_GB, Models
 from photo_spin.steps import Steps
 
 pytestmark = pytest.mark.integration

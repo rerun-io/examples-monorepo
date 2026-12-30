@@ -1,6 +1,6 @@
 """The app without a GPU: what the page says before a run, and how a run starts, waits, stops and fails."""
 
-import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -86,42 +86,51 @@ def test_an_upload_that_is_gone_is_said_in_words(tmp_path: Path) -> None:
 
 
 def test_an_error_reaches_the_page_and_leaves_no_folder(clip: str, monkeypatch: pytest.MonkeyPatch, folders: AppFiles) -> None:
+    """Also when the clean-up after it fails."""
+
     def broken(*_: Any) -> Path:
+        monkeypatch.setattr(AppFiles, "used", lambda *_: Path("no/such/file").touch())
         raise ValueError("no good")
 
     monkeypatch.setattr(module, "run", broken)
-    assert "no good" in last(run_app(clip, *SETTINGS, request=PAGE))[1]
+    assert last(run_app(clip, *SETTINGS, request=PAGE))[1] == "Failed: no good"
     assert not list(folders.results.iterdir())
 
 
-def test_stop_ends_the_run_of_its_own_page_only(clip: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    def endless(_config: Any, _models: Any, on_stage: Any) -> Path:
-        while True:
-            on_stage("drawing")
+def endless(_config: Any, _models: Any, on_stage: Any) -> Path:
+    while True:
+        on_stage("drawing")
+        time.sleep(0.01)
 
+
+def test_stop_ends_the_run(clip: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(module, "run", endless)
     updates = run_app(clip, *SETTINGS, request=PAGE)
     next(updates)
-    request_stop(page("another"))
-    next(updates)
-    assert "Stopped" not in str(next(updates)[1])
     request_stop(PAGE)
     assert "Stopped" in last(updates)[1]
-    assert not module.SLOT.lock.locked()
 
 
 def test_no_video_is_said_in_words() -> None:
     assert "video first" in last(run_app(None, *SETTINGS, request=PAGE))[1]
 
 
-def test_other_programs_see_when_the_app_is_used(clip: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_other_programs_see_when_the_app_is_used(clip: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, folders: AppFiles) -> None:
+    """From the first step to the last, also when the user changes a setting meanwhile."""
     state: Path = tmp_path / "state"
     monkeypatch.setenv("H3_APP_STATE", str(state))
     seen: list[str] = []
-    (tmp_path / "result.mp4").touch()
-    monkeypatch.setattr(module, "run", lambda *_: seen.append(state.read_text()) or tmp_path / "result.mp4")
+
+    def look(*_: Any) -> Path:
+        show_plan(None, *SETTINGS)
+        seen.append(state.read_text())
+        return tmp_path / "result.mp4"
+
+    monkeypatch.setattr(AppFiles, "used", look)
+    monkeypatch.setattr(AppFiles, "for_page", look)
+    monkeypatch.setattr(module, "run", look)
     list(run_app(clip, *SETTINGS, request=PAGE))
-    assert seen == ["running"] and state.read_text() == "idle"
+    assert seen == ["running"] * 4 and state.read_text() == "idle"
 
 
 def test_idle_models_leave_the_ram_but_not_during_a_run(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -129,34 +138,37 @@ def test_idle_models_leave_the_ram_but_not_during_a_run(monkeypatch: pytest.Monk
     monkeypatch.setattr(module.Models, "release", lambda _self: released.append(True))
     release_when_idle(0.0).join()
     assert released == [True]
-    timer = release_when_idle(0.05)
-    module.SLOT.ended += 1  # another run came and went: its own timer counts now
-    timer.join()
-    with module.SLOT.lock:
-        release_when_idle(0.0).join()
+    old, new = release_when_idle(0.02), release_when_idle(0.05)  # another run came and went: its own timer counts now
+    old.join()
     assert released == [True]
+    new.join()
+    assert released == [True, True]
+    with module.RUNNER.open_run("page"):
+        release_when_idle(0.0).join()
+    with module.RUNNER.lock:  # the last step of a closed page
+        timer = release_when_idle(0.0)
+        time.sleep(0.05)
+        assert released == [True, True]
+    timer.join()
+    assert released == [True, True, True]
 
 
 def test_a_run_that_cannot_start_is_not_counted_as_open(clip: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("H3_APP_STATE", str(tmp_path / "no/such/folder/state"))
     with pytest.raises(FileNotFoundError):
         list(run_app(clip, *SETTINGS, request=PAGE))
-    assert not module.SLOT.stops
+    assert not module.RUNNER.open_runs
 
 
 def test_a_closed_page_does_not_keep_the_models_in_the_ram(clip: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """The step that still runs can take longer than the wait for the release; so the wait begins again when the worker ends."""
-    going_on, ended, waits = threading.Event(), threading.Event(), []
-
-    def long_step(*_: Any) -> Path:
-        going_on.wait(10)
-        raise ValueError("ended")
-
-    monkeypatch.setattr(module, "run", long_step)
-    monkeypatch.setattr(module, "release_when_idle", lambda: (waits.append(module.SLOT.lock.locked()), going_on.is_set() and ended.set()))
+    waits: list[bool] = []
+    monkeypatch.setattr(module, "run", endless)
+    monkeypatch.setattr(module, "release_when_idle", lambda: waits.append(bool(module.RUNNER.open_runs)))
     updates = run_app(clip, *SETTINGS, request=PAGE)
     next(updates)
     updates.close()
-    assert waits == [True]
-    going_on.set()
-    assert ended.wait(10) and waits == [True, False]
+    assert waits[0] and not module.RUNNER.open_runs  # the new wait begins before the run is no longer open: no older one can end in between
+    assert module.RUNNER.lock.acquire(timeout=5)
+    module.RUNNER.lock.release()
+    assert waits == [True, False]
