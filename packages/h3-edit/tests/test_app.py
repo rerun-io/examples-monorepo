@@ -143,11 +143,14 @@ def test_idle_models_leave_the_ram_but_not_during_a_run(monkeypatch: pytest.Monk
     assert released == [True]
     new.join()
     assert released == [True, True]
-    with module.RUNNER.lock:
-        release_when_idle(0.0).join()
     with module.RUNNER.open_run("page"):
         release_when_idle(0.0).join()
-    assert released == [True, True]
+    with module.RUNNER.lock:  # the last step of a closed page
+        timer = release_when_idle(0.0)
+        time.sleep(0.05)
+        assert released == [True, True]
+    timer.join()
+    assert released == [True, True, True]
 
 
 def test_a_run_that_cannot_start_is_not_counted_as_open(clip: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -161,11 +164,11 @@ def test_a_closed_page_does_not_keep_the_models_in_the_ram(clip: str, monkeypatc
     """The step that still runs can take longer than the wait for the release; so the wait begins again when the worker ends."""
     waits: list[bool] = []
     monkeypatch.setattr(module, "run", endless)
-    monkeypatch.setattr(module, "release_when_idle", lambda: waits.append(True))
+    monkeypatch.setattr(module, "release_when_idle", lambda: waits.append(bool(module.RUNNER.open_runs)))
     updates = run_app(clip, *SETTINGS, request=PAGE)
     next(updates)
     updates.close()
-    assert waits and not module.RUNNER.open_runs
+    assert waits[0] and not module.RUNNER.open_runs  # the new wait begins before the run is no longer open: no older one can end in between
     assert module.RUNNER.lock.acquire(timeout=5)
     module.RUNNER.lock.release()
-    assert waits == [True, True]
+    assert waits == [True, False]

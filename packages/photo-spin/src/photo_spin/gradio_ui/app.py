@@ -115,9 +115,9 @@ def run_app(
     if not steps.on():
         yield None, "Switch on at least one part.", skip, skip
         return
-    folder: Path = RUNS_DIR / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
-    config: SpinConfig = SpinConfig(Path(photo), seed=int(seed or 0), orientation=orientation, follow_body=follow, steps=steps, output_dir=folder)
     with RUNNER.open_run(request.session_hash) as stop:
+        folder: Path = RUNS_DIR / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        config: SpinConfig = SpinConfig(Path(photo), seed=int(seed or 0), orientation=orientation, follow_body=follow, steps=steps, output_dir=folder)
         end: Finished[RunResult] | None = yield from RUNNER.stream(
             stop, lambda on_stage: run(config, models(), page_results, on_stage), lambda data, status, summary: (data, status, summary or skip, skip)
         )

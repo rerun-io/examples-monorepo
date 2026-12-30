@@ -92,12 +92,9 @@ def release_when_idle(seconds: float = IDLE_SECONDS) -> threading.Timer:
     global IDLE
 
     def release() -> None:
-        if RUNNER.lock.acquire(blocking=False):
-            try:
-                if IDLE is timer and not RUNNER.open_runs:
-                    models().release()
-            finally:
-                RUNNER.lock.release()
+        with RUNNER.lock:  # a run whose page has gone may still work
+            if IDLE is timer and not RUNNER.open_runs:
+                models().release()
 
     timer: threading.Timer = threading.Timer(seconds, release)
     IDLE = timer
@@ -162,32 +159,33 @@ def run_app(
     try:
         with RUNNER.open_run(request.session_hash) as stop:
             note_state()
-            FILES.used(Path(video))
-            config: OutpaintConfig = config_of(video, shape, place, left, right, top, bottom, prompt, seed, quality)
+            try:
+                FILES.used(Path(video))
+                config: OutpaintConfig = config_of(video, shape, place, left, right, top, bottom, prompt, seed, quality)
 
-            def work(on_stage: OnStage) -> Path:
-                try:
-                    private_folder(private_folder(config.output_dir.parent) / config.output_dir.name)
-                    return run(config, models(), on_stage)
-                finally:  # nothing here may hide the run's own error
-                    with contextlib.suppress(OSError):
-                        FILES.used(config.video)
-                    with contextlib.suppress(OSError):  # the folder holds a result
-                        config.output_dir.rmdir()
-                    if stop is not None and stop.is_set():  # the page can be gone for long: its own wait may be over already
-                        release_when_idle()
+                def work(on_stage: OnStage) -> Path:
+                    try:
+                        private_folder(private_folder(config.output_dir.parent) / config.output_dir.name)
+                        return run(config, models(), on_stage)
+                    finally:  # nothing here may hide the run's own error
+                        with contextlib.suppress(OSError):
+                            FILES.used(config.video)
+                        with contextlib.suppress(OSError):  # the folder holds a result
+                            config.output_dir.rmdir()
+                        if stop is not None and stop.is_set():  # the page can be gone for long: its own wait may be over already
+                            release_when_idle()
 
-            end: Finished[Path] | None = yield from RUNNER.stream(stop, work, lambda data, status, summary: (data, status, skip, summary or skip))
-            if end is None:
-                return
-            rows: list[tuple[str, str]] = [("Video", config.video.name), ("Shape", config.shape), ("Seed", str(config.seed)), ("Elapsed", f"{end.seconds:.0f} s")]
-            yield end.rest, f"Done in {end.seconds:.0f} s.", gr.update(value=str(FILES.for_page(end.result)), visible=True), run_table(rows)
-            # A separate step: the finished frames must reach the viewer before the command to play.
-            yield dict(set_time(TIMELINE, duration=0.0, play=True)), skip, skip, skip
+                end: Finished[Path] | None = yield from RUNNER.stream(stop, work, lambda data, status, summary: (data, status, skip, summary or skip))
+                if end is None:
+                    return
+                rows: list[tuple[str, str]] = [("Video", config.video.name), ("Shape", config.shape), ("Seed", str(config.seed)), ("Elapsed", f"{end.seconds:.0f} s")]
+                yield end.rest, f"Done in {end.seconds:.0f} s.", gr.update(value=str(FILES.for_page(end.result)), visible=True), run_table(rows)
+                # A separate step: the finished frames must reach the viewer before the command to play.
+                yield dict(set_time(TIMELINE, duration=0.0, play=True)), skip, skip, skip
+            finally:  # before the run is no longer open, so that no older wait can end in between
+                release_when_idle()
     finally:
         note_state()
-        if not RUNNER.open_runs:
-            release_when_idle()
 
 
 def request_stop(request: gr.Request) -> None:
