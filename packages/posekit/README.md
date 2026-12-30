@@ -344,7 +344,8 @@ pixi run -e posekit --frozen posekit-multiview-people-app        # Gradio: choos
 ```
 
 On a shared GPU, give the app `--gpu-lock <file>`: a run stands in the queue of that `flock` file. Models that no run has
-used for 10 minutes (`--idle-minutes`) leave the GPU. Only the Register button writes to the catalog.
+used for 10 minutes (`--idle-minutes`) leave the GPU. Only the Register button writes to the catalog. It refuses when the
+catalog has masks of cameras that the run left out, because registering replaces the whole layer.
 
 The `people_masks` layer, on every clock of the videos:
 

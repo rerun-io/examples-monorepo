@@ -68,9 +68,9 @@ class MaskView(NamedTuple):
     """One mask in one camera and frame."""
 
     box_xyxy: Float32[ndarray, "4"]
-    """Box of the mask."""
+    """Box of the mask, in the camera's pixels."""
     fan: RayFan | None
-    """Rays through it; None without calibration."""
+    """World rays through the box; None without calibration."""
 
 
 class LookSample(NamedTuple):
@@ -137,7 +137,7 @@ def bodies_on(views: Sequence[Mapping[int, MaskView]]) -> list[Body]:
     """Group the masks of one frame into bodies that two or more cameras see."""
     stacks: list[tuple[int, list[int], RayFan]] = []
     for camera, masks in enumerate(views):
-        left: list[int] = sorted((i for i, view in masks.items() if view.fan is not None), key=lambda i: -_area(masks[i].box_xyxy))
+        left: list[int] = sorted((i for i, view in masks.items() if view.fan is not None), key=lambda i: -box_area(masks[i].box_xyxy))
         while left:
             main: int = left.pop(0)
             same: list[int] = [i for i in left if box_overlap(masks[main].box_xyxy, masks[i].box_xyxy).iou >= SAME_BODY_IOU]
@@ -160,7 +160,8 @@ def bodies_on(views: Sequence[Mapping[int, MaskView]]) -> list[Body]:
     return bodies
 
 
-def _area(box: Float32[ndarray, "4"]) -> float:
+def box_area(box: Float32[ndarray, "4"]) -> float:
+    """Area in square pixels."""
     return float((box[2] - box[0]) * (box[3] - box[1]))
 
 
@@ -286,15 +287,17 @@ def _look_votes(
     total: Float64[ndarray, "k p c d"] = np.zeros((len(vectors), n_people, n_cameras, max(dim, 1)))
     count: Float64[ndarray, "k p c"] = np.zeros((len(vectors), n_people, n_cameras))
     for k, part in enumerate(vectors):
+        sums: list[dict[int, tuple[Float32[ndarray, "d"], int]]] = [{c: (np.sum(seen, axis=0), len(seen)) for c, seen in body.items()} for body in part]
         for assignment, probability in belief[k].items():
             for body, person in enumerate(assignment):
-                for camera, seen in part[body].items():
-                    total[k, person, camera] += probability * np.sum(seen, axis=0)
-                    count[k, person, camera] += probability * len(seen)
+                for camera, (added, passes) in sums[body].items():
+                    total[k, person, camera] += probability * added
+                    count[k, person, camera] += probability * passes
+    total_all, count_all = total.sum(axis=0), count.sum(axis=0)
     votes: list[Float64[ndarray, "_b p"]] = []
     for k, part in enumerate(vectors):
-        rest: Float64[ndarray, "p c d"] = total.sum(axis=0) - total[k]
-        seen_n: Float64[ndarray, "p c"] = count.sum(axis=0) - count[k]
+        rest: Float64[ndarray, "p c d"] = total_all - total[k]
+        seen_n: Float64[ndarray, "p c"] = count_all - count[k]
         mean: Float64[ndarray, "p c d"] = rest / np.maximum(seen_n, 1e-9)[..., None]
         known: ndarray = seen_n >= 1.0
         vote: Float64[ndarray, "_b p"] = np.zeros((len(part), n_people))
@@ -308,7 +311,7 @@ def _look_votes(
                     a: Float64[ndarray, "d"] = np.mean(seen, axis=0) - middle
                     b: Float64[ndarray, "d"] = mean[person, camera] - middle
                     scores.append(float(a @ b / max(float(np.linalg.norm(a) * np.linalg.norm(b)), 1e-9)))
-                passes: int = max((len(seen) for seen in cameras.values()), default=0)
+                passes = max((len(seen) for seen in cameras.values()), default=0)
                 vote[body, person] = LOOK_WEIGHT * min(passes / LOOK_PASSES, 1.0) * float(np.mean(scores)) if scores else 0.0
         votes.append(np.clip(vote, -MAX_LOG_ODDS, MAX_LOG_ODDS))
     return votes

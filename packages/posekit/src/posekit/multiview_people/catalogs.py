@@ -4,6 +4,7 @@ import re
 import socket
 import threading
 from collections.abc import Callable, Iterable
+from concurrent.futures import Future
 from urllib.parse import SplitResult, urlsplit
 
 from rerun.catalog import CatalogClient
@@ -48,30 +49,32 @@ def within[T](seconds: float, address: str, ask: Callable[[], T]) -> T:
     Raises:
         ConnectionError: With a line for the page when nothing answers in time, or the server cannot do it.
     """
-    answers: list[T] = []
-    errors: list[Exception] = []
+    answer: Future[T] = Future()
     connected: threading.Event = threading.Event()
 
     def work() -> None:
         try:
             socket.create_connection(_host_and_port(address), timeout=min(seconds, CONNECT_SECONDS)).close()
             connected.set()
-            answers.append(ask())
+            answer.set_result(ask())
         except Exception as error:  # raised again below, in the caller's thread
-            errors.append(error)
+            answer.set_exception(error)
 
-    worker: threading.Thread = threading.Thread(target=work, name="ask-catalog", daemon=True)
-    worker.start()
-    worker.join(seconds)
-    if answers:
-        return answers[0]
-    if not connected.is_set() and (worker.is_alive() or isinstance(errors[0], OSError)):
-        raise ConnectionError(f"Nothing answers at {address}: is the server running, and can this machine reach it?") from (errors or [None])[0]
-    if worker.is_alive():
-        raise ConnectionError(f"{address} accepts connections but did not answer in {seconds:.0f} s: is it a Rerun catalog?")
-    if not isinstance(errors[0], (OSError, RuntimeError, ValueError, LookupError)):
-        raise errors[0]
-    raise ConnectionError(f"{address} cannot answer: {(str(errors[0]) or type(errors[0]).__name__).splitlines()[0]}") from errors[0]
+    threading.Thread(target=work, name="ask-catalog", daemon=True).start()
+    error: BaseException | None
+    try:
+        error = answer.exception(seconds)
+    except TimeoutError as late:
+        error = late
+    if error is None:
+        return answer.result()
+    if not connected.is_set() and isinstance(error, OSError):
+        raise ConnectionError(f"Nothing answers at {address}: is the server running, and can this machine reach it?") from error
+    if not answer.done():
+        raise ConnectionError(f"{address} accepts connections but did not answer in {seconds:.0f} s: is it a Rerun catalog?") from error
+    if not isinstance(error, (OSError, RuntimeError, ValueError, LookupError)):
+        raise error
+    raise ConnectionError(f"{address} cannot answer: {(str(error) or type(error).__name__).splitlines()[0]}") from error
 
 
 def dataset_names(address: str, *, seconds: float = ANSWER_SECONDS) -> list[str]:

@@ -25,7 +25,7 @@ from posekit.multiview_people.lens import RigCamera, unproject_pixels
 from posekit.multiview_people.mask_engine import MaskEngine, MaskEngineConfig
 from posekit.multiview_people.rays import RayFan, box_fan, meeting_point
 from posekit.multiview_people.rig_identity import IdentityPlan, LiveFans, Overlap, RigIdentity, RigIdentityConfig, Sighting, box_overlap
-from posekit.multiview_people.second_look import LookSample
+from posekit.multiview_people.second_look import LookSample, MaskView
 from posekit.multiview_people.tracks import PersonPrompt
 
 OVERLAP_PX: int = 128
@@ -59,18 +59,6 @@ class RigTrackerConfig:
 
 
 @dataclass(frozen=True, slots=True)
-class PersonView:
-    """One person in one camera and frame."""
-
-    box_xyxy: Float32[ndarray, "4"]
-    """Box of the mask, in the camera's pixels."""
-    score: float
-    """Mask confidence: the mask model's predicted IoU."""
-    fan: RayFan | None = None
-    """World rays through the box; None without calibration."""
-
-
-@dataclass(frozen=True, slots=True)
 class FramePeople:
     """All people of one synchronized frame."""
 
@@ -78,7 +66,7 @@ class FramePeople:
     """Frame index."""
     id_images: list[UInt8[Tensor, "_h _w"]]
     """Per camera, the person of each pixel at the size of its frame: 0 background, person id + 1 otherwise."""
-    views: list[dict[int, PersonView]]
+    views: list[dict[int, MaskView]]
     """Per camera, the people with a mask, by person id."""
     positions: dict[int, Float64[ndarray, "3"]]
     """World position (centre of the body, metres) of the people whom two or more cameras see."""
@@ -289,8 +277,8 @@ class RigPeopleTracker:
             values: UInt8[Tensor, "p"] = torch.tensor([i + 1 for i in results], dtype=torch.uint8, device=frame.device)
             images.append(torch.where(best.values > 0.0, values[best.indices], torch.zeros_like(values[:1])))
         boxes: list[dict[int, Float32[ndarray, "4"]]] = self._live_boxes(frames)
-        views: list[dict[int, PersonView]] = [
-            {i: PersonView(box, self.engine.tracks[c][i].score, self._fan(box, frames[c], cameras[c])) for i, box in camera_boxes.items()}
+        views: list[dict[int, MaskView]] = [
+            {i: MaskView(box, self._fan(box, frames[c], cameras[c])) for i, box in camera_boxes.items()}
             for c, camera_boxes in enumerate(boxes)
         ]
         fans: dict[int, list[RayFan]] = {}

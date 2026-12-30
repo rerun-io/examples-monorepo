@@ -5,7 +5,7 @@ stay in memory as PNGs (a few kB each) and :meth:`PeopleClip.write` stores them 
 """
 
 import time
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,8 +28,8 @@ from posekit.multiview_people import layer
 from posekit.multiview_people.lens import RigCamera, camera_from_catalog
 from posekit.multiview_people.rays import meeting_point
 from posekit.multiview_people.rig_identity import Surplus
-from posekit.multiview_people.rig_tracker import Evidence, FramePeople, Pass, PersonView, RigPeopleTracker
-from posekit.multiview_people.second_look import MAX_PEOPLE, Doubt, LookSample, MaskView, SecondLook, look_again
+from posekit.multiview_people.rig_tracker import Evidence, FramePeople, Pass, RigPeopleTracker
+from posekit.multiview_people.second_look import MAX_PEOPLE, Doubt, LookSample, MaskView, SecondLook, box_area, look_again
 from posekit.multiview_people.shared_body import FrameBoxes, Repairs, SharedBody, plan_repairs
 
 DECODE_CHUNK: int = 15
@@ -78,8 +78,8 @@ class ClipSource:
     """Frame times per camera on every clock of the videos."""
     calibrations: list[CatalogCameraCalibration]
     """Calibration per camera; its pose is ``cam_T_rig`` for a moving rig."""
-    poses: list[RigPoses | None]
-    """The rig's path per camera, for a moving rig."""
+    poses: list[Float64[ndarray, "_n 4 4"] | None]
+    """``world_T_cam`` per video frame of a camera on a moving rig, NaN where the rig has no pose near that time."""
 
     @classmethod
     def open(cls, dataset: DatasetEntry, segment: str, cameras: Sequence[CatalogCamera], timeline: str = "video_time") -> "ClipSource":
@@ -108,10 +108,15 @@ class ClipSource:
         check_synchronized([c.name for c in cameras], [np.asarray(s.t_ns, dtype=np.int64) for s in streams])
         models: dict[str, CatalogCameraCalibration] = read_camera_models(dataset, segment, [c.transform_entity for c in cameras])
         view = dataset.filter_segments(segment)
-        paths: dict[str, RigPoses] = {
-            c.rig: read_rig_poses(view, f"/world/{c.rig}", timeline, where=segment) for c in cameras if c.rig_is_moving
-        }
-        return cls(dataset, segment, list(cameras), timeline, streams, clocks, [models[c.transform_entity] for c in cameras], [paths.get(c.rig) for c in cameras])
+        paths: dict[str, RigPoses] = {rig: read_rig_poses(view, f"/world/{rig}", timeline, where=segment) for rig in {c.rig for c in cameras if c.rig_is_moving}}
+        calibrations: list[CatalogCameraCalibration] = [models[c.transform_entity] for c in cameras]
+        poses: list[Float64[ndarray, "_n 4 4"] | None] = [
+            poses_at(paths[c.rig], np.asarray(stream.t_ns, dtype=np.int64)) @ np.asarray(calibration.pinhole.extrinsics.world_T_cam, dtype=np.float64)
+            if c.rig in paths
+            else None
+            for c, stream, calibration in zip(cameras, streams, calibrations, strict=True)
+        ]
+        return cls(dataset, segment, list(cameras), timeline, streams, clocks, calibrations, poses)
 
     @property
     def n_frames(self) -> int:
@@ -120,21 +125,25 @@ class ClipSource:
 
     def rig_at(self, frame: int) -> list[RigCamera | None]:
         """The calibrated cameras at one frame; None for a camera on a rig without a pose near that time."""
-        return [self._camera_at(camera, frame) for camera in range(len(self.cameras))]
+        cameras: list[RigCamera | None] = []
+        for calibration, path in zip(self.calibrations, self.poses, strict=True):
+            if path is None:
+                cameras.append(camera_from_catalog(calibration))
+            else:
+                cameras.append(None if np.isnan(path[frame]).any() else camera_from_catalog(calibration, path[frame]))
+        return cameras
 
-    def _camera_at(self, camera: int, frame: int) -> RigCamera | None:
-        path: RigPoses | None = self.poses[camera]
-        if path is None:
-            return camera_from_catalog(self.calibrations[camera])
-        times: Int64[ndarray, "n"] = np.asarray(self.streams[camera].t_ns, dtype=np.int64)
-        stamps: Int64[ndarray, "p"] = np.asarray(path.t_ns, dtype=np.int64)
-        if not len(stamps):
-            return None
-        near: int = int(np.abs(stamps - times[frame]).argmin())
-        if abs(int(stamps[near]) - int(times[frame])) > int(np.median(np.diff(times))):
-            return None
-        rig_T_cam: Float64[ndarray, "4 4"] = np.asarray(self.calibrations[camera].pinhole.extrinsics.world_T_cam, dtype=np.float64)
-        return camera_from_catalog(self.calibrations[camera], path.world_from_rig()[near] @ rig_T_cam)
+
+def poses_at(path: RigPoses, times: Int64[ndarray, "n"]) -> Float64[ndarray, "n 4 4"]:
+    """``world_T_rig`` at each video frame: the nearest pose, NaN when it is more than a frame period away."""
+    stamps: Int64[ndarray, "p"] = np.asarray(path.t_ns, dtype=np.int64)
+    if not len(stamps):
+        return np.full((len(times), 4, 4), np.nan)
+    near: Int64[ndarray, "n"] = np.array([np.abs(stamps - time).argmin() for time in times], dtype=np.int64)
+    period: int = int(np.median(np.diff(times))) if len(times) > 1 else 0
+    poses: Float64[ndarray, "n 4 4"] = path.world_from_rig()[near]
+    poses[np.abs(stamps[near] - times) > period] = np.nan
+    return poses
 
 
 def check_synchronized(names: Sequence[str], times_ns: Sequence[Int64[ndarray, "_n"]]) -> None:
@@ -176,23 +185,20 @@ class PeopleClip:
     frames: range
     """Frame indices."""
     images: list[list[bytes]]
-    """Id PNGs ``[camera][frame]`` under the ids of the run (``table`` gives the final ones)."""
+    """Id PNGs ``[camera][frame]`` under the ids of the run (``tables`` gives the final ones)."""
     positions: dict[int, Float32[ndarray, "n 3"]]
     """3D centre per person and frame; NaN where unknown."""
     people: dict[int, layer.PersonRecord]
     """The people that remain."""
-    table: UInt8[ndarray, "256"]
-    """Pixel value of the run -> final pixel value: joined ids are renamed, dropped ones become background."""
+    tables: UInt8[ndarray, "c n 256"]
+    """Per image, pixel value of the run -> final pixel value. The one place that says who an id is in the end: masks, 3D
+    tracks and records all follow it. Values are ``id + 1``; 0 is nobody."""
     timing: ClipTiming = field(default_factory=ClipTiming)
     """Cost."""
-    moved: list[SharedBody] = field(default_factory=list)
-    """Stretches in which one id slid onto the body of another: those pixels get the other's id."""
     surplus: dict[int, Surplus] = field(default_factory=dict)
     """Camera -> people beyond the number that was given; they have no mask."""
     given: int | None = None
     """The number of people that was given."""
-    names: dict[tuple[int, int], dict[int, int]] = field(default_factory=dict)
-    """``(camera, row)`` -> ids that a second look at the clip gave to somebody else there: ``{id: person}``."""
     doubts: list[Doubt] = field(default_factory=list)
     """Stretches in which it is not clear who is who, in rows of the run."""
     crowded: bool = False
@@ -204,25 +210,6 @@ class PeopleClip:
     def doubtful(self) -> list[int]:
         """The people whose record is doubtful."""
         return [i for i, record in self.people.items() if record.doubtful]
-
-    def table_at(self, camera: int, row: int) -> UInt8[ndarray, "256"]:
-        """Pixel value of the run -> final pixel value, for one image."""
-        table: UInt8[ndarray, "256"] = self.table
-        for s in self.moved:
-            if s.camera == camera and s.first <= row <= s.last:
-                table = np.where(table == s.extra + 1, s.person + 1, table).astype(np.uint8)
-        renamed: dict[int, int] = self.names.get((camera, row), {})
-        if renamed:
-            to: UInt8[ndarray, "256"] = np.arange(256, dtype=np.uint8)
-            for old, new in renamed.items():
-                to[old + 1] = new + 1
-            table = to[table]
-        return table
-
-    def final_id(self, camera: int, row: int, person: int) -> int | None:
-        """The person to whom an id of the run belongs in one image; None when it is nobody."""
-        value: int = int(self.table_at(camera, row)[person + 1])
-        return value - 1 if value else None
 
     @property
     def unsure(self) -> Int64[ndarray, "n"]:
@@ -248,7 +235,7 @@ class PeopleClip:
         if 2 * len(more) > len(self.source.cameras) > 1:
             more = [
                 f"the number {self.given} is too low: {len(more)} of {len(self.source.cameras)} cameras see more people. Ids and masks are not reliable; "
-                "count everybody in view again, or leave the number empty"
+                "count everybody in view again, or leave the number out"
             ]
         if self.crowded:
             return [*more, f"more than {MAX_PEOPLE} people at once: ids were not checked, and people who meet can have each other's id"]
@@ -275,9 +262,8 @@ class PeopleClip:
         ):
             layer.log_people(recording, names, people)
             for camera, name in enumerate(names):
-                finals: list[UInt8[ndarray, "256"]] = [self.table_at(camera, row) for row in range(len(self.images[camera]))]
-                tables: list[UInt8[ndarray, "256"]] = [np.where(np.isin(table, hidden), 0, table).astype(np.uint8) for table in finals]
-                blobs: list[bytes] = layer.relabel_all(self.images[camera], tables, pool)
+                shown: UInt8[ndarray, "n 256"] = np.where(np.isin(self.tables[camera], hidden), 0, self.tables[camera]).astype(np.uint8)
+                blobs: list[bytes] = layer.relabel_all(self.images[camera], list(shown), pool)
                 for start in range(0, len(blobs), layer.LOG_BATCH):
                     rows = slice(start, start + layer.LOG_BATCH)
                     layer.log_id_images(recording, name, blobs[rows], self.indexes(camera, rows))
@@ -304,13 +290,13 @@ def time_column(name: str, times: ndarray) -> rr.TimeColumn:
     return rr.TimeColumn(name, sequence=times)
 
 
-def count_evidence(passes: Sequence[Pass], final_id: Callable[[int, int, int], int | None]) -> dict[int, Evidence]:
-    """What the detector says for each person, under the ids that ``final_id(camera, row, id)`` gives."""
+def count_evidence(passes: Sequence[Pass], tables: UInt8[ndarray, "c n 256"]) -> dict[int, Evidence]:
+    """What the detector says for each person, under the ids of :attr:`PeopleClip.tables`."""
     best: dict[tuple[int, int, int], float | None] = {}
     for p in passes:
-        person: int | None = final_id(p.camera, p.frame, p.person)
-        if person is not None:
-            key: tuple[int, int, int] = (p.frame, p.camera, person)
+        value: int = int(tables[p.camera, p.frame, p.person + 1])
+        if value:
+            key: tuple[int, int, int] = (p.frame, p.camera, value - 1)
             old: float | None = best.get(key)
             best[key] = p.score if old is None else old if p.score is None else max(old, p.score)
     evidence: dict[int, Evidence] = {}
@@ -360,7 +346,7 @@ def segment_clip(source: ClipSource, tracker: RigPeopleTracker, *, frames: range
     chunks: list[list[int]] = [list(wanted[i : i + DECODE_CHUNK]) for i in range(0, len(wanted), DECODE_CHUNK)]
     decoded = PrefetchedChunks(reader, chunks, tracker.device)
     images: list[list[Future[bytes]]] = [[] for _ in names]
-    seen_views: list[list[dict[int, PersonView]]] = []
+    seen: list[list[dict[int, MaskView]]] = []
     fixed: list[RigCamera | None] | None = source.rig_at(wanted.start) if all(path is None for path in source.poses) and len(wanted) else None
     start: float = time.perf_counter()
     with ThreadPoolExecutor(ENCODE_THREADS, thread_name_prefix="id-png") as pool:
@@ -374,71 +360,78 @@ def segment_clip(source: ClipSource, tracker: RigPeopleTracker, *, frames: range
                 encoded: list[Future[bytes]] = [pool.submit(encode_segmentation_png, image) for image in host]
                 for camera_images, blob in zip(images, encoded, strict=True):
                     camera_images.append(blob)
-                seen_views.append(result.views)
+                seen.append(result.views)
                 if on_frame is not None:
                     on_frame(result, [blob.result() for blob in encoded])
         waited: float = time.perf_counter()
         blobs: list[list[bytes]] = [[blob.result() for blob in camera] for camera in images]
         timing.encode_wait = time.perf_counter() - waited
     timing.total, timing.decode_wait = time.perf_counter() - start, decoded.wait_s
-    boxes: list[FrameBoxes] = [[{tracker.joined.get(i, i): view.box_xyxy for i, view in views.items()} for views in cameras] for cameras in seen_views]
+    boxes: list[FrameBoxes] = [[{tracker.joined.get(i, i): view.box_xyxy for i, view in views.items()} for views in cameras] for cameras in seen]
     repairs: Repairs = plan_repairs(boxes)
     for later, first in repairs.joined.items():
         tracker.join(later, first)
-    detected: dict[int, Evidence] = count_evidence(tracker.passes, lambda _camera, _row, person: tracker.joined.get(person, person))
-    found: set[int] = {i for i, evidence in detected.items() if evidence.hits}
-    table: UInt8[ndarray, "256"] = np.arange(256, dtype=np.uint8)
+    joined: UInt8[ndarray, "256"] = np.arange(256, dtype=np.uint8)
     for later, first in tracker.joined.items():
-        table[later + 1] = first + 1
-    table[[value for value in range(1, 256) if int(table[value]) - 1 not in found]] = 0
-    clip = PeopleClip(source, wanted, blobs, {}, {}, table, timing, repairs.moved, given=tracker.config.identity.people)
-    clip.surplus = {camera: Surplus(s.first, s.passes) for camera, s in tracker.identity.surplus.items()}
-    masks: list[list[dict[int, MaskView]]] = _apply_names(clip, tracker.looks, detected, seen_views)
-    clip.positions, seen_frames = _places(masks)
+        joined[later + 1] = first + 1
+    tables: UInt8[ndarray, "c n 256"] = np.tile(joined, (len(names), len(wanted), 1))
+    detected: dict[int, Evidence] = count_evidence(tracker.passes, tables)
+    kept: UInt8[ndarray, "256"] = np.zeros(256, dtype=np.uint8)
+    for person, evidence in detected.items():
+        kept[person + 1] = person + 1 if evidence.hits else 0  # an id that the detector never saw is nobody
+    tables = kept[tables]
+    move_stretches(tables, repairs.moved)
+
+    looks: list[LookSample] = [s._replace(person=value - 1) for s in tracker.looks if (value := int(tables[s.camera, s.frame, s.person + 1]))]
+    likely: set[int] = {i for i, evidence in detected.items() if is_person(evidence)}
+    masks: list[list[dict[int, MaskView]]] = [[{i: view for i, view in views.items() if i in likely} for views in cameras] for cameras in under_final_ids(seen, tables)]
+    second: SecondLook = look_again(masks, looks, people=tracker.config.identity.people)
+    rename_masks(tables, second.names)
+
+    positions, seen_frames = _places(under_final_ids(seen, tables))
     # The records speak of the final ids; everybody with a mask has one.
-    final: dict[int, Evidence] = count_evidence(tracker.passes, clip.final_id)
-    clip.people = person_records({i: final.get(i, Evidence()) for i in seen_frames}, seen_frames, names)
-    clip.shared = [s for s in repairs.open if s.person in clip.people and s.extra in clip.people]
-    return clip
+    final: dict[int, Evidence] = count_evidence(tracker.passes, tables)
+    people: dict[int, layer.PersonRecord] = person_records({i: final.get(i, Evidence()) for i in seen_frames}, seen_frames, names)
+    return PeopleClip(
+        source,
+        wanted,
+        blobs,
+        positions,
+        people,
+        tables,
+        timing,
+        surplus=dict(tracker.identity.surplus),
+        given=tracker.config.identity.people,
+        doubts=second.doubts,
+        crowded=second.crowded,
+        shared=[s for s in repairs.open if s.person in people and s.extra in people],
+    )
 
 
-def _apply_names(
-    clip: PeopleClip, looks: Sequence[LookSample], evidence: dict[int, Evidence], seen: Sequence[Sequence[dict[int, PersonView]]]
-) -> list[list[dict[int, MaskView]]]:
-    """Look at the ids a second time, store the changes in the clip, and return the masks under their final ids."""
+def move_stretches(tables: UInt8[ndarray, "c n 256"], moved: Sequence[SharedBody]) -> None:
+    """Where one id slid onto the body of another, its pixels get the other's id."""
+    for s in moved:
+        stretch: UInt8[ndarray, "_n 256"] = tables[s.camera, s.first : s.last + 1]
+        stretch[stretch == s.extra + 1] = s.person + 1
 
+
+def rename_masks(tables: UInt8[ndarray, "c n 256"], names: Mapping[tuple[int, int, int], int]) -> None:
+    """Apply the names of a second look, ``(row, camera, id) -> person``, all at once: two people can exchange their ids."""
+    before: UInt8[ndarray, "c n 256"] = tables.copy()
+    for (row, camera, mask), person in names.items():
+        tables[camera, row][before[camera, row] == mask + 1] = person + 1
+
+
+def under_final_ids(seen: Sequence[Sequence[Mapping[int, MaskView]]], tables: UInt8[ndarray, "c n 256"]) -> list[list[dict[int, MaskView]]]:
+    """The masks of the run by final id; of two masks with one id, the larger, or the one that had it already."""
     masks: list[list[dict[int, MaskView]]] = []
     for row, cameras in enumerate(seen):
         masks.append([])
         for camera, views in enumerate(cameras):
-            here: dict[int, MaskView] = {}
-            for i, view in sorted(views.items(), key=lambda item: _box_area(item[1].box_xyxy)):  # of two masks with one id, the larger
-                person: int | None = clip.final_id(camera, row, i)
-                if person is not None:
-                    here[person] = MaskView(view.box_xyxy, view.fan)
-            masks[-1].append(here)
-    likely: set[int] = {i for i, found in evidence.items() if is_person(found)}
-    named: list[LookSample] = [
-        sample._replace(person=person) for sample in looks if (person := clip.final_id(sample.camera, sample.frame, sample.person)) is not None
-    ]
-    result: SecondLook = look_again(
-        [[{i: view for i, view in views.items() if i in likely} for views in cameras] for cameras in masks], named, people=clip.given
-    )
-    clip.doubts, clip.crowded = result.doubts, result.crowded
-    for (row, camera, mask), person in result.names.items():
-        clip.names.setdefault((camera, row), {})[mask] = person
-    for (camera, row), changes in clip.names.items():
-        before: dict[int, MaskView] = masks[row][camera]
-        after: dict[int, MaskView] = {i: view for i, view in before.items() if i not in changes}
-        for mask, person in changes.items():
-            if person not in after or _box_area(before[mask].box_xyxy) > _box_area(after[person].box_xyxy):
-                after[person] = before[mask]
-        masks[row][camera] = after
+            final: dict[int, int] = {i: int(tables[camera, row, i + 1]) - 1 for i in views}
+            by_size: list[int] = sorted(views, key=lambda i: (box_area(views[i].box_xyxy), final[i] == i))
+            masks[-1].append({final[i]: views[i] for i in by_size if final[i] >= 0})
     return masks
-
-
-def _box_area(box: Float32[ndarray, "4"]) -> float:
-    return float((box[2] - box[0]) * (box[3] - box[1]))
 
 
 def _places(masks: Sequence[Sequence[dict[int, MaskView]]]) -> tuple[dict[int, Float32[ndarray, "n 3"]], dict[int, int]]:
@@ -450,7 +443,9 @@ def _places(masks: Sequence[Sequence[dict[int, MaskView]]]) -> tuple[dict[int, F
             frames[person] = frames.get(person, 0) + 1
             point: Float64[ndarray, "3"] | None = meeting_point([view.fan for views in cameras if (view := views.get(person)) is not None and view.fan is not None])
             if point is not None:
-                positions.setdefault(person, np.full((len(masks), 3), np.nan, dtype=np.float32))[row] = point
+                if person not in positions:
+                    positions[person] = np.full((len(masks), 3), np.nan, dtype=np.float32)
+                positions[person][row] = point
     return positions, frames
 
 

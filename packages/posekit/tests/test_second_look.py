@@ -1,6 +1,7 @@
 """A second look at the ids of a finished clip: simulated people on a ring rig, no model."""
 
 import numpy as np
+import pytest
 from jaxtyping import Float32
 from numpy import ndarray
 from test_person_rays import RING
@@ -112,17 +113,21 @@ def test_place_alone_never_exchanges_two_people() -> None:
     assert any(doubt.people == (0, 1) and doubt.last - doubt.first >= 30 for doubt in result.doubts)
 
 
-def test_a_doubtful_contact_keeps_its_masks_even_between_two_clear_parts() -> None:
-    """The ids are exchanged all through a long contact and after it; only the clear part is put right."""
+@pytest.mark.parametrize("clear", [40, 80], ids=["too little to see before and after", "enough to see"])
+def test_a_doubtful_contact_keeps_its_masks_even_between_two_clear_parts(clear: int) -> None:
+    """Every camera exchanges the ids in the middle of a long contact. No doubtful frame is touched; the clear part after the
+    contact is put right when it is long enough, else it is in doubt as well."""
+    end: int = clear + 160 + clear
     where: list[Path2D] = []
-    for f in range(240):
-        apart: float = max(0.1, 0.1 + 0.04 * max(40 - f, f - 200))
+    for f in range(end):
+        apart: float = min(1.5, max(0.1, 0.1 + 0.04 * max(clear - f, f - clear - 160)))
         where.append({0: (apart, 0.0), 1: (-apart, 0.0)})
-    ids: list[dict[int, int]] = [{0: 5, 1: 1} if f < 200 else {0: 5, 1: 1} for f in range(240)]
-    frames, looks = film(where, ids)
-    result: SecondLook = look_again(frames, looks)
+    ids: list[dict[int, int]] = [{0: 5, 1: 1} if f < end // 2 else {0: 1, 1: 5} for f in range(end)]
+    result: SecondLook = look_again(*film(where, ids))
     marked: set[int] = {f for doubt in result.doubts for f in range(doubt.first, doubt.last + 1)}
-    assert not {f for f, _, _ in result.names} & marked
+    assert set(range(clear, clear + 160)) <= marked and not {f for f, _, _ in result.names} & marked
+    same: bool = all(final_id(result, 0, c, ids[0][n]) == final_id(result, end - 1, c, ids[-1][n]) for c in range(4) for n in (0, 1))
+    assert same if clear == 80 else end - 1 in marked
 
 
 def test_two_sightings_far_apart_say_nothing_about_the_frames_between() -> None:

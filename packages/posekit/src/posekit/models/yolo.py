@@ -18,16 +18,18 @@ from torch import Tensor
 from posekit.models.base import PersonDetector
 from posekit.predictions import BoxDetections, validate_frames_rgb
 
+DEFAULT_WEIGHTS: str = "yolo12x.pt"
+"""The default checkpoint."""
 WEIGHTS_REPO: str = "pablovela5620/mamma-streaming-data"
-"""Hugging Face dataset with ``weights/yolo/<name>``; Ultralytics itself would download into the current directory."""
+"""Hugging Face dataset with ``weights/yolo/<DEFAULT_WEIGHTS>``; Ultralytics itself would download into the current directory."""
 
 
 @dataclass(frozen=True, slots=True)
 class YoloDetectorConfig:
     """Ultralytics YOLO person detector configuration."""
 
-    weights: Path | str = "yolo12x.pt"
-    """Checkpoint path, or the name of a checkpoint in :data:`WEIGHTS_REPO` (downloaded once into the Hugging Face cache)."""
+    weights: Path | str = DEFAULT_WEIGHTS
+    """Checkpoint path, or an Ultralytics model name; the default is downloaded once into the Hugging Face cache."""
     score_thr: float = 0.5
     """Minimum person confidence."""
     dedup_iou: float = 0.75
@@ -40,18 +42,23 @@ class YoloDetectorConfig:
         return YoloDetector(self)
 
 
+def resolve_weights(weights: Path | str) -> str:
+    """What Ultralytics loads: :data:`DEFAULT_WEIGHTS` from the Hugging Face cache unless it lies here, anything else as it is."""
+    from huggingface_hub import hf_hub_download
+
+    if str(weights) == DEFAULT_WEIGHTS and not Path(weights).exists():
+        return hf_hub_download(WEIGHTS_REPO, f"weights/yolo/{DEFAULT_WEIGHTS}", repo_type="dataset")
+    return str(weights)
+
+
 class YoloDetector(PersonDetector):
     """Ultralytics YOLO person detector."""
 
     def __init__(self, config: YoloDetectorConfig) -> None:
-        from huggingface_hub import hf_hub_download
         from ultralytics import YOLO
 
         self.config: YoloDetectorConfig = config
-        weights: Path = Path(config.weights)
-        if weights.parent == Path() and not weights.exists():
-            weights = Path(hf_hub_download(WEIGHTS_REPO, f"weights/yolo/{weights.name}", repo_type="dataset"))
-        self.model = YOLO(str(weights), verbose=False)
+        self.model = YOLO(resolve_weights(config.weights), verbose=False)
         self.model.to(config.device)
 
     @torch.inference_mode()

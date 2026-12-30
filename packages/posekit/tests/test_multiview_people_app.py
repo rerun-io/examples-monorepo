@@ -16,7 +16,7 @@ from gradio_rerun import Rerun
 from rerun.chunk import RrdReader
 from simplecv.segmentation_media import decode_segmentation_png, encode_segmentation_png
 
-from posekit.multiview_people import app, layer
+from posekit.multiview_people import app, gpu_queue, layer
 from posekit.multiview_people.clip import ClipSource, PeopleClip
 from posekit.multiview_people.second_look import Doubt
 
@@ -54,7 +54,7 @@ def clip() -> PeopleClip:
     source.segment, source.cameras = "clip", [_Camera()]  # type: ignore[list-item]
     source.clocks = {"video_time": (type("Stream", (), {"times": np.arange(2) * np.timedelta64(33, "ms")})(),)}  # type: ignore[dict-item]
     people = {i: layer.PersonRecord(person=i, frames=2, cameras=("rig_01/cam_00",), confidence=0.9) for i in (0, 1)}
-    return PeopleClip(source, range(2), [[encode_segmentation_png(image)] * 2], {}, people, np.arange(256, dtype=np.uint8))
+    return PeopleClip(source, range(2), [[encode_segmentation_png(image)] * 2], {}, people, np.tile(np.arange(256, dtype=np.uint8), (1, 2, 1)))
 
 
 def page(name: str) -> gr.Request:
@@ -142,8 +142,8 @@ def test_the_page_counts_the_jobs_ahead_of_it(tmp_path: Path) -> None:
 61: -> FLOCK  ADVISORY  WRITE 200 {name} 0 EOF
 61:  -> FLOCK  ADVISORY  WRITE 300 {name} 0 EOF
 """
-    assert app.jobs_ahead(locks, file, 300) == 2
-    assert app.jobs_ahead(locks, file, 7) is None
+    assert gpu_queue.jobs_ahead(locks, file, 300) == 2
+    assert gpu_queue.jobs_ahead(locks, file, 7) is None
 
 
 def test_stop_leaves_the_queue_for_the_gpu(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, clip: PeopleClip) -> None:
@@ -160,17 +160,16 @@ def test_stop_leaves_the_queue_for_the_gpu(monkeypatch: pytest.MonkeyPatch, tmp_
     assert slot_is_free()
 
 
-def test_unused_models_leave_the_gpu_but_not_during_a_run() -> None:
-    models = app._tracker_slot()
-    models["tracker"] = None  # type: ignore[assignment]
+def test_unused_models_leave_the_gpu_but_not_during_a_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(app.SLOT, "tracker", app.RigPeopleTracker.__new__(app.RigPeopleTracker))
     with app.SLOT.lock:
         app.unload_when_idle(0.0)
         time.sleep(0.1)
-        assert "tracker" in models  # the timer fired while the run was still there, and waits
+        assert app.SLOT.tracker is not None  # the timer fired while the run was still there, and waits
     deadline: float = time.monotonic() + 5.0
-    while "tracker" in models and time.monotonic() < deadline:
+    while app.SLOT.tracker is not None and time.monotonic() < deadline:
         time.sleep(0.01)
-    assert "tracker" not in models
+    assert app.SLOT.tracker is None
 
 
 def test_hidden_people_are_not_saved_and_nothing_registers_before_save(tmp_path: Path, clip: PeopleClip) -> None:
@@ -205,6 +204,21 @@ def test_register_goes_to_a_catalog_only_through_the_button(tmp_path: Path, clip
         assert app.register_saved(result).startswith("Registered")
         columns = client.get_dataset("data").schema().component_columns()
         assert any(c.entity_path == layer.segmentation_entity("rig_01/cam_00") for c in columns)
+
+
+def test_a_run_with_fewer_cameras_does_not_replace_the_masks_of_the_others(tmp_path: Path, clip: PeopleClip) -> None:
+    """The catalog has masks of two cameras. A quick run over one of them may be saved, but not registered over both."""
+    base: Path = tmp_path / "base.rrd"
+    with rr.RecordingStream("base", recording_id="clip") as recording:
+        recording.save(base)
+        for camera in ("rig_01/cam_00", "rig_02/cam_00"):
+            layer.log_id_images(recording, camera, clip.images[0][:1], [rr.TimeColumn("video_time", duration=[0.0])])
+    with rr.server.Server(datasets={"data": [str(base)]}) as server:
+        result = app.save_layer([0, 1], app.PageResult(clip, server.url(), "data", "recording"), app.Config(output_dir=tmp_path / "out"))[0]
+        line: str = app.register_saved(result)
+        assert line.startswith("Not registered") and "rig_02/cam_00" in line
+        client = server.client()
+        assert "people_masks" not in str(client.get_dataset("data").segment_table().to_arrow_table().column("rerun_layer_names").to_pylist())
 
 
 def test_the_pickers_say_loading_then_what_is_there(tmp_path: Path) -> None:
@@ -295,7 +309,7 @@ def test_a_run_leaves_no_clip_in_the_tracker(monkeypatch: pytest.MonkeyPatch, cl
             self.resets += 1
 
     tracker = Tracker()
-    monkeypatch.setitem(app._tracker_slot(), "tracker", tracker)
+    monkeypatch.setattr(app.SLOT, "tracker", tracker)
     list(start(monkeypatch, QuickRun(clip, error=ValueError("broken video"))))
     assert tracker.resets == 1
 
@@ -316,7 +330,7 @@ def test_a_negative_number_is_refused() -> None:
 def test_the_next_run_forgets_the_number(monkeypatch: pytest.MonkeyPatch) -> None:
     """The loaded models stay; the number belongs to one run."""
 
-    monkeypatch.setitem(app._tracker_slot(), "tracker", app.RigPeopleTracker.__new__(app.RigPeopleTracker))
+    monkeypatch.setattr(app.SLOT, "tracker", app.RigPeopleTracker.__new__(app.RigPeopleTracker))
     default = app.Config().tracker
     app.load_tracker(dataclasses.replace(default, identity=dataclasses.replace(default.identity, people=2)))
     assert app.load_tracker(default).config.identity.people is None

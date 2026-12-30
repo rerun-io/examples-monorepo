@@ -4,12 +4,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from rerun.catalog import CatalogClient, DatasetEntry
-from simplecv.catalog_layers import LocalSegment, register_layer, serve_local_segment
+from simplecv.catalog_layers import LocalSegment, serve_local_segment
 from simplecv.catalog_rig_layout import CatalogCamera
 from simplecv.run_record import RunStart, start_run
 
+from posekit.multiview_people import layer
 from posekit.multiview_people.clip import ClipSource, PeopleClip, default_cameras, segment_cameras, segment_clip
-from posekit.multiview_people.layer import LAYER
 from posekit.multiview_people.rig_tracker import RigPeopleTracker, RigTrackerConfig
 
 
@@ -74,10 +74,7 @@ def main(config: MultiviewPeopleConfig) -> None:
     if config.rrd is None:
         assert config.dataset is not None and config.segment is not None
         dataset: DatasetEntry = CatalogClient(config.catalog_url).get_dataset(name=config.dataset)
-        path: Path = write_layer(config, dataset, config.segment, run)
-        if config.register:
-            register_layer(dataset, [path], LAYER)
-            print(f"registered as layer {LAYER} of {config.segment}")
+        write_layer(config, dataset, config.segment, run)
         return
     if config.register:
         raise ValueError("--register needs --dataset and --segment")
@@ -86,8 +83,8 @@ def main(config: MultiviewPeopleConfig) -> None:
         write_layer(config, local.dataset, local.segment, run)
 
 
-def write_layer(config: MultiviewPeopleConfig, dataset: DatasetEntry, segment: str, run: RunStart) -> Path:
-    """Segment one segment and write its layer file."""
+def write_layer(config: MultiviewPeopleConfig, dataset: DatasetEntry, segment: str, run: RunStart) -> None:
+    """Segment one segment, write its layer file, and register it if asked to."""
     if Path(segment).name != segment:
         raise ValueError(f"segment id {segment!r} must not contain path separators")
     source: ClipSource = ClipSource.open(dataset, segment, pick_cameras(dataset, segment, config.cameras), config.timeline)
@@ -104,4 +101,6 @@ def write_layer(config: MultiviewPeopleConfig, dataset: DatasetEntry, segment: s
     fps: float = len(clip.frames) / max(clip.timing.total, 1e-9)
     print(f"{fps:.1f} framesets/s ({fps * len(source.cameras):.0f} images/s): {clip.timing}")
     print(f"wrote {path} ({path.stat().st_size / 1e6:.1f} MB)")
-    return path
+    if config.register:
+        layer.register(dataset, segment, path, [c.name for c in source.cameras])
+        print(f"registered as layer {layer.LAYER} of {segment}")

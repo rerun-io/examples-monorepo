@@ -19,12 +19,16 @@ import colorsys
 from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 
 import cv2
 import numpy as np
 import rerun as rr
 from jaxtyping import Bool, Float32, Int64, UInt8
 from numpy import ndarray
+from rerun.catalog import DatasetEntry
+from simplecv.catalog_layers import register_layer
+from simplecv.catalog_rig_layout import catalog_components
 from simplecv.segmentation_media import decode_segmentation_png, encode_segmentation_png, log_encoded_segmentation_images
 
 from posekit.rerun_logging import PERSON_COLORS
@@ -144,6 +148,20 @@ def log_records(recording: rr.RecordingStream, people: Mapping[int, PersonRecord
     for person, record in people.items():
         recording.log(person_entity(person), rr.AnyValues(frames=record.frames, cameras=list(record.cameras), confidence=record.confidence, doubtful=record.doubtful), static=True)
     recording.send_property(LAYER, rr.AnyValues(people=len(people), method=METHOD, encoding="8-bit PNG id image at video size: 0 background, n + 1 = person_n"))
+
+
+def register(dataset: DatasetEntry, segment: str, path: Path, cameras: Collection[str]) -> None:
+    """Register a layer file as the segment's :data:`LAYER`, in place of the one it has.
+
+    Raises:
+        ValueError: When the segment has id images of a camera that this file does not cover: they would be lost.
+    """
+    entities: set[str] = {c.entity_path for c in catalog_components(dataset.filter_segments(segment).schema())}
+    held: set[str] = {camera for e in entities if e == segmentation_entity(camera := e.removeprefix("/world/").partition("/pinhole/")[0])}
+    lost: list[str] = sorted(held - set(cameras))
+    if lost:
+        raise ValueError(f"the catalog also has masks of {', '.join(lost)}, and registering replaces the whole layer: run with those cameras too")
+    register_layer(dataset, [path], LAYER)
 
 
 def relabel_all(blobs: Sequence[bytes], tables: Sequence[UInt8[ndarray, "256"]], pool: ThreadPoolExecutor) -> list[bytes]:

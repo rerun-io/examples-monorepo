@@ -3,6 +3,7 @@
 from dataclasses import replace
 
 import numpy as np
+import pytest
 from jaxtyping import Float32, Float64
 from numpy import ndarray
 from test_person_rays import RING, look_at
@@ -454,3 +455,22 @@ def test_several_extra_people_on_one_pass_count_once() -> None:
     sightings, _ = see(rig, {0: (0.0, 0.0), 1: (2.0, 0.0), 2: (0.0, 2.0), 3: (-2.0, 0.0)})
     step(identity, rig, 0, sightings, [{} for _ in RING])
     assert {s.passes for s in identity.surplus.values()} == {1}
+
+
+def test_a_join_never_brings_two_people_together_who_stood_side_by_side() -> None:
+    """Id 0 could join id 1 or id 2 on the same pass, but those two were once seen side by side: only one of them can be id 0."""
+    rig = Rig(RING[:3])
+    identity = RigIdentity(RigIdentityConfig())
+    sightings, _ = see(rig, {0: (0.3, 0.0)})
+    live = [{camera: sightings[camera].box_xyxy} for camera in range(3)]
+    assert [identity._add(0, None) for _ in range(3)] == [0, 1, 2]
+    identity._apart, identity._join_votes = {(1, 2)}, {(0, 1): 1, (0, 2): 1}
+    plan: IdentityPlan = step(identity, rig, 10, sightings, live)
+    assert plan.joined == {1: 0} and set(identity.people) == {0, 2}
+
+
+@pytest.mark.parametrize("people", [0, -1])
+def test_a_number_of_people_below_one_is_refused(people: int) -> None:
+    """With 0 nobody would ever get an id."""
+    with pytest.raises(ValueError, match="1 or more"):
+        RigIdentityConfig(people=people)

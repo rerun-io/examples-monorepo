@@ -5,17 +5,14 @@ and the pump that moves the recording's bytes into the embedded Rerun viewer. Th
 Nothing is written to the catalog but by the Register button.
 """
 
-import functools
 import gc
-import os
-import subprocess
 import sys
 import threading
 import time
 import traceback
 import uuid
-from collections.abc import Callable, Collection, Generator, Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Collection, Generator, Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, TypeAlias
@@ -28,7 +25,6 @@ import torch
 from gradio_rerun import Rerun
 from rerun.catalog import CatalogClient, DatasetEntry
 from simplecv.app_theme import APP_CSS, DARK_HEAD, app_title, run_table
-from simplecv.catalog_layers import register_layer
 from simplecv.catalog_rig_layout import CatalogCamera, catalog_components
 from simplecv.catalog_video_reader import CatalogVideoReader, relay_video
 from simplecv.rerun_log_utils import log_pinhole
@@ -37,6 +33,7 @@ from simplecv.rerun_web_assets import rerun_web_assets_kwargs
 from posekit.multiview_people import layer
 from posekit.multiview_people.catalogs import ANSWER_SECONDS, catalog_address, dataset_names, is_on_this_machine, segment_problem, within
 from posekit.multiview_people.clip import ClipSource, PeopleClip, default_cameras, segment_cameras, segment_clip
+from posekit.multiview_people.gpu_queue import gpu_turn
 from posekit.multiview_people.rig_tracker import FramePeople, RigPeopleTracker, RigTrackerConfig
 
 # Beartype runs only under pytest; its violations must not become a message in the page.
@@ -101,6 +98,8 @@ class _RunSlot:
         """The page and the stop event of every open run, so that Stop ends only runs of the page that pressed it."""
         self.unload: threading.Timer | None = None
         """Frees the models when it fires; every run starts a new one at its end."""
+        self.tracker: RigPeopleTracker | None = None
+        """The models of this process, loaded by the first run."""
 
 
 SLOT: _RunSlot = _RunSlot()
@@ -122,18 +121,12 @@ class PageResult:
     """The layer file, once saved with the people now shown."""
 
 
-@functools.cache
-def _tracker_slot() -> dict[str, RigPeopleTracker]:
-    return {}
-
-
 def load_tracker(config: RigTrackerConfig) -> RigPeopleTracker:
     """The models of this process, loaded by the first run; the identity options are this run's."""
-    slot: dict[str, RigPeopleTracker] = _tracker_slot()
-    if "tracker" not in slot:
-        slot["tracker"] = RigPeopleTracker(1, config)
-    slot["tracker"].config = config
-    return slot["tracker"]
+    if SLOT.tracker is None:
+        SLOT.tracker = RigPeopleTracker(1, config)
+    SLOT.tracker.config = config
+    return SLOT.tracker
 
 
 def unload_when_idle(minutes: float) -> None:
@@ -143,7 +136,7 @@ def unload_when_idle(minutes: float) -> None:
         SLOT.lock.acquire()  # after a run that is under way; that one has started a newer timer
         try:
             if SLOT.unload is timer:
-                _tracker_slot().clear()
+                SLOT.tracker = None
                 free_gpu()
         finally:
             SLOT.lock.release()
@@ -160,50 +153,6 @@ def free_gpu() -> None:
     """Give memory that nothing uses back to the other programs on the GPU."""
     gc.collect()
     torch.cuda.empty_cache()
-
-
-def jobs_ahead(locks: str, file: os.stat_result, pid: int) -> int | None:
-    """How many jobs hold a lock file or stand in its queue before process ``pid``; None when the kernel's list does not tell.
-
-    ``locks`` is ``/proc/locks``: the holder's line, then its waiters in the order of the queue, marked ``->``.
-    """
-    name: str = f"{os.major(file.st_dev):02x}:{os.minor(file.st_dev):02x}:{file.st_ino}"
-    queue: list[str] = [fields[-4] for line in locks.splitlines() if name in (fields := line.split())]
-    return queue.index(str(pid)) if str(pid) in queue else None
-
-
-def waiting_line(ahead: int | None) -> str:
-    """What the page says while a run waits."""
-    if not ahead:
-        return "Waiting for the GPU"
-    return f"Waiting for the GPU: {ahead} job{'s' if ahead > 1 else ''} ahead"
-
-
-@contextmanager
-def gpu_turn(lock: Path | None, say: Callable[[str], None]) -> Iterator[None]:
-    """Hold the machine's GPU lock; while others have it, stand in its queue and say so.
-
-    The ``flock`` program waits on our open file, so the lock is ours when it ends. Unlike polling, that keeps a place in the
-    queue, and unlike a blocking call in this thread, ``say`` can end the wait by raising.
-    """
-    if lock is None:
-        yield
-        return
-    file: int = os.open(lock, os.O_RDWR | os.O_CREAT, 0o664)
-    try:
-        queue: subprocess.Popen[bytes] = subprocess.Popen(["flock", "--exclusive", str(file)], pass_fds=[file])
-        try:
-            while queue.poll() is None:
-                say(waiting_line(jobs_ahead(Path("/proc/locks").read_text(), os.fstat(file), queue.pid)))
-                time.sleep(PUMP_SECONDS)
-        finally:
-            queue.kill()
-            queue.wait()
-        if queue.returncode != 0:
-            raise RuntimeError(f"cannot lock {lock}: flock ended with {queue.returncode}")
-        yield
-    finally:
-        os.close(file)
 
 
 # ── Pickers ────────────────────────────────────────────────────────────────
@@ -357,9 +306,10 @@ class RunRequest:
     segment: str
     cameras: tuple[str, ...]
     people: int | None = None
+    """Number of people in view; None to find it."""
 
 
-def segment_live(request: RunRequest, config: RigTrackerConfig, recording: rr.RecordingStream, say: Any) -> PeopleClip:
+def segment_live(request: RunRequest, config: RigTrackerConfig, recording: rr.RecordingStream, say: Callable[[str], None]) -> PeopleClip:
     """Segment a clip and log it into the page's recording; ``say(line)`` shows progress and raises when the run must stop."""
     say("Reading the segment")
 
@@ -372,7 +322,7 @@ def segment_live(request: RunRequest, config: RigTrackerConfig, recording: rr.Re
     live = LiveView(recording, source, range(source.n_frames))
     live.open()
     say("Loading the models")
-    tracker: RigPeopleTracker = load_tracker(replace(config, identity=replace(config.identity, people=request.people or config.identity.people)))
+    tracker: RigPeopleTracker = load_tracker(replace(config, identity=replace(config.identity, people=request.people)))
 
     def on_frame(result: FramePeople, blobs: list[bytes]) -> None:
         live.frame(result, blobs)
@@ -402,7 +352,7 @@ def send_final(recording: rr.RecordingStream, clip: PeopleClip, shown: Collectio
     layer.log_people(recording, [c.name for c in clip.source.cameras], clip.people)
     for camera, name in enumerate(c.name for c in clip.source.cameras):
         changed: list[tuple[int, bytes]] = [
-            (row, new) for row, blob in enumerate(clip.images[camera]) if (new := layer.relabel(blob, clip.table_at(camera, row))) is not blob
+            (row, new) for row, blob in enumerate(clip.images[camera]) if (new := layer.relabel(blob, clip.tables[camera, row])) is not blob
         ]
         times = clip.source.streams[camera].times[clip.frames.start : clip.frames.stop]
         for start in range(0, len(changed), layer.LOG_BATCH):
@@ -437,17 +387,17 @@ def run_app(
 def _run_in_turn(wanted: RunRequest, config: Config, stop: threading.Event) -> Generator[RunYield, None, None]:
     """Wait for the slot, then do the run of :func:`run_app`."""
     skip: dict[str, object] = gr.skip()
-    results: list[PeopleClip] = []
-    errors: list[Exception] = []
-    lines: list[str] = ["Starting"]
+    outcome: Future[PeopleClip] = Future()
+    status: str = "Starting"
     recording_id: str = str(uuid.uuid4())
     recording: rr.RecordingStream = rr.RecordingStream(APPLICATION, recording_id=recording_id)
     viewer_bytes: rr.BinaryStream = recording.binary_stream()
 
     def say(line: str) -> None:
+        nonlocal status
         if stop.is_set():
             raise RunStopped
-        lines.append(line)
+        status = line
 
     def work() -> None:
         nonlocal started
@@ -455,16 +405,16 @@ def _run_in_turn(wanted: RunRequest, config: Config, stop: threading.Event) -> G
             with gpu_turn(config.gpu_lock, say):
                 started = time.perf_counter()
                 try:
-                    results.append(segment_live(wanted, config.tracker, recording, say))
+                    clip: PeopleClip = segment_live(wanted, config.tracker, recording, say)
                 finally:
-                    for tracker in _tracker_slot().values():
-                        tracker.reset()  # the masks and memories of the clip
+                    if SLOT.tracker is not None:
+                        SLOT.tracker.reset()  # the masks and memories of the clip
                     free_gpu()  # before the next job gets its turn
-        except RunStopped:
-            pass
+            outcome.set_result(clip)
         except Exception as error:
-            traceback.print_exc()
-            errors.append(error.with_traceback(None))  # the frames would keep video on the GPU
+            if not isinstance(error, RunStopped):
+                traceback.print_exc()
+            outcome.set_exception(error.with_traceback(None))  # the frames would keep video on the GPU
         finally:
             try:
                 recording.flush()
@@ -486,19 +436,20 @@ def _run_in_turn(wanted: RunRequest, config: Config, stop: threading.Event) -> G
         raise
     while worker.is_alive():
         worker.join(PUMP_SECONDS)
-        line: str = "Stopping…" if stop.is_set() else f"{lines[-1]} ({time.perf_counter() - started:.0f} s)"
+        line: str = "Stopping…" if stop.is_set() else f"{status} ({time.perf_counter() - started:.0f} s)"
         yield viewer_bytes.read(), line, skip, skip, skip
     seconds: float = time.perf_counter() - started
     rest: bytes | None = viewer_bytes.read()
-    if errors:
-        if BeartypeException and isinstance(errors[0], BeartypeException):
-            raise errors[0]
-        yield rest, f"Failed: {errors[0]}", f"Failed: {errors[0]}", skip, skip
-        return
-    if not results:
+    error: BaseException | None = outcome.exception(timeout=0.0)
+    if isinstance(error, RunStopped):
         yield rest, f"Stopped after {seconds:.0f} s.", "Stopped.", skip, skip
         return
-    clip: PeopleClip = results[0]
+    if error is not None:
+        if isinstance(error, BeartypeException):
+            raise error
+        yield rest, f"Failed: {error}", f"Failed: {error}", skip, skip
+        return
+    clip: PeopleClip = outcome.result()
     page = PageResult(clip, wanted.catalog_url, wanted.dataset, recording_id)
     people: list[tuple[str, int]] = [(person_line(record) + (" (maybe not a person)" if record.doubtful else ""), i) for i, record in clip.people.items()]
     checks: str = f" **{len(clip.warnings)} to check**, see the People tab." if clip.warnings else ""
@@ -573,7 +524,7 @@ def register_saved(page: PageResult | None) -> str:
     if page is None or page.saved is None:
         return "Save the layer first."
     try:
-        register_layer(CatalogClient(page.catalog_url).get_dataset(name=page.dataset), [page.saved], layer.LAYER)
+        layer.register(CatalogClient(page.catalog_url).get_dataset(name=page.dataset), page.clip.source.segment, page.saved, [c.name for c in page.clip.source.cameras])
     except READ_ERRORS as error:
         why: str = "" if is_on_this_machine(page.catalog_url) else f" {REMOTE}"
         return f"Not registered: {str(error).splitlines()[0]}.{why}"
@@ -599,7 +550,7 @@ def build(config: Config) -> gr.Blocks:
                         segment: gr.Dropdown = gr.Dropdown(label="Segment", choices=[], filterable=True)
                         cameras: gr.CheckboxGroup = gr.CheckboxGroup(label="Cameras", choices=[])
                         count: gr.Number = gr.Number(
-                            label="People in view, bystanders and camera crew included (0 = find out)", value=0, precision=0
+                            label="People in view, bystanders and camera crew included (0 = find out)", value=config.tracker.identity.people or 0, precision=0
                         )
                     with gr.Tab("People", id="outputs"):
                         summary: gr.Markdown = gr.Markdown("No run yet.", elem_id="run-summary")
