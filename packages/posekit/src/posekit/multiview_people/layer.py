@@ -8,6 +8,8 @@ The contract for a reader (a person remover above all):
 - ``AnnotationContext`` with the people's names and colours on ``<camera>/pinhole/pred/multiview_people``.
 - ``/world/pred/multiview_people/people/person_NN``: ``Points3D`` (centre of the body, metres), a row per frame, empty
   where fewer than two cameras see the person; static ``PersonRecord`` fields beside it.
+- ``/world/pred/multiview_people/unsure``: ``Scalars``, one row per segmented frame: how many people overlap there and may
+  have each other's id; 0 = nobody. Places worth a look, not a list of the errors.
 
 :func:`select_people` turns an id image into the mask of chosen people. A binary ``people_mask`` (posekit.mask_layer) is
 another contract and another layer.
@@ -17,12 +19,16 @@ import colorsys
 from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 
 import cv2
 import numpy as np
 import rerun as rr
-from jaxtyping import Bool, Float32, UInt8
+from jaxtyping import Bool, Float32, Int64, UInt8
 from numpy import ndarray
+from rerun.catalog import DatasetEntry
+from simplecv.catalog_layers import register_layer
+from simplecv.catalog_rig_layout import catalog_components
 from simplecv.segmentation_media import decode_segmentation_png, encode_segmentation_png, log_encoded_segmentation_images
 
 from posekit.rerun_logging import PERSON_COLORS
@@ -33,6 +39,8 @@ METHOD: str = "multiview_people"
 """The method under ``pred/`` (exoego schema section 3: a layer's name never appears in a path)."""
 WORLD_ROOT: str = f"/world/pred/{METHOD}"
 """Root of the 3D entities."""
+UNSURE: str = f"{WORLD_ROOT}/unsure"
+"""Entity that says, per frame, how many people may have each other's id."""
 LOG_BATCH: int = 64
 """Id images per column batch."""
 MASK_ALPHA: int = 140
@@ -130,6 +138,11 @@ def log_positions(recording: rr.RecordingStream, person: int, positions: Float32
     recording.send_columns(person_entity(person), indexes=list(indexes), columns=columns.partition(known.astype(np.int64)))
 
 
+def log_unsure(recording: rr.RecordingStream, people: Int64[ndarray, "n"], indexes: Sequence[rr.TimeColumn]) -> None:
+    """Per frame, the number of people whose ids may be exchanged."""
+    recording.send_columns(UNSURE, indexes=list(indexes), columns=rr.Scalars.columns(scalars=people.astype(np.float64)))
+
+
 def log_records(recording: rr.RecordingStream, people: Mapping[int, PersonRecord]) -> None:
     """The people's records: static fields on their entities, and the counts as recording properties."""
     for person, record in people.items():
@@ -137,9 +150,24 @@ def log_records(recording: rr.RecordingStream, people: Mapping[int, PersonRecord
     recording.send_property(LAYER, rr.AnyValues(people=len(people), method=METHOD, encoding="8-bit PNG id image at video size: 0 background, n + 1 = person_n"))
 
 
-def relabel_all(blobs: Sequence[bytes], table: UInt8[ndarray, "256"], pool: ThreadPoolExecutor) -> list[bytes]:
-    """:func:`relabel` for a whole stream."""
-    return list(blobs) if np.array_equal(table, np.arange(256)) else list(pool.map(lambda blob: relabel(blob, table), blobs))
+def register(dataset: DatasetEntry, segment: str, path: Path, cameras: Collection[str]) -> None:
+    """Register a layer file as the segment's :data:`LAYER`, in place of the one it has.
+
+    Raises:
+        ValueError: When the segment has id images of a camera that this file does not cover: they would be lost.
+    """
+    entities: set[str] = {c.entity_path for c in catalog_components(dataset.filter_segments(segment).schema())}
+    held: set[str] = {camera for e in entities if e == segmentation_entity(camera := e.removeprefix("/world/").partition("/pinhole/")[0])}
+    lost: list[str] = sorted(held - set(cameras))
+    if lost:
+        raise ValueError(f"the catalog also has masks of {', '.join(lost)}, and registering replaces the whole layer: run with those cameras too")
+    register_layer(dataset, [path], LAYER)
+
+
+def relabel_all(blobs: Sequence[bytes], tables: Sequence[UInt8[ndarray, "256"]], pool: ThreadPoolExecutor) -> list[bytes]:
+    """:func:`relabel` for a whole stream, with a table per image."""
+    same: ndarray = np.arange(256)
+    return list(pool.map(lambda blob, table: blob if np.array_equal(table, same) else relabel(blob, table), blobs, tables))
 
 
 def grow_mask(mask: Bool[ndarray, "h w"], radius_px: int) -> Bool[ndarray, "h w"]:

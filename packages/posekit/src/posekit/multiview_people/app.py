@@ -5,18 +5,15 @@ and the pump that moves the recording's bytes into the embedded Rerun viewer. Th
 Nothing is written to the catalog but by the Register button.
 """
 
-import functools
 import gc
-import os
-import subprocess
 import sys
 import threading
 import time
 import traceback
 import uuid
-from collections.abc import Callable, Collection, Generator, Iterator, Sequence
-from contextlib import contextmanager
-from dataclasses import dataclass, field
+from collections.abc import Callable, Collection, Generator, Sequence
+from concurrent.futures import Future
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, TypeAlias
 
@@ -28,14 +25,15 @@ import torch
 from gradio_rerun import Rerun
 from rerun.catalog import CatalogClient, DatasetEntry
 from simplecv.app_theme import APP_CSS, DARK_HEAD, app_title, run_table
-from simplecv.catalog_layers import register_layer
-from simplecv.catalog_rig_layout import CatalogCamera
+from simplecv.catalog_rig_layout import CatalogCamera, catalog_components
 from simplecv.catalog_video_reader import CatalogVideoReader, relay_video
 from simplecv.rerun_log_utils import log_pinhole
 from simplecv.rerun_web_assets import rerun_web_assets_kwargs
 
 from posekit.multiview_people import layer
+from posekit.multiview_people.catalogs import ANSWER_SECONDS, catalog_address, dataset_names, is_on_this_machine, segment_problem, within
 from posekit.multiview_people.clip import ClipSource, PeopleClip, default_cameras, segment_cameras, segment_clip
+from posekit.multiview_people.gpu_queue import gpu_turn
 from posekit.multiview_people.rig_tracker import FramePeople, RigPeopleTracker, RigTrackerConfig
 
 # Beartype runs only under pytest; its violations must not become a message in the page.
@@ -47,6 +45,8 @@ MAX_DEFAULT_CAMERAS: int = 4
 """Cameras chosen at first when a segment has many; the page shows them all."""
 MAX_RUNS: int = 8
 """Runs that are open at once: one works, the others wait where Stop reaches them."""
+READ_SECONDS: float = 60.0
+"""Time a catalog has to give the cameras and the frame index of a segment."""
 PUMP_SECONDS: float = 0.2
 """How often new recording bytes go to the viewer."""
 SEND_FRAMES: int = 15
@@ -66,7 +66,9 @@ class Config:
     """Serve the multi-view people app."""
 
     catalog_url: str = "rerun+http://127.0.0.1:51235"
-    """Catalog offered when the page opens."""
+    """Catalog chosen when the page opens."""
+    catalogs: tuple[str, ...] = ()
+    """More catalogs for the list on the page. Any other address can be typed there."""
     dataset: str = "dataforge.full.mamma-markerless-iphones"
     """Dataset chosen when the page opens, if the catalog has it."""
     output_dir: Path = Path("data/multiview-people")
@@ -96,6 +98,8 @@ class _RunSlot:
         """The page and the stop event of every open run, so that Stop ends only runs of the page that pressed it."""
         self.unload: threading.Timer | None = None
         """Frees the models when it fires; every run starts a new one at its end."""
+        self.tracker: RigPeopleTracker | None = None
+        """The models of this process, loaded by the first run."""
 
 
 SLOT: _RunSlot = _RunSlot()
@@ -117,17 +121,12 @@ class PageResult:
     """The layer file, once saved with the people now shown."""
 
 
-@functools.cache
-def _tracker_slot() -> dict[str, RigPeopleTracker]:
-    return {}
-
-
 def load_tracker(config: RigTrackerConfig) -> RigPeopleTracker:
-    """The models of this process, loaded by the first run."""
-    slot: dict[str, RigPeopleTracker] = _tracker_slot()
-    if "tracker" not in slot:
-        slot["tracker"] = RigPeopleTracker(1, config)
-    return slot["tracker"]
+    """The models of this process, loaded by the first run; the identity options are this run's."""
+    if SLOT.tracker is None:
+        SLOT.tracker = RigPeopleTracker(1, config)
+    SLOT.tracker.config = config
+    return SLOT.tracker
 
 
 def unload_when_idle(minutes: float) -> None:
@@ -137,7 +136,7 @@ def unload_when_idle(minutes: float) -> None:
         SLOT.lock.acquire()  # after a run that is under way; that one has started a newer timer
         try:
             if SLOT.unload is timer:
-                _tracker_slot().clear()
+                SLOT.tracker = None
                 free_gpu()
         finally:
             SLOT.lock.release()
@@ -156,79 +155,64 @@ def free_gpu() -> None:
     torch.cuda.empty_cache()
 
 
-def jobs_ahead(locks: str, file: os.stat_result, pid: int) -> int | None:
-    """How many jobs hold a lock file or stand in its queue before process ``pid``; None when the kernel's list does not tell.
-
-    ``locks`` is ``/proc/locks``: the holder's line, then its waiters in the order of the queue, marked ``->``.
-    """
-    name: str = f"{os.major(file.st_dev):02x}:{os.minor(file.st_dev):02x}:{file.st_ino}"
-    queue: list[str] = [fields[-4] for line in locks.splitlines() if name in (fields := line.split())]
-    return queue.index(str(pid)) if str(pid) in queue else None
-
-
-def waiting_line(ahead: int | None) -> str:
-    """What the page says while a run waits."""
-    if not ahead:
-        return "Waiting for the GPU"
-    return f"Waiting for the GPU: {ahead} job{'s' if ahead > 1 else ''} ahead"
-
-
-@contextmanager
-def gpu_turn(lock: Path | None, say: Callable[[str], None]) -> Iterator[None]:
-    """Hold the machine's GPU lock; while others have it, stand in its queue and say so.
-
-    The ``flock`` program waits on our open file, so the lock is ours when it ends. Unlike polling, that keeps a place in the
-    queue, and unlike a blocking call in this thread, ``say`` can end the wait by raising.
-    """
-    if lock is None:
-        yield
-        return
-    file: int = os.open(lock, os.O_RDWR | os.O_CREAT, 0o664)
-    try:
-        queue: subprocess.Popen[bytes] = subprocess.Popen(["flock", "--exclusive", str(file)], pass_fds=[file])
-        try:
-            while queue.poll() is None:
-                say(waiting_line(jobs_ahead(Path("/proc/locks").read_text(), os.fstat(file), queue.pid)))
-                time.sleep(PUMP_SECONDS)
-        finally:
-            queue.kill()
-            queue.wait()
-        if queue.returncode != 0:
-            raise RuntimeError(f"cannot lock {lock}: flock ended with {queue.returncode}")
-        yield
-    finally:
-        os.close(file)
-
-
 # ── Pickers ────────────────────────────────────────────────────────────────
 
 
-def list_datasets(url: str, preferred: str) -> tuple[dict[str, object], str]:
-    """The datasets of a catalog, for the first picker."""
+READ_ERRORS: tuple[type[Exception], ...] = (ConnectionError, RuntimeError, ValueError, LookupError, OSError)
+"""What a catalog that went away, or a dataset that is gone, raises."""
+
+
+def list_datasets(url: str | None, preferred: str) -> Generator[tuple[dict[str, object], dict[str, object], dict[str, object], str], None, None]:
+    """The datasets of a catalog, for the first picker; first empties all pickers, which still show another catalog."""
+    empty: dict[str, object] = gr.update(choices=[], value=None)
+    yield empty, empty, gr.update(choices=[], value=[]), f"Loading {url}…"
     try:
-        names: list[str] = sorted(CatalogClient(url.strip()).dataset_names())
-    except (ConnectionError, RuntimeError, ValueError, OSError) as error:
-        return gr.update(choices=[], value=None), f"No catalog at {url}: {error}"
+        names: list[str] = dataset_names(catalog_address(url or ""))
+    except (ConnectionError, ValueError) as error:
+        yield empty, gr.skip(), gr.skip(), str(error)
+        return
     chosen: str | None = preferred if preferred in names else (names[0] if names else None)
-    return gr.update(choices=names, value=chosen), f"{len(names)} datasets. Choose a segment, then press Run."
+    yield gr.update(choices=names, value=chosen), gr.skip(), gr.skip(), f"{len(names)} datasets. Choose a segment, then press Run."
 
 
-def list_segments(url: str, dataset: str | None) -> dict[str, object]:
-    """The segments of a dataset, for the second picker."""
-    if not dataset:
-        return gr.update(choices=[], value=None)
-    segments: list[str] = sorted(CatalogClient(url.strip()).get_dataset(name=dataset).segment_ids())
-    return gr.update(choices=segments, value=segments[0] if segments else None)
+def list_segments(url: str | None, dataset: str | None) -> tuple[dict[str, object], dict[str, object] | str]:
+    """The segments of a dataset, for the second picker, and what is wrong with the dataset."""
+    if not url or not dataset:
+        return gr.update(choices=[], value=None), gr.skip()
+    try:
+        address: str = catalog_address(url)
+        segments: list[str] = within(ANSWER_SECONDS, address, lambda: sorted(CatalogClient(address).get_dataset(name=dataset).segment_ids()))
+    except READ_ERRORS as error:
+        return gr.update(choices=[], value=None), f"Cannot read this dataset: {str(error).splitlines()[0]}"
+    return gr.update(choices=segments, value=segments[0] if segments else None), gr.skip() if segments else "This dataset has no segments."
 
 
-def list_cameras(url: str, dataset: str | None, segment: str | None) -> dict[str, object]:
-    """The calibrated cameras of a segment; the fixed ones are chosen, spread over the rig when there are many."""
-    if not dataset or not segment:
-        return gr.update(choices=[], value=[])
-    cameras: list[CatalogCamera] = segment_cameras(CatalogClient(url.strip()).get_dataset(name=dataset), segment)
+def list_cameras(url: str | None, dataset: str | None, segment: str | None) -> tuple[dict[str, object], dict[str, object] | str]:
+    """The calibrated cameras of a segment, and why it cannot be used if so.
+
+    The fixed cameras are chosen, spread over the rig when there are many.
+    """
+    if not url or not dataset or not segment:
+        return gr.update(choices=[], value=[]), gr.skip()
+    try:
+        address: str = catalog_address(url)
+
+        def look() -> tuple[list[CatalogCamera], str | None]:
+            entry: DatasetEntry = CatalogClient(address).get_dataset(name=dataset)
+            return segment_cameras(entry, segment), segment_problem(catalog_components(entry.filter_segments(segment).schema()))
+
+        cameras, problem = within(ANSWER_SECONDS, address, look)
+    except READ_ERRORS as error:
+        return gr.update(choices=[], value=[]), f"Cannot read this segment: {str(error).splitlines()[0]}"
     fixed: list[str] = [c.name for c in default_cameras(cameras)]
     spread: list[int] = np.linspace(0, len(fixed), MAX_DEFAULT_CAMERAS, endpoint=False).astype(int).tolist()
-    return gr.update(choices=[c.name for c in cameras], value=fixed if len(fixed) <= MAX_DEFAULT_CAMERAS else [fixed[i] for i in spread])
+    chosen: list[str] = fixed if len(fixed) <= MAX_DEFAULT_CAMERAS else [fixed[i] for i in spread]
+    line: str = f"Ready: {len(chosen)} of {len(cameras)} cameras chosen. Press Run."
+    if problem is not None and cameras:
+        line = f"This segment has {problem.removeprefix('only ')}: people get ids in that camera, but nothing checks them against a second one."
+    elif problem is not None:
+        line = f"This segment cannot be used: {problem}."
+    return gr.update(choices=[c.name for c in cameras], value=chosen), line
 
 
 # ── The live recording ─────────────────────────────────────────────────────
@@ -321,18 +305,24 @@ class RunRequest:
     dataset: str
     segment: str
     cameras: tuple[str, ...]
+    people: int | None = None
+    """Number of people in view; None to find it."""
 
 
-def segment_live(request: RunRequest, config: RigTrackerConfig, recording: rr.RecordingStream, say: Any) -> PeopleClip:
+def segment_live(request: RunRequest, config: RigTrackerConfig, recording: rr.RecordingStream, say: Callable[[str], None]) -> PeopleClip:
     """Segment a clip and log it into the page's recording; ``say(line)`` shows progress and raises when the run must stop."""
     say("Reading the segment")
-    dataset: DatasetEntry = CatalogClient(request.catalog_url).get_dataset(name=request.dataset)
-    chosen: list[CatalogCamera] = [c for c in segment_cameras(dataset, request.segment) if c.name in request.cameras]
-    source: ClipSource = ClipSource.open(dataset, request.segment, chosen, TIMELINE)
+
+    def read() -> ClipSource:
+        dataset: DatasetEntry = CatalogClient(request.catalog_url).get_dataset(name=request.dataset)
+        chosen: list[CatalogCamera] = [c for c in segment_cameras(dataset, request.segment) if c.name in request.cameras]
+        return ClipSource.open(dataset, request.segment, chosen, TIMELINE)
+
+    source: ClipSource = within(READ_SECONDS, request.catalog_url, read)  # a dead catalog must not hold the run slot
     live = LiveView(recording, source, range(source.n_frames))
     live.open()
     say("Loading the models")
-    tracker: RigPeopleTracker = load_tracker(config)
+    tracker: RigPeopleTracker = load_tracker(replace(config, identity=replace(config.identity, people=request.people)))
 
     def on_frame(result: FramePeople, blobs: list[bytes]) -> None:
         live.frame(result, blobs)
@@ -341,16 +331,28 @@ def segment_live(request: RunRequest, config: RigTrackerConfig, recording: rr.Re
     clip: PeopleClip = segment_clip(source, tracker, on_frame=on_frame)
     live.flush()
     say("Sending the final ids")
-    send_final(recording, clip)
+    send_final(recording, clip, live.people)
     return clip
 
 
-def send_final(recording: rr.RecordingStream, clip: PeopleClip) -> None:
-    """Replace what changed at the end of the clip: images with joined or dropped ids, and the list of people."""
+def send_final(recording: rr.RecordingStream, clip: PeopleClip, shown: Collection[int]) -> None:
+    """Replace what changed at the end of the clip: images and places with other ids, and the list of people.
+
+    Args:
+        recording: The page's recording.
+        clip: The finished clip.
+        shown: The ids that the live view has shown; those that are nobody lose their places.
+    """
+    rows = slice(clip.frames.start, clip.frames.stop)
+    clock: list[rr.TimeColumn] = [rr.TimeColumn(TIMELINE, duration=clip.source.streams[0].times[rows])]
+    nowhere: np.ndarray = np.full((len(clip.frames), 3), np.nan, dtype=np.float32)
+    for person in sorted({*shown, *clip.people}):
+        layer.log_positions(recording, person, clip.positions.get(person, nowhere) if person in clip.people else nowhere, clock)
+    layer.log_unsure(recording, clip.unsure, clock)
     layer.log_people(recording, [c.name for c in clip.source.cameras], clip.people)
     for camera, name in enumerate(c.name for c in clip.source.cameras):
         changed: list[tuple[int, bytes]] = [
-            (row, new) for row, blob in enumerate(clip.images[camera]) if (new := layer.relabel(blob, clip.table)) is not blob
+            (row, new) for row, blob in enumerate(clip.images[camera]) if (new := layer.relabel(blob, clip.tables[camera, row])) is not blob
         ]
         times = clip.source.streams[camera].times[clip.frames.start : clip.frames.stop]
         for start in range(0, len(changed), layer.LOG_BATCH):
@@ -363,17 +365,20 @@ RunYield: TypeAlias = tuple[Any, Update, Update, Any, Any]
 
 
 def run_app(
-    url: str, dataset: str | None, segment: str | None, cameras: list[str], config: Config, request: gr.Request
+    url: str, dataset: str | None, segment: str | None, cameras: list[str], count: int | None, config: Config, request: gr.Request
 ) -> Generator[RunYield, None, None]:
     """Segment the chosen clip in a worker thread and pump the recording into the viewer until it ends."""
     skip: dict[str, object] = gr.skip()
     if not dataset or not segment or not cameras:
         yield None, "Choose a dataset, a segment and at least one camera first.", skip, skip, skip
         return
+    if count is not None and count < 0:
+        yield None, "The number of people must be 1 or more, or 0 when you do not know it.", skip, skip, skip
+        return
     stop: threading.Event = threading.Event()
     SLOT.stops.add((request.session_hash, stop))
     try:
-        yield from _run_in_turn(RunRequest(url.strip(), dataset, segment, tuple(cameras)), config, stop)
+        yield from _run_in_turn(RunRequest(catalog_address(url), dataset, segment, tuple(cameras), count or None), config, stop)
     finally:
         stop.set()  # a closed page ends this generator: its worker stops at the next frame and frees the slot
         SLOT.stops.discard((request.session_hash, stop))
@@ -382,17 +387,17 @@ def run_app(
 def _run_in_turn(wanted: RunRequest, config: Config, stop: threading.Event) -> Generator[RunYield, None, None]:
     """Wait for the slot, then do the run of :func:`run_app`."""
     skip: dict[str, object] = gr.skip()
-    results: list[PeopleClip] = []
-    errors: list[Exception] = []
-    lines: list[str] = ["Starting"]
+    outcome: Future[PeopleClip] = Future()
+    status: str = "Starting"
     recording_id: str = str(uuid.uuid4())
     recording: rr.RecordingStream = rr.RecordingStream(APPLICATION, recording_id=recording_id)
     viewer_bytes: rr.BinaryStream = recording.binary_stream()
 
     def say(line: str) -> None:
+        nonlocal status
         if stop.is_set():
             raise RunStopped
-        lines.append(line)
+        status = line
 
     def work() -> None:
         nonlocal started
@@ -400,16 +405,16 @@ def _run_in_turn(wanted: RunRequest, config: Config, stop: threading.Event) -> G
             with gpu_turn(config.gpu_lock, say):
                 started = time.perf_counter()
                 try:
-                    results.append(segment_live(wanted, config.tracker, recording, say))
+                    clip: PeopleClip = segment_live(wanted, config.tracker, recording, say)
                 finally:
-                    for tracker in _tracker_slot().values():
-                        tracker.reset()  # the masks and memories of the clip
+                    if SLOT.tracker is not None:
+                        SLOT.tracker.reset()  # the masks and memories of the clip
                     free_gpu()  # before the next job gets its turn
-        except RunStopped:
-            pass
+            outcome.set_result(clip)
         except Exception as error:
-            traceback.print_exc()
-            errors.append(error.with_traceback(None))  # the frames would keep video on the GPU
+            if not isinstance(error, RunStopped):
+                traceback.print_exc()
+            outcome.set_exception(error.with_traceback(None))  # the frames would keep video on the GPU
         finally:
             try:
                 recording.flush()
@@ -431,22 +436,24 @@ def _run_in_turn(wanted: RunRequest, config: Config, stop: threading.Event) -> G
         raise
     while worker.is_alive():
         worker.join(PUMP_SECONDS)
-        line: str = "Stopping…" if stop.is_set() else f"{lines[-1]} ({time.perf_counter() - started:.0f} s)"
+        line: str = "Stopping…" if stop.is_set() else f"{status} ({time.perf_counter() - started:.0f} s)"
         yield viewer_bytes.read(), line, skip, skip, skip
     seconds: float = time.perf_counter() - started
     rest: bytes | None = viewer_bytes.read()
-    if errors:
-        if BeartypeException and isinstance(errors[0], BeartypeException):
-            raise errors[0]
-        yield rest, f"Failed: {errors[0]}", f"Failed: {errors[0]}", skip, skip
-        return
-    if not results:
+    error: BaseException | None = outcome.exception(timeout=0.0)
+    if isinstance(error, RunStopped):
         yield rest, f"Stopped after {seconds:.0f} s.", "Stopped.", skip, skip
         return
-    clip: PeopleClip = results[0]
+    if error is not None:
+        if isinstance(error, BeartypeException):
+            raise error
+        yield rest, f"Failed: {error}", f"Failed: {error}", skip, skip
+        return
+    clip: PeopleClip = outcome.result()
     page = PageResult(clip, wanted.catalog_url, wanted.dataset, recording_id)
     people: list[tuple[str, int]] = [(person_line(record) + (" (maybe not a person)" if record.doubtful else ""), i) for i, record in clip.people.items()]
-    yield rest, f"Done in {seconds:.0f} s.", summary_table(clip, seconds), page, gr.update(choices=people, value=[i for _, i in people], visible=True)
+    checks: str = f" **{len(clip.warnings)} to check**, see the People tab." if clip.warnings else ""
+    yield rest, f"Done in {seconds:.0f} s.{checks}", summary_table(clip, seconds), page, gr.update(choices=people, value=[i for _, i in people], visible=True)
 
 
 def person_line(record: layer.PersonRecord) -> str:
@@ -464,6 +471,7 @@ def summary_table(clip: PeopleClip, seconds: float) -> str:
         ("Frames", f"{count} in {cameras} cameras"),
         ("Speed", f"{fps:.0f} frames/s for all cameras together ({fps * cameras:.0f} images/s)"),
         ("Elapsed", f"{seconds:.0f} s with loading"),
+        *(("Check", line) for line in clip.warnings),
     ]
     return run_table(rows)
 
@@ -502,15 +510,24 @@ def save_layer(shown: list[int], page: PageResult | None, config: Config) -> tup
         return None, "Run a segment first.", gr.skip()
     hidden: Collection[int] = [i for i in page.clip.people if i not in shown]
     page.saved = page.clip.write(layer_path(config.output_dir, page), without=hidden)
-    return page, f"Saved {page.saved} ({page.saved.stat().st_size / 1e6:.1f} MB). It is not on the catalog yet.", gr.update(value=str(page.saved), visible=True)
+    line: str = f"Saved {page.saved} ({page.saved.stat().st_size / 1e6:.1f} MB). It is not on the catalog yet."
+    if not is_on_this_machine(page.catalog_url):
+        line += f" {REMOTE}"
+    return page, line, gr.update(value=str(page.saved), visible=True)
+
+
+REMOTE: str = "This catalog runs on another machine: Register works only if that machine can read the file under the same path."
 
 
 def register_saved(page: PageResult | None) -> str:
     """Register the saved file as the segment's ``people_masks`` layer: the only write to a catalog."""
     if page is None or page.saved is None:
         return "Save the layer first."
-    dataset: DatasetEntry = CatalogClient(page.catalog_url).get_dataset(name=page.dataset)
-    register_layer(dataset, [page.saved], layer.LAYER)
+    try:
+        layer.register(CatalogClient(page.catalog_url).get_dataset(name=page.dataset), page.clip.source.segment, page.saved, [c.name for c in page.clip.source.cameras])
+    except READ_ERRORS as error:
+        why: str = "" if is_on_this_machine(page.catalog_url) else f" {REMOTE}"
+        return f"Not registered: {str(error).splitlines()[0]}.{why}"
     return f"Registered as layer {layer.LAYER} of {page.clip.source.segment}."
 
 
@@ -522,10 +539,19 @@ def build(config: Config) -> gr.Blocks:
             with gr.Column(scale=1, min_width=360, elem_id="left-column"):
                 with gr.Tabs(selected="input") as tabs:
                     with gr.Tab("Input", id="input"):
-                        url: gr.Textbox = gr.Textbox(label="Catalog", value=config.catalog_url)
+                        url: gr.Dropdown = gr.Dropdown(
+                            label="Catalog",
+                            info="Choose one, or type host:port and press Enter",
+                            choices=list(dict.fromkeys([config.catalog_url, *config.catalogs])),
+                            value=config.catalog_url,
+                            allow_custom_value=True,
+                        )
                         dataset: gr.Dropdown = gr.Dropdown(label="Dataset", choices=[], filterable=True)
                         segment: gr.Dropdown = gr.Dropdown(label="Segment", choices=[], filterable=True)
                         cameras: gr.CheckboxGroup = gr.CheckboxGroup(label="Cameras", choices=[])
+                        count: gr.Number = gr.Number(
+                            label="People in view, bystanders and camera crew included (0 = find out)", value=config.tracker.identity.people or 0, precision=0
+                        )
                     with gr.Tab("People", id="outputs"):
                         summary: gr.Markdown = gr.Markdown("No run yet.", elem_id="run-summary")
                         people: gr.CheckboxGroup = gr.CheckboxGroup(label="Show and save", choices=[], visible=False)
@@ -542,24 +568,37 @@ def build(config: Config) -> gr.Blocks:
                     streaming=True, panel_states={"time": "collapsed", "blueprint": "hidden", "selection": "hidden"}, height="100%", elem_id="viewer"
                 )
         page: gr.State = gr.State(None)
+        offered: gr.State = gr.State(None)  # the catalog, dataset and segment whose cameras the page shows
 
-        def datasets(address: str) -> tuple[dict[str, object], str]:
-            return list_datasets(address, config.dataset)
+        def datasets(address: str | None) -> Generator[tuple[dict[str, object], dict[str, object], dict[str, object], str], None, None]:
+            yield from list_datasets(address, config.dataset)
 
-        def run(address: str, name: str | None, clip: str | None, chosen: list[str], request: gr.Request) -> Generator[RunYield, None, None]:
-            yield from run_app(address, name, clip, chosen, config, request)
+        def camera_choice(address: str | None, name: str | None, clip: str | None) -> tuple[Any, Any, Any]:
+            return *list_cameras(address, name, clip), (address, name, clip)
+
+        def run(
+            address: str, name: str | None, clip: str | None, chosen: list[str], known: int | None, shown: Any, request: gr.Request
+        ) -> Generator[RunYield, None, None]:
+            if name and clip and (shown is None or tuple(shown) != (address, name, clip)):  # the cameras belong to another choice
+                yield None, "The page still loads the cameras of this segment. Press Run again in a moment.", gr.skip(), gr.skip(), gr.skip()
+                return
+            yield from run_app(address, name, clip, chosen, known, config, request)
 
         def save(shown: list[int], result: PageResult | None) -> tuple[Any, str, Any]:
             return save_layer(shown, result, config)
 
-        gr.on([demo.load, url.submit], datasets, inputs=url, outputs=[dataset, status])
-        dataset.change(list_segments, inputs=[url, dataset], outputs=segment)
-        segment.change(list_cameras, inputs=[url, dataset, segment], outputs=cameras)
+        # `change` comes with a choice, with Enter and when the field is left. Only the last of several addresses counts.
+        gr.on([demo.load, url.change], datasets, inputs=url, outputs=[dataset, segment, cameras, status], trigger_mode="always_last")
+        shown_cameras: list[gr.components.Component] = [cameras, status, offered]
+        dataset.change(list_segments, inputs=[url, dataset], outputs=[segment, status], trigger_mode="always_last").then(
+            camera_choice, inputs=[url, dataset, segment], outputs=shown_cameras
+        )  # a segment with the same name in the other dataset is no change of the picker
+        segment.change(camera_choice, inputs=[url, dataset, segment], outputs=shown_cameras, trigger_mode="always_last")
         run_button.click(  # the result of the last run goes: this one can fail
             lambda: (gr.Tabs(selected="outputs"), "Running…", None, gr.update(choices=[], value=[], visible=False), gr.update(value=None, visible=False)),
             outputs=[tabs, summary, page, people, file],
             queue=False,
-        ).then(run, inputs=[url, dataset, segment, cameras], outputs=[viewer, status, summary, page, people], concurrency_limit=None)  # no waiting where Stop cannot reach
+        ).then(run, inputs=[url, dataset, segment, cameras, count, offered], outputs=[viewer, status, summary, page, people], concurrency_limit=None)  # no waiting where Stop cannot reach
         stop_button.click(request_stop, queue=False)  # no `cancels`: the cancelled run would write its last status over ours
         people.input(show_people, inputs=[people, page], outputs=[viewer, page, status], show_progress="hidden")
         save_button.click(save, inputs=[people, page], outputs=[page, status, file])

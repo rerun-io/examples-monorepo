@@ -47,7 +47,7 @@ def test_relabel_joins_and_drops_ids() -> None:
     blob: bytes = encode_segmentation_png(np.array([[0, 1], [2, 3]], dtype=np.uint8))
     untouched: bytes = encode_segmentation_png(np.array([[0, 1]], dtype=np.uint8))
     with ThreadPoolExecutor(2) as pool:
-        renamed: list[bytes] = layer.relabel_all([blob, untouched], table, pool)
+        renamed: list[bytes] = layer.relabel_all([blob, untouched], [table, table], pool)
     assert decode_segmentation_png(renamed[0]).tolist() == [[0, 1], [1, 0]]
     assert renamed[1] == untouched
 

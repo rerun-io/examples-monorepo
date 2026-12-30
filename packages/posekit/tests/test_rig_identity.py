@@ -3,6 +3,7 @@
 from dataclasses import replace
 
 import numpy as np
+import pytest
 from jaxtyping import Float32, Float64
 from numpy import ndarray
 from test_person_rays import RING, look_at
@@ -268,8 +269,10 @@ def test_one_camera_people_are_confirmed_late_and_never_joined_by_guess() -> Non
         live = live_boxes(plan, alone, 3)
     assert identity.people[0].position is None
     seen, _ = see(rig, {0: (0.3, 0.4)}, hidden={(2, 0)})
-    plan = step(identity, rig, 100, [replace(s, appearance=look(4)) if s.camera == 1 else s for s in seen], live)
-    assert set(plan.assigned.values()) == {0} and identity.people[0].position is not None
+    seen = [replace(s, appearance=look(4)) if s.camera == 1 else s for s in seen]
+    assert len(step(identity, rig, 100, seen, live).assigned) == 1  # one ray crosses many bodies: once could be chance
+    plan = step(identity, rig, 105, seen, live)
+    assert plan.assigned == {0: 0, 1: 0} and list(identity.people) == [0] and identity.people[0].position is not None
 
 
 def test_joined_ids_leave_no_row_behind() -> None:
@@ -345,3 +348,129 @@ def test_a_spare_box_on_a_body_does_not_bring_someone_from_one_other_camera() ->
     spare = replace(spare, fan=rig.fan(2, spare.box_xyxy))
     plan = step(identity, rig, 30, [*sightings, spare], live)
     assert plan.assigned.get(len(sightings)) != ids[1]
+
+
+def test_a_person_of_one_camera_is_known_at_once_when_two_more_cameras_agree() -> None:
+    """Three rays in one point are no chance: the id goes to both cameras without a second look."""
+    rig = Rig(RING[:3])
+    identity = RigIdentity(RigIdentityConfig())
+    alone, _ = see(rig, {0: (0.3, 0.4)}, hidden={(1, 0), (2, 0)})
+    live: list[dict[int, Float32[ndarray, "4"]]] = [{}, {}, {}]
+    for tick in (0, 5):
+        plan: IdentityPlan = step(identity, rig, tick, alone, live)
+        live = live_boxes(plan, alone, 3)
+    seen, _ = see(rig, {0: (0.3, 0.4)})
+    assert set(step(identity, rig, 10, seen, live).assigned.values()) == {0} and list(identity.people) == [0]
+
+
+def test_a_body_with_support_from_other_cameras_never_takes_an_id_of_one_camera() -> None:
+    """Camera 0 alone sees a figure behind person 0. In camera 2 the mask of person 0 lies half beside the body, so the
+    detector's box is free, tick after tick. It is still person 0: no old id and no new one."""
+    rig = Rig(RING)
+    identity = RigIdentity(RigIdentityConfig())
+    near: Float64[ndarray, "2"] = np.array([0.2, 0.1])
+    away: Float64[ndarray, "2"] = (near - RING[0, :2]) / np.linalg.norm(near - RING[0, :2])
+    people: dict[int, tuple[float, float]] = {0: tuple(near.tolist()), 1: tuple((near + 0.8 * away).tolist())}
+    sightings, who = see(rig, people, {(0, 0), *((camera, 1) for camera in range(1, len(RING)))})
+    live: list[dict[int, Float32[ndarray, "4"]]] = [{} for _ in RING]
+    for frame in (0, 10):
+        plan: IdentityPlan = step(identity, rig, frame, sightings, live)
+        live = live_boxes(plan, sightings, len(RING))
+    ids: dict[int, int] = {person: found.pop() for person, found in ids_of(plan, who).items()}
+    row: int = next(i for i, s in enumerate(sightings) if s.camera == 2)
+    x1, y1, x2, y2 = sightings[row].box_xyxy
+    live[2] = {ids[0]: np.array([x1 + 0.6 * (x2 - x1), y1, x2 + 0.6 * (x2 - x1), y2], np.float32)}
+    for frame in (20, 30, 40, 50):
+        plan = step(identity, rig, frame, sightings, live)
+        assert plan.assigned.get(row) in (None, ids[0]) and set(identity.people) == set(ids.values())
+
+
+def test_a_half_hidden_person_of_one_camera_does_not_get_a_second_id() -> None:
+    """Somebody walks in front: the detector's box covers less than half of the mask, twice in a row."""
+    rig = Rig(RING)
+    identity = RigIdentity(RigIdentityConfig())
+    sightings, _ = see(rig, {0: (0.3, 0.4)}, {(camera, 0) for camera in range(1, len(RING))})
+    live: list[dict[int, Float32[ndarray, "4"]]] = [{} for _ in RING]
+    for frame in (0, 10):
+        plan: IdentityPlan = step(identity, rig, frame, sightings, live)
+        live = live_boxes(plan, sightings, len(RING))
+    x1, y1, x2, y2 = sightings[0].box_xyxy
+    upper: Float32[ndarray, "4"] = np.array([x1, y1, x2, y1 + 0.45 * (y2 - y1)], np.float32)
+    part: Sighting = replace(sightings[0], box_xyxy=upper, fan=rig.fan(0, upper))
+    for frame in (20, 30, 40):
+        step(identity, rig, frame, [part], live)
+    assert list(identity.people) == [0]
+
+
+def test_a_known_number_of_people_allows_no_further_id() -> None:
+    """Two people, then a third body in all cameras and a figure in one: with two people known, neither gets an id."""
+    rig = Rig(RING)
+    pair: dict[int, tuple[float, float]] = {0: (0.0, 0.8), 1: (0.0, -0.8)}
+    sightings, who = see(rig, pair)
+    more, others = see(rig, {**pair, 2: (1.4, 0.0), 3: (-1.0, 2.4)}, {(camera, 3) for camera in range(1, len(RING))})
+    for known, ids in ((2, 2), (3, 3), (None, 4)):
+        identity = RigIdentity(RigIdentityConfig(people=known))
+        plan: IdentityPlan = step(identity, rig, 0, sightings, [{} for _ in RING])
+        truth: dict[int, set[int]] = ids_of(plan, who)
+        for frame in (10, 20, 30):
+            live = live_boxes(plan, sightings if frame == 10 else more, len(RING))
+            plan = step(identity, rig, frame, more, live)
+            assert all(plan.assigned[row] in identity.people for row in plan.assigned)
+        assert set(identity.surplus) == ({*range(len(RING))} if known == 2 else {0} if known == 3 else set())
+        assert len(identity.people) == ids and {p: ids_of(plan, others)[p] for p in (0, 1)} == truth
+
+
+def test_a_known_person_may_come_back_when_the_number_is_reached() -> None:
+    """The limit is on new ids only."""
+    rig = Rig(RING)
+    identity = RigIdentity(RigIdentityConfig(people=2))
+    both, who = see(rig, {0: (0.5, 0.0), 1: (-0.8, 0.0)})
+    plan: IdentityPlan = step(identity, rig, 0, both, [{} for _ in RING])
+    truth: dict[int, set[int]] = ids_of(plan, who)
+    alone, _ = see(rig, {1: (-0.8, 0.0)})
+    plan = step(identity, rig, 10, alone, live_boxes(plan, both, len(RING)))
+    assert ids_of(step(identity, rig, 20, both, live_boxes(plan, alone, len(RING))), who) == truth
+
+
+def test_two_different_bodies_on_one_ray_do_not_confirm_each_other() -> None:
+    """Camera 0 holds a person. On two passes camera 1 sees somebody else each time, both near that ray."""
+    rig = Rig(RING[:2])
+    identity = RigIdentity(RigIdentityConfig())
+    alone, _ = see(rig, {0: (0.3, 0.4)}, {(1, 0)})
+    live: list[dict[int, Float32[ndarray, "4"]]] = [{}, {}]
+    for frame in (0, 10):
+        plan: IdentityPlan = step(identity, rig, frame, alone, live)
+        live = live_boxes(plan, alone, 2)
+    away: Float64[ndarray, "2"] = np.array([0.3, 0.4]) - RING[0, :2]
+    for frame, along in ((20, 0.0), (30, -1.4)):
+        x, y = (np.array([0.3, 0.4]) + along * away / np.linalg.norm(away)).tolist()
+        other, _ = see(rig, {1: (x, y)}, {(0, 1)})
+        plan = step(identity, rig, frame, [*alone, *other], live)
+        assert plan.assigned.get(1) != 0
+
+
+def test_several_extra_people_on_one_pass_count_once() -> None:
+    rig = Rig(RING)
+    identity = RigIdentity(RigIdentityConfig(people=1))
+    sightings, _ = see(rig, {0: (0.0, 0.0), 1: (2.0, 0.0), 2: (0.0, 2.0), 3: (-2.0, 0.0)})
+    step(identity, rig, 0, sightings, [{} for _ in RING])
+    assert {s.passes for s in identity.surplus.values()} == {1}
+
+
+def test_a_join_never_brings_two_people_together_who_stood_side_by_side() -> None:
+    """Id 0 could join id 1 or id 2 on the same pass, but those two were once seen side by side: only one of them can be id 0."""
+    rig = Rig(RING[:3])
+    identity = RigIdentity(RigIdentityConfig())
+    sightings, _ = see(rig, {0: (0.3, 0.0)})
+    live = [{camera: sightings[camera].box_xyxy} for camera in range(3)]
+    assert [identity._add(0, None) for _ in range(3)] == [0, 1, 2]
+    identity._apart, identity._join_votes = {(1, 2)}, {(0, 1): 1, (0, 2): 1}
+    plan: IdentityPlan = step(identity, rig, 10, sightings, live)
+    assert plan.joined == {1: 0} and set(identity.people) == {0, 2}
+
+
+@pytest.mark.parametrize("people", [0, -1])
+def test_a_number_of_people_below_one_is_refused(people: int) -> None:
+    """With 0 nobody would ever get an id."""
+    with pytest.raises(ValueError, match="1 or more"):
+        RigIdentityConfig(people=people)

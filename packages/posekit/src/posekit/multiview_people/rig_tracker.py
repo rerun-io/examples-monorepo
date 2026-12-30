@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -24,6 +25,7 @@ from posekit.multiview_people.lens import RigCamera, unproject_pixels
 from posekit.multiview_people.mask_engine import MaskEngine, MaskEngineConfig
 from posekit.multiview_people.rays import RayFan, box_fan, meeting_point
 from posekit.multiview_people.rig_identity import IdentityPlan, LiveFans, Overlap, RigIdentity, RigIdentityConfig, Sighting, box_overlap
+from posekit.multiview_people.second_look import LookSample, MaskView
 from posekit.multiview_people.tracks import PersonPrompt
 
 OVERLAP_PX: int = 128
@@ -57,16 +59,6 @@ class RigTrackerConfig:
 
 
 @dataclass(frozen=True, slots=True)
-class PersonView:
-    """One person in one camera and frame."""
-
-    box_xyxy: Float32[ndarray, "4"]
-    """Box of the mask, in the camera's pixels."""
-    score: float
-    """Mask confidence: the mask model's predicted IoU."""
-
-
-@dataclass(frozen=True, slots=True)
 class FramePeople:
     """All people of one synchronized frame."""
 
@@ -74,10 +66,23 @@ class FramePeople:
     """Frame index."""
     id_images: list[UInt8[Tensor, "_h _w"]]
     """Per camera, the person of each pixel at the size of its frame: 0 background, person id + 1 otherwise."""
-    views: list[dict[int, PersonView]]
+    views: list[dict[int, MaskView]]
     """Per camera, the people with a mask, by person id."""
     positions: dict[int, Float64[ndarray, "3"]]
     """World position (centre of the body, metres) of the people whom two or more cameras see."""
+
+
+class Pass(NamedTuple):
+    """One id in one camera on one detection pass."""
+
+    frame: int
+    """Frame of the run."""
+    camera: int
+    """Camera index."""
+    person: int
+    """Id at that time."""
+    score: float | None
+    """Confidence of the detection; None when the id only had a mask."""
 
 
 @dataclass(slots=True)
@@ -106,8 +111,10 @@ class RigPeopleTracker:
         self.identity: RigIdentity = RigIdentity(config.identity)
         self.joined: dict[int, int] = {}
         """Ids of earlier frames that turned out to be another person: ``{later id: first id}``."""
-        self.evidence: dict[int, Evidence] = {}
-        """What the detector says about each person."""
+        self.passes: list[Pass] = []
+        """What the detector said about each id in each camera."""
+        self.looks: list[LookSample] = []
+        """Appearance of the detections that show one person alone, for a second look at the ids afterwards."""
         self._frames_seen: int = 0
 
     def reset(self, n_cameras: int | None = None) -> None:
@@ -115,7 +122,8 @@ class RigPeopleTracker:
         self.engine.reset(n_cameras)
         self.identity = RigIdentity(self.config.identity)
         self.joined = {}
-        self.evidence = {}
+        self.passes = []
+        self.looks = []
         self._frames_seen = 0
 
     @torch.inference_mode()
@@ -194,9 +202,14 @@ class RigPeopleTracker:
         plan: IdentityPlan = self.identity.update(self._frames_seen, sightings, fans)
         if self.identity.people and max(self.identity.people) >= MAX_PEOPLE:
             raise ValueError(f"more than {MAX_PEOPLE} people in one clip: an id image holds uint8 ids")
-        self._count_evidence(sightings, live, plan)
         for later, first in plan.joined.items():
-            self.joined = {i: first if to == later else to for i, to in self.joined.items()} | {later: first}
+            self.join(later, first)
+        self._record_pass(sightings, live, plan)
+        self.looks += [
+            LookSample(self._frames_seen, sightings[row].camera, person_id, sightings[row].appearance)
+            for row, person_id in plan.assigned.items()
+            if row not in plan.crowded
+        ]
         for camera, person_id in plan.released:
             self.engine.forget(camera, person_id)
         prompts: list[dict[int, PersonPrompt]] = [{} for _ in frames]
@@ -214,21 +227,18 @@ class RigPeopleTracker:
                 self.engine.forget(camera, later)
         return prompts
 
-    def _count_evidence(self, sightings: list[Sighting], live: list[dict[int, Float32[ndarray, "4"]]], plan: IdentityPlan) -> None:
-        """Add one detection pass to :attr:`evidence`."""
-        for later, first in plan.joined.items():
-            old, kept = self.evidence.pop(later, Evidence()), self.evidence.setdefault(first, Evidence())
-            kept.chances, kept.hits, kept.score_sum = kept.chances + old.chances, kept.hits + old.hits, kept.score_sum + old.score_sum
-            kept.cameras |= old.cameras
-        seen: set[tuple[int, int]] = {(camera, plan.joined.get(i, i)) for camera, boxes in enumerate(live) for i in boxes}
+    def join(self, later: int, first: int) -> None:
+        """Record that two ids are one person."""
+        self.joined = {i: first if to == later else to for i, to in self.joined.items()} | {later: first}
+
+    def _record_pass(self, sightings: list[Sighting], live: list[dict[int, Float32[ndarray, "4"]]], plan: IdentityPlan) -> None:
+        """Add one detection pass to :attr:`passes`."""
+        found: dict[tuple[int, int], float] = {}
         for row, person_id in plan.assigned.items():
-            entry: Evidence = self.evidence.setdefault(person_id, Evidence())
-            entry.hits += 1
-            entry.score_sum += sightings[row].score
-            entry.cameras.add(sightings[row].camera)
-            seen.add((sightings[row].camera, person_id))
-        for _, person_id in seen:
-            self.evidence.setdefault(person_id, Evidence()).chances += 1
+            key: tuple[int, int] = (sightings[row].camera, person_id)
+            found[key] = max(sightings[row].score, found.get(key, 0.0))
+        held: set[tuple[int, int]] = {(camera, i) for camera, boxes in enumerate(live) for i in boxes}
+        self.passes += [Pass(self._frames_seen, camera, person, found.get((camera, person))) for camera, person in sorted(held | found.keys())]
 
     def _overlaps(
         self,
@@ -267,15 +277,15 @@ class RigPeopleTracker:
             values: UInt8[Tensor, "p"] = torch.tensor([i + 1 for i in results], dtype=torch.uint8, device=frame.device)
             images.append(torch.where(best.values > 0.0, values[best.indices], torch.zeros_like(values[:1])))
         boxes: list[dict[int, Float32[ndarray, "4"]]] = self._live_boxes(frames)
-        views: list[dict[int, PersonView]] = [
-            {i: PersonView(box_xyxy=box, score=self.engine.tracks[c][i].score) for i, box in camera_boxes.items()} for c, camera_boxes in enumerate(boxes)
+        views: list[dict[int, MaskView]] = [
+            {i: MaskView(box, self._fan(box, frames[c], cameras[c])) for i, box in camera_boxes.items()}
+            for c, camera_boxes in enumerate(boxes)
         ]
         fans: dict[int, list[RayFan]] = {}
-        for c, camera_boxes in enumerate(boxes):
-            for i, box in camera_boxes.items():
-                fan: RayFan | None = self._fan(box, frames[c], cameras[c])
-                if fan is not None:
-                    fans.setdefault(i, []).append(fan)
+        for camera_views in views:
+            for i, view in camera_views.items():
+                if view.fan is not None:
+                    fans.setdefault(i, []).append(view.fan)
         positions: dict[int, Float64[ndarray, "3"]] = {
             i: point for i, person_fans in fans.items() if (point := meeting_point(person_fans)) is not None
         }

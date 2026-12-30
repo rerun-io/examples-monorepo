@@ -7,7 +7,9 @@ Between detection ticks the masks carry the ids. At a tick:
 2. It is released only when the masks of the *other* cameras put the person somewhere else, ``contradiction_ticks`` times
    in a row. That repairs a camera whose masks slid onto the wrong person once people part.
 3. A detection without a mask goes, by place, to a person whom another camera holds; if its box also shows somebody else,
-   two other cameras must hold that person.
+   two other cameras must hold that person. A person of one camera has no place, only a ray that crosses many bodies: a
+   second camera needs a third one that agrees, or ``confirm_ticks`` in a row, and a body that the other cameras already
+   explain is never this person.
 4. The other detections are grouped over the cameras by where their rays meet; no camera is a reference. A group is a
    person who was away from all cameras (by place while that is fresh, else by a look that clearly fits this person
    best), or a new one. Two cameras make a new person at once, one camera needs ``confirm_ticks``. A person of one camera
@@ -32,6 +34,9 @@ from posekit.multiview_people.rays import RayFan, RayGroup, fan_distance_m, grou
 class RigIdentityConfig:
     """Gates of the identity decisions (metres and frames)."""
 
+    people: int | None = None
+    """How many people the clip shows, if you know it: everybody in view, bystanders too. The first so many get an id, those
+    whom most cameras see before the others, and nobody after them. None finds the number."""
     crowd_iou: float = 0.3
     """Two boxes of one camera that overlap this much are crowded."""
     min_mask_cover: float = 0.5
@@ -60,6 +65,10 @@ class RigIdentityConfig:
     """Detection ticks in a row before a person that only one camera of a rig sees gets an id."""
     gallery_size: int = 32
     """Appearance vectors kept per person."""
+
+    def __post_init__(self) -> None:
+        if self.people is not None and self.people < 1:
+            raise ValueError(f"the number of people must be 1 or more, or None to find it, not {self.people}")
 
 
 class Overlap(NamedTuple):
@@ -114,6 +123,18 @@ class IdentityPlan:
     """``(camera, person id)`` whose mask shows someone else: forget its memory before any new prompt."""
     joined: dict[int, int] = field(default_factory=dict)
     """Ids that turned out to be another, older person: ``{later id: first id}``."""
+    surplus: set[int] = field(default_factory=set)
+    """Cameras that see somebody who gets no id, because the known number is reached."""
+
+
+@dataclass(slots=True)
+class Surplus:
+    """Somebody beyond the known number of people, in one camera."""
+
+    first: int
+    """First frame of such a detection."""
+    passes: int = 1
+    """Detection passes with one."""
 
 
 def box_overlap(live: Float32[ndarray, "4"], detection: Float32[ndarray, "4"]) -> Overlap:
@@ -146,6 +167,10 @@ class RigIdentity:
         """Pairs ``(lower id, higher id)`` that one camera detected side by side: two people, never to be joined."""
         self._join_votes: dict[tuple[int, int], int] = {}
         """Detection ticks in a row in which two ids stood in one place."""
+        self.surplus: dict[int, Surplus] = {}
+        """Camera -> people without an id there, because the known number was reached."""
+        self._second_views: dict[tuple[int, int], tuple[Float32[ndarray, "4"], int]] = {}
+        """``(camera, person)`` -> the free box on which one ray put a person of one camera, and the ticks in a row it was there."""
 
     def update(self, frame: int, sightings: list[Sighting], live: LiveFans) -> IdentityPlan:
         """Give every detection of one frame a person id.
@@ -166,7 +191,12 @@ class RigIdentity:
             rows: list[int] = [row for row, s in enumerate(sightings) if s.camera == camera]
             self._keep_masks(rows, sightings, held[camera], plan)
             self._find_known([row for row in rows if row not in plan.assigned], sightings, held, camera, plan)
-        self._new_people(frame, [row for row in range(len(sightings)) if row not in plan.assigned], sightings, held, plan)
+        free: list[int] = [row for row in range(len(sightings)) if row not in plan.assigned]
+        explained: set[int] = {row for row in free if self._on_known_body(sightings[row], held)}
+        self._find_second_views([row for row in free if row not in explained], sightings, held, plan)
+        self._new_people(frame, [row for row in free if row not in plan.assigned], explained, sightings, held, plan)
+        for camera in plan.surplus:
+            self.surplus.setdefault(camera, Surplus(first=frame, passes=0)).passes += 1
         self._join_doubles(sightings, held, plan)
         self._learn(frame, sightings, held, plan)
         return plan
@@ -253,8 +283,12 @@ class RigIdentity:
         return score if score >= cfg.min_score else 0.0
 
     def _find_known(self, rows: list[int], sightings: list[Sighting], live: LiveFans, camera: int, plan: IdentityPlan) -> None:
-        """Rule 3: free detections of one camera to people whom other cameras hold."""
-        others: dict[int, list[RayFan]] = {i: fans for i in self.people if i not in live[camera] and (fans := self._others(i, camera, live))}
+        """Rule 3: free detections of one camera to people whom other cameras hold and whose place was measured."""
+        others: dict[int, list[RayFan]] = {
+            i: fans
+            for i, person in self.people.items()
+            if person.position is not None and i not in live[camera] and (fans := self._others(i, camera, live))
+        }
         if not rows or not others:
             return
         ids: list[int] = list(others)
@@ -270,6 +304,53 @@ class RigIdentity:
         for p, d in zip(*linear_sum_assignment(-score), strict=True):
             if score[p, d] > 0.0:
                 plan.assigned[rows[int(d)]] = ids[int(p)]
+
+    def _on_known_body(self, sighting: Sighting, live: LiveFans) -> bool:
+        """A person with a mask in this camera stands where the box points, as two or more other cameras say."""
+        fan: RayFan | None = sighting.fan
+        if fan is None:
+            return False
+        for person_id in live[sighting.camera]:
+            others: list[RayFan] = self._others(person_id, sighting.camera, live)
+            point: Float64[ndarray, "3"] | None = self._agreed_point(others) if len(others) >= 2 else None
+            if point is not None and fan_distance_m(fan, point) <= self.config.group_distance_m:
+                return True
+        return False
+
+    def _on_undetected_mask(self, sighting: Sighting, sightings: list[Sighting], plan: IdentityPlan) -> bool:
+        """The box lies on a mask that no detection continues: a half-hidden person, of whom the detector sees a part."""
+        detected: set[int] = {i for row, i in plan.assigned.items() if sightings[row].camera == sighting.camera}
+        return any(overlap.iou >= self.config.crowd_iou for i, overlap in sighting.overlaps.items() if i not in detected)
+
+    def _find_second_views(self, free: list[int], sightings: list[Sighting], live: LiveFans, plan: IdentityPlan) -> None:
+        """Rule 3 for people whom one camera holds: free detections of the other cameras."""
+        views: dict[tuple[int, int], tuple[Float32[ndarray, "4"], int]] = {}
+        for person_id, person in self.people.items():
+            holders: list[int] = [camera for camera, fans in enumerate(live) if fans.get(person_id) is not None]
+            if person.position is not None or len(holders) != 1:
+                continue
+            held: RayFan | None = live[holders[0]][person_id]
+            assert held is not None
+            rows: list[int] = [
+                row
+                for row in free
+                if row not in plan.assigned and row not in plan.crowded and sightings[row].fan is not None and person_id not in live[sightings[row].camera]
+            ]
+            fans: list[RayFan] = [held, *(fan for row in rows if (fan := sightings[row].fan) is not None)]
+            cameras: list[int] = [holders[0], *(sightings[row].camera for row in rows)]
+            for group in group_rays(fans, cameras, max_distance_m=self.config.group_distance_m):
+                if 0 not in group.rows or group.position is None:
+                    continue
+                members: list[int] = [rows[i - 1] for i in group.rows if i > 0]
+                for row in members:
+                    key: tuple[int, int] = (sightings[row].camera, person_id)
+                    old = self._second_views.get(key)
+                    box: Float32[ndarray, "4"] = sightings[row].box_xyxy
+                    same_body: bool = old is not None and box_overlap(old[0], box).iou >= 0.3
+                    views[key] = (box, 1 + (old[1] if old is not None and same_body else 0))
+                    if len(members) >= 2 or views[key][1] >= self.config.confirm_ticks:
+                        plan.assigned[row] = person_id
+        self._second_views = views
 
     def _returning(
         self, frame: int, rows: list[int], position: Float64[ndarray, "3"] | None, sightings: list[Sighting], live: LiveFans, plan: IdentityPlan
@@ -299,8 +380,13 @@ class RigIdentity:
                 best = (score, person_id)
         return None if best is None else best[1]
 
-    def _new_people(self, frame: int, free: list[int], sightings: list[Sighting], live: LiveFans, plan: IdentityPlan) -> None:
-        """Rule 4: group the free detections; a group is a person who comes back or a new one."""
+    def _new_people(
+        self, frame: int, free: list[int], explained: set[int], sightings: list[Sighting], live: LiveFans, plan: IdentityPlan
+    ) -> None:
+        """Rule 4: group the free detections; a group is a person who comes back or a new one.
+
+        A detection on a body that is already ``explained`` counts only when a second camera has one there too.
+        """
         seen: list[int] = [row for row in free if sightings[row].fan is not None]
         fans: list[RayFan] = [fan for row in seen if (fan := sightings[row].fan) is not None]
         groups: list[RayGroup] = group_rays(fans, [sightings[row].camera for row in seen], max_distance_m=self.config.group_distance_m, looks=np.stack([sightings[row].appearance for row in seen]) if seen else None)
@@ -310,12 +396,18 @@ class RigIdentity:
             if group.position is None:
                 singles += rows
                 continue
-            back: int | None = self._returning(frame, rows, group.position, sightings, live, plan)
-            person_id: int = self._add(frame, group.position) if back is None else back
-            plan.assigned |= dict.fromkeys(rows, person_id)
+            person_id: int | None = self._returning(frame, rows, group.position, sightings, live, plan)
+            if person_id is None and self._complete:
+                plan.surplus |= {sightings[row].camera for row in rows if row not in explained}
+            elif person_id is None:
+                person_id = self._add(frame, group.position)
+            if person_id is not None:
+                plan.assigned |= dict.fromkeys(rows, person_id)
         waiting: list[int] = []
         for row in singles:
-            back = self._returning(frame, [row], None, sightings, live, plan)
+            if row in explained or self._on_undetected_mask(sightings[row], sightings, plan):
+                continue
+            back: int | None = self._returning(frame, [row], None, sightings, live, plan)
             if back is None:
                 waiting.append(row)
             else:
@@ -333,17 +425,17 @@ class RigIdentity:
             if fan is not None:
                 held.setdefault(person_id, {})[sightings[row].camera] = fan
         votes: dict[tuple[int, int], int] = {}
-        for first in sorted(held):
-            for later in sorted(held):
-                if later <= first or (first, later) in self._apart or held[first].keys() & held[later].keys() or any(first in fans and later in fans for fans in live):
-                    continue
-                cameras: list[int] = [*held[first], *held[later]]
-                groups: list[RayGroup] = group_rays([*held[first].values(), *held[later].values()], cameras, max_distance_m=self.config.group_distance_m)
-                if len(groups) == 1 and groups[0].position is not None:
-                    votes[first, later] = self._join_votes.get((first, later), 0) + 1
+        for first, later in combinations(sorted(held), 2):
+            if (first, later) in self._apart or held[first].keys() & held[later].keys() or any(first in fans and later in fans for fans in live):
+                continue
+            cameras: list[int] = [*held[first], *held[later]]
+            groups: list[RayGroup] = group_rays([*held[first].values(), *held[later].values()], cameras, max_distance_m=self.config.group_distance_m)
+            if len(groups) == 1 and groups[0].position is not None:
+                votes[first, later] = self._join_votes.get((first, later), 0) + 1
         self._join_votes = votes
         for (first, later), count in votes.items():
-            if count >= self.config.confirm_ticks and first in self.people and later in self.people:
+            # An earlier join of this loop hands its "never together" pairs on, so ask again.
+            if count >= self.config.confirm_ticks and first in self.people and later in self.people and (first, later) not in self._apart:
                 self._join(later, first, plan)
 
     def _join(self, later: int, first: int, plan: IdentityPlan) -> None:
@@ -364,11 +456,20 @@ class RigIdentity:
             seen: int = 1 + max(
                 (n for old, n in self._pending if old.camera == sighting.camera and box_overlap(old.box_xyxy, sighting.box_xyxy).iou >= 0.3), default=0
             )
-            if n_cameras == 1 or seen >= self.config.confirm_ticks:
+            if self._complete:
+                pending.append((sighting, seen))
+                if seen >= self.config.confirm_ticks:
+                    plan.surplus.add(sighting.camera)
+            elif n_cameras == 1 or seen >= self.config.confirm_ticks:
                 plan.assigned[row] = self._add(frame, None)
             else:
                 pending.append((sighting, seen))
         self._pending = pending
+
+    @property
+    def _complete(self) -> bool:
+        """Everybody whom the clip is known to show has an id."""
+        return self.config.people is not None and len(self.people) >= self.config.people
 
     def _add(self, frame: int, position: Float64[ndarray, "3"] | None) -> int:
         """Start a person."""
