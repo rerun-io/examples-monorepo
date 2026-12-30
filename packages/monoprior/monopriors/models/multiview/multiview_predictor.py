@@ -5,7 +5,6 @@ import warnings
 from _thread import LockType
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator, Hashable
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from threading import Lock
@@ -24,7 +23,7 @@ from torch import Tensor
 from vggt.models.vggt import VGGT
 from vggt.utils.pose_enc import pose_encoding_to_extri_intri as decode_vggt_camera_head
 
-from monopriors.depth_utils import multidepth_to_points
+from monopriors.depth_edges import edge_free_mask
 from monopriors.models.multiview.multiview_model import (
     MultiviewModelPredictions,
     MultiviewPred,
@@ -330,18 +329,6 @@ class ResizedBatchBackend(MultiviewBackend):
         config: "MultiviewPredictorConfig",
     ) -> MultiviewModelPredictions:
         """Run a backend and decode its native camera heads into the NumPy contract, poses still in the model's frame."""
-
-
-def _edge_free_mask(
-    points: Float32[ndarray, "num_cams h w 3"], world_T_cam: Float32[ndarray, "num_cams 4 4"]
-) -> Bool[ndarray, "num_cams h w"]:
-    """LoopMap's mask of the pixels that lie on no depth edge; its loop over the cameras takes 40 ms each, so run them in threads."""
-    from loopmap.utils.edges import non_edge_masks
-
-    if len(points) == 1:
-        return non_edge_masks(points, world_T_cam)
-    with ThreadPoolExecutor(max_workers=min(8, len(points))) as pool:
-        return np.concatenate(list(pool.map(lambda index: non_edge_masks(points[index : index + 1], world_T_cam[index : index + 1]), range(len(points)))))
 
 
 def _numpy_predictions(
@@ -650,15 +637,13 @@ class LoopMapBackend(ResizedBatchBackend):
         intrinsics: Float32[Tensor, "num_cams 3 3"] = reconstruction.intrinsics.clone()
         # LoopMap puts the first pixel centre at (0, 0); our pinholes put it at (0.5, 0.5).
         intrinsics[:, :2, 2] += 0.5
-        valid_mask: Bool[ndarray, "num_cams H W"] = _edge_free_mask(
-            reconstruction.points.numpy(force=True), world_T_cam.numpy(force=True)
-        )
+        valid_mask: Bool[Tensor, "num_cams H W"] = edge_free_mask(reconstruction.depth, intrinsics)
         return _numpy_predictions(
             depth=rearrange(reconstruction.depth, "num_cams h w -> 1 num_cams h w 1"),
             depth_conf=None,
             cam_T_world_b34=rearrange(torch.linalg.inv(world_T_cam)[:, :3, :], "num_cams r c -> 1 num_cams r c"),
             intrinsics=rearrange(intrinsics, "num_cams r c -> 1 num_cams r c"),
-            valid_mask=rearrange(valid_mask, "num_cams h w -> 1 num_cams h w"),
+            valid_mask=valid_mask.numpy(force=True)[None],
         )
 
     def to(self, device: Literal["cuda", "cpu"]) -> None:
@@ -794,7 +779,7 @@ class DMapBackend(MultiviewBackend):
             depth_conf=None,
             intrinsic=intrinsics[None],
             cam_T_world_b34=np.linalg.inv(world_T_cam)[None, :, :3, :],
-            valid_mask=_edge_free_mask(multidepth_to_points(depth, world_T_cam, intrinsics), world_T_cam)[None],
+            valid_mask=edge_free_mask(torch.from_numpy(scene.depth).to(config.device), torch.from_numpy(intrinsics).to(config.device)).numpy(force=True)[None],
         )
         mv_preds: list[MultiviewPred] = generate_multiview_pred(
             self._canonicalize(decoded, center_method=center_method), img_tensors=None, rgb_list=rgb_list
