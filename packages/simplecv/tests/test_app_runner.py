@@ -24,6 +24,8 @@ def runner(monkeypatch: pytest.MonkeyPatch) -> Generator[AppRunner, None, None]:
 
 
 def start(runner: AppRunner, work: str = "endless", page: str = "mine") -> Run:
+    """What an app does for one press of its button."""
+
     def run(on_stage: OnStage) -> str:
         rr.log("photo", rr.Points2D([[0.0, 0.0]]))
         on_stage("Drawing, step 1 of 4")
@@ -35,7 +37,8 @@ def start(runner: AppRunner, work: str = "endless", page: str = "mine") -> Run:
             raise ValueError("No person found.")
         return "a.mp4"
 
-    return runner.stream(page, run, lambda data, status, summary: (data, status, summary))
+    with runner.open_run(page) as stop:
+        return (yield from runner.stream(stop, run, lambda data, status, summary: (data, status, summary)))
 
 
 def test_a_run_shows_its_progress_and_its_recording_and_gives_the_result(runner: AppRunner) -> None:
@@ -62,6 +65,15 @@ def test_stop_ends_every_run_of_its_own_page_and_no_other(runner: AppRunner) -> 
     assert last[1].startswith("Stopped after") and last[2] == "Stopped."
 
 
+def test_a_waiting_run_that_was_stopped_never_starts(runner: AppRunner) -> None:
+    """The run before it ends between the Stop and the next look at the slot."""
+    waiting: Run = start(runner, "good")
+    with runner.lock:
+        assert next(waiting)[1].startswith("Waiting")
+        runner.stop_page("mine")
+    assert [status for _, status, _ in waiting] == ["Stopped."]
+
+
 def test_runs_that_come_at_the_same_moment_are_counted_one_by_one(runner: AppRunner) -> None:
     """Those that are too many are told so at once. A closed page ends its run."""
 
@@ -81,13 +93,15 @@ def test_runs_that_come_at_the_same_moment_are_counted_one_by_one(runner: AppRun
 
 
 def test_an_error_in_the_run_or_after_it_is_said_in_words(runner: AppRunner, monkeypatch: pytest.MonkeyPatch) -> None:
-    def fail(*_: object) -> None:
+    def fail(*_: object, **__: object) -> None:
         raise RuntimeError("no memory")
 
     assert list(start(runner, "broken"))[-1][1:] == ("Failed: No person found.",) * 2
     with monkeypatch.context() as patch:
         patch.setattr(module, "free_gpu", fail)
         assert list(start(runner, "good"))[-1][1] == "Failed: no memory"
-    with monkeypatch.context() as patch, pytest.raises(RuntimeError, match="no memory"):
-        patch.setattr("threading.Thread.start", fail)
-        list(start(runner, "good"))
+    for broken in ("threading.Thread.start", "rerun.RecordingStream", "rerun.RecordingStream.binary_stream"):
+        with monkeypatch.context() as patch, pytest.raises(RuntimeError, match="no memory"):
+            patch.setattr(broken, fail)
+            list(start(runner, "good"))
+        assert not runner.lock.locked()

@@ -117,22 +117,21 @@ def run_app(
         return
     folder: Path = RUNS_DIR / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
     config: SpinConfig = SpinConfig(Path(photo), seed=int(seed or 0), orientation=orientation, follow_body=follow, steps=steps, output_dir=folder)
-    end: Finished[RunResult] | None = yield from RUNNER.stream(
-        request.session_hash,
-        lambda on_stage: run(config, models(), page_results, on_stage),
-        lambda data, status, summary: (data, status, summary or skip, skip),
-    )
-    if end is None:
-        return
-    ran: str = ", ".join(LABELS[name] for name in end.result.ran) or "nothing, all was ready"
-    rows: list[tuple[str, str]] = [("Photo", config.image.name), ("Seed", str(config.seed)), ("Ran", ran), ("Elapsed", f"{end.seconds:.0f} s")]
-    if end.result.body_note:
-        rows.append(("3D body", end.result.body_note))
-    if end.result.note:
-        rows.append(("3D", end.result.note))
-    yield end.rest, f"Done in {end.seconds:.0f} s.", run_table(rows), gr.update(value=[str(path) for path in end.result.files], visible=True)
-    # A separate step: the finished layout must reach the viewer before the command to play.
-    yield dict(set_time(TIMELINE, duration=0.0, play=True)), skip, skip, skip
+    with RUNNER.open_run(request.session_hash) as stop:
+        end: Finished[RunResult] | None = yield from RUNNER.stream(
+            stop, lambda on_stage: run(config, models(), page_results, on_stage), lambda data, status, summary: (data, status, summary or skip, skip)
+        )
+        if end is None:
+            return
+        ran: str = ", ".join(LABELS[name] for name in end.result.ran) or "nothing, all was ready"
+        rows: list[tuple[str, str]] = [("Photo", config.image.name), ("Seed", str(config.seed)), ("Ran", ran), ("Elapsed", f"{end.seconds:.0f} s")]
+        if end.result.body_note:
+            rows.append(("3D body", end.result.body_note))
+        if end.result.note:
+            rows.append(("3D", end.result.note))
+        yield end.rest, f"Done in {end.seconds:.0f} s.", run_table(rows), gr.update(value=[str(path) for path in end.result.files], visible=True)
+        # A separate step: the finished layout must reach the viewer before the command to play.
+        yield dict(set_time(TIMELINE, duration=0.0, play=True)), skip, skip, skip
 
 
 def request_stop(request: gr.Request) -> None:

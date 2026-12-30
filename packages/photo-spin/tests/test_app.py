@@ -83,11 +83,9 @@ def test_switching_3d_on_brings_what_it_needs_and_switching_the_video_off_takes_
     assert app.fit_switches(None, 7, "auto", True, False, True, True, True, Results(), switched_off=True)[:4] == (True, False, False, False)
 
 
-def test_stop_ends_the_runs_of_its_own_page(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_stop_ends_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
     run = start(monkeypatch, QuickRun(hold=True))
     next(run)
-    app.request_stop(page("other"))
-    assert all(not str(next(run)[1]).startswith("Stop") for _ in range(10))
     app.request_stop(page("mine"))
     assert [str(value).split(" after")[0] for value in list(run)[-1][1:3]] == ["Stopped", "Stopped."]
 

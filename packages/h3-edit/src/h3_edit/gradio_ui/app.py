@@ -13,7 +13,7 @@ import uuid
 from collections.abc import Generator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, TypeAlias, get_args
+from typing import TypeAlias, get_args
 
 import gradio as gr
 from gradio_rerun import Rerun
@@ -65,6 +65,10 @@ class Config:
 
 
 RUNNER: AppRunner = AppRunner("h3-edit")
+IDLE: threading.Timer | None = None
+"""The latest wait of :func:`release_when_idle`."""
+STATE_LOCK: threading.Lock = threading.Lock()
+"""Of the file ``$H3_APP_STATE``."""
 FILES: AppFiles = AppFiles()
 """The folders of this process; :func:`main` sets them."""
 
@@ -75,29 +79,28 @@ def models() -> Models:
     return Models()
 
 
-def note_state(state: Literal["running", "idle"]) -> None:
-    """Tell other programs, in the file ``$H3_APP_STATE``, that the app is in use; its time says when it was used last."""
+def note_state() -> None:
+    """Tell other programs, in the file ``$H3_APP_STATE``, whether a run is open; its time says when the app was used last."""
     name: str | None = os.environ.get("H3_APP_STATE")
     if name is not None:
-        Path(name).write_text(state)
+        with STATE_LOCK:  # the last one to write has looked last
+            Path(name).write_text("running" if RUNNER.open_runs else "idle")
 
 
 def release_when_idle(seconds: float = IDLE_SECONDS) -> threading.Timer:
-    """Unload the models later, unless a run is open then or has ended since."""
-    runs: int = RUNNER.ended
+    """Unload the models later, unless a run is open then or this was called again since."""
+    global IDLE
 
     def release() -> None:
-        if RUNNER.ended != runs or RUNNER.open_runs:
-            return
-        if not RUNNER.lock.acquire(blocking=False):  # the page has gone, but its last step still runs
-            release_when_idle(seconds)
-            return
-        try:
-            models().release()
-        finally:
-            RUNNER.lock.release()
+        if RUNNER.lock.acquire(blocking=False):
+            try:
+                if IDLE is timer and not RUNNER.open_runs:
+                    models().release()
+            finally:
+                RUNNER.lock.release()
 
     timer: threading.Timer = threading.Timer(seconds, release)
+    IDLE = timer
     timer.daemon = True
     timer.start()
     return timer
@@ -116,8 +119,7 @@ def show_plan(
     video: str | None, shape: Shape, place: float | int, left: Pixels, right: Pixels, top: Pixels, bottom: Pixels, prompt: str, seed: Pixels, quality: Quality
 ) -> tuple[UInt8[ndarray, "h w 3"] | None, str]:
     """After a change: the first frame at its place in the result, and what a run will do and how long it takes."""
-    if not RUNNER.open_runs:
-        note_state("idle")
+    note_state()
     if video is None:
         return None, READY
     if not Path(video).is_file():
@@ -157,32 +159,34 @@ def run_app(
     if not Path(video).is_file():
         yield None, GONE, skip, skip
         return
-    config: OutpaintConfig = config_of(video, shape, place, left, right, top, bottom, prompt, seed, quality)
-
-    def work(on_stage: OnStage) -> Path:
-        try:
-            private_folder(private_folder(config.output_dir.parent) / config.output_dir.name)
-            return run(config, models(), on_stage)
-        finally:
-            with contextlib.suppress(OSError):  # the folder holds a result
-                config.output_dir.rmdir()
-            FILES.used(config.video)
-
     try:
-        note_state("running")
-        FILES.used(config.video)
-        end: Finished[Path] | None = yield from RUNNER.stream(
-            request.session_hash, work, lambda data, status, summary: (data, status, skip, summary or skip)
-        )
-        if end is None:
-            return
-        rows: list[tuple[str, str]] = [("Video", config.video.name), ("Shape", config.shape), ("Seed", str(config.seed)), ("Elapsed", f"{end.seconds:.0f} s")]
-        yield end.rest, f"Done in {end.seconds:.0f} s.", gr.update(value=str(FILES.for_page(end.result)), visible=True), run_table(rows)
-        # A separate step: the finished frames must reach the viewer before the command to play.
-        yield dict(set_time(TIMELINE, duration=0.0, play=True)), skip, skip, skip
+        with RUNNER.open_run(request.session_hash) as stop:
+            note_state()
+            FILES.used(Path(video))
+            config: OutpaintConfig = config_of(video, shape, place, left, right, top, bottom, prompt, seed, quality)
+
+            def work(on_stage: OnStage) -> Path:
+                try:
+                    private_folder(private_folder(config.output_dir.parent) / config.output_dir.name)
+                    return run(config, models(), on_stage)
+                finally:  # nothing here may hide the run's own error
+                    with contextlib.suppress(OSError):
+                        FILES.used(config.video)
+                    with contextlib.suppress(OSError):  # the folder holds a result
+                        config.output_dir.rmdir()
+                    if stop is not None and stop.is_set():  # the page can be gone for long: its own wait may be over already
+                        release_when_idle()
+
+            end: Finished[Path] | None = yield from RUNNER.stream(stop, work, lambda data, status, summary: (data, status, skip, summary or skip))
+            if end is None:
+                return
+            rows: list[tuple[str, str]] = [("Video", config.video.name), ("Shape", config.shape), ("Seed", str(config.seed)), ("Elapsed", f"{end.seconds:.0f} s")]
+            yield end.rest, f"Done in {end.seconds:.0f} s.", gr.update(value=str(FILES.for_page(end.result)), visible=True), run_table(rows)
+            # A separate step: the finished frames must reach the viewer before the command to play.
+            yield dict(set_time(TIMELINE, duration=0.0, play=True)), skip, skip, skip
     finally:
+        note_state()
         if not RUNNER.open_runs:
-            note_state("idle")
             release_when_idle()
 
 

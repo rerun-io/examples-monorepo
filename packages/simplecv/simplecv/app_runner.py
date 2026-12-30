@@ -10,6 +10,7 @@ import time
 import traceback
 import uuid
 from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Generic, TypeAlias, TypeVar
 
@@ -57,9 +58,22 @@ class AppRunner:
         """Held by the run that works."""
         self.open_runs: set[tuple[str | None, threading.Event]] = set()
         """The page and the stop event of every open run, so that Stop ends only runs of the page that pressed it."""
-        self.ended: int = 0
-        """Runs that are no longer open."""
         self._open_lock: threading.Lock = threading.Lock()
+
+    @contextmanager
+    def open_run(self, page: str | None) -> Generator[threading.Event | None, None, None]:
+        """All that an app does for one run goes in here: from now on Stop reaches it. Gives its stop event; None when :data:`MAX_RUNS` are open."""
+        stop: threading.Event = threading.Event()
+        with self._open_lock:
+            is_open: bool = len(self.open_runs) < MAX_RUNS
+            if is_open:
+                self.open_runs.add((page, stop))
+        try:
+            yield stop if is_open else None
+        finally:
+            stop.set()  # a closed page ends the app's generator: the worker stops at its next step and frees the slot
+            with self._open_lock:
+                self.open_runs.discard((page, stop))
 
     def stop_page(self, page: str | None) -> None:
         """Ask all runs of a page to stop, the waiting ones too. A run reports it itself, at its next step."""
@@ -69,12 +83,12 @@ class AppRunner:
                     stop.set()
 
     def stream(
-        self, page: str | None, work: Callable[[OnStage], Result], show: Callable[[bytes | None, str, str | None], Shown]
+        self, stop: threading.Event | None, work: Callable[[OnStage], Result], show: Callable[[bytes | None, str, str | None], Shown]
     ) -> Generator[Shown, None, Finished[Result] | None]:
         """Wait for the slot, do the work in a thread, and show its progress until it ends.
 
         Args:
-            page: Whose run this is.
+            stop: From :meth:`open_run`.
             work: Does the run. What it logs to the current recording goes to the page; its calls of ``on_stage`` end it after a Stop.
             show: Arranges the recording's new bytes, the status and the summary (None: no change) for the page.
 
@@ -84,36 +98,19 @@ class AppRunner:
         Returns:
             The end of the run; None when it was stopped, failed or did not start. The page knows why then.
         """
-        stop: threading.Event = threading.Event()
-        with self._open_lock:
-            is_open: bool = len(self.open_runs) < MAX_RUNS
-            if is_open:
-                self.open_runs.add((page, stop))
-        if not is_open:
+        if stop is None:
             yield show(None, "Too many runs are waiting. Try again in a few minutes.", None)
             return None
-        try:
-            while not self.lock.acquire(timeout=PUMP_SECONDS):
-                if stop.is_set():
-                    yield show(b"", "Stopped.", None)
-                    return None
-                yield show(b"", "Waiting for the previous run to end…", None)
-            return (yield from self._pump(stop, work, show))
-        finally:
-            stop.set()  # a closed page ends this generator: its worker stops at the next step and frees the slot
-            with self._open_lock:
-                self.open_runs.discard((page, stop))
-                self.ended += 1
-
-    def _pump(
-        self, stop: threading.Event, work: Callable[[OnStage], Result], show: Callable[[bytes | None, str, str | None], Shown]
-    ) -> Generator[Shown, None, Finished[Result] | None]:
-        """Do the run of :meth:`stream` that holds the slot."""
-        results: list[Result] = []
-        errors: list[Exception] = []
+        while not (ours := self.lock.acquire(timeout=PUMP_SECONDS)) and not stop.is_set():
+            yield show(b"", "Waiting for the previous run to end…", None)
+        if stop.is_set():
+            if ours:
+                self.lock.release()
+            yield show(b"", "Stopped.", None)
+            return None
         stage: str = "Starting"
-        recording: rr.RecordingStream = rr.RecordingStream(self.name, recording_id=uuid.uuid4())
-        viewer_bytes: rr.BinaryStream = recording.binary_stream()
+        results: list[Result] = []
+        failure: Exception | None = None
 
         def on_stage(line: str) -> None:
             nonlocal stage
@@ -122,9 +119,11 @@ class AppRunner:
             stage = line
 
         def failed(error: Exception) -> None:
-            """Hand an error to the generator below, beartype violations included."""
+            """Hand the first error, or a beartype violation, to the generator."""
+            nonlocal failure
             traceback.print_exc()
-            errors.append(error.with_traceback(None))  # the frames would keep a whole video on the GPU
+            if failure is None or isinstance(error, BeartypeException):
+                failure = error.with_traceback(None)  # the frames would keep a whole video on the GPU
 
         def run() -> None:
             try:
@@ -142,24 +141,25 @@ class AppRunner:
             finally:
                 self.lock.release()
 
-        worker: threading.Thread = threading.Thread(target=run, name=self.name, daemon=True)
         started: float = time.perf_counter()
         try:
+            recording: rr.RecordingStream = rr.RecordingStream(self.name, recording_id=uuid.uuid4())
+            viewer_bytes: rr.BinaryStream = recording.binary_stream()
+            worker: threading.Thread = threading.Thread(target=run, name=self.name, daemon=True)
             worker.start()
         except BaseException:
             self.lock.release()  # only a worker that runs can do it
             raise
         while worker.is_alive():
             worker.join(PUMP_SECONDS)
-            yield show(
-                viewer_bytes.read(), "Stopping after this step…" if stop.is_set() else f"{stage} ({time.perf_counter() - started:.0f} s)", None
-            )
+            line: str = "Stopping after this step…" if stop.is_set() else f"{stage} ({time.perf_counter() - started:.0f} s)"
+            yield show(viewer_bytes.read(), line, None)
         seconds: float = time.perf_counter() - started
         rest: bytes | None = viewer_bytes.read()
-        if errors:
-            if BeartypeException and isinstance(errors[0], BeartypeException):
-                raise errors[0]
-            yield show(rest, f"Failed: {errors[0]}", f"Failed: {errors[0]}")
+        if failure is not None:
+            if isinstance(failure, BeartypeException):
+                raise failure
+            yield show(rest, f"Failed: {failure}", f"Failed: {failure}")
             return None
         if not results:
             yield show(rest, f"Stopped after {seconds:.0f} s.", "Stopped.")
