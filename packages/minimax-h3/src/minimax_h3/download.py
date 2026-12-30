@@ -49,6 +49,13 @@ FL2V_TURBO: Snapshot = Snapshot(
     ("minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors",),
 )
 """The LoRA with which FL2VA draws in 4 steps (1.4 GB)."""
+PERSON_REMOVER: Snapshot = Snapshot(
+    "H3-Person-Remover",
+    "akatz-ai/MiniMax-H3-Person-Remover-LoRA",
+    "fe136b3dc93aea993b9f194d48ea9859fdc2de14",
+    ("H3-Person-Remover-V1.safetensors",),
+)
+"""The LoRA with which Ref2VA draws the scene behind a green person."""
 
 
 def models_dir() -> Path:

@@ -1,7 +1,7 @@
 [project]
 name = "h3-edit"
 version = "0.1.0"
-description = "Video editing with MiniMax H3: outpainting to any shape"
+description = "Video editing with MiniMax H3: outpainting to any shape, and removing a person"
 requires-python = ">=3.12"
 # common: numpy, av, rerun-sdk, gradio, gradio-rerun-canonical; cuda: pytorch-gpu
 dependencies = ["minimax-h3", "simplecv", "trtkit"]

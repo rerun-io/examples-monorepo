@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import IO, Self, TypeAlias
 
 import torch
-from minimax_h3.download import FL2V_TURBO, Snapshot, h3_files, lora_path
+from minimax_h3.download import FL2V_TURBO, PERSON_REMOVER, Snapshot, h3_files, lora_path
 from minimax_h3.model import H3
 from minimax_h3.weights import Lora, Task
 from trtkit.streaming import release_pinned
@@ -115,7 +115,7 @@ class _GpuQueue:
 
 
 class Models:
-    """One H3: it loads with the first run and stays in RAM; only its transformer changes with the tool."""
+    """One H3 for both tools: it loads with the first run and stays in RAM; only its transformer changes with the tool."""
 
     def __init__(self) -> None:
         self._h3: H3 | None = None
@@ -133,6 +133,11 @@ class Models:
     def painter(self) -> H3:
         """H3 for outpainting: the FL2VA transformer with its few-step LoRA."""
         return self._with("fl2va", FL2V_TURBO)
+
+    @property
+    def remover(self) -> H3:
+        """H3 for removal: the Ref2VA transformer with the person-remover LoRA."""
+        return self._with("ref2va", PERSON_REMOVER)
 
     @property
     def loaded(self) -> bool:
