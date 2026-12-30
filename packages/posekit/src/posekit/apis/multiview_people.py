@@ -99,6 +99,8 @@ def write_layer(config: MultiviewPeopleConfig, dataset: DatasetEntry, segment: s
     for record in clip.people.values():
         note: str = "" if not record.doubtful else ", doubtful" + (": left out" if config.drop_doubtful else "")
         print(f"  {record.name}: {record.frames} frames, {len(record.cameras)} cameras, confidence {record.confidence:.2f}{note}")
+    for line in clip.warnings:
+        print(f"  check: {line}")
     fps: float = len(clip.frames) / max(clip.timing.total, 1e-9)
     print(f"{fps:.1f} framesets/s ({fps * len(source.cameras):.0f} images/s): {clip.timing}")
     print(f"wrote {path} ({path.stat().st_size / 1e6:.1f} MB)")

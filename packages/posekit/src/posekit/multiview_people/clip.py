@@ -27,6 +27,7 @@ from torch import Tensor
 from posekit.multiview_people import layer
 from posekit.multiview_people.lens import RigCamera, camera_from_catalog
 from posekit.multiview_people.rig_tracker import Evidence, FramePeople, RigPeopleTracker
+from posekit.multiview_people.shared_body import FrameBoxes, SharedBody, find_shared_bodies
 
 DECODE_CHUNK: int = 15
 """Frames per camera and decoder call."""
@@ -179,11 +180,23 @@ class PeopleClip:
     """Pixel value of the run -> final pixel value: joined ids are renamed, dropped ones become background."""
     timing: ClipTiming = field(default_factory=ClipTiming)
     """Cost."""
+    shared: list[SharedBody] = field(default_factory=list)
+    """Where two ids lie on one body: whoever removes one of them has to look at the other."""
 
     @property
     def doubtful(self) -> list[int]:
         """The people whose record is doubtful."""
         return [i for i, record in self.people.items() if record.doubtful]
+
+    @property
+    def warnings(self) -> list[str]:
+        """A line per stretch of :attr:`shared`."""
+        name: dict[int, str] = {i: record.name for i, record in self.people.items()}
+        start: int = self.frames.start
+        return [
+            f"{name[s.extra]} covers the same body as {name[s.person]} in {self.source.cameras[s.camera].name}, frames {start + s.first} to {start + s.last}"
+            for s in self.shared
+        ]
 
     def indexes(self, camera: int, rows: slice = slice(None)) -> list[rr.TimeColumn]:
         """Time columns of a camera's frames on every clock of its video."""
@@ -264,6 +277,7 @@ def segment_clip(source: ClipSource, tracker: RigPeopleTracker, *, frames: range
     images: list[list[Future[bytes]]] = [[] for _ in names]
     positions: dict[int, Float32[ndarray, "n 3"]] = {}
     seen: dict[int, set[int]] = {}
+    boxes: list[FrameBoxes] = []
     fixed: list[RigCamera | None] | None = source.rig_at(wanted.start) if all(path is None for path in source.poses) and len(wanted) else None
     start: float = time.perf_counter()
     with ThreadPoolExecutor(ENCODE_THREADS, thread_name_prefix="id-png") as pool:
@@ -277,6 +291,7 @@ def segment_clip(source: ClipSource, tracker: RigPeopleTracker, *, frames: range
                 encoded: list[Future[bytes]] = [pool.submit(encode_segmentation_png, image) for image in host]
                 for camera_images, blob in zip(images, encoded, strict=True):
                     camera_images.append(blob)
+                boxes.append([{i: view.box_xyxy for i, view in views.items()} for views in result.views])
                 for person in {i for views in result.views for i in views}:
                     seen.setdefault(person, set()).add(frame)
                 for person, point in result.positions.items():
@@ -300,7 +315,8 @@ def segment_clip(source: ClipSource, tracker: RigPeopleTracker, *, frames: range
     for value in range(1, 256):
         if table[value] and int(table[value]) - 1 not in people:
             table[value] = 0
-    return PeopleClip(source, wanted, blobs, {i: p for i, p in positions.items() if i in people}, people, table, timing)
+    final: list[FrameBoxes] = [[{int(table[i + 1]) - 1: box for i, box in views.items() if table[i + 1]} for views in cameras] for cameras in boxes]
+    return PeopleClip(source, wanted, blobs, {i: p for i, p in positions.items() if i in people}, people, table, timing, find_shared_bodies(final))
 
 
 def is_person(evidence: Evidence) -> bool:

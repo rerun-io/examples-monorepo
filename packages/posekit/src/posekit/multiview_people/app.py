@@ -464,6 +464,7 @@ def summary_table(clip: PeopleClip, seconds: float) -> str:
         ("Frames", f"{count} in {cameras} cameras"),
         ("Speed", f"{fps:.0f} frames/s for all cameras together ({fps * cameras:.0f} images/s)"),
         ("Elapsed", f"{seconds:.0f} s with loading"),
+        *(("Check", line) for line in clip.warnings),
     ]
     return run_table(rows)
 

@@ -11,6 +11,7 @@ from posekit.apis.multiview_people import MultiviewPeopleConfig, main
 from posekit.multiview_people.clip import ClipSource, PeopleClip, check_synchronized, is_person, person_records
 from posekit.multiview_people.layer import PersonRecord, segmentation_entity
 from posekit.multiview_people.rig_tracker import Evidence
+from posekit.multiview_people.shared_body import SharedBody
 
 FRAME_NS: int = 33_333_333
 
@@ -70,3 +71,17 @@ def test_masks_end_where_the_run_ends(tmp_path: Path) -> None:
 def test_a_part_of_a_clip_is_not_registered(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="whole clip"):
         main(MultiviewPeopleConfig(output_dir=tmp_path, dataset="d", segment="s", end=30, register=True))
+
+
+def test_two_ids_on_one_body_are_named_with_camera_and_frames() -> None:
+    """The line names what the list of people shows, and counts frames of the video, not of the run."""
+
+    class Camera:
+        name = "rig_02/cam_00"
+
+    source: ClipSource = ClipSource.__new__(ClipSource)
+    source.cameras = [Camera()]  # type: ignore[list-item]
+    people = {i: PersonRecord(person=i, frames=90, cameras=("rig_02/cam_00",), confidence=0.9) for i in (1, 4)}
+    shared = [SharedBody(camera=0, person=1, extra=4, first=90, last=171)]
+    clip = PeopleClip(source, range(400, 600), [[]], {}, people, np.arange(256, dtype=np.uint8), shared=shared)
+    assert clip.warnings == ["person_04 covers the same body as person_01 in rig_02/cam_00, frames 490 to 571"]
