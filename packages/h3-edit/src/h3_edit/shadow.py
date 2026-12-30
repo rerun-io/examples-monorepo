@@ -9,14 +9,14 @@ from typing import NamedTuple
 
 import numpy as np
 import torch
-from jaxtyping import Bool, Float64, UInt8
+from jaxtyping import Bool, Float64, Int64, UInt8
 from numpy import ndarray
 from sam3.api.predictor import SAM3Config, SAM3Predictor
 from scipy import ndimage
 from torch import Tensor
 
-from h3_edit.models import gpu_turn
-from h3_edit.outpaint import OnStage, resized
+from h3_edit.models import OnStage, gpu_turn
+from h3_edit.video import resized
 
 PROMPT: str = "shadow"
 WIDTH: int = 864
@@ -48,28 +48,33 @@ class Ground(NamedTuple):
     """In how many frames there is a shadow."""
 
 
-def _bodies(mask: Bool[ndarray, "h w"]) -> list[Bool[ndarray, "h w"]]:
+class Body(NamedTuple):
+    """One person in one frame."""
+
+    area: int
+    """In pixels."""
+    height: int
+    """In pixels."""
+    feet: Bool[ndarray, "h w"]
+    """The lowest part."""
+    distance: Float64[ndarray, "h w"]
+    """How far every pixel is from the feet."""
+
+
+def _bodies(mask: Bool[ndarray, "h w"]) -> list[Body]:
     """The connected pieces that can be a person."""
     labels, count = ndimage.label(mask)
-    sizes: Float64[ndarray, "k"] = np.asarray(ndimage.sum(mask, labels, range(1, count + 1)), dtype=np.float64)
-    return [labels == index + 1 for index in range(count) if sizes[index] >= BODY * sizes.max()]
-
-
-def _height(body: Bool[ndarray, "h w"]) -> int:
-    rows: ndarray = np.nonzero(body.any(axis=1))[0]
-    return int(rows[-1] - rows[0]) + 1
-
-
-def _feet(body: Bool[ndarray, "h w"]) -> Bool[ndarray, "h w"]:
-    lowest: int = int(np.nonzero(body.any(axis=1))[0][-1])
-    feet: Bool[ndarray, "h w"] = body.copy()
-    feet[: int(lowest + 1 - FEET * _height(body))] = False
-    return feet
-
-
-def _distance(mask: Bool[ndarray, "h w"]) -> Float64[ndarray, "h w"]:
-    """How far every pixel is from the mask."""
-    return np.asarray(ndimage.distance_transform_edt(~mask), dtype=np.float64)
+    areas: Int64[ndarray, "k"] = np.bincount(labels.ravel())[1:]
+    bodies: list[Body] = []
+    for index in range(count):
+        if areas[index] < BODY * areas.max():
+            continue
+        feet: Bool[ndarray, "h w"] = labels == index + 1
+        rows: Int64[ndarray, "r"] = np.flatnonzero(feet.any(axis=1))
+        height: int = int(rows[-1] - rows[0]) + 1
+        feet[: int(rows[-1] + 1 - FEET * height)] = False
+        bodies.append(Body(int(areas[index]), height, feet, np.asarray(ndimage.distance_transform_edt(~feet), dtype=np.float64)))
+    return bodies
 
 
 def _apart(one: Float64[ndarray, "k"], other: float) -> Float64[ndarray, "k"]:
@@ -94,26 +99,21 @@ def own_shadows(
     shoes: Bool[ndarray, "n h w"] = np.zeros_like(person)
     for index, shadows in enumerate(found):
         here: list[tuple[ndarray, float]] = []
-        bodies: list[ndarray] = _bodies(person[index]) if person[index].any() else []
-        feet: list[ndarray] = [_feet(body) for body in bodies]
-        places.append(np.array(ndimage.center_of_mass(np.logical_or.reduce(feet))) if feet else None)
-        away: list[ndarray] = [_distance(part) for part in feet]
-        for body, distance in zip(bodies, away, strict=True):
-            shoes[index] |= distance <= max(1, round(SHOES * _height(body)))
-        staying: list[ndarray] = [_feet(body) for body in _bodies(others[index])] if others[index].any() else []
-        kept: ndarray = _distance(np.logical_or.reduce(staying)) if staying else np.full(person.shape[1:], np.inf)
+        bodies: list[Body] = _bodies(person[index])
+        places.append(np.array(ndimage.center_of_mass(np.logical_or.reduce([body.feet for body in bodies]))) if bodies else None)
         counts.append(len(bodies))
-        if staying and away:
-            theirs[index] = kept < np.minimum.reduce(away)
+        for body in bodies:
+            shoes[index] |= body.distance <= max(1, round(SHOES * body.height))
+        nobody: ndarray = np.full(person.shape[1:], np.inf)
+        kept: ndarray = np.minimum.reduce([nobody, *(body.distance for body in _bodies(others[index]))])
+        theirs[index] = kept < np.minimum.reduce([nobody, *(body.distance for body in bodies)])
         for shadow in shadows if bodies else []:
             labels, count = ndimage.label(ndimage.binary_dilation(shadow, iterations=2))
             for label in range(1, count + 1):
                 piece: Bool[ndarray, "h w"] = shadow & (labels == label)
-                gaps: list[float] = [float(distance[piece].min()) for distance in away]
-                nearest: int = int(np.argmin(gaps))
-                body = bodies[nearest]
-                if gaps[nearest] < NEAR * _height(body) and gaps[nearest] <= kept[piece].min() and piece.sum() <= body.sum():
-                    down, right = np.array(ndimage.center_of_mass(piece)) - np.array(ndimage.center_of_mass(feet[nearest]))
+                gap, owner = min(((float(body.distance[piece].min()), body) for body in bodies), key=lambda pair: pair[0])
+                if gap < NEAR * owner.height and gap <= kept[piece].min() and piece.sum() <= owner.area:
+                    down, right = np.array(ndimage.center_of_mass(piece)) - np.array(ndimage.center_of_mass(owner.feet))
                     here.append((piece, float(np.arctan2(down, right))))
         pieces.append(here)
     mine: Bool[ndarray, "n h w"] = np.zeros_like(person)
