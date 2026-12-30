@@ -18,6 +18,7 @@ import rerun as rr  # noqa: E402
 import rerun.blueprint as rrb  # noqa: E402
 from rerun.chunk import Chunk, RrdReader  # noqa: E402
 from rerun.server import Server  # noqa: E402
+from simplecv.catalog_rig_layout import clock_component  # noqa: E402
 from simplecv.catalog_video import CatalogVideo  # noqa: E402
 
 from dataforge import blueprints, preview, schema  # noqa: E402
@@ -220,8 +221,8 @@ SAMPLES: int = 40
 """Source frames, 4 s at 10 fps; H.264 with a keyframe every 7."""
 
 
-def write_segment(path: Path, tmp_path: Path) -> None:
-    """Two rigs: rig_00 a static exo camera; rig_01 the moving ego rig whose reference is a grayscale cam_00 beside an RGB cam_01."""
+def h264_frames(tmp_path: Path) -> list[bytes]:
+    """SAMPLES frames of an H.264 test pattern, one Annex B access unit each."""
     source: Path = tmp_path / "source.h264"
     subprocess.run(
         ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10", "-frames:v", str(SAMPLES),
@@ -232,6 +233,12 @@ def write_segment(path: Path, tmp_path: Path) -> None:
     starts: list[int] = [i for i in range(len(data) - 4) if data[i : i + 4] == b"\x00\x00\x00\x01" and data[i + 4] & 0x1F in (7, 1)]
     frames: list[bytes] = [data[a:b] for a, b in zip(starts, [*starts[1:], len(data)], strict=True)]
     assert len(frames) == SAMPLES
+    return frames
+
+
+def write_segment(path: Path, tmp_path: Path) -> None:
+    """Two rigs: rig_00 a static exo camera; rig_01 the moving ego rig whose reference is a grayscale cam_00 beside an RGB cam_01."""
+    frames: list[bytes] = h264_frames(tmp_path)
     with recording_to(path, recording_id="test__seg") as recording:
         for rig, kind in ((0, "exo"), (1, "ego")):
             log_rig_node(recording, rig, reference=schema.CAM0_REFERENCE, num_cameras=2, kind=kind)
@@ -310,6 +317,75 @@ def test_one_segment_end_to_end(tmp_path: Path, nvenc_ffmpeg: Path) -> None:
     # The card's 3D view and its 2D pane both select these entities; each row is copied once.
     rows: dict[str, int] = {path: sum(c.num_rows for c in chunks if str(c.entity_path) == path and not c.is_static) for path in (f"{preview.PINHOLE}/keypoints", "/preview/world/hands")}
     assert rows == {f"{preview.PINHOLE}/keypoints": SAMPLES, "/preview/world/hands": SAMPLES}
+
+
+SOURCE_START_NS: int = 5_000_000_000_000
+"""Where the source's own clock starts: far from video_time's 0, so a read on the wrong clock finds nothing."""
+
+
+def write_pointed_segment(base: Path, source: Path, tmp_path: Path) -> None:
+    """``write_segment``'s rigs in place, as GSI's: each camera video path holds a pointer to a stream of another recording (its
+    own recording id), whose samples are on that recording's ``capture_time``; our rows carry both clocks."""
+    frames: list[bytes] = h264_frames(tmp_path)
+    count: np.ndarray = np.arange(SAMPLES, dtype=np.int64)
+    capture: rr.TimeColumn = rr.TimeColumn(schema.CAPTURE_TIMELINE, duration=(SOURCE_START_NS + count * FRAME_NS).astype("timedelta64[ns]"))
+    with recording_to(source, recording_id="source_episode") as recording:
+        for rig, cam in ((0, 0), (0, 1), (1, 0), (1, 1)):
+            recording.log(f"/source/rig_{rig}/cam_{cam}", rr.VideoStream(codec=rr.VideoCodec.H264), static=True)
+            recording.send_columns(
+                f"/source/rig_{rig}/cam_{cam}",
+                indexes=[capture],
+                columns=rr.VideoStream.columns(sample=[np.frombuffer(f, np.uint8) for f in frames], is_keyframe=count % 7 == 0),
+            )
+    with recording_to(base, recording_id="test__seg") as recording:
+        for rig, kind in ((0, "exo"), (1, "ego")):
+            log_rig_node(recording, rig, reference=schema.CAM0_REFERENCE, num_cameras=2, kind=kind)
+            for cam in (0, 1):
+                recording.log(schema.cam_path(rig, cam), rr.AnyValues(kind="grayscale" if cam == 0 else "rgb"), static=True)
+                recording.log(schema.pinhole_path(rig, cam), rr.Pinhole(focal_length=200.0, width=320, height=180), static=True)
+                recording.log(
+                    schema.video_path(rig, cam),
+                    rr.VideoFrameReference.from_fields(video_reference=f"/source/rig_{rig}/cam_{cam}"),
+                    rr.AnyValues(**{clock_component(schema.TIMELINE): schema.CAPTURE_TIMELINE}),
+                    static=True,
+                )
+                recording.send_columns(schema.video_path(rig, cam), indexes=[times(SAMPLES), capture], columns=rr.VideoFrameReference.columns_nanos(count * FRAME_NS))
+        recording.send_columns("/world/hands", indexes=[times(SAMPLES), capture], columns=rr.Points3D.columns(positions=np.ones((SAMPLES, 3), np.float32)))
+        recording.send_columns(
+            f"{schema.pinhole_path(1, 1)}/keypoints",
+            indexes=[times(SAMPLES), capture],
+            columns=rr.Points2D.columns(positions=np.full((SAMPLES, 2), 160.0, np.float32)),
+        )
+
+
+@pytest.mark.integration
+def test_a_pointed_video_is_previewed_from_the_stream_it_names_on_that_streams_clock(tmp_path: Path, nvenc_ffmpeg: Path) -> None:
+    """GSI in place: the camera path holds only a pointer, so the codec and samples come from the stream it names, on the
+    clock the pointer names (the preview failed with "cannot construct ChunkedArray from empty vector", 2026-12-14)."""
+    from simplecv.catalog_video_reader import dataset_clock
+
+    base, source = tmp_path / "base.rrd", tmp_path / "source.rrd"
+    write_pointed_segment(base, source, tmp_path)
+    with Server(port=0) as server:
+        entry = server.client().create_dataset("test")
+        entry.register([base.as_uri()], layer_name="base").wait()
+        entry.register([source.as_uri()], layer_name="gsi", segment_id=["test__seg"]).wait()
+        clock: str = dataset_clock(entry, schema.TIMELINE)
+        span: tuple[int, int] = (SOURCE_START_NS, SOURCE_START_NS + (SAMPLES - 1) * FRAME_NS)
+        with pytest.raises(ValueError, match="is on capture_time, not video_time"):
+            preview.build_preview(entry, "test__seg", (0, (SAMPLES - 1) * FRAME_NS), tmp_path / "wrong.rrd", card())
+        target: Path = tmp_path / "preview" / "test__seg.rrd"
+        result: preview.PreviewResult = preview.build_preview(entry, "test__seg", span, target, card(), clock=clock)
+    assert clock == schema.CAPTURE_TIMELINE
+    assert result.camera == preview.PreviewCamera(1, 1), "a pointer counts as the camera's video"
+    assert (result.lo_ns, result.hi_ns, result.frames, result.size) == (span[0], span[1] + 1, SAMPLES, (480, 270))
+    reader: RrdReader = RrdReader(target)
+    chunks: list[Chunk] = list(reader.stream(store=reader.recordings()[0]).to_chunks())
+    samples: list[pa.RecordBatch] = [b for b in (c.to_record_batch() for c in chunks if str(c.entity_path) == preview.VIDEO) if "VideoStream:sample" in b.schema.names]
+    video_times: list[int] = [t for b in samples for t in b.column(schema.PREVIEW_TIMELINE).cast(pa.int64()).to_pylist()]
+    assert video_times == [SOURCE_START_NS + i * FRAME_NS for i in range(SAMPLES)], "one frame per source sample, on the source's clock"
+    rows: dict[str, int] = {path: sum(c.num_rows for c in chunks if str(c.entity_path) == path and not c.is_static) for path in (f"{preview.PINHOLE}/keypoints", "/preview/world/hands")}
+    assert rows == {f"{preview.PINHOLE}/keypoints": SAMPLES, "/preview/world/hands": SAMPLES}, "the card's rows are windowed on the same clock"
 
 
 @pytest.mark.integration
