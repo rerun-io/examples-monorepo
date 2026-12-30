@@ -539,6 +539,20 @@ def test_the_hands_reach_the_world_and_every_view_through_its_pinhole(bucket: Pu
     assert 0 < off_image < 21 * len(VIEWS), "the views see joints both on and off the image"
 
 
+def test_every_joint_of_a_hand_carries_its_is_usable_flag_as_its_confidence(bucket: PublicBucket, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    targets: dict[str, Path] = converted(bucket, tmp_path / "raw", tmp_path / "out", monkeypatch)
+    pose: Float32[ndarray, "f 133"] = np.asarray(rows(read_back(targets["pose"]), schema.coco133_xyz_path(), ":confidences"), dtype=np.float32)
+    pixels: Float32[ndarray, "f 133"] = np.asarray(rows(read_back(targets["projections"]), schema.coco133_uv_projected_path(0, 0), ":confidences"), dtype=np.float32)
+
+    for confidence in (pose, pixels):
+        assert set(np.unique(confidence[:, 91:133])) == {0.0, 1.0}, "both values, nothing invented"
+        np.testing.assert_array_equal(confidence[1, 91:112], 0.0, err_msg="the left hand is not usable on frame 1")
+        np.testing.assert_array_equal(confidence[[0, 2], 91:112], 1.0)
+        np.testing.assert_array_equal(confidence[:, 112:133], 1.0, err_msg="the right hand is usable on every frame")
+        np.testing.assert_array_equal(confidence[:, :91], 0.0, err_msg="GSI has no body or face joints")
+    assert np.isfinite(pose).all() and np.isfinite(pixels).all()
+
+
 def test_a_slam_dropout_hides_the_rig_and_the_world_hands_for_that_frame(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     raw: Path = local_raw(tmp_path / "raw", episode_rrd(dropout_frame=1))
     monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))

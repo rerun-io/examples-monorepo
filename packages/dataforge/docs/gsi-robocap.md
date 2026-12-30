@@ -205,8 +205,9 @@ the rotations at the mid level of detail; the mesh is posed again at XLO (134 ve
   rather than a lens: in Rerun 0.44 no lens or chunk call reads, renames or drops a timeline. GSI's H.265 makes ffmpeg
   skip SEI NALUs (type 39) and, after a seek, an IDR slice header (type 5); GSI's untouched files log the same
   warnings, and every view still renders.
-- `pose`: `/world/gt/coco133_xyz` (GSI's 21 joints per hand in COCO-133 slots, nothing derived, confidence 1.0 for
-  every finite joint: GSI ships no score), `/world/gt/hands/<side>/{confidence,wrist,mano}`. `confidence` is GSI's
+- `pose`: `/world/gt/coco133_xyz` (GSI's 21 joints per hand in COCO-133 slots, nothing derived; GSI ships no joint
+  score, so every joint's confidence is its hand's `is_usable`: 1.0 usable, 0.0 not, and the same in `projections`),
+  `/world/gt/hands/<side>/{confidence,wrist,mano}`. `confidence` is GSI's
   `is_usable`; `wrist` puts joint 0 at the MANO `global_orient`; `mano` keeps GSI's record (rig frame). Plus
   `property:pose:mano_*` (the encoding above).
 - `projections`: `coco133_uv_projected` of every view, through its pinhole, NaN off the image.
