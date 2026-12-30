@@ -407,6 +407,7 @@ def look_again(frames: Frames, looks: Sequence[LookSample], *, people: int | Non
                 for _, mask in body.members:
                     votes[person, mask] += 1.0
     ids: dict[int, int] = {int(p): int(i) for p, i in zip(*linear_sum_assignment(-votes), strict=True) if votes[p, i] > 0.0}
+    known_people: tuple[int, ...] = tuple(sorted(ids.values()))
 
     named: dict[ViewKey, dict[int, int]] = defaultdict(dict)
     """Mask -> key frame -> person id."""
@@ -435,9 +436,9 @@ def look_again(frames: Frames, looks: Sequence[LookSample], *, people: int | Non
         clear.append(found if all(sure) else {})
         if not all(sure):
             first, last = keys[part.first], min(keys[part.last] + KEY_EVERY, len(frames)) - 1
-            result.doubts.append(Doubt(first, last, tuple(sorted(ids[p] for p, certain in zip(assignment, sure, strict=True) if not certain and p in ids))))
+            open_ids: tuple[int, ...] = tuple(sorted(ids[p] for p, certain in zip(assignment, sure, strict=True) if not certain and p in ids))
+            result.doubts.append(Doubt(first, last, open_ids if len(open_ids) > 1 else known_people))  # nobody is exchanged alone
             unsure.update(range(first, last + 1))
-    known_people: tuple[int, ...] = tuple(sorted(ids.values()))
     edges: list[tuple[int, int, bool]] = [(0, keys[parts[0].first] - 1, False), (keys[parts[-1].last] + KEY_EVERY, len(frames) - 1, False)]
     for before, after, old, new in zip(parts, parts[1:], clear, clear[1:], strict=False):
         same: bool = bool(old) and bool(new) and all(new.get(view, person) == person for view, person in old.items())

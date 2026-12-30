@@ -135,3 +135,16 @@ def test_a_short_clip_of_a_crowd_is_a_crowd_and_a_given_number_does_not_hide_it(
     circle: Path2D = {n: (2.0 * float(np.cos(n * 0.9)), 2.0 * float(np.sin(n * 0.9))) for n in range(7)}
     frames, looks = film([circle] * 10, [{n: n for n in range(7)}] * 10)
     assert look_again(frames, looks).crowded and look_again(frames, looks, people=2).crowded
+
+
+def test_a_doubt_about_one_person_names_who_it_may_be() -> None:
+    """Two people in the same clothes leave; one comes back somewhere else, and the cameras disagree about who."""
+    where: list[Path2D] = [{0: (1.0, 0.0), 1: (-1.0, 0.0)}] * 100 + [{}] * 60 + [{0: (0.0, 1.5)}] * 60
+    ids: list[dict[int, int]] = [{0: 3, 1: 7}] * 100 + [{}] * 60 + [{0: 3}] * 60
+    frames, looks = film(where, ids, same_look=True)
+    for f in range(160, 220):
+        for camera in (0, 1):
+            frames[f][camera] = {7: frames[f][camera][3]}
+    result: SecondLook = look_again(frames, [sample for sample in looks if sample.frame < 160])
+    assert not result.names
+    assert [doubt.people for doubt in result.doubts if doubt.last >= 165] == [(3, 7)]

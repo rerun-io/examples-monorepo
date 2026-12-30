@@ -374,7 +374,7 @@ the app notes "maybe not a person" and you untick it; the CLI writes it with its
 
 **Made for a few people in view** (a home, a studio). Afterwards a second look at the clip puts ids right that moved to
 somebody else where people met: it compares looks, places and speeds (`second_look`), draws no new masks, and takes about
-0.1 s. On ten iPhone clips with two or three people, 6 of 12,568 views have a wrong id. Two things to know:
+0.1 s. On ten iPhone clips with two or three people, 17 of 12,568 views have a wrong id. Two things to know:
 
 - **Give the number of people when you know it** (`--tracker.identity.people`, or the box in the app): everybody in view,
   bystanders and camera crew too. In a tight clinch it can help much or not at all: of two such clips it helped in one. A
@@ -382,8 +382,8 @@ somebody else where people met: it compares looks, places and speeds (`second_lo
 - **In a crowd the ids are not reliable.** With more than six people at once the second look does nothing and says so.
 
 `/world/pred/multiview_people/unsure` holds one number per frame: how many people overlap or share one body there and may
-have each other's id (0 = nobody). The app and the CLI list those frames. They are places worth a look, not a list of the errors: of six frames
-with a wrong id on those clips, two are among them.
+have each other's id (0 = nobody). The app and the CLI list those frames, and the second look leaves the ids there as they are. They are
+places worth a look, not a list of the errors: of ten frames with a wrong id on those clips, five are among them.
 
 Known faults:
 
