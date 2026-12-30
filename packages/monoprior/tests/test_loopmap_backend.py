@@ -1,5 +1,7 @@
 """Contract tests for the LoopMap multi-view backend, with a fake ``LoopMapper``."""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import replace
 
 import numpy as np
@@ -11,14 +13,16 @@ from huggingface_hub import try_to_load_from_cache
 pytest.importorskip("loopmap", reason="LoopMap is installed only in the monoprior environments")
 
 from loopmap import LoopMapper, LoopResult, Reconstruction  # noqa: E402
+from loopmap.models.accelerated import schedule  # noqa: E402
 
+from monopriors.models.multiview.loopmap_precision import loopmap_in_fp16  # noqa: E402
 from monopriors.models.multiview.multiview_predictor import (  # noqa: E402
     LOOPMAP_CHECKPOINT_REVISION,
     LOOPMAP_REPO_ID,
     LoopMapConfig,
+    LoopMapPrecision,
     MultiviewPredictor,
     MultiviewPredictorConfig,
-    loopmap_in_fp16,
 )
 
 FAKE_ADAPTIVE_STOP_PASS: int = 3
@@ -159,30 +163,85 @@ def test_loopmap_checkpoint_reconstructs_a_shifted_view_pair_on_cuda() -> None:
     assert camera_distance > 1e-3
 
 
-@pytest.mark.parametrize("accumulation_before", [False, True])
-def test_fp16_holds_only_inside_the_call(accumulation_before: bool) -> None:
-    """The accumulation switch is one for the whole process, and other models' FP16 products would change with it."""
-    from loopmap.models.accelerated import schedule
+class Switch:
+    """Stands in for ``torch.backends.cuda.matmul``; `fails_once` raises after the next change, as an interrupt would."""
 
-    matmul = torch.backends.cuda.matmul
-    own_choice = schedule.device_compute_dtype
-    default: bool = matmul.allow_fp16_accumulation
-    matmul.allow_fp16_accumulation = accumulation_before
-    try:
-        with pytest.raises(RuntimeError, match="out of memory"), loopmap_in_fp16():
-            assert schedule.device_compute_dtype(torch.device("cuda")) is torch.float16
-            assert matmul.allow_fp16_accumulation is True
-            raise RuntimeError("out of memory")
+    def __init__(self, accumulation: bool) -> None:
+        self.accumulation: bool = accumulation
+        self.fails_once: bool = False
 
-        assert matmul.allow_fp16_accumulation is accumulation_before
-        assert schedule.device_compute_dtype is own_choice
-    finally:
-        matmul.allow_fp16_accumulation = default
+    @property
+    def allow_fp16_accumulation(self) -> bool:
+        return self.accumulation
+
+    @allow_fp16_accumulation.setter
+    def allow_fp16_accumulation(self, value: bool) -> None:
+        self.accumulation = value
+        if self.fails_once:
+            self.fails_once = False
+            raise KeyboardInterrupt
+
+
+@pytest.fixture(params=[False, True], ids=["accumulation off before", "accumulation on before"])
+def switch(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Switch:
+    fake = Switch(request.param)
+    monkeypatch.setattr(torch.backends.cuda, "matmul", fake)
+    return fake
+
+
+def _dtype() -> torch.dtype | None:
+    """What LoopMap's Triton path computes in when this thread calls it."""
+    return schedule.device_compute_dtype(torch.device("cpu"))
+
+
+@pytest.mark.parametrize("error", [None, RuntimeError, KeyboardInterrupt])
+def test_fp16_ends_with_the_call(switch: Switch, error: type[BaseException] | None) -> None:
+    before, own_choice, own_dtype = switch.accumulation, schedule.device_compute_dtype, _dtype()
+
+    with nullcontext() if error is None else pytest.raises(error), loopmap_in_fp16():
+        assert _dtype() is torch.float16 and switch.accumulation
+        if error is not None:
+            raise error
+
+    assert schedule.device_compute_dtype is own_choice and _dtype() is own_dtype
+    assert switch.accumulation is before
+
+
+def test_an_interrupt_while_fp16_starts_leaves_nothing_behind(switch: Switch) -> None:
+    before, own_choice = switch.accumulation, schedule.device_compute_dtype
+    switch.fails_once = True
+
+    with pytest.raises(KeyboardInterrupt), loopmap_in_fp16():
+        pytest.fail("the call must not start")
+
+    assert schedule.device_compute_dtype is own_choice and switch.accumulation is before
+
+
+def test_two_fp16_calls_that_overlap_leave_nothing_behind(switch: Switch) -> None:
+    """The first to start ends first, so neither may put back what it found."""
+    before, own_choice = switch.accumulation, schedule.device_compute_dtype
+    first, second = loopmap_in_fp16(), loopmap_in_fp16()
+    with ThreadPoolExecutor(1) as one, ThreadPoolExecutor(1) as other:
+        one.submit(first.__enter__).result()
+        other.submit(second.__enter__).result()
+        one.submit(first.__exit__, None, None, None).result()
+        assert other.submit(_dtype).result() is torch.float16 and switch.accumulation
+        other.submit(second.__exit__, None, None, None).result()
+
+    assert schedule.device_compute_dtype is own_choice and switch.accumulation is before
+
+
+def test_a_bf16_call_beside_an_fp16_call_keeps_loopmaps_own_choice(switch: Switch) -> None:
+    own_dtype = _dtype()
+
+    with loopmap_in_fp16(), ThreadPoolExecutor(1) as other:
+        assert other.submit(_dtype).result() is own_dtype
+        assert _dtype() is torch.float16
 
 
 @integration
 @requires_cuda
-def test_fp16_gives_the_depth_and_cameras_of_bf16(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_fp16_is_close_to_bf16_and_bf16_stays_the_same_to_the_last_bit(monkeypatch: pytest.MonkeyPatch) -> None:
     from loopmap.models.accelerated import fused_ops
 
     checkpoint = try_to_load_from_cache(LOOPMAP_REPO_ID, "model.safetensors", revision=LOOPMAP_CHECKPOINT_REVISION)
@@ -196,25 +255,36 @@ def test_fp16_gives_the_depth_and_cameras_of_bf16(monkeypatch: pytest.MonkeyPatc
         return linear(x, layer)
 
     monkeypatch.setattr(fused_ops, "linear_bf16", recorded)
+    accumulation_before = torch.backends.cuda.matmul.allow_fp16_accumulation
     config = MultiviewPredictorConfig(model_name="loopmap", device="cuda", local_files_only=True)
     predictor = MultiviewPredictor(config)
-    depth: dict[str, np.ndarray] = {}
-    focal: dict[str, float] = {}
+
+    def run(precision: LoopMapPrecision) -> list[np.ndarray]:
+        """Depth, mask, poses and intrinsics of both views."""
+        products.clear()
+        predictor.config = replace(config, loopmap=LoopMapConfig(precision=precision))
+        views = predictor(_shifted_views(), preprocessing_mode="crop")
+        assert products == {torch.float16 if precision == "fp16" else torch.bfloat16}
+        cameras = [view.pinhole_param for view in views]
+        return [
+            np.stack([view.depth_map for view in views]),
+            np.stack([view.valid_mask for view in views]),
+            np.stack([camera.extrinsics.world_T_cam for camera in cameras]),
+            np.stack([camera.intrinsics.k_matrix for camera in cameras]),
+        ]
+
     try:
-        for precision, dtype in (("fp16", torch.float16), ("bf16", torch.bfloat16)):
-            products.clear()
-            predictor.config = replace(config, loopmap=LoopMapConfig(precision=precision))
-            predictions = predictor(_shifted_views(), preprocessing_mode="crop")
-            assert products == {dtype}
-            metric_free: np.ndarray = np.stack([prediction.depth_map for prediction in predictions])
-            depth[precision] = metric_free / np.median(metric_free)  # LoopMap's scale is arbitrary
-            focal[precision] = predictions[0].pinhole_param.intrinsics.fl_x
+        bf16, fp16, bf16_again, fp16_again = run("bf16"), run("fp16"), run("bf16"), run("fp16")
     finally:
         predictor.close()
 
-    assert torch.backends.cuda.matmul.allow_fp16_accumulation is False
-    assert np.median(np.abs(depth["fp16"] / depth["bf16"] - 1.0)) < 0.01
-    assert focal["fp16"] == pytest.approx(focal["bf16"], rel=0.01)
+    for before, after in zip(bf16 + fp16, bf16_again + fp16_again, strict=True):
+        np.testing.assert_array_equal(before, after)
+    assert torch.backends.cuda.matmul.allow_fp16_accumulation == accumulation_before
+    depth, reference = (result[0] / np.median(result[0]) for result in (fp16, bf16))  # LoopMap's scale is arbitrary
+    assert 0.0 < np.median(np.abs(depth / reference - 1.0)) < 0.01
+    np.testing.assert_allclose(fp16[2][:, :3, :3], bf16[2][:, :3, :3], atol=0.01)
+    np.testing.assert_allclose(fp16[3][:, 0, 0], bf16[3][:, 0, 0], rtol=0.01)
 
 
 def test_loopmap_warns_when_auto_acceleration_falls_back_from_triton(

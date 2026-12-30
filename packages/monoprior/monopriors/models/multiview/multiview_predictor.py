@@ -5,12 +5,11 @@ import warnings
 from _thread import LockType
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator, Hashable
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from threading import Lock
 from timeit import default_timer as timer
 from typing import ClassVar, Literal, TypeAlias, TypeGuard, get_args
-from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -116,7 +115,8 @@ class LoopMapConfig:
     memory_efficient: LoopMapMemoryEfficient = "auto"
     """LoopMap memory preset: chunking, host offload and INT8 trunk weights ("off" keeps FP32 weights). Set at load."""
     precision: LoopMapPrecision = "bf16"
-    """Arithmetic of the transformer blocks on a GPU with LoopMap's Triton kernels; elsewhere LoopMap chooses. Read per call: no reload."""
+    """Arithmetic of LoopMap's fused transformer blocks, which need its Triton kernels; elsewhere LoopMap chooses. FP16 also switches
+    PyTorch's FP16 accumulation on for the whole process while the call runs (``loopmap_precision``). Read per call: no reload."""
 
     def __post_init__(self) -> None:
         if self.loops < 1:
@@ -570,25 +570,6 @@ class G3TBackend(ResizedBatchBackend):
         self.model.to(device)
 
 
-@contextmanager
-def loopmap_in_fp16() -> Generator[None]:
-    """LoopMap's Triton path in FP16, with matrix products that also accumulate in FP16: the fast ones of recent NVIDIA GPUs.
-
-    LoopMap takes bfloat16 wherever the GPU has it and offers no choice, so its answer is replaced while the context is open.
-    The accumulation switch is one for the whole process: it goes back to what it was, also after an error.
-    """
-    from loopmap.models.accelerated import schedule
-
-    matmul = torch.backends.cuda.matmul
-    accumulation_before: bool = bool(matmul.allow_fp16_accumulation)
-    with patch.object(schedule, "device_compute_dtype", lambda _device: torch.float16):
-        matmul.allow_fp16_accumulation = True
-        try:
-            yield
-        finally:
-            matmul.allow_fp16_accumulation = accumulation_before
-
-
 class LoopMapBackend(ResizedBatchBackend):
     """LoopMap adapter: a fixed number of aggregator passes by default, up estimated from cameras like VGGT.
 
@@ -647,7 +628,12 @@ class LoopMapBackend(ResizedBatchBackend):
         loops: int = config.loopmap.loops
         # adaptive_stopping=None is LoopMap's default rule with max_steps as its bound; False disables the
         # rule, so the loop runs exactly max_steps passes.
-        with loopmap_in_fp16() if self.has_triton and config.loopmap.precision == "fp16" else nullcontext():
+        precision: AbstractContextManager[None] = nullcontext()
+        if self.has_triton and config.loopmap.precision == "fp16":
+            from monopriors.models.multiview.loopmap_precision import loopmap_in_fp16
+
+            precision = loopmap_in_fp16()
+        with precision:
             result: LoopResult = self.mapper.loop(
                 images,
                 max_steps=loops,
