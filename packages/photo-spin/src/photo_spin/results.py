@@ -96,7 +96,7 @@ class Results:
         if key in self.videos or steps.video:
             return self.videos.get(key)
         others: list[VideoKey] = [key._replace(cut_out=cut_out, follow=follow) for cut_out, follow in ((True, True), (True, False), (False, False))]
-        return next((self.videos[other] for other in others if other in self.videos), None)
+        return next((made for other in others if (made := self.videos.get(other))), None)
 
     def done(self, key: VideoKey, steps: Steps) -> frozenset[StepName]:
         """The steps that are ready for these settings."""

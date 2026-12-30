@@ -24,7 +24,7 @@ from photo_spin.matte import CutOut, composite, cut_out
 from photo_spin.rerun_log import log_photo, log_reference, log_scene, log_video_part, save_scene
 from photo_spin.results import Made, Masks, Results, SceneFile, VideoKey
 from photo_spin.scene import Scene, solve_scene
-from photo_spin.spin import Models, Orientation, draw, follow_body, free_gpu_gb, png, reference_picture, require_free_gpu
+from photo_spin.spin import Models, Orientation, Reference, draw, follow_body, free_gpu_gb, png, reference_picture, require_free_gpu
 from photo_spin.steps import StepName, Steps, plan_line, resolve
 
 WHITE: tuple[int, int, int] = (255, 255, 255)
@@ -102,7 +102,7 @@ def run(config: SpinConfig, models: Models, results: Results, on_stage: OnStage)
     shown: list[StepName] = []
     files: list[Path] = []
 
-    reference: UInt8[ndarray, "ch cw 3"] | None = None
+    reference: Reference | None = None
     if steps.cut_out:
         if "cut_out" in todo:
             on_stage("Removing the background of the photo")
@@ -110,18 +110,18 @@ def run(config: SpinConfig, models: Models, results: Results, on_stage: OnStage)
         cut = results.cuts[key.photo]
         shown.append("cut_out")
         reference = reference_picture(photo, cut, config.orientation)
-        log_reference(reference, shown)
+        log_reference(reference.picture, shown)
         files.append(config.output_dir / f"{config.image.stem}-cut-out.png")
         files[-1].write_bytes(png(cut, 0))
 
     if "video" in todo:
         body: list[Control] | str = NO_CUT_OUT if config.follow_body else ""
-        picture: UInt8[ndarray, "ch cw 3"] = reference_picture(photo, None, config.orientation) if reference is None else reference
+        if reference is None:
+            reference = reference_picture(photo, None, config.orientation)
         if key.follow:
+            assert reference.person is not None  # a body is followed only with the cut-out
             if (key.photo, config.orientation) not in results.bodies:
-                results.add_body(
-                    key.photo, config.orientation, follow_body(models, picture, results.cuts[key.photo], config.orientation, on_stage)
-                )
+                results.add_body(key.photo, config.orientation, follow_body(models, reference.picture, reference.person, on_stage))
             body = results.bodies[key.photo, config.orientation]
         controls, body_note = ([], body) if isinstance(body, str) else (body, "")
         if body_note:
@@ -129,7 +129,7 @@ def run(config: SpinConfig, models: Models, results: Results, on_stage: OnStage)
             on_stage(body_note)
         if not models.video_model_loaded:
             on_stage("Loading the video model, only for the first video")
-        frames = draw(models.h3, picture, config.seed, config.orientation, on_stage, controls)
+        frames = draw(models.h3, reference.picture, config.seed, config.orientation, on_stage, controls)
         results.add_video(key, Made(frames, encode_h264(frames, FPS, config.output_dir / f"{stem}.mp4"), body_note=body_note))
     made: Made | None = results.find(key, steps)
     if made is None:  # only the cut-out, or nothing
@@ -182,7 +182,7 @@ def main(config: RunConfig) -> None:
     steps, note = resolve(config.spin.steps, frozenset())
     if note:
         on_stage(note)
-    on_stage(plan_line(steps, frozenset(), video_model_loaded=False, new_body=config.spin.key().follow))
+    on_stage(plan_line(steps, frozenset(), video_model_loaded=False, new_body=config.spin.follow_body and steps.cut_out))
     result: RunResult = run(config.spin, Models(), Results(), on_stage)
     if result.note:
         on_stage(result.note)

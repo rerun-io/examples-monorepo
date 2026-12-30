@@ -97,3 +97,39 @@ def test_the_branch_works_only_in_the_first_steps_of_each_video(small: tuple[Any
             first, second = transformer(**inputs)[0], transformer(**inputs)[0]
         assert not torch.equal(first, plain) and torch.equal(second, plain)
         assert branch.video_indices is None and branch.audio_indices is None  # on the GPU they would stay there
+
+
+def interrupted(transformer: Any, branch: ControlBranch, inputs: dict[str, Any]) -> None:
+    """A step that Ctrl-C ends in the last block: PyTorch calls no hook after it."""
+
+    def ctrl_c(*_: object) -> None:
+        raise KeyboardInterrupt
+
+    handle = transformer.transformer_blocks[-1].register_forward_pre_hook(ctrl_c)
+    with pytest.raises(KeyboardInterrupt), controlled(branch, [Control(torch.randn(TARGET, 96).double(), 1.0)]):
+        transformer(**inputs)
+    handle.remove()
+
+
+def test_ctrl_c_leaves_no_stream_behind(small: tuple[Any, ControlBranch, dict[str, Any]]) -> None:
+    transformer, branch, inputs = small
+    interrupted(transformer, branch, inputs)
+    assert branch.streams == [] and branch.video_indices is None and branch.audio_indices is None
+
+
+@pytest.mark.integration
+def test_ctrl_c_takes_the_weights_off_the_gpu(small: tuple[Any, ControlBranch, dict[str, Any]]) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA GPU")
+    transformer, branch, inputs = small
+    transformer.cuda()
+    inputs = {name: value.cuda() if isinstance(value, Tensor) else value for name, value in inputs.items()}
+    branch.pin()
+    with controlled(branch, []):
+        transformer(**inputs)  # cuBLAS takes 32 MiB with the first product and keeps them
+    before: int = torch.cuda.memory_allocated()
+    interrupted(transformer, branch, inputs)
+    assert torch.cuda.memory_allocated() == before
+    with controlled(branch, [Control(torch.randn(TARGET, 96).double(), 1.0)]):
+        transformer(**inputs)
+    assert torch.cuda.memory_allocated() == before

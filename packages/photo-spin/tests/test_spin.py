@@ -27,7 +27,7 @@ def extent(canvas: UInt8[ndarray, "h w 3"]) -> tuple[int, int, int, int]:
 
 def test_the_old_background_is_gone_and_a_tall_figure_keeps_its_margin_and_shape() -> None:
     rgb, alpha = figure(1000, 600, (200, 100, 400, 900))
-    canvas: UInt8[ndarray, "h w 3"] = place_figure(rgb, alpha, "portrait")
+    canvas: UInt8[ndarray, "h w 3"] = place_figure(rgb, alpha, "portrait").picture
     assert canvas.shape == (1344, 768, 3)
     assert tuple(canvas[0, 0]) == GREY
     assert tuple(canvas[672, 384]) == (255, 0, 0)
@@ -42,7 +42,7 @@ def test_a_far_arm_has_room_on_both_sides_when_it_turns() -> None:
     rgb, alpha = figure(1000, 2000, (900, 100, 1100, 900))
     rgb[300:330, 1100:1900] = (255, 0, 0)
     alpha[300:330, 1100:1900] = 1.0
-    canvas: UInt8[ndarray, "h w 3"] = place_figure(rgb, alpha, "portrait")
+    canvas: UInt8[ndarray, "h w 3"] = place_figure(rgb, alpha, "portrait").picture
     x0, _, x1, _ = extent(canvas)
     axis: float = canvas.shape[1] / 2
     assert x1 - axis <= (0.5 - MARGIN) * canvas.shape[1] + 2
@@ -50,8 +50,8 @@ def test_a_far_arm_has_room_on_both_sides_when_it_turns() -> None:
 
 
 def test_auto_orientation_takes_the_larger_figure() -> None:
-    assert place_figure(*figure(200, 100, (40, 10, 60, 190)), "auto").shape == (1344, 768, 3)
-    assert place_figure(*figure(100, 200, (10, 40, 190, 60)), "auto").shape == (768, 1344, 3)
+    assert place_figure(*figure(200, 100, (40, 10, 60, 190)), "auto").picture.shape == (1344, 768, 3)
+    assert place_figure(*figure(100, 200, (10, 40, 190, 60)), "auto").picture.shape == (768, 1344, 3)
 
 
 def test_a_photo_without_a_person_is_an_error() -> None:

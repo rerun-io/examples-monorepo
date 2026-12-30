@@ -126,6 +126,8 @@ class Stage:
 
     def __init__(self, body: Body, size: tuple[int, int]) -> None:
         """Set the scene for a canvas of ``size`` (width, height)."""
+        import open3d as o3d
+
         self.width, self.height = size
         vertices: Float64[ndarray, "v 3"] = body.vertices.astype(np.float64)
         triangles: Float64[ndarray, "f 3 3"] = vertices[body.faces]
@@ -136,12 +138,14 @@ class Stage:
         self.vertices: Float64[ndarray, "v 3"] = vertices + shift
         self.joints: Float64[ndarray, "70 3"] = body.joints.astype(np.float64) + shift
         self.focal: float = body.focal_px * BACK
-        self.faces: Any = body.faces.astype(np.uint32)
+        self.faces: Any = o3d.core.Tensor(body.faces.astype(np.uint32))
         rays: Float32[ndarray, "h w 6"] = np.zeros((self.height, self.width, 6), dtype=np.float32)
         rays[..., 3] = (np.arange(self.width) + 0.5 - self.width / 2)[None] / self.focal
         rays[..., 4] = (np.arange(self.height) + 0.5 - self.height / 2)[:, None] / self.focal
         rays[..., 5] = 1.0  # so that the hit distance is the depth
-        self.rays: Float32[ndarray, "h w 6"] = rays
+        self.down: Float32[ndarray, "h w"] = rays[..., 4].copy()
+        """How far a ray goes down for each metre of depth."""
+        self.rays: Any = o3d.core.Tensor(rays)
 
     def turned(self, points: Float64[ndarray, "p 3"], turn: float) -> Float64[ndarray, "p 3"]:
         """The points after ``turn`` turns. The front goes to the right of the picture, so the person's right side comes first, as in the prompt."""
@@ -154,9 +158,9 @@ class Stage:
         import open3d as o3d
 
         scene: Any = o3d.t.geometry.RaycastingScene(nthreads=THREADS)
-        scene.add_triangles(o3d.core.Tensor(self.turned(self.vertices, turn).astype(np.float32)), o3d.core.Tensor(self.faces))
-        depth: Float32[ndarray, "h w"] = scene.cast_rays(o3d.core.Tensor(self.rays))["t_hit"].numpy()
-        return np.where(np.isfinite(depth) & (depth * self.rays[..., 4] <= floor_y), depth, np.float32(np.inf))
+        scene.add_triangles(o3d.core.Tensor(self.turned(self.vertices, turn).astype(np.float32)), self.faces)
+        depth: Float32[ndarray, "h w"] = scene.cast_rays(self.rays)["t_hit"].numpy()
+        return np.where(np.isfinite(depth) & (depth * self.down <= floor_y), depth, np.float32(np.inf))
 
     def floor(self, outline: Bool[ndarray, "h w"], mask: Bool[ndarray, "h w"]) -> float:
         """The level at which the body ends: that of the person's lowest pixel if the photo cuts the legs off, else none.
@@ -170,19 +174,17 @@ class Stage:
 
     def film(self, floor_y: float) -> Turntable:
         """One turn in ``NUM_FRAMES`` frames."""
-        depths: list[Float32[ndarray, "h w"]] = []
-        skeletons: list[UInt8[ndarray, "h w 3"]] = []
+        depths: Float32[ndarray, "n h w"] = np.empty((NUM_FRAMES, self.height, self.width), dtype=np.float32)
+        film: Turntable = Turntable(*(torch.empty(NUM_FRAMES, 3, self.height, self.width, dtype=torch.uint8) for _ in range(2)))
         for index in range(NUM_FRAMES):
             turn: float = index / (NUM_FRAMES - 1)
-            depths.append(self.depth(turn, floor_y))
-            skeletons.append(draw_skeleton(self.turned(self.joints, turn), depths[-1], self.focal, floor_y))
-        near: float = min(float(depth.min()) for depth in depths)
+            depths[index] = self.depth(turn, floor_y)
+            skeleton: UInt8[ndarray, "h w 3"] = draw_skeleton(self.turned(self.joints, turn), depths[index], self.focal, floor_y)
+            film.skeleton[index] = torch.from_numpy(skeleton).permute(2, 0, 1)
+        near: float = float(depths.min())
         far: float = max(float(depth[np.isfinite(depth)].max()) for depth in depths)
-        grey: list[UInt8[ndarray, "h w"]] = []
-        for depth in depths:
+        for index, depth in enumerate(depths):
             inverse: Float32[ndarray, "h w"] = (1 / depth - 1 / far) / (1 / near - 1 / far)
-            grey.append(np.where(np.isfinite(depth), 255 * (FAR_GREY + (1 - FAR_GREY) * inverse), 0).round().clip(0, 255).astype(np.uint8))
-        return Turntable(
-            torch.from_numpy(np.stack(grey))[:, None].expand(-1, 3, -1, -1).contiguous(),
-            torch.from_numpy(np.stack(skeletons)).permute(0, 3, 1, 2).contiguous(),
-        )
+            grey: Float32[ndarray, "h w"] = np.where(np.isfinite(depth), 255 * (FAR_GREY + (1 - FAR_GREY) * inverse), 0)
+            film.depth[index] = torch.from_numpy(grey.round().clip(0, 255).astype(np.uint8))
+        return film

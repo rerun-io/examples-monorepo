@@ -15,7 +15,7 @@ from photo_spin.apis import run as run_module
 from photo_spin.apis.run import RunResult, SpinConfig, run
 from photo_spin.matte import CutOut
 from photo_spin.rerun_log import save_scene
-from photo_spin.results import Results
+from photo_spin.results import Made, Results, VideoKey
 from photo_spin.scene import Scene
 from photo_spin.spin import Models
 from photo_spin.steps import Steps
@@ -51,6 +51,19 @@ def photo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     path: Path = tmp_path / "person.png"
     Image.fromarray(np.full((64, 64, 3), 90, dtype=np.uint8)).save(path)
     return path
+
+
+def test_a_video_that_goes_while_the_page_looks_for_it_is_no_error() -> None:
+    class Leaving(dict[VideoKey, Made]):
+        def __contains__(self, key: object) -> bool:
+            found: bool = super().__contains__(key)
+            if found:
+                self.clear()  # a run of the same page keeps newer videos now
+            return found
+
+    key: VideoKey = VideoKey("photo", "auto", 1, cut_out=True, follow=True)
+    made: Made = Made(None, Path("a.mp4"))
+    assert Results(videos=Leaving({key: made})).find(key._replace(follow=False), Steps(False, False, True, False)) is made
 
 
 def spin(photo: Path, results: Results, steps: Steps, seed: int = 1) -> RunResult:

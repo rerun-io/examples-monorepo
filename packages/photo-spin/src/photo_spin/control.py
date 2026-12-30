@@ -24,7 +24,7 @@ from jaxtyping import Float
 from minimax_h3.weights import GPU
 from safetensors.torch import load_file
 from torch import Tensor
-from trtkit.streaming import pack_pinned_tensors, point_slots, slot_tensor, tensor_slots
+from trtkit.on_demand import HostSwap
 
 PLACES: tuple[int, ...] = tuple(range(0, 50, 5))
 STEPS: int = 1
@@ -92,10 +92,9 @@ class ControlBranch(torch.nn.Module):
         self.request: Request = Request()
         self.step: int = 0
         self.streams: list[Tensor] = []
-        self.kept: Tensor | None = None
         self.video_indices: Tensor | None = None
         self.audio_indices: Tensor | None = None
-        self.host: list[Tensor] = []
+        self.swap: HostSwap | None = None
 
     @property
     def active(self) -> bool:
@@ -104,7 +103,7 @@ class ControlBranch(torch.nn.Module):
     def attach(self, transformer: torch.nn.Module) -> None:
         """Hook the branch to a transformer; register this after ``stream_model``."""
         transformer.register_forward_pre_hook(self._before, with_kwargs=True)
-        transformer.register_forward_hook(self._after, always_call=True)
+        transformer.register_forward_hook(self.leave_gpu, always_call=True)
         blocks: Any = transformer.transformer_blocks
         blocks[0].register_forward_pre_hook(self._start)
         for index, place in enumerate(self.places):
@@ -112,20 +111,20 @@ class ControlBranch(torch.nn.Module):
 
     def pin(self) -> None:
         """Keep the weights in pinned RAM; they visit the GPU as a whole during each forward."""
-        self.host = pack_pinned_tensors([slot_tensor(*slot) for slot in tensor_slots(self)])
-        point_slots(tensor_slots(self), self.host)
+        self.swap = HostSwap(self, on_device=lambda _t: True, to_device=lambda t: t.to(GPU, non_blocking=True), keep_host_copy=True, pack_pinned=True)
+        self.swap.release()
+
+    def leave_gpu(self, *_: object) -> None:
+        """Hold nothing on the GPU: after every forward, and after a run that Ctrl-C ended, because PyTorch then calls no hook."""
+        self.streams, self.video_indices, self.audio_indices = [], None, None
+        if self.swap is not None and not self.swap.released:
+            self.swap.release()
 
     def _before(self, _module: torch.nn.Module, _args: object, inputs: dict[str, Any]) -> None:
         self.step += 1
         self.video_indices, self.audio_indices = inputs["video_indices"], inputs["audio_indices"]
-        if self.active and self.host:
-            point_slots(tensor_slots(self), [tensor.to(GPU, non_blocking=True) for tensor in self.host])
-
-    def _after(self, *_: object) -> None:
-        self.streams, self.video_indices, self.audio_indices = [], None, None
-        if self.active and self.host:
-            torch.cuda.synchronize()
-            point_slots(tensor_slots(self), self.host)
+        if self.active and self.swap is not None:
+            self.swap.restore()
 
     def _start(self, _block: torch.nn.Module, args: tuple[Any, ...]) -> None:
         """The control streams at the input of main block 0."""
@@ -196,3 +195,4 @@ def controlled(branch: ControlBranch, controls: Sequence[Control], steps: int = 
         yield
     finally:
         branch.request = Request()
+        branch.leave_gpu()

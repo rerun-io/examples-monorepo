@@ -9,6 +9,7 @@ import torch
 from jaxtyping import Bool, Float32, Float64, Int64, UInt8
 from numpy import ndarray
 from simplecv.data.skeleton.mhr70 import MHR70_NAMES
+from trtkit.on_demand import OnDemandGpu
 
 BODY_REPO: str = "facebook/sam-3d-body-dinov3"
 """Gated: a user must request access. posekit downloads it into the Hugging Face cache on first use (2.8 GB)."""
@@ -44,7 +45,7 @@ class BodyModel:
         from posekit.models.sam3d_body import Sam3dBodyConfig
 
         self.predictor: Any = Sam3dBodyConfig(hf_repo_id=BODY_REPO).setup()
-        self.predictor.estimator.model.cpu()
+        self.weights: OnDemandGpu = OnDemandGpu(self.predictor.estimator.model)
 
     def __call__(self, picture: UInt8[ndarray, "h w 3"], mask: Bool[ndarray, "h w"]) -> Body:
         """Fit the one person of ``mask``."""
@@ -58,13 +59,8 @@ class BodyModel:
             frame_indices=torch.zeros(1, dtype=torch.int64, device="cuda"),
             masks=torch.from_numpy(mask.copy())[None].cuda(),
         )
-        model: torch.nn.Module = self.predictor.estimator.model
-        try:
-            model.cuda()
+        with self.weights.on_gpu():
             person: Any = self.predictor(torch.from_numpy(picture.copy())[None].cuda(), found)
-        finally:
-            model.cpu()
-            torch.cuda.empty_cache()
         return Body(
             vertices=person.vertices[0].cpu().numpy(),
             faces=person.faces.cpu().numpy(),

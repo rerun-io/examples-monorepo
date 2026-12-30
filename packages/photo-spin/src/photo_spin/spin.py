@@ -4,7 +4,7 @@ import functools
 import gc
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Literal, TypeAlias, get_args
+from typing import Literal, NamedTuple, TypeAlias, get_args
 
 import cv2
 import numpy as np
@@ -63,8 +63,16 @@ def free_gpu_gb() -> float:
     return (torch.cuda.mem_get_info()[0] + torch.cuda.memory_reserved() - torch.cuda.memory_allocated()) / 2**30
 
 
-def on_canvas(rgb: UInt8[ndarray, "h w 3"], alpha: Float32[ndarray, "h w"], orientation: Orientation) -> Float32[ndarray, "ch cw 4"]:
-    """Put a cut-out person on an empty canvas, with room to turn: premultiplied colours and the matte, 0 to 255.
+class Reference(NamedTuple):
+    """What H3 sees of the photo."""
+
+    picture: UInt8[ndarray, "ch cw 3"]
+    person: Bool[ndarray, "ch cw"] | None = None
+    """Where the person is; None without a cut-out."""
+
+
+def place_figure(rgb: UInt8[ndarray, "h w 3"], alpha: Float32[ndarray, "h w"], orientation: Orientation) -> Reference:
+    """Put a cut-out person on a plain canvas, with room to turn.
 
     The centre of the matte goes on the vertical middle line, which is where the turn axis will be, and both sides get
     the width of the side that reaches further: an arm that points right points left half a turn later.
@@ -99,14 +107,8 @@ def on_canvas(rgb: UInt8[ndarray, "h w 3"], alpha: Float32[ndarray, "h w"], orie
     warped: Float32[ndarray, "ch cw 4"] = np.asarray(
         Image.fromarray(premultiplied, "RGBA").transform((width, height), Image.Transform.AFFINE, affine, Image.Resampling.BICUBIC), dtype=np.float32
     )
-    return warped
-
-
-def place_figure(rgb: UInt8[ndarray, "h w 3"], alpha: Float32[ndarray, "h w"], orientation: Orientation) -> UInt8[ndarray, "ch cw 3"]:
-    """:func:`on_canvas` with plain grey behind the person."""
-    warped: Float32[ndarray, "ch cw 4"] = on_canvas(rgb, alpha, orientation)
     canvas: ndarray = warped[..., :3] + np.array(GREY, dtype=np.float32) * (1 - warped[..., 3:] / 255.0)
-    return canvas.round().clip(0, 255).astype(np.uint8)
+    return Reference(canvas.round().clip(0, 255).astype(np.uint8), warped[..., 3] > 128)
 
 
 def fit_photo(photo: UInt8[ndarray, "h w 3"], size: tuple[int, int]) -> UInt8[ndarray, "ch cw 3"]:
@@ -147,32 +149,30 @@ def canvas_wh(picture: UInt8[ndarray, "h w 3"], orientation: Orientation) -> tup
     return CANVAS_WH[("landscape" if wide else "portrait") if orientation == "auto" else orientation]
 
 
-def reference_picture(photo: UInt8[ndarray, "h w 3"], cut: CutOut | None, orientation: Orientation) -> UInt8[ndarray, "ch cw 3"]:
+def reference_picture(photo: UInt8[ndarray, "h w 3"], cut: CutOut | None, orientation: Orientation) -> Reference:
     """What H3 sees: the person on grey, or without a cut-out the photo itself."""
     if cut is None:
-        return fit_photo(photo, canvas_wh(photo, orientation))
+        return Reference(fit_photo(photo, canvas_wh(photo, orientation)))
     return place_figure(cut.rgb[0].permute(1, 2, 0).numpy(), cut.alpha[0].numpy().astype(np.float32) / 255.0, orientation)
 
 
-def follow_body(models: Models, reference: UInt8[ndarray, "ch cw 3"], cut: CutOut, orientation: Orientation, on_stage: OnStage) -> list[Control] | str:
+def follow_body(models: Models, picture: UInt8[ndarray, "ch cw 3"], person: Bool[ndarray, "ch cw"], on_stage: OnStage) -> list[Control] | str:
     """The depth and the skeleton of the person's 3D body, turning once, as H3 follows them; or why there is no body to follow."""
     on_stage("Fitting a 3D body")
-    alpha: Float32[ndarray, "h w"] = cut.alpha[0].numpy().astype(np.float32) / 255.0
-    mask: Bool[ndarray, "ch cw"] = on_canvas(cut.rgb[0].permute(1, 2, 0).numpy(), alpha, orientation)[..., 3] > 128
-    if not mask.any():
+    if not person.any():
         return "the person in the cut-out is too faint"
     try:
         model: BodyModel = models.body
     except (GatedRepoError, LocalEntryNotFoundError):
         return f"SAM 3D Body is not here: request access to huggingface.co/{BODY_REPO} and run `hf auth login`"
-    body: Body = model(reference, mask)
-    stage: Stage = Stage(body, (reference.shape[1], reference.shape[0]))
+    body: Body = model(picture, person)
+    stage: Stage = Stage(body, (picture.shape[1], picture.shape[0]))
     outline: Bool[ndarray, "ch cw"] = np.isfinite(stage.depth(0.0))
-    problem: str = fit_problem(outline, body.joints_xy, mask)
+    problem: str = fit_problem(outline, body.joints_xy, person)
     if problem:
         return problem
     on_stage("Turning the 3D body")
-    film: Turntable = stage.film(stage.floor(outline, mask))
+    film: Turntable = stage.film(stage.floor(outline, person))
     if not models.video_model_loaded:
         on_stage("Loading the video model, only for the first video")
     controls: list[Control] = []

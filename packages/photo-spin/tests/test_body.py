@@ -4,18 +4,17 @@ import math
 
 import numpy as np
 import pytest
-import torch
 from huggingface_hub.errors import LocalEntryNotFoundError
-from jaxtyping import Bool, Float32
+from jaxtyping import Bool, Float32, UInt8
 from numpy import ndarray
 
 from photo_spin.body import Body, BodyModel, fit_problem
-from photo_spin.matte import CutOut
 from photo_spin.spin import Models, follow_body
 from photo_spin.turntable import Stage
 
 pytest.importorskip("open3d", reason="open3d is only in the photo-spin environments")
 SIZE: tuple[int, int] = (96, 168)
+PICTURE: UInt8[ndarray, "h w 3"] = np.zeros((168, 96, 3), dtype=np.uint8)
 
 
 def box_body() -> Body:
@@ -68,8 +67,7 @@ def test_only_a_body_that_lies_on_the_person_fits() -> None:
 
 
 def test_a_person_too_faint_for_a_body_gets_the_video_without_it() -> None:
-    cut: CutOut = CutOut(torch.zeros(1, 3, 40, 20, dtype=torch.uint8), torch.full((1, 40, 20), 76, dtype=torch.uint8))
-    answer = follow_body(Models(), np.zeros((1344, 768, 3), dtype=np.uint8), cut, "portrait", lambda _: None)
+    answer = follow_body(Models(), PICTURE, np.zeros(PICTURE.shape[:2], dtype=bool), lambda _: None)
     assert isinstance(answer, str) and "faint" in answer
 
 
@@ -78,6 +76,5 @@ def test_without_access_to_the_body_model_the_video_is_made_without_it(monkeypat
         raise LocalEntryNotFoundError("not in the cache")
 
     monkeypatch.setattr(BodyModel, "__init__", no_weights)
-    cut: CutOut = CutOut(torch.zeros(1, 3, 40, 20, dtype=torch.uint8), torch.full((1, 40, 20), 255, dtype=torch.uint8))
-    answer = follow_body(Models(), np.zeros((1344, 768, 3), dtype=np.uint8), cut, "portrait", lambda _: None)
+    answer = follow_body(Models(), PICTURE, np.ones(PICTURE.shape[:2], dtype=bool), lambda _: None)
     assert isinstance(answer, str) and "request access" in answer
