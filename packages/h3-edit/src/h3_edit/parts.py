@@ -6,9 +6,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from jaxtyping import UInt8
+from simplecv.gpu_memory import free_gpu_gb
 from torch import Tensor
 
-from h3_edit.models import GPU_NEED_GB, GpuBusyError, OnStage, free_gpu_gb, gpu_turn
+from h3_edit.models import GPU_NEED_GB, GpuBusyError, OnStage, gpu_turn
 from h3_edit.rerun_log import log_frames
 from h3_edit.video import Video, VideoWriter
 

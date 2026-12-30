@@ -1,7 +1,6 @@
 """The models of this process, and the GPU that they share with others."""
 
 import fcntl
-import gc
 import os
 import threading
 import time
@@ -10,10 +9,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import IO, Self, TypeAlias
 
-import torch
 from minimax_h3.download import FL2V_TURBO, PERSON_REMOVER, Snapshot, h3_files, lora_path
 from minimax_h3.model import H3
 from minimax_h3.weights import Lora, Task
+from simplecv.gpu_memory import free_gpu
 from trtkit.streaming import release_pinned
 
 OnStage: TypeAlias = Callable[[str], None]
@@ -34,11 +33,6 @@ class GpuBusyError(RuntimeError):
     """Another program holds the GPU, or the RAM."""
 
 
-def free_gpu_gb() -> float:
-    """GPU memory that this process can get: what is free and what its own allocator keeps."""
-    return (torch.cuda.mem_get_info()[0] + torch.cuda.memory_reserved() - torch.cuda.memory_allocated()) / 2**30
-
-
 def require_free_ram() -> None:
     """Stop with one clear line before the models are loaded.
 
@@ -48,12 +42,6 @@ def require_free_ram() -> None:
     free_gb: float = int(Path("/proc/meminfo").read_text().split("MemAvailable:")[1].split()[0]) / 2**20
     if free_gb < RAM_NEED_GB:
         raise GpuBusyError(f"Too little free memory: loading H3 needs {RAM_NEED_GB:.0f} GB and {free_gb:.0f} GB are free.")
-
-
-def free_gpu() -> None:
-    """Give what a finished run held back to other programs; the models are in RAM."""
-    gc.collect()
-    torch.cuda.empty_cache()
 
 
 @contextmanager

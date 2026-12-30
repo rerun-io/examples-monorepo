@@ -1,7 +1,6 @@
 """One photo of a person in, one turntable video out: the person stays frozen in the pose of the photo and turns once."""
 
 import functools
-import gc
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal, NamedTuple, TypeAlias, get_args
@@ -50,17 +49,6 @@ def require_free_gpu(free_gb: float, todo: list[StepName], follow: bool = False)
     need: float = max((FOLLOW_NEED_GB if follow and name == "video" else GPU_NEED_GB[name] for name in todo), default=0.0)
     if free_gb < need:
         raise GpuBusyError(f"The GPU is too full: this run needs {need:.0f} GB and {free_gb:.1f} GB are free. Close other GPU programs and try again.")
-
-
-def free_gpu() -> None:
-    """Give what a finished run held back to other programs; the models are in RAM."""
-    gc.collect()
-    torch.cuda.empty_cache()
-
-
-def free_gpu_gb() -> float:
-    """GPU memory that this process can get: what is free and what its own allocator keeps."""
-    return (torch.cuda.mem_get_info()[0] + torch.cuda.memory_reserved() - torch.cuda.memory_allocated()) / 2**30
 
 
 class Reference(NamedTuple):
