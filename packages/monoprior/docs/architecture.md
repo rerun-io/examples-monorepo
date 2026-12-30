@@ -160,6 +160,7 @@ Camera parameters use `simplecv.camera_parameters.PinholeParameters` which bundl
 monopriors/
   __init__.py
   depth_utils.py                  # depth<->disparity, depth->points, edge masks, intrinsics estimation
+  depth_edges.py                  # LoopMap's depth-edge rule on the GPU (mask of the multi-view backends)
   scale_utils.py                  # scale-shift alignment (relative->metric)
   rr_logging_utils.py             # Rerun logging helpers for depth/normal predictions
   dc_utils.py                     # Frame reading and video I/O
