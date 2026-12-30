@@ -15,6 +15,7 @@ from conftest import integration, requires_cuda
 pytest.importorskip("dmap", reason="DMap is installed only in the monoprior environments")
 pytest.importorskip("loopmap", reason="LoopMap is installed only in the monoprior environments")
 
+from dmap.config import Compute  # noqa: E402
 from dmap.pipeline.presets import PipelinePreset  # noqa: E402
 from dmap.pipeline.scene import FrontEnd  # noqa: E402
 
@@ -108,6 +109,42 @@ def test_photos_from_one_spot_keep_loopmaps_own_result() -> None:
     assert scene.loopmap_only is not None and "one spot" in scene.loopmap_only
     assert not scene.refined.any()
     np.testing.assert_array_equal(scene.depth, start.depth)
+
+
+def test_unified_memory_mem_get_info_reports_host_available_only_on_integrated_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On integrated CUDA SoCs (e.g. DGX Spark), report cgroup-capped host_available; leave discrete GPUs untouched."""
+    gib: int = 2**30
+    orig_called: list[object] = []
+
+    def fake_mem_get_info(device: object = None) -> tuple[int, int]:
+        orig_called.append(device)
+        return (1 * gib, 128 * gib)
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", fake_mem_get_info)
+    monkeypatch.setattr("dsolve.compiler.host_memory.host_available", lambda: 40 * gib)
+
+    # Discrete GPU: context manager is a no-op.
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _dev: SimpleNamespace(is_integrated=0))
+    with dmap_refinement.unified_memory_mem_get_info():
+        assert torch.cuda.mem_get_info() == (1 * gib, 128 * gib)
+
+    # Integrated GPU: reports cgroup-capped host_available, supports nested/exception exit and device= kwarg.
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _dev: SimpleNamespace(is_integrated=1))
+    with dmap_refinement.unified_memory_mem_get_info():
+        assert torch.cuda.mem_get_info(device=0) == (40 * gib, 128 * gib)
+        with pytest.raises(RuntimeError, match="boom"), dmap_refinement.unified_memory_mem_get_info():
+            assert torch.cuda.mem_get_info() == (40 * gib, 128 * gib)
+            raise RuntimeError("boom")
+        # Outer context still holds the patch cleanly after inner context exited on exception.
+        assert torch.cuda.mem_get_info() == (40 * gib, 128 * gib)
+
+    # A cgroup limit below the machine's free memory counts too.
+    monkeypatch.setattr("dsolve.compiler.host_memory.host_available", lambda: gib // 2)
+    with dmap_refinement.unified_memory_mem_get_info():
+        assert torch.cuda.mem_get_info() == (gib // 2, 128 * gib)
+    assert torch.cuda.mem_get_info is fake_mem_get_info
 
 
 class FakeRefiner:
@@ -232,6 +269,12 @@ def test_dmap_solves_one_focal_length_per_camera_or_one_for_all(focal: DMapFocal
     assert len(set(scene.photos.labels)) == cameras
 
 
+@pytest.mark.parametrize("focal", ["shared", "per-photo"])
+def test_ordinary_photos_keep_dmaps_own_memory_settings(focal: DMapFocal) -> None:
+    """The smaller cache is for the calibration of a rig, which runs DMap once for each timestamp."""
+    assert dmap_config(focal).compute == Compute()
+
+
 class SmallCard:
     """A GPU with 3.5 GiB free, of which the loaded models take 2 GiB: the real memory plan, without models or kernels.
 
@@ -316,6 +359,15 @@ def test_loopmaps_geometry_does_not_outlive_a_failed_call(small_card: SmallCard)
         small_card.reconstruct(photos=3)
 
     assert small_card.trunk.start is None
+
+
+def test_a_rig_whose_photo_size_changes_is_refused_by_timestamp_and_camera(small_card: SmallCard) -> None:
+    large, small = np.zeros((96, 128, 3), np.uint8), np.zeros((48, 64, 3), np.uint8)
+
+    with pytest.raises(ValueError, match="timestamp 1, camera 1 is 64x48, but 128x96 at timestamp 0"):
+        small_card.refiner.calibrate_rig([[large, large], [large, small]])
+
+    assert small_card.loads == []
 
 
 def test_the_trunk_keeps_loopmaps_geometry_off_the_gpu(small_card: SmallCard, monkeypatch: pytest.MonkeyPatch) -> None:
