@@ -1,7 +1,6 @@
 # DINOv2 torch.hub code at a pinned commit (the main of 2026-06-03, identical to the tree torch.hub had cached on the
 # Spark), installed unmodified at $PREFIX/share/dinov2 (hubconf.py + the `dinov2` package + licences). UniCeption's
-# DINOv2 encoder calls torch.hub.load("facebookresearch/dinov2", "dinov2_vitg14"), which would fetch branch main from
-# GitHub at app start; viewnext_rerun.apis.serve sends that call here with source="local" (runtime.hub.pinned_torch_hub_load).
+# DINOv2 encoder would fetch branch main from GitHub through torch.hub; a patch in uniception-src points it here.
 # Only the model code is used (pretrained=False): MapAnything's weights come from models/map-anything-apache.
 package:
   name: dinov2-src

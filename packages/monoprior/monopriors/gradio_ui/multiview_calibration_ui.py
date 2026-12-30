@@ -254,7 +254,7 @@ def main() -> gr.Blocks:
                         with gr.Accordion("Config", open=False):
                             model_dropdown = gr.Dropdown(
                                 label="Multi-view Model",
-                                info="LoopMap + DMap: LoopMap with refined cameras, or LoopMap alone where it cannot refine. LoopMap: faster, less GPU memory.",
+                                info="LoopMap + DMap: LoopMap with refined cameras, or LoopMap alone where it cannot refine. LoopMap: faster, less GPU memory. MapAnything: in metres.",
                                 choices=MULTIVIEW_CHOICES,
                                 value=DEFAULT_CALIBRATOR_CONFIG.predictor_config.model_name,
                             )
@@ -276,7 +276,7 @@ def main() -> gr.Blocks:
                             )
                             preprocessing_radio = gr.Radio(
                                 label="Preprocessing Mode",
-                                info="LoopMap + DMap reads the photos themselves; this counts only where it returns LoopMap's result.",
+                                info="LoopMap + DMap reads the photos themselves; this counts only where it returns LoopMap's result. MapAnything always crops to the photos' mean shape.",
                                 choices=IMAGE_PREPROCESSING_MODES,
                                 value=DEFAULT_CALIBRATOR_CONFIG.geometry_config.preprocessing_mode,
                             )

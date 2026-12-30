@@ -243,6 +243,11 @@ class DMapRefiner:
         )
         return combine(start, cameras)
 
+    def to(self, device: str) -> None:
+        """Move the loaded models; before the first call there are none."""
+        for model in self._models.values():
+            model.to(device)
+
     def unload(self) -> None:
         """Free the GPU memory; the next call loads the models again."""
         self._models.clear()

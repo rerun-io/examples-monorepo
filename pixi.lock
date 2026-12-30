@@ -50986,6 +50986,7 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/httpx-0.29.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/httpx2-2.16.2-pyh4504021_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/huggingface_hub-2.5.0-pyh5ded981_0.conda
+      - conda: https://prefix.dev/conda-forge/noarch/hydra-core-1.3.8-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/hyperframe-6.1.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/icecream-2.2.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/idna-3.20-pyh5ded981_0.conda
@@ -51136,7 +51137,10 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/wslink-2.6.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/zipp-4.1.2-pyh5ded981_0.conda
       - conda_source: depth-png[3ce4152f] @ packages/depth-png
+      - conda_source: dinov2-src[d78b415f] @ recipes/dinov2-src
       - conda_source: dmap-src[18dbc5ad] @ recipes/dmap-src
+      - conda_source: map-anything-src[37d195d9] @ recipes/map-anything-src
+      - conda_source: uniception-src[16a8f2aa] @ recipes/uniception-src
       - pypi: ./packages/monoprior
       - pypi: ./packages/sam3
       - pypi: ./packages/simplecv
@@ -51676,6 +51680,7 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/httpx-0.29.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/httpx2-2.16.2-pyh4504021_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/huggingface_hub-2.5.0-pyh5ded981_0.conda
+      - conda: https://prefix.dev/conda-forge/noarch/hydra-core-1.3.8-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/hyperframe-6.1.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/icecream-2.2.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/idna-3.20-pyh5ded981_0.conda
@@ -51826,7 +51831,10 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/wslink-2.6.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/zipp-4.1.2-pyh5ded981_0.conda
       - conda_source: depth-png[2316a0b7] @ packages/depth-png
+      - conda_source: dinov2-src[d78b415f] @ recipes/dinov2-src
       - conda_source: dmap-src[f3069fd2] @ recipes/dmap-src
+      - conda_source: map-anything-src[51aaaa39] @ recipes/map-anything-src
+      - conda_source: uniception-src[1f8eda9b] @ recipes/uniception-src
       - pypi: ./packages/monoprior
       - pypi: ./packages/sam3
       - pypi: ./packages/simplecv
@@ -52379,6 +52387,7 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/httpx-0.29.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/httpx2-2.16.2-pyh4504021_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/huggingface_hub-2.5.0-pyh5ded981_0.conda
+      - conda: https://prefix.dev/conda-forge/noarch/hydra-core-1.3.8-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/hyperframe-6.1.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/icecream-2.2.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/idna-3.20-pyh5ded981_0.conda
@@ -52529,7 +52538,10 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/wslink-2.6.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/zipp-4.1.2-pyh5ded981_0.conda
       - conda_source: depth-png[3ce4152f] @ packages/depth-png
+      - conda_source: dinov2-src[d78b415f] @ recipes/dinov2-src
       - conda_source: dmap-src[18dbc5ad] @ recipes/dmap-src
+      - conda_source: map-anything-src[37d195d9] @ recipes/map-anything-src
+      - conda_source: uniception-src[16a8f2aa] @ recipes/uniception-src
       - pypi: ./packages/monoprior
       - pypi: ./packages/sam3
       - pypi: ./packages/simplecv
@@ -53073,6 +53085,7 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/httpx-0.29.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/httpx2-2.16.2-pyh4504021_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/huggingface_hub-2.5.0-pyh5ded981_0.conda
+      - conda: https://prefix.dev/conda-forge/noarch/hydra-core-1.3.8-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/hyperframe-6.1.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/icecream-2.2.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/idna-3.20-pyh5ded981_0.conda
@@ -53223,7 +53236,10 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/wslink-2.6.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/zipp-4.1.2-pyh5ded981_0.conda
       - conda_source: depth-png[2316a0b7] @ packages/depth-png
+      - conda_source: dinov2-src[d78b415f] @ recipes/dinov2-src
       - conda_source: dmap-src[f3069fd2] @ recipes/dmap-src
+      - conda_source: map-anything-src[51aaaa39] @ recipes/map-anything-src
+      - conda_source: uniception-src[1f8eda9b] @ recipes/uniception-src
       - pypi: ./packages/monoprior
       - pypi: ./packages/sam3
       - pypi: ./packages/simplecv
@@ -53779,6 +53795,7 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/httpx-0.29.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/httpx2-2.16.2-pyh4504021_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/huggingface_hub-2.5.0-pyh5ded981_0.conda
+      - conda: https://prefix.dev/conda-forge/noarch/hydra-core-1.3.8-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/hyperframe-6.1.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/icecream-2.2.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/idna-3.20-pyh5ded981_0.conda
@@ -53935,7 +53952,10 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/wslink-2.6.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/zipp-4.1.2-pyh5ded981_0.conda
       - conda_source: depth-png[3ce4152f] @ packages/depth-png
+      - conda_source: dinov2-src[d78b415f] @ recipes/dinov2-src
       - conda_source: dmap-src[18dbc5ad] @ recipes/dmap-src
+      - conda_source: map-anything-src[37d195d9] @ recipes/map-anything-src
+      - conda_source: uniception-src[16a8f2aa] @ recipes/uniception-src
       - pypi: ./packages/monoprior
       - pypi: ./packages/sam3
       - pypi: ./packages/simplecv
@@ -54483,6 +54503,7 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/httpx-0.29.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/httpx2-2.16.2-pyh4504021_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/huggingface_hub-2.5.0-pyh5ded981_0.conda
+      - conda: https://prefix.dev/conda-forge/noarch/hydra-core-1.3.8-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/hyperframe-6.1.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/icecream-2.2.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/idna-3.20-pyh5ded981_0.conda
@@ -54639,7 +54660,10 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/wslink-2.6.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/zipp-4.1.2-pyh5ded981_0.conda
       - conda_source: depth-png[2316a0b7] @ packages/depth-png
+      - conda_source: dinov2-src[d78b415f] @ recipes/dinov2-src
       - conda_source: dmap-src[f3069fd2] @ recipes/dmap-src
+      - conda_source: map-anything-src[51aaaa39] @ recipes/map-anything-src
+      - conda_source: uniception-src[1f8eda9b] @ recipes/uniception-src
       - pypi: ./packages/monoprior
       - pypi: ./packages/sam3
       - pypi: ./packages/simplecv
@@ -55192,6 +55216,7 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/httpx-0.29.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/httpx2-2.16.2-pyh4504021_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/huggingface_hub-2.5.0-pyh5ded981_0.conda
+      - conda: https://prefix.dev/conda-forge/noarch/hydra-core-1.3.8-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/hyperframe-6.1.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/icecream-2.2.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/idna-3.20-pyh5ded981_0.conda
@@ -55348,7 +55373,10 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/wslink-2.6.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/zipp-4.1.2-pyh5ded981_0.conda
       - conda_source: depth-png[3ce4152f] @ packages/depth-png
+      - conda_source: dinov2-src[d78b415f] @ recipes/dinov2-src
       - conda_source: dmap-src[18dbc5ad] @ recipes/dmap-src
+      - conda_source: map-anything-src[37d195d9] @ recipes/map-anything-src
+      - conda_source: uniception-src[16a8f2aa] @ recipes/uniception-src
       - pypi: ./packages/monoprior
       - pypi: ./packages/sam3
       - pypi: ./packages/simplecv
@@ -55892,6 +55920,7 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/httpx-0.29.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/httpx2-2.16.2-pyh4504021_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/huggingface_hub-2.5.0-pyh5ded981_0.conda
+      - conda: https://prefix.dev/conda-forge/noarch/hydra-core-1.3.8-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/hyperframe-6.1.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/icecream-2.2.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/idna-3.20-pyh5ded981_0.conda
@@ -56048,7 +56077,10 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/wslink-2.6.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/zipp-4.1.2-pyh5ded981_0.conda
       - conda_source: depth-png[2316a0b7] @ packages/depth-png
+      - conda_source: dinov2-src[d78b415f] @ recipes/dinov2-src
       - conda_source: dmap-src[f3069fd2] @ recipes/dmap-src
+      - conda_source: map-anything-src[51aaaa39] @ recipes/map-anything-src
+      - conda_source: uniception-src[1f8eda9b] @ recipes/uniception-src
       - pypi: ./packages/monoprior
       - pypi: ./packages/sam3
       - pypi: ./packages/simplecv
@@ -69748,6 +69780,7 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/httpx-0.29.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/httpx2-2.16.2-pyh4504021_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/huggingface_hub-2.5.0-pyh5ded981_0.conda
+      - conda: https://prefix.dev/conda-forge/noarch/hydra-core-1.3.8-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/hyperframe-6.1.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/icecream-2.2.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/idna-3.20-pyh5ded981_0.conda
@@ -69899,7 +69932,6 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/03/bd/f7e92f928be51649fb5ab5b230a5a1ff86c43402836b8989d16c6491fe75/polars-2.2.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/10/94/050e35c9febf6dd2fce4a76be587ae4a323964865700467d9d7b082f7133/botocore-1.43.117-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/10/a1/510b0a7fadc6f43a6ce50152e69dbd86415240835868bb0bd9b5b88b1e06/aioitertools-0.13.0-py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/13/69/8e5cf7ad847538fc180fbd06e8442b8bede53ee4852458a16e24231395e9/hydra_core-1.3.8-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/14/2f/967ba146e6d58cf6a652da73885f52fc68001525b4197effc174321d70b4/jmespath-1.1.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/16/99/f5376b53e095d8fd4572cb05e75d7549a5a0b0861fbb01831fd94958d803/ultralytics-8.4.52-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/1f/35/b8f202f657a692cbd37bcdb0d95ad21c10df5c71777a6603576b302bb8f1/cuda_python-13.5.0-py3-none-any.whl
@@ -70375,6 +70407,7 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/httpx-0.29.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/httpx2-2.16.2-pyh4504021_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/huggingface_hub-2.5.0-pyh5ded981_0.conda
+      - conda: https://prefix.dev/conda-forge/noarch/hydra-core-1.3.8-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/hyperframe-6.1.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/icecream-2.2.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/idna-3.20-pyh5ded981_0.conda
@@ -70526,7 +70559,6 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/03/bd/f7e92f928be51649fb5ab5b230a5a1ff86c43402836b8989d16c6491fe75/polars-2.2.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/10/94/050e35c9febf6dd2fce4a76be587ae4a323964865700467d9d7b082f7133/botocore-1.43.117-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/10/a1/510b0a7fadc6f43a6ce50152e69dbd86415240835868bb0bd9b5b88b1e06/aioitertools-0.13.0-py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/13/69/8e5cf7ad847538fc180fbd06e8442b8bede53ee4852458a16e24231395e9/hydra_core-1.3.8-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/14/2f/967ba146e6d58cf6a652da73885f52fc68001525b4197effc174321d70b4/jmespath-1.1.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/16/99/f5376b53e095d8fd4572cb05e75d7549a5a0b0861fbb01831fd94958d803/ultralytics-8.4.52-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/1f/35/b8f202f657a692cbd37bcdb0d95ad21c10df5c71777a6603576b302bb8f1/cuda_python-13.5.0-py3-none-any.whl
@@ -72467,6 +72499,7 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/httpx-0.29.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/httpx2-2.16.2-pyh4504021_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/huggingface_hub-2.5.0-pyh5ded981_0.conda
+      - conda: https://prefix.dev/conda-forge/noarch/hydra-core-1.3.8-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/hyperframe-6.1.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/icecream-2.2.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/idna-3.20-pyh5ded981_0.conda
@@ -72624,7 +72657,6 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/03/bd/f7e92f928be51649fb5ab5b230a5a1ff86c43402836b8989d16c6491fe75/polars-2.2.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/10/94/050e35c9febf6dd2fce4a76be587ae4a323964865700467d9d7b082f7133/botocore-1.43.117-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/10/a1/510b0a7fadc6f43a6ce50152e69dbd86415240835868bb0bd9b5b88b1e06/aioitertools-0.13.0-py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/13/69/8e5cf7ad847538fc180fbd06e8442b8bede53ee4852458a16e24231395e9/hydra_core-1.3.8-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/14/2f/967ba146e6d58cf6a652da73885f52fc68001525b4197effc174321d70b4/jmespath-1.1.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/16/99/f5376b53e095d8fd4572cb05e75d7549a5a0b0861fbb01831fd94958d803/ultralytics-8.4.52-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/1f/35/b8f202f657a692cbd37bcdb0d95ad21c10df5c71777a6603576b302bb8f1/cuda_python-13.5.0-py3-none-any.whl
@@ -73104,6 +73136,7 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/httpx-0.29.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/httpx2-2.16.2-pyh4504021_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/huggingface_hub-2.5.0-pyh5ded981_0.conda
+      - conda: https://prefix.dev/conda-forge/noarch/hydra-core-1.3.8-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/hyperframe-6.1.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/icecream-2.2.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/idna-3.20-pyh5ded981_0.conda
@@ -73261,7 +73294,6 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/03/bd/f7e92f928be51649fb5ab5b230a5a1ff86c43402836b8989d16c6491fe75/polars-2.2.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/10/94/050e35c9febf6dd2fce4a76be587ae4a323964865700467d9d7b082f7133/botocore-1.43.117-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/10/a1/510b0a7fadc6f43a6ce50152e69dbd86415240835868bb0bd9b5b88b1e06/aioitertools-0.13.0-py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/13/69/8e5cf7ad847538fc180fbd06e8442b8bede53ee4852458a16e24231395e9/hydra_core-1.3.8-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/14/2f/967ba146e6d58cf6a652da73885f52fc68001525b4197effc174321d70b4/jmespath-1.1.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/16/99/f5376b53e095d8fd4572cb05e75d7549a5a0b0861fbb01831fd94958d803/ultralytics-8.4.52-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/1f/35/b8f202f657a692cbd37bcdb0d95ad21c10df5c71777a6603576b302bb8f1/cuda_python-13.5.0-py3-none-any.whl
@@ -106408,7 +106440,7 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/widgetsnbextension-4.0.16-pyhd8ed1ab_0.conda
       - conda_source: dinov2-src[d78b415f] @ recipes/dinov2-src
       - conda_source: map-anything-src[37d195d9] @ recipes/map-anything-src
-      - conda_source: uniception-src[3c327ddc] @ recipes/uniception-src
+      - conda_source: uniception-src[16a8f2aa] @ recipes/uniception-src
       - conda_source: viewnext-space-src[0103ad22] @ recipes/viewnext-space-src
       - conda_source: viewnext-src[41eb23f4] @ recipes/viewnext-src
       - pypi: ./packages/simplecv
@@ -106964,7 +106996,7 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/widgetsnbextension-4.0.16-pyhd8ed1ab_0.conda
       - conda_source: dinov2-src[d78b415f] @ recipes/dinov2-src
       - conda_source: map-anything-src[51aaaa39] @ recipes/map-anything-src
-      - conda_source: uniception-src[fada8794] @ recipes/uniception-src
+      - conda_source: uniception-src[1f8eda9b] @ recipes/uniception-src
       - conda_source: viewnext-space-src[0103ad22] @ recipes/viewnext-space-src
       - conda_source: viewnext-src[ca692eef] @ recipes/viewnext-src
       - pypi: ./packages/simplecv
@@ -107546,7 +107578,7 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/widgetsnbextension-4.0.16-pyhd8ed1ab_0.conda
       - conda_source: dinov2-src[d78b415f] @ recipes/dinov2-src
       - conda_source: map-anything-src[37d195d9] @ recipes/map-anything-src
-      - conda_source: uniception-src[3c327ddc] @ recipes/uniception-src
+      - conda_source: uniception-src[16a8f2aa] @ recipes/uniception-src
       - conda_source: viewnext-space-src[0103ad22] @ recipes/viewnext-space-src
       - conda_source: viewnext-src[41eb23f4] @ recipes/viewnext-src
       - pypi: ./packages/simplecv
@@ -108114,7 +108146,7 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/widgetsnbextension-4.0.16-pyhd8ed1ab_0.conda
       - conda_source: dinov2-src[d78b415f] @ recipes/dinov2-src
       - conda_source: map-anything-src[51aaaa39] @ recipes/map-anything-src
-      - conda_source: uniception-src[fada8794] @ recipes/uniception-src
+      - conda_source: uniception-src[1f8eda9b] @ recipes/uniception-src
       - conda_source: viewnext-space-src[0103ad22] @ recipes/viewnext-space-src
       - conda_source: viewnext-src[ca692eef] @ recipes/viewnext-src
       - pypi: ./packages/simplecv
@@ -108670,7 +108702,7 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/widgetsnbextension-4.0.16-pyhd8ed1ab_0.conda
       - conda_source: dinov2-src[d78b415f] @ recipes/dinov2-src
       - conda_source: map-anything-src[37d195d9] @ recipes/map-anything-src
-      - conda_source: uniception-src[3c327ddc] @ recipes/uniception-src
+      - conda_source: uniception-src[16a8f2aa] @ recipes/uniception-src
       - conda_source: viewnext-space-src[0103ad22] @ recipes/viewnext-space-src
       - conda_source: viewnext-src[41eb23f4] @ recipes/viewnext-src
       - pypi: https://files.pythonhosted.org/packages/00/d7/b6073ea61281ced62d52fdaef8ca68351cc08802a2f1dea72148f72c5318/onnx_ir-1.2.0-py3-none-any.whl
@@ -109191,7 +109223,7 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/widgetsnbextension-4.0.16-pyhd8ed1ab_0.conda
       - conda_source: dinov2-src[d78b415f] @ recipes/dinov2-src
       - conda_source: map-anything-src[51aaaa39] @ recipes/map-anything-src
-      - conda_source: uniception-src[fada8794] @ recipes/uniception-src
+      - conda_source: uniception-src[1f8eda9b] @ recipes/uniception-src
       - conda_source: viewnext-space-src[0103ad22] @ recipes/viewnext-space-src
       - conda_source: viewnext-src[ca692eef] @ recipes/viewnext-src
       - pypi: https://files.pythonhosted.org/packages/00/d7/b6073ea61281ced62d52fdaef8ca68351cc08802a2f1dea72148f72c5318/onnx_ir-1.2.0-py3-none-any.whl
@@ -202753,10 +202785,11 @@ packages:
   - conda: https://prefix.dev/conda-forge/noarch/tomli-2.5.0-pyh5ded981_0.conda
   - conda: https://prefix.dev/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
   - conda: https://prefix.dev/conda-forge/noarch/wheel-0.48.0-pyhd8ed1ab_0.conda
-- conda_source: uniception-src[3c327ddc] @ recipes/uniception-src
+- conda_source: uniception-src[16a8f2aa] @ recipes/uniception-src
   variants:
     target_platform: noarch
   depends:
+  - dinov2-src
   - python *
   - python >=3.11
   license: BSD-3-Clause
@@ -202783,10 +202816,11 @@ packages:
   - conda: https://prefix.dev/conda-forge/linux-64/zstd-1.5.7-hb78ec9c_7.conda
   - conda: https://prefix.dev/conda-forge/noarch/ca-certificates-2026.11.20-hbd8a1cb_0.conda
   - conda: https://prefix.dev/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
-- conda_source: uniception-src[fada8794] @ recipes/uniception-src
+- conda_source: uniception-src[1f8eda9b] @ recipes/uniception-src
   variants:
     target_platform: noarch
   depends:
+  - dinov2-src
   - python *
   - python >=3.11
   license: BSD-3-Clause

@@ -1,7 +1,7 @@
 """Gradio UI for multi-view geometry prediction.
 
 Provides an interactive web interface for running a multi-view geometry
-predictor (VGGT, G3T, LoopMap or DMap) on multiple images to produce oriented camera
+predictor (VGGT, G3T, LoopMap, DMap or MapAnything) on multiple images to produce oriented camera
 poses, depth maps, and confidence masks. The left panel holds image inputs,
 a run button, and a config accordion; the right panel streams results into
 an embedded Rerun viewer.
@@ -135,7 +135,7 @@ def _prepare_request(
 
     Args:
         img_files: Uploaded image paths.
-        model_name: Multi-view model backend (``loopmap``, ``vggt``, ``g3t`` or ``dmap``).
+        model_name: Multi-view model backend (``loopmap``, ``vggt``, ``g3t``, ``dmap`` or ``mapanything``).
         keep_top_percent: Percentage of highest-confidence pixels retained (1-100), and the share of the
             point budget. LoopMap and DMap have no confidence: they keep every non-edge pixel and this sets only the budget.
         preprocessing_mode: Image preprocessing strategy ('crop' or 'pad').
@@ -280,7 +280,7 @@ def main() -> gr.Blocks:
                         with gr.Accordion("Config", open=False):
                             model_dropdown = gr.Dropdown(
                                 label="Model",
-                                info="LoopMap + DMap: LoopMap with refined cameras, or LoopMap alone where it cannot refine. LoopMap: faster, less GPU memory.",
+                                info="LoopMap + DMap: LoopMap with refined cameras, or LoopMap alone where it cannot refine. LoopMap: faster, less GPU memory. MapAnything: in metres.",
                                 choices=MULTIVIEW_CHOICES,
                                 value=DEFAULT_PREDICTOR_CONFIG.model_name,
                             )
@@ -294,7 +294,7 @@ def main() -> gr.Blocks:
                             )
                             preprocessing_radio = gr.Radio(
                                 label="Preprocessing Mode",
-                                info="LoopMap + DMap reads the photos themselves; this counts only where it returns LoopMap's result.",
+                                info="LoopMap + DMap reads the photos themselves; this counts only where it returns LoopMap's result. MapAnything always crops to the photos' mean shape.",
                                 choices=IMAGE_PREPROCESSING_MODES,
                                 value=DEFAULT_GEOMETRY_CONFIG.preprocessing_mode,
                             )

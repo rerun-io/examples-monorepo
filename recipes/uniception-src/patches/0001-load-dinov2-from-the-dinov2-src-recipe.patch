@@ -1,0 +1,37 @@
+--- a/uniception/models/encoders/dinov2.py	2026-12-25 18:19:49.832446299 -0600
++++ b/uniception/models/encoders/dinov2.py	2026-12-25 18:20:11.574164508 -0600
+@@ -2,6 +2,8 @@
+ Encoder Class for DINOv2
+ """
+ 
++import os
++import sys
+ from typing import List, Optional, Union
+ 
+ import torch
+@@ -87,19 +89,12 @@
+ 
+         # Load the pretrained DINOv2 model from torch hub
+         print(f"Loading pretrained {DINO_MODELS[self.with_registers][self.version]} from torch hub")
+-        try:  # Requires internet access
+-            self.model = torch.hub.load(
+-                "facebookresearch/dinov2",
+-                DINO_MODELS[self.with_registers][self.version],
+-                force_reload=torch_hub_force_reload,
+-                pretrained=torch_hub_pretrained if pretrained_checkpoint_path is None else False,
+-            )
+-        except:  # Load from cache
+-            self.model = torch.hub.load(
+-                "facebookresearch/dinov2",
+-                DINO_MODELS[self.with_registers][self.version],
+-                pretrained=torch_hub_pretrained if pretrained_checkpoint_path is None else False,
+-            )
++        self.model = torch.hub.load(
++            os.path.join(sys.prefix, "share", "dinov2"),  # the dinov2-src recipe, instead of branch main on GitHub
++            DINO_MODELS[self.with_registers][self.version],
++            source="local",
++            pretrained=torch_hub_pretrained if pretrained_checkpoint_path is None else False,
++        )
+ 
+         del (
+             self.model.mask_token
