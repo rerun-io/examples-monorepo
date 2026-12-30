@@ -3,11 +3,12 @@ name = "viewnext-rerun"
 version = "0.1.0"
 description = "Generate novel views with ViewNeXt and inspect them in Rerun"
 requires-python = ">=3.12"
-dependencies = ["simplecv", "trtkit"]
+dependencies = ["simplecv", "trtkit", "monopriors"]
 
 [tool.uv.sources]
 simplecv = { path = "../simplecv", editable = true }
 trtkit = { path = "../trtkit", editable = true }
+monopriors = { path = "../monoprior", editable = true }
 
 [build-system]
 requires = ["hatchling"]
@@ -37,4 +38,4 @@ ignore = ["E501", "F722", "F821", "UP037", "UP040"]
 paths = ["src/viewnext_rerun", "src/spaces", "tools", "tests"]
 exclude = ["*/.pixi/*", "*/__pycache__/*"]
 min_confidence = 80
-ignore_names = ["pytestmark"]
+ignore_names = ["pytestmark", "image_bytes"]

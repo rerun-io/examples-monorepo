@@ -1,6 +1,9 @@
 """The memory manager: the DiT leaves unified memory while the caption models run, and comes back for renders."""
 
 import gc
+import re
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -367,3 +370,43 @@ def test_released_brings_back_a_model_whose_release_failed_midway() -> None:
     assert all(torch.equal(before[k], v) for k, v in dit.state_dict().items())
     with manager.resident("dit"):
         assert all(on_device(p) for p in dit.parameters())
+
+
+def test_the_service_process_gets_no_transparent_huge_pages() -> None:
+    """In a child process, because the setting stays for the life of a process."""
+    code: str = "from viewnext_rerun.runtime.memory import disable_huge_pages; disable_huge_pages(); print(open('/proc/self/status').read())"
+    status: str = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
+    assert re.search(r"^THP_enabled:\s+0$", status, re.MULTILINE)
+
+
+FREED_HEAP: str = """
+import re
+from pathlib import Path
+from viewnext_rerun.runtime.memory import MemoryManager
+
+class Weights:
+    def to(self, device):
+        if device == "cpu":  # the heap of small arrays is free, but its last one keeps glibc from giving it back
+            blocks = [bytearray(b"x") * 60_000 for _ in range(4_000)]
+            self.last = blocks[-1]
+
+class Dit:
+    def release(self): ...
+    def restore(self): ...
+
+def anon_mib():
+    return int(re.search(r"RssAnon:\\s+(\\d+)", Path("/proc/self/status").read_text())[1]) // 1024
+
+manager = MemoryManager(gpu_available_bytes=lambda: 2**40)
+manager.register("dit", Dit())
+before = anon_mib()
+weights = Weights()
+with manager.visiting("a model", weights, 1):
+    pass
+print(anon_mib() - before)
+"""
+
+
+def test_a_model_that_parks_gives_the_freed_host_memory_back() -> None:
+    grown: str = subprocess.run([sys.executable, "-c", FREED_HEAP], check=True, capture_output=True, text=True).stdout
+    assert int(grown.splitlines()[-1]) < 60  # of the 230 MiB that were freed

@@ -15,6 +15,10 @@ from viewnext_rerun.records import CameraInput, CamerasPayload, CameraTargets, K
 DEFAULT_PORT: int = 7871
 Mode: TypeAlias = Literal["image", "video"]
 Pose: TypeAlias = dict[str, Any]
+GEOMETRY_MODELS: tuple[str, ...] = ("dmap", "loopmap", "mapanything")
+"""The monopriors multi-view backends that the studio offers for several photos, in the order it shows them. Everything else
+about them comes from monopriors. Its `vggt` and `g3t` are not here: "Make all views agree" sends up to 32 views, for which
+they need more GPU memory than the render model can give up on a 32 GB card, and their cameras are less accurate than LoopMap's."""
 
 FLIP: Float64[np.ndarray, "4 4"] = np.diag([1.0, -1.0, -1.0, 1.0])
 ASPECTS: dict[str, tuple[int, int]] = {"16:9": (1280, 720), "9:16": (720, 1280), "4:3": (1024, 768), "3:4": (768, 1024), "1:1": (1024, 1024)}
@@ -26,6 +30,11 @@ MAX_REFS: int = 8
 FPS: int = 24
 ARC_LENGTH_DIVISIONS: int = 200
 CONVENTION: str = "OpenCV c2w (x right, y down, z forward); world = the first input view's camera frame; metres (MoGe metric scale)"
+
+
+def photo_bytes(view: dict[str, Any]) -> bytes:
+    """The encoded photo of a project view."""
+    return base64.b64decode(view["dataURL"].split(",", 1)[1])
 
 
 def js_round(x: float) -> int:
@@ -207,7 +216,7 @@ def studio_request(project: dict[str, Any], mode: Mode, count: int | None = None
     )
     keyframes: list[KeyframePose] = [KeyframePose(c2w=rows(cv_pose(p["position"], p["quaternion"])), vfov=p["fov"]) for p in map(as_pose, keys)]
     cameras = CamerasPayload(convention=CONVENTION, fps=FPS, inputs=[inputs[i] for i in chosen], targets=CameraTargets(path=path), keyframes=keyframes)
-    return StudioRequest(images=[base64.b64decode(views[i]["dataURL"].split(",", 1)[1]) for i in chosen], cameras=cameras, aspect_ratio=aspect)
+    return StudioRequest(images=[photo_bytes(views[i]) for i in chosen], cameras=cameras, aspect_ratio=aspect)
 
 
 def space_dir() -> Path:

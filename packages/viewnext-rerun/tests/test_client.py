@@ -127,3 +127,33 @@ def test_a_refused_generate_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     _serve_tiny_template(tmp_path, monkeypatch, generate_status=422)
     with pytest.raises(requests.HTTPError):
         client.render("http://test", client.Example("tiny", "tiny", "image", 6), tmp_path / "out", seed=0, prompt=None, timeout_s=5.0)
+
+
+def test_a_failed_geometry_model_reaches_the_command_line_in_its_own_words(monkeypatch: pytest.MonkeyPatch) -> None:
+    answers: list[dict[str, str]] = []
+
+    class Refusing(requests.Session):
+        def post(self, url: str | bytes, *_args: Any, data: Any = None, **_kw: Any) -> requests.Response:  # pyrefly: ignore[bad-override]
+            answers.append(data)
+            return _response(json_data={"detail": "LoopMap ran out of GPU memory on 2 photos."}, status=500)
+
+    monkeypatch.setattr(client.requests, "Session", Refusing)
+    with pytest.raises(RuntimeError, match="LoopMap ran out of GPU memory"):
+        client.lift_photos("http://test", ["a.jpg", "b.jpg"], [b"a", b"b"], "loopmap")
+    with pytest.raises(RuntimeError):
+        client.lift_photos("http://test", ["a.jpg", "b.jpg"], [b"a", b"b"], None)
+    assert answers == [{"geometry": "loopmap"}, {}]
+
+
+def test_a_photo_format_the_recording_cannot_hold_is_refused_before_any_work(tmp_path: Path) -> None:
+    (tmp_path / "a.jpg").write_bytes(b"\xff\xd8\xffphoto")
+    (tmp_path / "b.webp").write_bytes(b"RIFF\0\0\0\0WEBP")
+    with pytest.raises(ValueError, match="b.webp: neither PNG nor JPEG"):
+        client.photos_project("http://no.service.is.asked", [tmp_path / "a.jpg", tmp_path / "b.webp"], None)
+
+
+def test_a_geometry_model_for_a_one_photo_template_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _serve_tiny_template(tmp_path, monkeypatch)
+    config = RunConfig(rr_config=RerunTyroConfig(headless=True, application_id="viewnext-test"), template="tiny", geometry="loopmap", out=tmp_path / "out")
+    with pytest.raises(ValueError, match="one photo"):
+        run_main(config)

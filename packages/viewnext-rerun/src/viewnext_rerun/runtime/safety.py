@@ -9,7 +9,7 @@ NO_MODEL: str = "viewnext-local/no-safety-checker"
 
 
 class NoSafetyChecker:
-    def __init__(self, model_path: str = "", device: str = "cuda", threshold: float = 0.5) -> None:
+    def __init__(self, _model_path: str = "", device: str = "cuda", threshold: float = 0.5) -> None:
         self.threshold: float = threshold
 
     def flagged(self, images: Sequence[Image.Image]) -> list[float]:

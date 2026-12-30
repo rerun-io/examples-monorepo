@@ -4889,6 +4889,8 @@ viewnext-src-check = { cmd = "python -c \"import os, pathlib, diffsynth, inferen
 platforms = ["linux-64", "linux-aarch64"]
 
 [feature.viewnext-rerun.dependencies]
+# DMap, which refines LoopMap's cameras for "LoopMap + DMap" in the studio (monopriors' `dmap` backend).
+dmap-src = { path = "recipes/dmap-src" }
 tyro = ">=0.9.1,<0.10"
 rich = "*"
 pyserde = ">=0.31.2"
@@ -4908,6 +4910,13 @@ simplecv = { path = "packages/simplecv", editable = true }
 # The MXFP8 layer and kernel (trtkit.mxfp8).
 trtkit = { path = "packages/trtkit", editable = true }
 viewnext-rerun = { path = "packages/viewnext-rerun", editable = true }
+# LoopMap, alone or refined by DMap (the studio's default for several photos), runs through monopriors' multi-view predictor, which imports vggt.
+monopriors = { path = "packages/monoprior", editable = true }
+# monopriors' metadata requires sam3; resolve it to the workspace package like the other monopriors consumers.
+sam3 = { path = "packages/sam3", editable = true }
+vggt = { git = "https://github.com/pablovela5620/vggt.git", rev = "5ed6ec88a951f27959f73bc72eb4b6dc7a028b0c" }
+# Keep in step with the loopmap pin in [feature.monoprior.pypi-dependencies].
+loopmap = { git = "https://github.com/facebookresearch/loopmap.git", rev = "7f1723b2d8b5a0f3895d989c10513406e456e738" }
 
 [feature.viewnext-rerun.activation.env]
 PACKAGE_DIR = "packages/viewnext-rerun"
@@ -4917,6 +4926,13 @@ DIFFSYNTH_SKIP_DOWNLOAD = "True"
 DIFFSYNTH_ATTENTION_IMPLEMENTATION = "torch"
 HF_HUB_DISABLE_TELEMETRY = "1"
 USE_HUB_KERNELS = "NO"
+
+# Only for viewnext-rerun-dev: the tests of the studio scripts (packages/viewnext-rerun/tests/js) run on Node.
+[feature.viewnext-rerun-js]
+platforms = ["linux-64", "linux-aarch64"]
+
+[feature.viewnext-rerun-js.dependencies]
+nodejs = ">=25.7.0"
 
 [feature.viewnext-rerun.tasks]
 _viewnext-download = { cmd = "python tools/download.py", cwd = "packages/viewnext-rerun" }
@@ -5443,7 +5459,7 @@ fdanyone-rerun-dev = { features = [
 # Only the upstream sources; packages/viewnext-rerun's environments share its solve group.
 viewnext-src = { features = ["rerun-prerelease", "cuda", "viewnext-src", "torchcodec", "ffmpeg"], solve-group = "viewnext-rerun", no-default-feature = true }
 viewnext-rerun = { features = ["rerun-prerelease", "cuda", "viewnext-src", "viewnext-rerun", "torchcodec", "ffmpeg"], solve-group = "viewnext-rerun", no-default-feature = true }
-viewnext-rerun-dev = { features = ["rerun-prerelease", "cuda", "viewnext-src", "viewnext-rerun", "torchcodec", "dev", "ffmpeg"], solve-group = "viewnext-rerun", no-default-feature = true }
+viewnext-rerun-dev = { features = ["rerun-prerelease", "cuda", "viewnext-src", "viewnext-rerun", "viewnext-rerun-js", "torchcodec", "dev", "ffmpeg"], solve-group = "viewnext-rerun", no-default-feature = true }
 # The one dataforge env (and its dev twin) is the CUDA one; there is no CPU-only dataforge env.
 dataforge = { features = [
     "common",

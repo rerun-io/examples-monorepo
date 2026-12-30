@@ -1,12 +1,12 @@
-"""Serve Hugging Face and torch.hub lookups from local pinned folders."""
+"""Serve the Space's Hugging Face lookups from local pinned folders."""
 
-from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 
 from viewnext_rerun.download import REPOS
 from viewnext_rerun.runtime.safety import NO_MODEL
 
+UNUSED_REPOS: frozenset[str] = frozenset({NO_MODEL, "facebook/map-anything-apache"})
+"""What the Space's `app.py` asks for although it gets a stand-in: the safety checker, and its own multi-view model."""
 FOLDERS: dict[str, str] = {repo.repo_id: repo.folder for repo in REPOS}
 
 
@@ -26,21 +26,9 @@ class LocalHub:
         return str(path)
 
     def snapshot_download(self, repo_id: str, **_: object) -> str:
-        if repo_id == NO_MODEL:
+        if repo_id in UNUSED_REPOS:
             return ""
         folder: Path = self.folder(repo_id)
         if not folder.is_dir():
             raise FileNotFoundError(f"{folder} is missing: run `pixi run -e viewnext-rerun _viewnext-download`")
         return str(folder)
-
-
-def pinned_torch_hub_load(repos: dict[str, Path], original: Callable[..., Any]) -> Callable[..., Any]:
-    def load(repo_or_dir: str, model: str, *args: Any, source: str = "github", force_reload: bool = False, **kwargs: Any) -> Any:
-        if source == "local":
-            return original(repo_or_dir, model, *args, source=source, force_reload=force_reload, **kwargs)
-        repo: str = repo_or_dir.split(":", 1)[0]
-        if repo not in repos:
-            raise RuntimeError(f"torch.hub: {repo_or_dir} is not pinned (pinned: {sorted(repos)}); add a recipe for it")
-        return original(str(repos[repo]), model, *args, source="local", **kwargs)
-
-    return load
