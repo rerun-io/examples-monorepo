@@ -28634,6 +28634,7 @@ environments:
       - conda_source: depth-png[ae171e5a] @ packages/depth-png
       - pypi: ./packages/h3-edit
       - pypi: ./packages/minimax-h3
+      - pypi: ./packages/sam3
       - pypi: ./packages/simplecv
       - pypi: ./packages/trtkit
       - pypi: https://files.pythonhosted.org/packages/00/d7/b6073ea61281ced62d52fdaef8ca68351cc08802a2f1dea72148f72c5318/onnx_ir-1.2.0-py3-none-any.whl
@@ -29259,6 +29260,7 @@ environments:
       - conda_source: depth-png[ae171e5a] @ packages/depth-png
       - pypi: ./packages/h3-edit
       - pypi: ./packages/minimax-h3
+      - pypi: ./packages/sam3
       - pypi: ./packages/simplecv
       - pypi: ./packages/trtkit
       - pypi: https://files.pythonhosted.org/packages/00/d7/b6073ea61281ced62d52fdaef8ca68351cc08802a2f1dea72148f72c5318/onnx_ir-1.2.0-py3-none-any.whl
@@ -208604,6 +208606,7 @@ packages:
   name: h3-edit
   requires_dist:
   - minimax-h3 @ ./packages/minimax-h3
+  - sam3 @ ./packages/sam3
   - simplecv @ ./packages/simplecv
   - trtkit @ ./packages/trtkit
   requires_python: '>=3.12'
