@@ -1,5 +1,7 @@
 """Contract tests for the LoopMap multi-view backend, with a fake ``LoopMapper``."""
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 import torch
@@ -16,6 +18,7 @@ from monopriors.models.multiview.multiview_predictor import (  # noqa: E402
     LoopMapConfig,
     MultiviewPredictor,
     MultiviewPredictorConfig,
+    loopmap_in_fp16,
 )
 
 FAKE_ADAPTIVE_STOP_PASS: int = 3
@@ -79,6 +82,11 @@ def _rgb_pair(height: int = 96, width: int = 128) -> list[np.ndarray]:
     return [rgb, rgb.copy()]
 
 
+def _shifted_views() -> list[np.ndarray]:
+    texture = np.random.default_rng(0).integers(0, 256, size=(240, 400, 3), dtype=np.uint8)
+    return [np.ascontiguousarray(texture[:, :320]), np.ascontiguousarray(texture[:, 40:360])]
+
+
 def test_loopmap_loads_the_pinned_checkpoint_and_runs_four_passes_by_default(fake_mapper: FakeLoopMapper) -> None:
     predictor = MultiviewPredictor(MultiviewPredictorConfig(model_name="loopmap", device="cpu", local_files_only=True))
 
@@ -132,8 +140,7 @@ def test_loopmap_checkpoint_reconstructs_a_shifted_view_pair_on_cuda() -> None:
     checkpoint = try_to_load_from_cache(LOOPMAP_REPO_ID, "model.safetensors", revision=LOOPMAP_CHECKPOINT_REVISION)
     if not isinstance(checkpoint, str):
         pytest.skip(f"{LOOPMAP_REPO_ID}@{LOOPMAP_CHECKPOINT_REVISION} is not in the Hugging Face cache (gated; hf download it)")
-    texture = np.random.default_rng(0).integers(0, 256, size=(240, 400, 3), dtype=np.uint8)
-    views = [np.ascontiguousarray(texture[:, :320]), np.ascontiguousarray(texture[:, 40:360])]
+    views = _shifted_views()
     predictor = MultiviewPredictor(MultiviewPredictorConfig(model_name="loopmap", device="cuda", local_files_only=True))
     try:
         predictions = predictor(views, preprocessing_mode="crop")
@@ -150,6 +157,64 @@ def test_loopmap_checkpoint_reconstructs_a_shifted_view_pair_on_cuda() -> None:
         predictions[0].pinhole_param.extrinsics.world_t_cam - predictions[1].pinhole_param.extrinsics.world_t_cam
     )
     assert camera_distance > 1e-3
+
+
+@pytest.mark.parametrize("accumulation_before", [False, True])
+def test_fp16_holds_only_inside_the_call(accumulation_before: bool) -> None:
+    """The accumulation switch is one for the whole process, and other models' FP16 products would change with it."""
+    from loopmap.models.accelerated import schedule
+
+    matmul = torch.backends.cuda.matmul
+    own_choice = schedule.device_compute_dtype
+    default: bool = matmul.allow_fp16_accumulation
+    matmul.allow_fp16_accumulation = accumulation_before
+    try:
+        with pytest.raises(RuntimeError, match="out of memory"), loopmap_in_fp16():
+            assert schedule.device_compute_dtype(torch.device("cuda")) is torch.float16
+            assert matmul.allow_fp16_accumulation is True
+            raise RuntimeError("out of memory")
+
+        assert matmul.allow_fp16_accumulation is accumulation_before
+        assert schedule.device_compute_dtype is own_choice
+    finally:
+        matmul.allow_fp16_accumulation = default
+
+
+@integration
+@requires_cuda
+def test_fp16_gives_the_depth_and_cameras_of_bf16(monkeypatch: pytest.MonkeyPatch) -> None:
+    from loopmap.models.accelerated import fused_ops
+
+    checkpoint = try_to_load_from_cache(LOOPMAP_REPO_ID, "model.safetensors", revision=LOOPMAP_CHECKPOINT_REVISION)
+    if not isinstance(checkpoint, str):
+        pytest.skip(f"{LOOPMAP_REPO_ID}@{LOOPMAP_CHECKPOINT_REVISION} is not in the Hugging Face cache (gated; hf download it)")
+    products: set[torch.dtype] = set()
+    linear = fused_ops.linear_bf16
+
+    def recorded(x: torch.Tensor, layer: torch.nn.Linear) -> torch.Tensor:
+        products.add(x.dtype)
+        return linear(x, layer)
+
+    monkeypatch.setattr(fused_ops, "linear_bf16", recorded)
+    config = MultiviewPredictorConfig(model_name="loopmap", device="cuda", local_files_only=True)
+    predictor = MultiviewPredictor(config)
+    depth: dict[str, np.ndarray] = {}
+    focal: dict[str, float] = {}
+    try:
+        for precision, dtype in (("fp16", torch.float16), ("bf16", torch.bfloat16)):
+            products.clear()
+            predictor.config = replace(config, loopmap=LoopMapConfig(precision=precision))
+            predictions = predictor(_shifted_views(), preprocessing_mode="crop")
+            assert products == {dtype}
+            metric_free: np.ndarray = np.stack([prediction.depth_map for prediction in predictions])
+            depth[precision] = metric_free / np.median(metric_free)  # LoopMap's scale is arbitrary
+            focal[precision] = predictions[0].pinhole_param.intrinsics.fl_x
+    finally:
+        predictor.close()
+
+    assert torch.backends.cuda.matmul.allow_fp16_accumulation is False
+    assert np.median(np.abs(depth["fp16"] / depth["bf16"] - 1.0)) < 0.01
+    assert focal["fp16"] == pytest.approx(focal["bf16"], rel=0.01)
 
 
 def test_loopmap_warns_when_auto_acceleration_falls_back_from_triton(

@@ -5,11 +5,12 @@ import warnings
 from _thread import LockType
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator, Hashable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from threading import Lock
 from timeit import default_timer as timer
 from typing import ClassVar, Literal, TypeAlias, TypeGuard, get_args
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -41,6 +42,7 @@ CenterMethod: TypeAlias = Literal["poses", "focus", "none"]
 ImagePreprocessingMode: TypeAlias = Literal["crop", "pad"]
 LoopMapAccelerate: TypeAlias = Literal["auto", "balanced", "sparse", "low_vram", "off"]
 LoopMapMemoryEfficient: TypeAlias = Literal["auto", "on", "offload", "low_vram", "off"]
+LoopMapPrecision: TypeAlias = Literal["bf16", "fp16"]
 
 MULTIVIEW_MODEL_NAMES: tuple[str, ...] = get_args(MultiviewModelName)
 IMAGE_PREPROCESSING_MODES: tuple[str, ...] = get_args(ImagePreprocessingMode)
@@ -113,6 +115,8 @@ class LoopMapConfig:
     """LoopMap compute preset: Triton kernels and sparse global attention for long sequences. Set at load."""
     memory_efficient: LoopMapMemoryEfficient = "auto"
     """LoopMap memory preset: chunking, host offload and INT8 trunk weights ("off" keeps FP32 weights). Set at load."""
+    precision: LoopMapPrecision = "bf16"
+    """Arithmetic of the transformer blocks on a GPU with LoopMap's Triton kernels; elsewhere LoopMap chooses. Read per call: no reload."""
 
     def __post_init__(self) -> None:
         if self.loops < 1:
@@ -132,7 +136,7 @@ class DMapConfig:
 class MultiviewPredictorConfig:
     """Load-time and per-call settings for a predictor; ``cache_key`` selects the load-time part.
 
-    Per-call settings (LoopMap's ``loops`` and ``adaptive_stopping``, DMap's ``focal``) are read from ``MultiviewPredictor.config``
+    Per-call settings (LoopMap's ``loops``, ``adaptive_stopping`` and ``precision``, DMap's ``focal``) are read from ``MultiviewPredictor.config``
     on every call. ``MultiviewPredictorCache.acquire`` rebinds that attribute to the requested config; a
     directly built ``MultiviewPredictor`` changes them only by assigning a new config (``dataclasses.replace``)
     with the same ``cache_key``.
@@ -566,6 +570,25 @@ class G3TBackend(ResizedBatchBackend):
         self.model.to(device)
 
 
+@contextmanager
+def loopmap_in_fp16() -> Generator[None]:
+    """LoopMap's Triton path in FP16, with matrix products that also accumulate in FP16: the fast ones of recent NVIDIA GPUs.
+
+    LoopMap takes bfloat16 wherever the GPU has it and offers no choice, so its answer is replaced while the context is open.
+    The accumulation switch is one for the whole process: it goes back to what it was, also after an error.
+    """
+    from loopmap.models.accelerated import schedule
+
+    matmul = torch.backends.cuda.matmul
+    accumulation_before: bool = bool(matmul.allow_fp16_accumulation)
+    with patch.object(schedule, "device_compute_dtype", lambda _device: torch.float16):
+        matmul.allow_fp16_accumulation = True
+        try:
+            yield
+        finally:
+            matmul.allow_fp16_accumulation = accumulation_before
+
+
 class LoopMapBackend(ResizedBatchBackend):
     """LoopMap adapter: a fixed number of aggregator passes by default, up estimated from cameras like VGGT.
 
@@ -603,6 +626,7 @@ class LoopMapBackend(ResizedBatchBackend):
         # LoopMapper resolves "auto" at construction and keeps the result on its model.
         accelerated: object = getattr(self.mapper.model, "accelerated_inference", None)
         resolved_backend: str = accelerated.backend if isinstance(accelerated, AcceleratedInference) else "off"
+        self.has_triton: bool = resolved_backend == "triton"
         print(f"LoopMap accelerate={config.loopmap.accelerate!r} resolved to backend {resolved_backend!r}.")
         if config.device == "cuda" and config.loopmap.accelerate != "off" and resolved_backend != "triton":
             warnings.warn(
@@ -623,11 +647,12 @@ class LoopMapBackend(ResizedBatchBackend):
         loops: int = config.loopmap.loops
         # adaptive_stopping=None is LoopMap's default rule with max_steps as its bound; False disables the
         # rule, so the loop runs exactly max_steps passes.
-        result: LoopResult = self.mapper.loop(
-            images,
-            max_steps=loops,
-            adaptive_stopping=None if config.loopmap.adaptive_stopping else False,
-        )
+        with loopmap_in_fp16() if self.has_triton and config.loopmap.precision == "fp16" else nullcontext():
+            result: LoopResult = self.mapper.loop(
+                images,
+                max_steps=loops,
+                adaptive_stopping=None if config.loopmap.adaptive_stopping else False,
+            )
         reconstruction: Reconstruction | None = result.stop_result
         if reconstruction is None:
             raise RuntimeError("LoopMap returned no reconstruction for its stop pass.")
