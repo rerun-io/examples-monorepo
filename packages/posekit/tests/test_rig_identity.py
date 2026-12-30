@@ -268,8 +268,10 @@ def test_one_camera_people_are_confirmed_late_and_never_joined_by_guess() -> Non
         live = live_boxes(plan, alone, 3)
     assert identity.people[0].position is None
     seen, _ = see(rig, {0: (0.3, 0.4)}, hidden={(2, 0)})
-    plan = step(identity, rig, 100, [replace(s, appearance=look(4)) if s.camera == 1 else s for s in seen], live)
-    assert set(plan.assigned.values()) == {0} and identity.people[0].position is not None
+    seen = [replace(s, appearance=look(4)) if s.camera == 1 else s for s in seen]
+    assert len(step(identity, rig, 100, seen, live).assigned) == 1  # one ray crosses many bodies: once could be chance
+    plan = step(identity, rig, 105, seen, live)
+    assert plan.assigned == {0: 0, 1: 0} and list(identity.people) == [0] and identity.people[0].position is not None
 
 
 def test_joined_ids_leave_no_row_behind() -> None:
@@ -345,3 +347,38 @@ def test_a_spare_box_on_a_body_does_not_bring_someone_from_one_other_camera() ->
     spare = replace(spare, fan=rig.fan(2, spare.box_xyxy))
     plan = step(identity, rig, 30, [*sightings, spare], live)
     assert plan.assigned.get(len(sightings)) != ids[1]
+
+
+def test_a_person_of_one_camera_is_known_at_once_when_two_more_cameras_agree() -> None:
+    """Three rays in one point are no chance: the id goes to both cameras without a second look."""
+    rig = Rig(RING[:3])
+    identity = RigIdentity(RigIdentityConfig())
+    alone, _ = see(rig, {0: (0.3, 0.4)}, hidden={(1, 0), (2, 0)})
+    live: list[dict[int, Float32[ndarray, "4"]]] = [{}, {}, {}]
+    for tick in (0, 5):
+        plan: IdentityPlan = step(identity, rig, tick, alone, live)
+        live = live_boxes(plan, alone, 3)
+    seen, _ = see(rig, {0: (0.3, 0.4)})
+    assert set(step(identity, rig, 10, seen, live).assigned.values()) == {0} and list(identity.people) == [0]
+
+
+def test_a_body_with_support_from_other_cameras_never_takes_an_id_of_one_camera() -> None:
+    """Camera 0 alone sees a figure behind person 0. In camera 2 the mask of person 0 lies half beside the body, so the
+    detector's box is free, tick after tick. It is still person 0: no old id and no new one."""
+    rig = Rig(RING)
+    identity = RigIdentity(RigIdentityConfig())
+    near: Float64[ndarray, "2"] = np.array([0.2, 0.1])
+    away: Float64[ndarray, "2"] = (near - RING[0, :2]) / np.linalg.norm(near - RING[0, :2])
+    people: dict[int, tuple[float, float]] = {0: tuple(near.tolist()), 1: tuple((near + 0.8 * away).tolist())}
+    sightings, who = see(rig, people, {(0, 0), *((camera, 1) for camera in range(1, len(RING)))})
+    live: list[dict[int, Float32[ndarray, "4"]]] = [{} for _ in RING]
+    for frame in (0, 10):
+        plan: IdentityPlan = step(identity, rig, frame, sightings, live)
+        live = live_boxes(plan, sightings, len(RING))
+    ids: dict[int, int] = {person: found.pop() for person, found in ids_of(plan, who).items()}
+    row: int = next(i for i, s in enumerate(sightings) if s.camera == 2)
+    x1, y1, x2, y2 = sightings[row].box_xyxy
+    live[2] = {ids[0]: np.array([x1 + 0.6 * (x2 - x1), y1, x2 + 0.6 * (x2 - x1), y2], np.float32)}
+    for frame in (20, 30, 40, 50):
+        plan = step(identity, rig, frame, sightings, live)
+        assert plan.assigned.get(row) in (None, ids[0]) and set(identity.people) == set(ids.values())
