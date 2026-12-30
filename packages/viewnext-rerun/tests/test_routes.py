@@ -4,7 +4,7 @@ from fastapi import FastAPI
 from fastapi.responses import Response
 from fastapi.testclient import TestClient
 
-from viewnext_rerun.runtime.routes import local_device, localize
+from viewnext_rerun.runtime.routes import local_device, localize, smooth_seam_route
 
 
 def space_like_app() -> FastAPI:
@@ -71,5 +71,13 @@ def test_the_page_script_adds_the_paste_button_and_the_geometry_choice_to_the_st
     script: str = TestClient(app).get("/static/zerogpu.js").text
     assert 'id="emptyPaste"' in script and 'aria-label="Paste image"' in script
     assert "api/lift_multi" in script and "Geometry of several photos" in script
+    assert "Path through my photos" in script
     assert "navigator.clipboard.read()" in script and "Paste image from the clipboard" in script
     assert 'querySelector(\'#segRes button[data-v="480p"]\')' in script
+
+
+def test_the_page_gets_the_interpolator_with_the_smooth_seam_before_the_spaces_own() -> None:
+    app: FastAPI = space_like_app()
+    app.router.routes[:0] = [smooth_seam_route()]
+    script = TestClient(app).get("/studio/app.js")
+    assert "const closed = keys.length > 3" in script.text and script.headers["cache-control"] == "no-cache"

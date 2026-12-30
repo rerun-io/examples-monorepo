@@ -69,7 +69,7 @@ def test_the_watchdog_runs_in_its_own_256m_unit_with_the_floor_and_the_project_l
 def test_the_app_runs_pixi_serve_in_a_capped_unit_in_the_project_with_its_log() -> None:
     assert app_argv("/opt/pixi/bin/pixi", SETTINGS) == [
         "systemd-run", "--user", "--unit=viewnext-rerun-app", "-p", "MemoryMax=96G", "-p", "MemorySwapMax=1G", "--collect",
-        "--working-directory=/srv/viewnext", "-E", "VIEWNEXT_PORT=7871", "-E", "PATH=/opt/pixi/bin:/usr/bin:/bin",
+        "--working-directory=/srv/viewnext", "-E", "VIEWNEXT_PORT=7871", "-E", "PYTORCH_ALLOC_CONF=expandable_segments:True", "-E", "PATH=/opt/pixi/bin:/usr/bin:/bin",
         "/usr/bin/bash", "-c", "exec /opt/pixi/bin/pixi run -e viewnext-rerun --frozen viewnext-serve > /srv/viewnext/logs/app.log 2>&1",
     ]  # fmt: skip
 
