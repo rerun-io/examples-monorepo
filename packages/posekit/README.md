@@ -373,9 +373,9 @@ Known faults:
 - In close contact, a limb can get the other person's id, above all when both wear the same trousers: when one person
   carries the other, the legs of the carrier can go to the carried person. For removing *all* people this does no harm;
   for removing one person, check those frames.
-- The id of a person whom only one camera sees can also land on somebody else in another camera, because no second ray
-  contradicts it. Seen in two of nine iPhone and dance clips, for up to 82 frames; that body then carries two ids, or the
-  wrong one. Look at ids that come up late or in few cameras before you remove one person.
+- Two ids can lie on one body in one camera: the id of a person whom at most one other camera sees also lands on
+  somebody else, and the two flicker over that body, or the wrong one covers it. Seen on the acting people of four of nine
+  clips, for 45 to 130 frames. Look at ids that come up late or in few cameras before you remove one person.
 - Right after a crossing or a lift, a mask can be missing in one camera until a detection finds the person again.
 - A person whom only one camera sees gets a mask 10 frames after they appear (two detections must agree), and none if they
   are gone by then.
