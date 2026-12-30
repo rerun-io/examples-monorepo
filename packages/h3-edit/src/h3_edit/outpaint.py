@@ -173,5 +173,7 @@ def outpaint(
         if index < len(windows) - 1:
             pictures = pictures[:-5]  # they fade into the next window's
         pictures = pictures[: count - first]
-        if len(pictures):
-            yield Part(first, finish(pictures, source[first : first + len(pictures)], canvas, margins))
+        ready: UInt8[Tensor, "n 3 th tw"] | None = finish(pictures, source[first : first + len(pictures)], canvas, margins) if len(pictures) else None
+        del pictures, encoded, drawn  # the caller may give the GPU to another program now
+        if ready is not None:
+            yield Part(first, ready)

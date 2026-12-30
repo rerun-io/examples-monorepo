@@ -2,6 +2,7 @@
 
 import subprocess
 import tempfile
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
@@ -77,7 +78,7 @@ class VideoWriter:
             sound: A file whose sound goes in, if it has any.
         """
         self.path: Path = path
-        self.partial: Path = path.with_name(f".{path.stem}.partial.mp4")
+        self.partial: Path = path.with_name(f".{path.stem}.{uuid.uuid4().hex[:8]}.partial.mp4")  # two runs can have the same name
         self.command: list[str] = [
             "ffmpeg", "-v", "error", "-y",
             "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{size[0]}x{size[1]}", "-r", f"{fps:.6f}", "-i", "-",

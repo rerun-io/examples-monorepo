@@ -16,9 +16,10 @@ Loading needs 90 GB of free RAM; a run needs 26 GB of free GPU memory.
 
 1. The source goes into a larger canvas. H3's FL2VA transformer draws the canvas, but the cells of the source keep their
    clean latents in every step.
-2. A long video is drawn in windows of 56 to 107 frames. Each window keeps the last 22 frames of the one before.
+2. A long video is drawn in windows of 56 to 107 frames. Each window keeps at least the last 22 frames of the one before.
 3. The border gets the tone of the source: H3's copy of the source is compared with the source at the same pixels.
 4. The source's own pixels go on top, with a fade of 16 drawn pixels at the seam.
+5. The file is H.264 (CRF 14) with AAC sound: picture and sound of the source are encoded again, not copied bit by bit.
 
 `--quality fast` draws in 4 steps with a LoRA, `fine` in 20 steps without it.
 
@@ -37,8 +38,9 @@ Loading needs 90 GB of free RAM; a run needs 26 GB of free GPU memory.
 - H3 can add things that were not there: a person who walks by, a lamp post, a bag where the source shows a yellow edge.
   Look at the result before you use it.
 - At most 1500 frames, and 12 GB of decoded frames (80 seconds of 1080p, 16 seconds of 4K).
-- The result has a constant frame rate. If the rate of the source varies, picture and sound can move apart a little in the
-  middle of the clip.
+- The result has a constant frame rate, the mean of the source's. If the rate of the source varies, picture and sound move apart in
+  the middle of the clip: by seconds, if it varies much (one half at 10 fps, the other at 50).
+- The result has at most 36 megapixels, a little more than 8K.
 
 ## Files that the app keeps
 

@@ -75,3 +75,16 @@ def test_margins_from_a_target_shape(size: tuple[int, int], shape: tuple[int, in
     assert width / height == pytest.approx(shape[0] / shape[1], abs=2e-3)
     for got, want in zip((margins.left, margins.top, margins.right, margins.bottom), (expected.left, expected.top, expected.right, expected.bottom), strict=True):
         assert abs(got - want) <= 1
+
+
+def test_a_tiny_source_in_a_huge_picture_is_refused() -> None:
+    """The source cannot get smaller than two cells, so the canvas never becomes small enough."""
+    with pytest.raises(ValueError, match="small"):
+        fit_canvas((64, 64), Margins(1280, 1280, 1280, 1280))
+
+
+def test_a_result_that_does_not_fit_on_the_card_is_refused() -> None:
+    """H3 draws it small, but it is enlarged on the GPU: 16384x16384 would need more than 36 GB."""
+    with pytest.raises(ValueError, match="megapixels"):
+        fit_canvas((512, 512), Margins(7936, 7936, 7936, 7936))
+    assert fit_canvas((3840, 2160), Margins(1920, 1080, 1920, 1080)).width  # 8K is possible

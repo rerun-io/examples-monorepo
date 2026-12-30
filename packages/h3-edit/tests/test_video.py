@@ -76,3 +76,16 @@ def test_a_video_without_sound_stays_silent(tmp_path: Path) -> None:
     with VideoWriter(second, (96, 128), fps=24.0, sound=first) as writer:
         writer.write(torch.zeros(5, 3, 128, 96, dtype=torch.uint8))
     assert probe(second, "codec_name", "a") == ""
+
+
+def test_two_runs_with_the_same_name_do_not_mix(tmp_path: Path) -> None:
+    path: Path = tmp_path / "out.mp4"
+    with VideoWriter(path, (64, 48), fps=24.0) as first:
+        first.write(torch.full((10, 3, 48, 64), 40, dtype=torch.uint8))
+        with VideoWriter(path, (64, 48), fps=24.0) as second:
+            second.write(torch.full((20, 3, 48, 64), 200, dtype=torch.uint8))
+        assert len(read_video(path).frames) == 20
+        first.write(torch.full((5, 3, 48, 64), 40, dtype=torch.uint8))
+    last: torch.Tensor = read_video(path).frames
+    assert len(last) == 15 and last.float().mean() < 60
+    assert [file.name for file in tmp_path.iterdir()] == ["out.mp4"]

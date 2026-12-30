@@ -79,6 +79,8 @@ def gpu_turn(on_stage: Callable[[str], None]) -> Generator[None]:
     with _GpuQueue(Path(name)) as queue:
         while not queue.reached.wait(0.5):
             on_stage("Waiting for another GPU program to end")
+        if queue.error is not None:
+            raise queue.error
         try:
             yield
         finally:
@@ -98,9 +100,14 @@ class _GpuQueue:
         self.reached: threading.Event = threading.Event()
         self.guard: threading.Lock = threading.Lock()
         self.left: bool = False
+        self.error: OSError | None = None
+        """Why there will never be a turn."""
 
     def _wait(self) -> None:
-        fcntl.flock(self.file, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(self.file, fcntl.LOCK_EX)
+        except OSError as error:
+            self.error = error
         with self.guard:
             self.reached.set()
             if self.left:

@@ -71,3 +71,21 @@ def test_the_gpu_goes_to_who_waited_first(monkeypatch: pytest.MonkeyPatch, tmp_p
         order.append("second window")
     thread.join()
     assert order == ["first window", "other", "second window"]
+
+
+def test_a_lock_that_fails_ends_the_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Some network folders have no locks; to wait for one there would never end."""
+
+    def broken(*_: object) -> None:
+        raise OSError("No locks available")
+
+    monkeypatch.setenv("H3_GPU_LOCK", str(tmp_path / "gpu.lock"))
+    monkeypatch.setattr(fcntl, "flock", broken)
+    waited: list[str] = []
+
+    def patience(line: str) -> None:
+        waited.append(line)
+        assert len(waited) < 6, "waits forever"
+
+    with pytest.raises(OSError, match="No locks"), gpu_turn(patience):
+        pytest.fail("the lock is not held")

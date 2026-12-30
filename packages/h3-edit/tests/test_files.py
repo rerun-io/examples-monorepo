@@ -88,3 +88,20 @@ def test_the_default_folders_are_in_the_home_folder(monkeypatch: pytest.MonkeyPa
     monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
     files: AppFiles = AppFiles()
     assert files.results.expanduser() == tmp_path / "h3-edit-results" and files.cache == tmp_path / ".cache/h3-edit-app"
+
+
+def test_a_cache_that_is_a_link_is_refused(tmp_path: Path) -> None:
+    """Else everything old behind the link would go."""
+    theirs: Path = aged(tmp_path / "theirs/video.mp4", 100)
+    theirs.parent.chmod(0o755)
+    (tmp_path / "cache").symlink_to(theirs.parent)
+    with pytest.raises(ValueError, match="link"):
+        AppFiles(tmp_path / "results", tmp_path / "cache").prepare()
+    assert theirs.is_file() and mode(theirs.parent) == 0o755
+
+
+def test_an_upload_that_goes_at_the_same_moment_is_no_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    upload: Path = aged(tmp_path / "cache/clip.mp4", 1)
+    monkeypatch.setattr(Path, "is_file", lambda _self: True)
+    upload.unlink()
+    AppFiles(tmp_path / "results", tmp_path / "cache").used(upload)

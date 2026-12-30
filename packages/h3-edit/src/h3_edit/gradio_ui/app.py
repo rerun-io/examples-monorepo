@@ -181,11 +181,10 @@ def run_app(
         return
     stop: threading.Event = threading.Event()
     SLOT.stops.add((request.session_hash, stop))
-    note_state("running")
-    FILES.used(Path(video))
-    config: OutpaintConfig = config_of(video, shape, place, left, right, top, bottom, prompt, seed, quality)
     try:
-        yield from _run_in_turn(config, stop)
+        note_state("running")
+        FILES.used(Path(video))
+        yield from _run_in_turn(config_of(video, shape, place, left, right, top, bottom, prompt, seed, quality), stop)
     finally:
         stop.set()  # a closed page ends this generator: its worker stops at the next step and frees the slot
         SLOT.stops.discard((request.session_hash, stop))
@@ -233,6 +232,8 @@ def _run_in_turn(config: OutpaintConfig, stop: threading.Event) -> Generator[Run
             failed(error)
         finally:
             SLOT.lock.release()
+            if stop.is_set():  # the page can be gone for long: its own wait may be over already
+                release_when_idle()
 
     worker: threading.Thread = threading.Thread(target=work, name=f"h3-edit-{config.output_dir.name}", daemon=True)
     while not SLOT.lock.acquire(timeout=PUMP_SECONDS):

@@ -1,5 +1,6 @@
 """The app without a GPU: what the page says before a run, and how a run starts, waits, stops and fails."""
 
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -148,3 +149,31 @@ def test_idle_models_leave_the_ram_but_not_during_a_run(monkeypatch: pytest.Monk
     with module.SLOT.lock:
         release_when_idle(0.0).join()
     assert released == [True]
+
+
+def test_a_run_that_cannot_start_is_not_counted_as_open(clip: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("H3_APP_STATE", str(tmp_path / "no/such/folder/state"))
+    with pytest.raises(FileNotFoundError):
+        list(run_app(clip, *SETTINGS, request=PAGE))
+    assert not module.SLOT.stops
+
+
+def test_a_closed_page_does_not_keep_the_models_in_the_ram(clip: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The step that still runs can take longer than the wait for the release; so the wait begins again when the worker ends."""
+    going_on, waits = threading.Event(), []
+
+    def long_step(*_: Any) -> Path:
+        going_on.wait(10)
+        raise ValueError("ended")
+
+    monkeypatch.setattr(module, "run", long_step)
+    monkeypatch.setattr(module, "release_when_idle", lambda: waits.append(module.SLOT.lock.locked()))
+    updates = run_app(clip, *SETTINGS, request=PAGE)
+    next(updates)
+    updates.close()
+    assert waits == [True]
+    going_on.set()
+    for thread in threading.enumerate():
+        if thread.name.startswith("h3-edit-2"):
+            thread.join(10)
+    assert waits == [True, False]

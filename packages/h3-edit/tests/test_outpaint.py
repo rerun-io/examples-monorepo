@@ -1,5 +1,7 @@
 """The outpainting run with stand-ins for the models: what H3 is told, and what comes out."""
 
+import gc
+import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -102,3 +104,22 @@ def test_frames_that_only_fill_the_last_window_are_not_known() -> None:
     assert observed_tokens(621, video_length(634)) == 183  # the reference's own number
     assert observed_tokens(22, 7) == 7
     assert observed_tokens(18, 7) == 6
+
+
+def test_a_finished_part_leaves_nothing_on_the_gpu(calls: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch) -> None:
+    """While the part is written, and while the run waits for its next turn, other programs have the card."""
+    decoded: list[weakref.ref[torch.Tensor]] = []
+    plain: Any = FakeVae.round_trip
+
+    def seen(self: FakeVae, latents: torch.Tensor, first: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
+        frames, again = plain(self, latents, first)
+        frames = frames.clone()
+        decoded.append(weakref.ref(frames))
+        return frames, again
+
+    monkeypatch.setattr(FakeVae, "round_trip", seen)
+    source: torch.Tensor = torch.full((100, 3, 160, 192), 255, dtype=torch.uint8)
+    run: Iterator[Part] = outpaint(FakeH3(), source, Margins(40, 0, 70, 0), "", seed=1, settings=Settings(window=56, max_pixels=10**6, small_pixels=0))
+    next(run)
+    gc.collect()
+    assert len(decoded) == 1 and decoded[0]() is None

@@ -9,6 +9,8 @@ MAX_PIXELS: int = 768 * 1344
 """H3's own largest picture."""
 SMALL_PIXELS: int = 640 * 1024
 """A smaller result is drawn at about this size: H3 is weak on tiny pictures."""
+MAX_RESULT: int = 36_000_000
+"""Pixels of the largest result, a little more than 8K. Four frames of it are made on the GPU at once and need 10 GB there."""
 MAX_ASPECT: int = 4
 """H3 draws shapes from 1:4 to 4:1."""
 
@@ -95,13 +97,15 @@ def fit_canvas(size: tuple[int, int], margins: Margins, max_pixels: int = MAX_PI
         small_pixels: A smaller picture is drawn at about this size.
 
     Raises:
-        ValueError: If there is nothing to add, or H3 cannot draw the shape.
+        ValueError: If there is nothing to add, H3 cannot draw the shape, or the result is too large.
     """
     width, height = size[0] + margins.left + margins.right, size[1] + margins.top + margins.bottom
     if (width, height) == size:
         raise ValueError("Add a margin on at least one side.")
     if max(width / height, height / width) > MAX_ASPECT:
         raise ValueError(f"H3 draws shapes from 1:{MAX_ASPECT} to {MAX_ASPECT}:1; {width}x{height} is outside.")
+    if width * height > MAX_RESULT:
+        raise ValueError(f"The result would be {width}x{height}; at most {MAX_RESULT // 10**6} megapixels are possible.")
     scale: float = min(math.sqrt(max_pixels / (width * height)), max(1.0, math.sqrt(small_pixels / (width * height))))
     while True:  # whole cells can come out a little larger than asked for
         left, source_width, right = _axis(size[0], margins.left, margins.right, scale)
@@ -118,6 +122,8 @@ def fit_canvas(size: tuple[int, int], margins: Margins, max_pixels: int = MAX_PI
         )
         if canvas.width * canvas.height * CELL**2 <= max_pixels * 1.05:
             return canvas
+        if source_width <= 3 and source_height <= 3:  # the fewest cells of _axis: a smaller scale changes nothing
+            raise ValueError(f"The source is too small for these margins: {size[0]}x{size[1]} in {width}x{height}.")
         scale *= 0.98
 
 

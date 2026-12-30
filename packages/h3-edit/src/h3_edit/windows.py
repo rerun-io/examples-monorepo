@@ -50,7 +50,7 @@ def window_frames(cells: int) -> int:
 def plan_windows(frames: int, window: int, stride: int | None = None) -> list[Window]:
     """Cover ``frames`` (17n + 5) with windows that move on by ``stride`` frames; the last one ends with the video.
 
-    Without a ``stride`` they overlap by :data:`OVERLAP` frames. Few windows are better: each one is another generation.
+    Without a ``stride`` they overlap by :data:`OVERLAP` frames, the last two by more, because the last one ends with the video. Few windows are better: each one is another generation.
 
     Raises:
         ValueError: If ``stride`` is not a multiple of 17 or leaves no overlap.

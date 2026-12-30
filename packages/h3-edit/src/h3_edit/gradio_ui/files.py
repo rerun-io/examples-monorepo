@@ -4,6 +4,7 @@ Gradio's own ``delete_cache`` is not enough. It knows only the files of its own 
 counts from the upload, not from the run.
 """
 
+import contextlib
 import os
 import shutil
 import threading
@@ -66,8 +67,10 @@ class AppFiles:
         Call it before the page is built: Gradio reads its folder then.
 
         Raises:
-            ValueError: If the results would lie where files are deleted.
+            ValueError: If the results would lie where files are deleted, or the cache is a link: then other files would go.
         """
+        if self.cache.is_symlink():
+            raise ValueError(f"{self.cache} is a link. The app deletes old files there, so it must be a folder of its own.")
         results, cache = self.results.expanduser().resolve(), self.cache.resolve()
         if results.is_relative_to(cache):
             raise ValueError(f"The results cannot go to {results}: the app deletes old files in {cache}.")
@@ -91,4 +94,5 @@ class AppFiles:
     def used(self, video: Path) -> None:
         """The day of an upload begins again. A video from elsewhere is left alone."""
         if video.is_file() and video.resolve().is_relative_to(self.cache.resolve()):
-            os.utime(video)
+            with contextlib.suppress(FileNotFoundError):  # the clean-up was faster; the run says so
+                os.utime(video)
