@@ -5,6 +5,8 @@ same way through the whole clip. This works for a hard shadow. A soft one, as un
 a wall does not touch the feet; both stay.
 """
 
+from typing import NamedTuple
+
 import numpy as np
 import torch
 from jaxtyping import Bool, Float64, UInt8
@@ -35,6 +37,15 @@ WHOLE: float = 0.6
 """A shadow smaller than this part of its neighbours' is only a piece."""
 NEIGHBOURS: int = 5
 """Frames before and after that say how large a shadow is."""
+
+
+class Ground(NamedTuple):
+    """The ground to draw again."""
+
+    mask: Bool[ndarray, "n h w"]
+    """The person's own shadows, and what is right at the shoes."""
+    frames: int
+    """In how many frames there is a shadow."""
 
 
 def _bodies(mask: Bool[ndarray, "h w"]) -> list[Bool[ndarray, "h w"]]:
@@ -68,8 +79,8 @@ def _apart(one: Float64[ndarray, "k"], other: float) -> Float64[ndarray, "k"]:
 
 def own_shadows(
     person: Bool[ndarray, "n h w"], others: Bool[ndarray, "n h w"], found: list[list[Bool[ndarray, "h w"]]]
-) -> Bool[ndarray, "n h w"]:
-    """The ground to draw again: the person's own shadows, and what is right at the shoes.
+) -> Ground:
+    """Choose the shadows that belong to a person.
 
     Args:
         person: The mask of whom to remove; may hold several people.
@@ -78,6 +89,8 @@ def own_shadows(
     """
     pieces: list[list[tuple[ndarray, float]]] = []  # per frame: what starts at the feet, and its direction from there
     places: list[ndarray | None] = []
+    counts: list[int] = []  # people to remove
+    theirs: Bool[ndarray, "n h w"] = np.zeros_like(person)  # nearer to the feet of a person who stays
     shoes: Bool[ndarray, "n h w"] = np.zeros_like(person)
     for index, shadows in enumerate(found):
         here: list[tuple[ndarray, float]] = []
@@ -89,6 +102,9 @@ def own_shadows(
             shoes[index] |= distance <= max(1, round(SHOES * _height(body)))
         staying: list[ndarray] = [_feet(body) for body in _bodies(others[index])] if others[index].any() else []
         kept: ndarray = _distance(np.logical_or.reduce(staying)) if staying else np.full(person.shape[1:], np.inf)
+        counts.append(len(bodies))
+        if staying and away:
+            theirs[index] = kept < np.minimum.reduce(away)
         for shadow in shadows if bodies else []:
             labels, count = ndimage.label(ndimage.binary_dilation(shadow, iterations=2))
             for label in range(1, count + 1):
@@ -108,22 +124,26 @@ def own_shadows(
             for piece, angle in here:
                 if _apart(np.array([angle]), usual)[0] < TURNED:
                     mine[index] |= piece
-        _fill_gaps(mine, places)
-    return mine | shoes
+        _fill_gaps(mine, places, counts, theirs)
+    return Ground(mine | shoes, int((mine & ~shoes).any(axis=(1, 2)).sum()))
 
 
-def _fill_gaps(mine: Bool[ndarray, "n h w"], places: list[ndarray | None]) -> None:
-    """Where the shadow is missing, or only a piece of it was found: the ones of the nearest frames, moved with the feet."""
+def _fill_gaps(mine: Bool[ndarray, "n h w"], places: list[ndarray | None], counts: list[int], theirs: Bool[ndarray, "n h w"]) -> None:
+    """Where the shadow is missing, or only a piece of it was found: the ones of the nearest frames, moved with the feet.
+
+    Only frames with as many people help: when one leaves, the middle of the feet jumps. What is ``theirs`` stays.
+    """
     size: Float64[ndarray, "n"] = mine.sum(axis=(1, 2)).astype(np.float64)
     usual: list[float] = [float(np.median(size[max(0, index - NEIGHBOURS) : index + NEIGHBOURS + 1])) for index in range(len(mine))]
     gaps: list[int] = [index for index in range(len(mine)) if places[index] is not None and size[index] < WHOLE * usual[index]]
     good: list[int] = [index for index in range(len(mine)) if size[index] > 0 and index not in gaps]
     for index in gaps:
-        for source in [other for other in good if other < index][-1:] + [other for other in good if other > index][:1]:
+        alike: list[int] = [other for other in good if counts[other] == counts[index]]
+        for source in [other for other in alike if other < index][-1:] + [other for other in alike if other > index][:1]:
             here, there = places[index], places[source]
             assert here is not None and there is not None
             down, right = np.round(here - there).astype(int).tolist()
-            mine[index] |= ndimage.shift(mine[source].astype(np.uint8), (down, right), order=0).astype(bool)
+            mine[index] |= ndimage.shift(mine[source].astype(np.uint8), (down, right), order=0).astype(bool) & ~theirs[index]
 
 
 def find_shadows(video: UInt8[Tensor, "n 3 h w"], on_stage: OnStage) -> list[list[Bool[ndarray, "h w"]]]:
@@ -150,11 +170,9 @@ def with_shadow(
     size: tuple[int, int] = (height, width) if width <= WIDTH else (round(height * WIDTH / width), WIDTH)
     small: list[ndarray] = [torch.nn.functional.interpolate(mask[:, None].float(), size, mode="area")[:, 0].gt(0.5).numpy() for mask in (person, others)]
     found: list[list[Bool[ndarray, "h w"]]] = find_shadows(resized(video, *size, torch.device("cpu")), on_stage)
-    ground: Bool[ndarray, "n h w"] = own_shadows(small[0], small[1], found)
-    bare: Bool[ndarray, "n h w"] = own_shadows(small[0], small[1], [[] for _ in found])
-    seen: int = int((ground & ~bare).any(axis=(1, 2)).sum())
-    on_stage(f"The shadow is known in {seen} of {len(video)} frames" + ("; a soft shadow is not found and stays" if 2 * seen < len(video) else ""))
+    ground: Ground = own_shadows(small[0], small[1], found)
+    on_stage(f"The shadow is known in {ground.frames} of {len(video)} frames" + ("; a soft shadow is not found and stays" if 2 * ground.frames < len(video) else ""))
     parts: list[Tensor] = [
-        torch.nn.functional.interpolate(part[:, None].float(), (height, width), mode="nearest")[:, 0] > 0 for part in torch.from_numpy(ground).split(17)
+        torch.nn.functional.interpolate(part[:, None].float(), (height, width), mode="nearest")[:, 0] > 0 for part in torch.from_numpy(ground.mask).split(17)
     ]
     return torch.cat(parts) | person
