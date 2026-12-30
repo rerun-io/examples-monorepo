@@ -26,8 +26,10 @@ from torch import Tensor
 
 from posekit.multiview_people import layer
 from posekit.multiview_people.lens import RigCamera, camera_from_catalog
+from posekit.multiview_people.rays import meeting_point
 from posekit.multiview_people.rig_identity import Surplus
-from posekit.multiview_people.rig_tracker import Evidence, FramePeople, RigPeopleTracker
+from posekit.multiview_people.rig_tracker import Evidence, FramePeople, PersonView, RigPeopleTracker
+from posekit.multiview_people.second_look import Doubt, LookSample, MaskView, SecondLook, look_again
 from posekit.multiview_people.shared_body import FrameBoxes, Repairs, SharedBody, plan_repairs
 
 DECODE_CHUNK: int = 15
@@ -189,6 +191,10 @@ class PeopleClip:
     """Camera -> people beyond the number that was given; they have no mask."""
     given: int | None = None
     """The number of people that was given."""
+    names: dict[tuple[int, int], dict[int, int]] = field(default_factory=dict)
+    """``(camera, row)`` -> ids that a second look at the clip gave to somebody else there: ``{id: person}``."""
+    doubts: list[Doubt] = field(default_factory=list)
+    """Stretches in which it is not clear who is who, in rows of the run."""
     shared: list[SharedBody] = field(default_factory=list)
     """Where two ids lie on one body and nothing decides whose it is: whoever removes one of them has to look at the other."""
 
@@ -203,7 +209,21 @@ class PeopleClip:
         for s in self.moved:
             if s.camera == camera and s.first <= row <= s.last:
                 table = np.where(table == s.extra + 1, s.person + 1, table).astype(np.uint8)
+        renamed: dict[int, int] = self.names.get((camera, row), {})
+        if renamed:
+            to: UInt8[ndarray, "256"] = np.arange(256, dtype=np.uint8)
+            for old, new in renamed.items():
+                to[old + 1] = new + 1
+            table = to[table]
         return table
+
+    @property
+    def unsure(self) -> Int64[ndarray, "n"]:
+        """Per frame, how many people may have each other's id."""
+        count: Int64[ndarray, "n"] = np.zeros(len(self.frames), dtype=np.int64)
+        for doubt in self.doubts:
+            count[doubt.first : doubt.last + 1] = np.maximum(count[doubt.first : doubt.last + 1], len(doubt.people))
+        return count
 
     @property
     def warnings(self) -> list[str]:
@@ -214,6 +234,9 @@ class PeopleClip:
             f"you said {self.given}, but {self.source.cameras[camera].name} sees what looks like another person from frame {start + s.first} on, without a mask"
             for camera, s in sorted(self.surplus.items())
             if s.passes >= MIN_SURPLUS
+        ] + [
+            f"who is who is not certain in frames {start + d.first} to {start + d.last}: {', '.join(name[i] for i in d.people if i in name)}"
+            for d in self.doubts
         ] + [
             f"{name[s.extra]} covers the same body as {name[s.person]} in {self.source.cameras[s.camera].name}, frames {start + s.first} to {start + s.last}"
             for s in self.shared
@@ -247,6 +270,7 @@ class PeopleClip:
             for person in people:
                 if person in self.positions:
                     layer.log_positions(recording, person, self.positions[person], self.indexes(0))
+            layer.log_unsure(recording, self.unsure, self.indexes(0))
             layer.log_records(recording, people)
             if run is not None:
                 write_run_record(recording, run.finish(layer.LAYER, self.source.segment))
@@ -298,9 +322,7 @@ def segment_clip(source: ClipSource, tracker: RigPeopleTracker, *, frames: range
     chunks: list[list[int]] = [list(wanted[i : i + DECODE_CHUNK]) for i in range(0, len(wanted), DECODE_CHUNK)]
     decoded = PrefetchedChunks(reader, chunks, tracker.device)
     images: list[list[Future[bytes]]] = [[] for _ in names]
-    positions: dict[int, Float32[ndarray, "n 3"]] = {}
-    seen: dict[int, set[int]] = {}
-    boxes: list[FrameBoxes] = []
+    seen_views: list[list[dict[int, PersonView]]] = []
     fixed: list[RigCamera | None] | None = source.rig_at(wanted.start) if all(path is None for path in source.poses) and len(wanted) else None
     start: float = time.perf_counter()
     with ThreadPoolExecutor(ENCODE_THREADS, thread_name_prefix="id-png") as pool:
@@ -314,36 +336,90 @@ def segment_clip(source: ClipSource, tracker: RigPeopleTracker, *, frames: range
                 encoded: list[Future[bytes]] = [pool.submit(encode_segmentation_png, image) for image in host]
                 for camera_images, blob in zip(images, encoded, strict=True):
                     camera_images.append(blob)
-                boxes.append([{i: view.box_xyxy for i, view in views.items()} for views in result.views])
-                for person in {i for views in result.views for i in views}:
-                    seen.setdefault(person, set()).add(frame)
-                for person, point in result.positions.items():
-                    positions.setdefault(person, np.full((len(wanted), 3), np.nan, dtype=np.float32))[frame - wanted.start] = point
+                seen_views.append(result.views)
                 if on_frame is not None:
                     on_frame(result, [blob.result() for blob in encoded])
         waited: float = time.perf_counter()
         blobs: list[list[bytes]] = [[blob.result() for blob in camera] for camera in images]
         timing.encode_wait = time.perf_counter() - waited
     timing.total, timing.decode_wait = time.perf_counter() - start, decoded.wait_s
-    repairs: Repairs = plan_repairs([[{tracker.joined.get(i, i): box for i, box in views.items()} for views in cameras] for cameras in boxes])
+    boxes: list[FrameBoxes] = [[{tracker.joined.get(i, i): view.box_xyxy for i, view in views.items()} for views in cameras] for cameras in seen_views]
+    repairs: Repairs = plan_repairs(boxes)
     for later, first in repairs.joined.items():
         tracker.join(later, first)
-    for later, first in tracker.joined.items():
-        seen.setdefault(first, set()).update(seen.pop(later, set()))
-        track: Float32[ndarray, "n 3"] | None = positions.pop(later, None)
-        if track is not None:
-            kept: Float32[ndarray, "n 3"] = positions.setdefault(first, np.full_like(track, np.nan))
-            positions[first] = np.where(np.isfinite(kept), kept, track)
-    people: dict[int, layer.PersonRecord] = {i: r for i, r in person_records(tracker.evidence, {i: len(frames) for i, frames in seen.items()}, names).items() if tracker.evidence[i].hits}
+    found: set[int] = {i for i, evidence in tracker.evidence.items() if evidence.hits}
     table: UInt8[ndarray, "256"] = np.arange(256, dtype=np.uint8)
     for later, first in tracker.joined.items():
         table[later + 1] = first + 1
-    for value in range(1, 256):
-        if table[value] and int(table[value]) - 1 not in people:
-            table[value] = 0
-    surplus: dict[int, Surplus] = {camera: Surplus(s.first, s.passes) for camera, s in tracker.identity.surplus.items()}
-    moved, shared = ([s for s in stretches if s.person in people and s.extra in people] for stretches in (repairs.moved, repairs.open))
-    return PeopleClip(source, wanted, blobs, {i: p for i, p in positions.items() if i in people}, people, table, timing, moved, surplus, tracker.config.identity.people, shared)
+    table[[value for value in range(1, 256) if int(table[value]) - 1 not in found]] = 0
+    clip = PeopleClip(source, wanted, blobs, {}, {}, table, timing, repairs.moved, given=tracker.config.identity.people)
+    clip.surplus = {camera: Surplus(s.first, s.passes) for camera, s in tracker.identity.surplus.items()}
+    masks: list[list[dict[int, MaskView]]] = _apply_names(clip, tracker.looks, tracker.evidence, seen_views)
+    clip.positions, seen_frames = _places(masks)
+    # An id whose masks all went to others is nobody.
+    for person in [i for i in found if i not in seen_frames]:
+        takers: list[int] = [renamed[person] for renamed in clip.names.values() if person in renamed]
+        if takers:
+            tracker.credit(person, max(set(takers), key=takers.count))
+    clip.people = {i: record for i, record in person_records(tracker.evidence, seen_frames, names).items() if i in seen_frames and tracker.evidence[i].hits}
+    clip.shared = [s for s in repairs.open if s.person in clip.people and s.extra in clip.people]
+    return clip
+
+
+def _apply_names(
+    clip: PeopleClip, looks: Sequence[LookSample], evidence: dict[int, Evidence], seen: Sequence[Sequence[dict[int, PersonView]]]
+) -> list[list[dict[int, MaskView]]]:
+    """Look at the ids a second time, store the changes in the clip, and return the masks under their final ids."""
+
+    def renamed(camera: int, row: int, person: int) -> int | None:
+        value: int = int(clip.table_at(camera, row)[person + 1])
+        return value - 1 if value else None
+
+    masks: list[list[dict[int, MaskView]]] = []
+    for row, cameras in enumerate(seen):
+        masks.append([])
+        for camera, views in enumerate(cameras):
+            here: dict[int, MaskView] = {}
+            for i, view in sorted(views.items(), key=lambda item: _box_area(item[1].box_xyxy)):  # of two masks with one id, the larger
+                person: int | None = renamed(camera, row, i)
+                if person is not None:
+                    here[person] = MaskView(view.box_xyxy, view.fan)
+            masks[-1].append(here)
+    likely: set[int] = {i for i, found in evidence.items() if is_person(found)}
+    named: list[LookSample] = [
+        sample._replace(person=person) for sample in looks if (person := renamed(sample.camera, sample.frame, sample.person)) is not None
+    ]
+    result: SecondLook = look_again(
+        [[{i: view for i, view in views.items() if i in likely} for views in cameras] for cameras in masks], named, people=clip.given
+    )
+    clip.doubts = result.doubts
+    for (row, camera, mask), person in result.names.items():
+        clip.names.setdefault((camera, row), {})[mask] = person
+    for (camera, row), changes in clip.names.items():
+        before: dict[int, MaskView] = masks[row][camera]
+        after: dict[int, MaskView] = {i: view for i, view in before.items() if i not in changes}
+        for mask, person in changes.items():
+            if person not in after or _box_area(before[mask].box_xyxy) > _box_area(after[person].box_xyxy):
+                after[person] = before[mask]
+        masks[row][camera] = after
+    return masks
+
+
+def _box_area(box: Float32[ndarray, "4"]) -> float:
+    return float((box[2] - box[0]) * (box[3] - box[1]))
+
+
+def _places(masks: Sequence[Sequence[dict[int, MaskView]]]) -> tuple[dict[int, Float32[ndarray, "n 3"]], dict[int, int]]:
+    """Per person the 3D centre on every frame (NaN where unknown), and the number of frames with a mask."""
+    positions: dict[int, Float32[ndarray, "n 3"]] = {}
+    frames: dict[int, int] = {}
+    for row, cameras in enumerate(masks):
+        for person in sorted({i for views in cameras for i in views}):
+            frames[person] = frames.get(person, 0) + 1
+            point: Float64[ndarray, "3"] | None = meeting_point([view.fan for views in cameras if (view := views.get(person)) is not None and view.fan is not None])
+            if point is not None:
+                positions.setdefault(person, np.full((len(masks), 3), np.nan, dtype=np.float32))[row] = point
+    return positions, frames
 
 
 def is_person(evidence: Evidence) -> bool:

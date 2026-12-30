@@ -5,13 +5,14 @@ from pathlib import Path
 import numpy as np
 import pytest
 import rerun as rr
-from simplecv.segmentation_media import encode_segmentation_png
+from simplecv.segmentation_media import decode_segmentation_png, encode_segmentation_png
 
 from posekit.apis.multiview_people import MultiviewPeopleConfig, main
 from posekit.multiview_people.clip import ClipSource, PeopleClip, check_synchronized, is_person, person_records
-from posekit.multiview_people.layer import PersonRecord, segmentation_entity
+from posekit.multiview_people.layer import UNSURE, PersonRecord, segmentation_entity
 from posekit.multiview_people.rig_identity import Surplus
 from posekit.multiview_people.rig_tracker import Evidence
+from posekit.multiview_people.second_look import Doubt
 from posekit.multiview_people.shared_body import SharedBody
 
 FRAME_NS: int = 33_333_333
@@ -106,3 +107,26 @@ def test_people_beyond_the_given_number_are_named_not_dropped_in_silence() -> No
     source.cameras = [Camera("rig_01/cam_00"), Camera("rig_03/cam_00")]  # type: ignore[list-item]
     clip = PeopleClip(source, range(5, 90), [[], []], {}, {}, np.arange(256, dtype=np.uint8), given=2, surplus={0: Surplus(40), 1: Surplus(10, passes=8)})
     assert clip.warnings == ["you said 2, but rig_03/cam_00 sees what looks like another person from frame 15 on, without a mask"]
+
+
+def test_a_second_look_renames_single_images_and_marks_frames_in_the_file(tmp_path: Path) -> None:
+    """In the last two frames the two people got each other's id; frames 1 and 2 are not certain."""
+
+    class Camera:
+        name = "rig_01/cam_00"
+
+    source: ClipSource = ClipSource.__new__(ClipSource)
+    source.segment, source.cameras = "clip", [Camera()]  # type: ignore[list-item]
+    source.clocks = {"video_time": (type("Stream", (), {"times": np.arange(4) * np.timedelta64(33, "ms")})(),)}  # type: ignore[dict-item]
+    image = np.array([[1, 2, 0]], np.uint8)
+    people = {i: PersonRecord(person=i, frames=4, cameras=("rig_01/cam_00",), confidence=0.9) for i in (0, 1)}
+    clip = PeopleClip(source, range(4), [[encode_segmentation_png(image)] * 4], {}, people, np.arange(256, dtype=np.uint8))
+    clip.names, clip.doubts = {(0, row): {0: 1, 1: 0} for row in (2, 3)}, [Doubt(1, 2, (0, 1))]
+    assert clip.warnings == ["who is who is not certain in frames 1 to 2: person_00, person_01"]
+    saved: Path = clip.write(tmp_path / "clip.rrd", without=[1])
+    with rr.server.Server(datasets={"d": [str(saved)]}) as server:
+        client = server.client()  # the reader needs it alive
+        table = client.get_dataset("d").reader(index="video_time").to_arrow_table().sort_by("video_time")
+    cells = table.column(f"{segmentation_entity('rig_01/cam_00')}:EncodedSegmentationImage:blob").to_pylist()
+    assert [decode_segmentation_png(bytes(cell[0])).tolist() for cell in cells] == [[[1, 0, 0]]] * 2 + [[[0, 1, 0]]] * 2
+    assert [cell[0] for cell in table.column(f"{UNSURE}:Scalars:scalars").to_pylist()] == [0.0, 2.0, 2.0, 0.0]

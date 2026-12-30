@@ -8,6 +8,8 @@ The contract for a reader (a person remover above all):
 - ``AnnotationContext`` with the people's names and colours on ``<camera>/pinhole/pred/multiview_people``.
 - ``/world/pred/multiview_people/people/person_NN``: ``Points3D`` (centre of the body, metres), a row per frame, empty
   where fewer than two cameras see the person; static ``PersonRecord`` fields beside it.
+- ``/world/pred/multiview_people/unsure``: ``Scalars``, one row per segmented frame: how many people may have each other's id
+  there. 0 = the ids are clear. Whoever removes one person checks the other frames.
 
 :func:`select_people` turns an id image into the mask of chosen people. A binary ``people_mask`` (posekit.mask_layer) is
 another contract and another layer.
@@ -21,7 +23,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 import rerun as rr
-from jaxtyping import Bool, Float32, UInt8
+from jaxtyping import Bool, Float32, Int64, UInt8
 from numpy import ndarray
 from simplecv.segmentation_media import decode_segmentation_png, encode_segmentation_png, log_encoded_segmentation_images
 
@@ -33,6 +35,8 @@ METHOD: str = "multiview_people"
 """The method under ``pred/`` (exoego schema section 3: a layer's name never appears in a path)."""
 WORLD_ROOT: str = f"/world/pred/{METHOD}"
 """Root of the 3D entities."""
+UNSURE: str = f"{WORLD_ROOT}/unsure"
+"""Entity that says, per frame, how many people may have each other's id."""
 LOG_BATCH: int = 64
 """Id images per column batch."""
 MASK_ALPHA: int = 140
@@ -128,6 +132,11 @@ def log_positions(recording: rr.RecordingStream, person: int, positions: Float32
     known: Bool[ndarray, "n"] = np.isfinite(positions).all(axis=1)
     columns = rr.Points3D.columns(positions=positions[known], class_ids=np.full(int(known.sum()), person + 1, dtype=np.uint16), radii=np.full(int(known.sum()), 0.08, dtype=np.float32))
     recording.send_columns(person_entity(person), indexes=list(indexes), columns=columns.partition(known.astype(np.int64)))
+
+
+def log_unsure(recording: rr.RecordingStream, people: Int64[ndarray, "n"], indexes: Sequence[rr.TimeColumn]) -> None:
+    """Per frame, the number of people whose ids may be exchanged."""
+    recording.send_columns(UNSURE, indexes=list(indexes), columns=rr.Scalars.columns(scalars=people.astype(np.float64)))
 
 
 def log_records(recording: rr.RecordingStream, people: Mapping[int, PersonRecord]) -> None:

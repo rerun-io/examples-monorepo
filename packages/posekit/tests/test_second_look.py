@@ -1,0 +1,95 @@
+"""A second look at the ids of a finished clip: simulated people on a ring rig, no model."""
+
+import numpy as np
+from jaxtyping import Float32
+from numpy import ndarray
+from test_person_rays import RING
+from test_rig_identity import Rig, look
+
+from posekit.multiview_people.second_look import LookSample, MaskView, SecondLook, look_again
+
+Path2D = dict[int, tuple[float, float]]
+
+
+def film(where: list[Path2D], ids: list[dict[int, int]], *, same_look: bool = False) -> tuple[list[list[dict[int, MaskView]]], list[LookSample]]:
+    """Masks and looks of a clip: ``where[f][person]`` is a place, ``ids[f][person]`` the id its masks have."""
+    rig = Rig(RING[:4])
+    frames: list[list[dict[int, MaskView]]] = []
+    looks: list[LookSample] = []
+    for f, (people, named) in enumerate(zip(where, ids, strict=True)):
+        views: list[dict[int, MaskView]] = [{} for _ in range(4)]
+        for camera in range(4):
+            for person, xy in people.items():
+                box: Float32[ndarray, "4"] = rig.box(camera, xy)
+                views[camera][named[person]] = MaskView(box, rig.fan(camera, box))
+                if f % 10 == 0:
+                    looks.append(LookSample(f, camera, named[person], look(0 if same_look else person)))
+        frames.append(views)
+    return frames, looks
+
+
+def final_id(result: SecondLook, frame: int, camera: int, mask: int) -> int:
+    return result.names.get((frame, camera, mask), mask)
+
+
+def passing(frames: int, middle: int) -> list[Path2D]:
+    """Two people walk past each other, 0.3 m apart in the middle, 4 cm a frame."""
+    return [{0: (0.04 * (f - middle), 0.15), 1: (-0.04 * (f - middle), -0.15)} for f in range(frames)]
+
+
+def test_ids_exchanged_at_a_crossing_are_put_right() -> None:
+    """Every camera gives both people the other's id after they pass."""
+    where: list[Path2D] = passing(120, 60)
+    ids: list[dict[int, int]] = [{0: 0, 1: 1} if f < 60 else {0: 1, 1: 0} for f in range(120)]
+    result: SecondLook = look_again(*film(where, ids))
+    for f in (*range(40), *range(80, 120)):
+        assert all(final_id(result, f, camera, ids[f][person]) == person for camera in range(4) for person in (0, 1)), f
+
+
+def test_a_third_id_that_took_over_a_person_goes_back() -> None:
+    where: list[Path2D] = passing(120, 60)
+    ids: list[dict[int, int]] = [{0: 0, 1: 1} if f < 60 else {0: 0, 1: 5} for f in range(120)]
+    result: SecondLook = look_again(*film(where, ids))
+    assert all(final_id(result, f, camera, 5) == 1 for f in range(80, 120) for camera in range(4))
+
+
+def test_clear_ids_stay_and_nothing_is_marked() -> None:
+    where: list[Path2D] = [{0: (1.0, 0.0), 1: (-1.0, 0.01 * f)} for f in range(100)]
+    result: SecondLook = look_again(*film(where, [{0: 3, 1: 7}] * 100))
+    assert not result.names and not result.doubts
+
+
+def test_a_doubt_is_marked_and_nothing_is_renamed() -> None:
+    """Two people in the same clothes stand together for four seconds and walk off: neither look nor speed tells them apart, and
+    the cameras disagree about who left on which side."""
+    where: list[Path2D] = []
+    for f in range(240):
+        apart: float = max(0.1, 0.1 + 0.04 * max(40 - f, f - 200))
+        where.append({0: (apart, 0.0), 1: (-apart, 0.0)})
+    frames, looks = film(where, [{0: 0, 1: 1}] * 240, same_look=True)
+    for f in range(200, 240):
+        for camera in (0, 1):
+            frames[f][camera] = {0: frames[f][camera][1], 1: frames[f][camera][0]}
+    result: SecondLook = look_again(frames, looks)
+    assert not result.names
+    marked: set[int] = {f for doubt in result.doubts for f in range(doubt.first, doubt.last + 1)}
+    assert set(range(60, 180)) <= marked and marked >= set(range(225, 235)) and not marked & set(range(20))
+    assert result.doubts[0].people == (0, 1)
+
+
+def test_two_masks_that_meet_by_chance_are_no_third_person() -> None:
+    """A figure that only camera 3 sees, on the ray where camera 0's mask of person 0 passes."""
+    where: list[Path2D] = [{0: (1.0, 0.0), 1: (-1.0, 0.0)} for _ in range(60)]
+    frames, looks = film(where, [{0: 0, 1: 1}] * 60)
+    rig = Rig(RING[:4])
+    figure: Float32[ndarray, "4"] = rig.box(3, (1.6, 0.6))
+    for cameras in frames:
+        cameras[3][9] = MaskView(figure, rig.fan(3, figure))
+    result: SecondLook = look_again(frames, looks)
+    assert not result.names and not result.doubts
+
+
+def test_a_crowd_that_is_not_compared_is_marked_as_a_whole() -> None:
+    circle: Path2D = {n: (2.0 * float(np.cos(n * 0.9)), 2.0 * float(np.sin(n * 0.9))) for n in range(7)}
+    result: SecondLook = look_again(*film([circle] * 40, [{n: n for n in range(7)}] * 40))
+    assert not result.names and [(d.first, d.last) for d in result.doubts] == [(0, 39)]

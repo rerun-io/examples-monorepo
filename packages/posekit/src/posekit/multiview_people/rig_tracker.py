@@ -24,6 +24,7 @@ from posekit.multiview_people.lens import RigCamera, unproject_pixels
 from posekit.multiview_people.mask_engine import MaskEngine, MaskEngineConfig
 from posekit.multiview_people.rays import RayFan, box_fan, meeting_point
 from posekit.multiview_people.rig_identity import IdentityPlan, LiveFans, Overlap, RigIdentity, RigIdentityConfig, Sighting, box_overlap
+from posekit.multiview_people.second_look import LookSample
 from posekit.multiview_people.tracks import PersonPrompt
 
 OVERLAP_PX: int = 128
@@ -64,6 +65,8 @@ class PersonView:
     """Box of the mask, in the camera's pixels."""
     score: float
     """Mask confidence: the mask model's predicted IoU."""
+    fan: RayFan | None = None
+    """World rays through the box; None without calibration."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +111,8 @@ class RigPeopleTracker:
         """Ids of earlier frames that turned out to be another person: ``{later id: first id}``."""
         self.evidence: dict[int, Evidence] = {}
         """What the detector says about each person."""
+        self.looks: list[LookSample] = []
+        """Appearance of the detections that show one person alone, for a second look at the ids afterwards."""
         self._frames_seen: int = 0
 
     def reset(self, n_cameras: int | None = None) -> None:
@@ -116,6 +121,7 @@ class RigPeopleTracker:
         self.identity = RigIdentity(self.config.identity)
         self.joined = {}
         self.evidence = {}
+        self.looks = []
         self._frames_seen = 0
 
     @torch.inference_mode()
@@ -197,6 +203,11 @@ class RigPeopleTracker:
         for later, first in plan.joined.items():
             self.join(later, first)
         self._count_evidence(sightings, live, plan)
+        self.looks += [
+            LookSample(self._frames_seen, sightings[row].camera, person_id, sightings[row].appearance)
+            for row, person_id in plan.assigned.items()
+            if row not in plan.crowded
+        ]
         for camera, person_id in plan.released:
             self.engine.forget(camera, person_id)
         prompts: list[dict[int, PersonPrompt]] = [{} for _ in frames]
@@ -217,6 +228,10 @@ class RigPeopleTracker:
     def join(self, later: int, first: int) -> None:
         """Record that two ids are one person."""
         self.joined = {i: first if to == later else to for i, to in self.joined.items()} | {later: first}
+        self.credit(later, first)
+
+    def credit(self, later: int, first: int) -> None:
+        """What the detector says for one id counts for another."""
         old, kept = self.evidence.pop(later, Evidence()), self.evidence.setdefault(first, Evidence())
         kept.chances, kept.hits, kept.score_sum = kept.chances + old.chances, kept.hits + old.hits, kept.score_sum + old.score_sum
         kept.cameras |= old.cameras
@@ -271,14 +286,14 @@ class RigPeopleTracker:
             images.append(torch.where(best.values > 0.0, values[best.indices], torch.zeros_like(values[:1])))
         boxes: list[dict[int, Float32[ndarray, "4"]]] = self._live_boxes(frames)
         views: list[dict[int, PersonView]] = [
-            {i: PersonView(box_xyxy=box, score=self.engine.tracks[c][i].score) for i, box in camera_boxes.items()} for c, camera_boxes in enumerate(boxes)
+            {i: PersonView(box, self.engine.tracks[c][i].score, self._fan(box, frames[c], cameras[c])) for i, box in camera_boxes.items()}
+            for c, camera_boxes in enumerate(boxes)
         ]
         fans: dict[int, list[RayFan]] = {}
-        for c, camera_boxes in enumerate(boxes):
-            for i, box in camera_boxes.items():
-                fan: RayFan | None = self._fan(box, frames[c], cameras[c])
-                if fan is not None:
-                    fans.setdefault(i, []).append(fan)
+        for camera_views in views:
+            for i, view in camera_views.items():
+                if view.fan is not None:
+                    fans.setdefault(i, []).append(view.fan)
         positions: dict[int, Float64[ndarray, "3"]] = {
             i: point for i, person_fans in fans.items() if (point := meeting_point(person_fans)) is not None
         }
