@@ -30,6 +30,8 @@ open. In 3D, a person who turns in front of a still camera is the same as a came
 ## What to know
 
 - **The unseen side is a guess.** Another seed gives another guess, and can also turn the other way.
+- **Some videos zoom in, get a dark studio behind the person, or make no clean turn.** Of 9 test videos, 3 had the zoom or the studio, and
+  5 made one clean turn. Try another seed.
 - **The speed of the turn is not constant.** Use the camera of a frame, not `360 * i / 124`.
 - **The focal length of the cameras is weakly determined.** Do not use it as a calibration.
 - **Loose hair and extreme poses are weak:** the person can change while turning. The 3D part is then wrong too.
