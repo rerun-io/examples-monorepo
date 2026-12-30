@@ -211,7 +211,7 @@ class PeopleClip:
         name: dict[int, str] = {i: record.name for i, record in self.people.items()}
         start: int = self.frames.start
         return [
-            f"you said {self.given}, but {self.source.cameras[camera].name} sees another person from frame {start + s.first} on, who has no mask"
+            f"you said {self.given}, but {self.source.cameras[camera].name} sees what looks like another person from frame {start + s.first} on, without a mask"
             for camera, s in sorted(self.surplus.items())
             if s.passes >= MIN_SURPLUS
         ] + [

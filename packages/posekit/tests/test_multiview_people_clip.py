@@ -105,4 +105,4 @@ def test_people_beyond_the_given_number_are_named_not_dropped_in_silence() -> No
     source: ClipSource = ClipSource.__new__(ClipSource)
     source.cameras = [Camera("rig_01/cam_00"), Camera("rig_03/cam_00")]  # type: ignore[list-item]
     clip = PeopleClip(source, range(5, 90), [[], []], {}, {}, np.arange(256, dtype=np.uint8), given=2, surplus={0: Surplus(40), 1: Surplus(10, passes=8)})
-    assert clip.warnings == ["you said 2, but rig_03/cam_00 sees another person from frame 15 on, who has no mask"]
+    assert clip.warnings == ["you said 2, but rig_03/cam_00 sees what looks like another person from frame 15 on, without a mask"]
