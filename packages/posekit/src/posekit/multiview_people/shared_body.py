@@ -25,7 +25,9 @@ MIN_FRAMES: int = 10
 MAX_GAP: int = 12
 """Frames without a shared box inside one stretch; ids on one body flicker."""
 SAME_PERSON: float = 0.5
-"""Part of its life that an id of one camera must share a body with a person to be that person."""
+"""An id of one camera is a person when it shares that person's body for more than this part of its life."""
+STEADY: float = 0.8
+"""Part of a stretch in which the boxes must coincide before anything is changed; two people move apart in between."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +44,8 @@ class SharedBody:
     """First frame, counted from the start of the run."""
     last: int
     """Last frame."""
+    frames: int = 0
+    """Frames of the stretch in which the two boxes coincide."""
 
 
 def find_shared_bodies(frames: Sequence[FrameBoxes]) -> list[SharedBody]:
@@ -72,7 +76,7 @@ def find_shared_bodies(frames: Sequence[FrameBoxes]) -> list[SharedBody]:
             if len(stretch) < MIN_FRAMES or min(held_a, held_b) >= 1.5:
                 continue
             person, extra = (b, a) if held_b > held_a else (a, b)
-            found.append(SharedBody(camera=camera, person=person, extra=extra, first=stretch[0][0], last=stretch[-1][0]))
+            found.append(SharedBody(camera=camera, person=person, extra=extra, first=stretch[0][0], last=stretch[-1][0], frames=len(stretch)))
     return sorted(found, key=lambda s: (s.first, s.camera, s.extra))
 
 
@@ -110,9 +114,9 @@ def plan_repairs(frames: Sequence[FrameBoxes]) -> Repairs:
             views[i].update(holders)
     repairs = Repairs()
     for s in find_shared_bodies(frames):
-        if held[s.extra] >= 3 or held[s.person] < 3:
+        if held[s.extra] >= 3 or held[s.person] < 3 or s.frames < STEADY * (s.last - s.first + 1):
             repairs.open.append(s)
-        elif len(views[s.extra]) == 1 and s.last - s.first + 1 >= SAME_PERSON * life[s.extra]:
+        elif len(views[s.extra]) == 1 and s.frames > SAME_PERSON * life[s.extra]:
             repairs.joined[s.extra] = s.person
         else:
             repairs.moved.append(s)

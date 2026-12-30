@@ -3,7 +3,7 @@
 import re
 import socket
 import threading
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from urllib.parse import SplitResult, urlsplit
 
 from rerun.catalog import CatalogClient
@@ -12,7 +12,7 @@ from simplecv.catalog_rig_layout import CatalogCamera, CatalogComponent, parse_r
 CONNECT_SECONDS: float = 3.0
 """Time a server has to accept a connection."""
 ANSWER_SECONDS: float = 10.0
-"""Time a server has to list its datasets."""
+"""Time a server has for one answer to the page."""
 
 
 def catalog_address(typed: str) -> str:
@@ -39,38 +39,48 @@ def _host_and_port(address: str) -> tuple[str, int]:
     return parts.hostname, parts.port
 
 
-def dataset_names(address: str, *, seconds: float = ANSWER_SECONDS) -> list[str]:
-    """The datasets of a catalog, by name.
+def within[T](seconds: float, address: str, ask: Callable[[], T]) -> T:
+    """Ask a catalog something, for a limited time.
 
     The client waits without a limit for a server that is off or behind a firewall, so the wait happens in a thread that is
     left behind after ``seconds``.
 
     Raises:
-        ConnectionError: With a line for the page when nothing answers in time.
+        ConnectionError: With a line for the page when nothing answers in time, or the server cannot do it.
     """
-    try:
-        socket.create_connection(_host_and_port(address), timeout=min(seconds, CONNECT_SECONDS)).close()
-    except OSError as error:
-        raise ConnectionError(f"Nothing answers at {address}: is the server running, and can this machine reach it?") from error
-    names: list[str] = []
+    answers: list[T] = []
     errors: list[Exception] = []
+    connected: threading.Event = threading.Event()
 
-    def ask() -> None:
+    def work() -> None:
         try:
-            names.extend(sorted(CatalogClient(address).dataset_names()))
+            socket.create_connection(_host_and_port(address), timeout=min(seconds, CONNECT_SECONDS)).close()
+            connected.set()
+            answers.append(ask())
         except Exception as error:  # raised again below, in the caller's thread
             errors.append(error)
 
-    worker: threading.Thread = threading.Thread(target=ask, name="catalog-names", daemon=True)
+    worker: threading.Thread = threading.Thread(target=work, name="ask-catalog", daemon=True)
     worker.start()
     worker.join(seconds)
+    if answers:
+        return answers[0]
+    if not connected.is_set() and (worker.is_alive() or isinstance(errors[0], OSError)):
+        raise ConnectionError(f"Nothing answers at {address}: is the server running, and can this machine reach it?") from (errors or [None])[0]
     if worker.is_alive():
         raise ConnectionError(f"{address} accepts connections but did not answer in {seconds:.0f} s: is it a Rerun catalog?")
-    if errors and not isinstance(errors[0], (ConnectionError, OSError, RuntimeError, ValueError)):
+    if not isinstance(errors[0], (OSError, RuntimeError, ValueError, LookupError)):
         raise errors[0]
-    if errors:
-        raise ConnectionError(f"{address} is no catalog that this app can read: {str(errors[0]).splitlines()[0]}") from errors[0]
-    return names
+    raise ConnectionError(f"{address} cannot answer: {(str(errors[0]) or type(errors[0]).__name__).splitlines()[0]}") from errors[0]
+
+
+def dataset_names(address: str, *, seconds: float = ANSWER_SECONDS) -> list[str]:
+    """The datasets of a catalog, by name.
+
+    Raises:
+        ConnectionError: See :func:`within`.
+    """
+    return within(seconds, address, lambda: sorted(CatalogClient(address).dataset_names()))
 
 
 def is_on_this_machine(address: str) -> bool:

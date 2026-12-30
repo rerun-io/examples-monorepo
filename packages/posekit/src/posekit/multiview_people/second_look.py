@@ -41,6 +41,11 @@ MIN_KEYS: int = 3
 """Key frames a body needs in a part to count there."""
 MAX_PEOPLE: int = 6
 """With more people at once the assignments become too many to compare; the ids stay as they are."""
+MAX_ABSENCE: int = 2
+"""Key frames a body can be out of sight and still be followed; after that its place says too little."""
+LOOK_NEEDED: float = 1.5
+"""Log odds by which the look must favour an assignment that contradicts the ids of the masks. Place and speed alone never
+exchange two people."""
 LOOK_WEIGHT: float = 3.0
 """Log odds per unit of look margin, for a part with ``LOOK_PASSES`` or more detection passes."""
 LOOK_PASSES: int = 6
@@ -192,15 +197,18 @@ def cut_into_parts(keys: Sequence[Sequence[Body]]) -> list[Part]:
 
 
 def _follow(tracks: Sequence[dict[int, Body]], bodies: Sequence[Body], key: int) -> list[int] | None:
-    """The track of every body (-1 for a new one); None when a track is lost beside a body that could be it, or two fit."""
+    """The track of every body (-1 for a new one); None when it is not certain: two fit, or somebody is new while another is lost."""
     if not tracks or not bodies:
         return [-1] * len(bodies)
+    if any(key - max(track) > MAX_ABSENCE for track in tracks):
+        return None  # whoever is here now may be the one who was away
     distance: Float64[ndarray, "t b"] = np.full((len(tracks), len(bodies)), np.inf)
     for t, track in enumerate(tracks):
         last: int = max(track)
-        if key - last <= 4:
-            place: Float64[ndarray, "3"] = _predict(track, key)
-            distance[t] = [float(np.linalg.norm(place - body.position)) for body in bodies]
+        place: Float64[ndarray, "3"] = _predict(track, key)
+        distance[t] = [float(np.linalg.norm(place - body.position)) for body in bodies]
+        if last < key - 1:
+            distance[t] += [0.0 if tracks[t][last].members & body.members else STEP_M for body in bodies]  # back, but with other masks
     found: list[int] = [-1] * len(bodies)
     for t, b in zip(*linear_sum_assignment(np.minimum(distance, 1e3)), strict=True):
         if distance[t, b] <= STEP_M:
@@ -209,6 +217,8 @@ def _follow(tracks: Sequence[dict[int, Body]], bodies: Sequence[Body], key: int)
         rivals: Float64[ndarray, "t"] = np.delete(distance[:, b], t) if t >= 0 else distance[:, b]
         if len(rivals) and rivals.min() <= STEP_M:
             return None
+    if -1 in found and len({t for t in found if t >= 0}) < len(tracks):
+        return None
     return found
 
 
@@ -304,8 +314,17 @@ def _look_votes(
     return votes
 
 
-def _believe(parts: Sequence[Part], n_people: int, looks: Sequence[LookSample]) -> list[dict[Assignment, float]]:
-    """Probability of every assignment in every part."""
+def _person_by_masks(part: Part, ids: Mapping[int, int]) -> list[int | None]:
+    """Per body, the person whose id most of its masks have; None when that id is nobody's."""
+    person_of: dict[int, int] = {i: person for person, i in ids.items()}
+    count: list[Counter[int]] = [Counter(mask for body in track.values() for _, mask in body.members) for track in part.bodies]
+    return [person_of.get(masks.most_common(1)[0][0]) if masks else None for masks in count]
+
+
+def _believe(
+    parts: Sequence[Part], n_people: int, looks: Sequence[LookSample]
+) -> tuple[list[dict[Assignment, float]], list[Float64[ndarray, "_b p"]]]:
+    """Probability of every assignment in every part, and what the looks alone say."""
     states: list[list[Assignment]] = [list(permutations(range(n_people), len(part.bodies))) for part in parts]
     vectors = _part_looks(parts, looks)
     anchor: int = max(range(len(parts)), key=lambda k: (len(parts[k].bodies), parts[k].last - parts[k].first))
@@ -321,11 +340,12 @@ def _believe(parts: Sequence[Part], n_people: int, looks: Sequence[LookSample]) 
     names: list[Float64[ndarray, "_s"]] = [np.zeros(len(s)) for s in states]
     names[anchor] = np.array([0.0 if s == tuple(range(len(s))) else -1e3 for s in states[anchor]])  # the names are free: fix them once
     belief: list[dict[Assignment, float]] = _smooth(states, names, moves)
+    votes: list[Float64[ndarray, "_b p"]] = []
     for _ in range(4):
-        votes: list[Float64[ndarray, "_b p"]] = _look_votes(vectors, belief, n_people)
+        votes = _look_votes(vectors, belief, n_people)
         unary = [names[k] + np.array([sum(votes[k][b, p] for b, p in enumerate(s)) for s in states[k]]) for k in range(len(parts))]
         belief = _smooth(states, unary, moves)
-    return belief
+    return belief, votes
 
 
 def _smooth(
@@ -362,18 +382,21 @@ def look_again(frames: Frames, looks: Sequence[LookSample], *, people: int | Non
     parts: list[Part] = cut_into_parts(bodies)
     result = SecondLook()
     n_people: int = max((len(part.bodies) for part in parts), default=0)
+    crowd: int = sum(len(here) > MAX_PEOPLE for here in bodies)
+    result.crowded = crowd >= min(MIN_KEYS, max(len(keys), 1))
     if people is not None:
         n_people = min(n_people, people)
         for part in parts:
             part.bodies.sort(key=len, reverse=True)
             del part.bodies[people:]
-    if n_people > MAX_PEOPLE:
+    if result.crowded or n_people > MAX_PEOPLE:
         everybody: set[int] = {i for cameras in frames for views in cameras for i in views}
         result.doubts.append(Doubt(0, len(frames) - 1, tuple(sorted(everybody))))
         result.crowded = True
-    if n_people < 2 or n_people > MAX_PEOPLE:
         return result
-    belief: list[dict[Assignment, float]] = _believe(parts, n_people, looks)
+    if n_people < 2:
+        return result
+    belief, look_votes = _believe(parts, n_people, looks)
     best: list[tuple[Assignment, float]] = [max(b.items(), key=lambda item: item[1]) for b in belief]
 
     # The id of a person is the one most of its masks have, one to one.
@@ -383,7 +406,7 @@ def look_again(frames: Frames, looks: Sequence[LookSample], *, people: int | Non
             for body in track.values():
                 for _, mask in body.members:
                     votes[person, mask] += 1.0
-    ids: dict[int, int] = {int(p): int(i) for p, i in zip(*linear_sum_assignment(-votes), strict=True)}
+    ids: dict[int, int] = {int(p): int(i) for p, i in zip(*linear_sum_assignment(-votes), strict=True) if votes[p, i] > 0.0}
 
     named: dict[ViewKey, dict[int, int]] = defaultdict(dict)
     """Mask -> key frame -> person id."""
@@ -391,10 +414,16 @@ def look_again(frames: Frames, looks: Sequence[LookSample], *, people: int | Non
     """Frames whose masks keep their ids."""
     clear: list[dict[ViewKey, int]] = []
     """Per part, the person of every mask on a body that is clearly somebody; empty when any body is not clear."""
-    for part, (assignment, _), belief_here in zip(parts, best, belief, strict=True):
-        sure: list[bool] = [
-            sum(probability for other, probability in belief_here.items() if other[b] == person) >= CLEAR for b, person in enumerate(assignment)
-        ]
+    for part, (assignment, _), belief_here, look in zip(parts, best, belief, look_votes, strict=True):
+        by_masks: list[int | None] = _person_by_masks(part, ids)
+        sure: list[bool] = []
+        for b, person in enumerate(assignment):
+            probability: float = sum(p for other, p in belief_here.items() if other[b] == person)
+            held: int | None = by_masks[b]
+            agrees: bool = held is None or held == person or float(look[b, person] - look[b, held]) >= LOOK_NEEDED
+            sure.append(person in ids and probability >= CLEAR and agrees)
+        if not all(sure):  # who takes whose id is one question
+            sure = [certain and (by_masks[b] in (None, assignment[b])) for b, certain in enumerate(sure)]
         found: dict[ViewKey, int] = {}
         for track, person, certain in zip(part.bodies, assignment, sure, strict=True):
             for key, body in track.items():
@@ -406,14 +435,23 @@ def look_again(frames: Frames, looks: Sequence[LookSample], *, people: int | Non
         clear.append(found if all(sure) else {})
         if not all(sure):
             first, last = keys[part.first], min(keys[part.last] + KEY_EVERY, len(frames)) - 1
-            result.doubts.append(Doubt(first, last, tuple(sorted(ids[p] for p, certain in zip(assignment, sure, strict=True) if not certain))))
+            result.doubts.append(Doubt(first, last, tuple(sorted(ids[p] for p, certain in zip(assignment, sure, strict=True) if not certain and p in ids))))
             unsure.update(range(first, last + 1))
     known_people: tuple[int, ...] = tuple(sorted(ids.values()))
     edges: list[tuple[int, int, bool]] = [(0, keys[parts[0].first] - 1, False), (keys[parts[-1].last] + KEY_EVERY, len(frames) - 1, False)]
     for before, after, old, new in zip(parts, parts[1:], clear, clear[1:], strict=False):
         same: bool = bool(old) and bool(new) and all(new.get(view, person) == person for view, person in old.items())
-        edges.append((keys[before.last] + 1, keys[after.first] - 1, same and _kept(frames, old, new, range(keys[before.last], keys[after.first]))))
-    result.doubts += [Doubt(first, last, known_people) for first, last, held in edges if last - first >= KEY_EVERY and not held]
+        kept: bool = same and _kept(frames, old, new, range(keys[before.last], keys[after.first]))
+        edges.append((keys[before.last] + 1, keys[after.first] - 1, kept))
+        if kept:
+            for view, person in old.items():
+                if new.get(view) == person:
+                    named[view].update(dict.fromkeys(range(before.last + 1, after.first), person))
+    for first, last, held_all_through in edges:
+        if last >= first and not held_all_through:
+            unsure.update(range(first, last + 1))
+            if last - first >= KEY_EVERY:
+                result.doubts.append(Doubt(first, last, known_people))
     for (camera, mask), known in named.items():
         for first, last, person in _runs(known):
             if person == mask:
@@ -428,26 +466,32 @@ def look_again(frames: Frames, looks: Sequence[LookSample], *, people: int | Non
 
 
 def _runs(known: Mapping[int, int]) -> list[tuple[int, int, int]]:
-    """``(first, last, person)`` stretches of a mask's key frames; shorter ones than ``MIN_KEYS`` are slips at a contact."""
+    """``(first, last, person)`` stretches of a mask's key frames.
+
+    A stretch ends where the mask was not on a body for more than ``MAX_ABSENCE`` key frames: nothing is known about it there.
+    One with fewer than ``MIN_KEYS`` key frames is a slip at a contact.
+    """
     runs: list[list[int]] = []
+    """``[first, last, person, key frames]``"""
     for key in sorted(known):
-        if runs and runs[-1][2] == known[key]:
+        if runs and runs[-1][2] == known[key] and key - runs[-1][1] <= MAX_ABSENCE:
             runs[-1][1] = key
+            runs[-1][3] += 1
         else:
-            runs.append([key, key, known[key]])
+            runs.append([key, key, known[key], 1])
     joined: list[list[int]] = []
-    for first, last, person in runs:
-        if last - first + 1 < MIN_KEYS:
-            continue
-        if joined and joined[-1][2] == person:
-            joined[-1][1] = last
-        else:
-            joined.append([first, last, person])
-    # Two neighbouring stretches share the frames between them.
+    for run in runs:
+        if joined and joined[-1][2] == run[2] and run[0] - joined[-1][1] <= MAX_ABSENCE:
+            joined[-1][1] = run[1]
+            joined[-1][3] += run[3]
+        elif run[3] >= MIN_KEYS:
+            joined.append(run)
+    # Two neighbouring stretches share the frames of a slip between them.
     for before, after in pairwise(joined):
-        middle: int = (before[1] + after[0]) // 2
-        before[1], after[0] = middle, middle + 1
-    return [(first, last, person) for first, last, person in joined]
+        if after[0] - before[1] <= MAX_ABSENCE:
+            middle: int = (before[1] + after[0]) // 2
+            before[1], after[0] = middle, middle + 1
+    return [(first, last, person) for first, last, person, _ in joined]
 
 
 def _kept(frames: Frames, before: Mapping[ViewKey, int], after: Mapping[ViewKey, int], stretch: range) -> bool:

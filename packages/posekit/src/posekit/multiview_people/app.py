@@ -35,7 +35,7 @@ from simplecv.rerun_log_utils import log_pinhole
 from simplecv.rerun_web_assets import rerun_web_assets_kwargs
 
 from posekit.multiview_people import layer
-from posekit.multiview_people.catalogs import catalog_address, dataset_names, is_on_this_machine, segment_problem
+from posekit.multiview_people.catalogs import ANSWER_SECONDS, catalog_address, dataset_names, is_on_this_machine, segment_problem, within
 from posekit.multiview_people.clip import ClipSource, PeopleClip, default_cameras, segment_cameras, segment_clip
 from posekit.multiview_people.rig_tracker import FramePeople, RigPeopleTracker, RigTrackerConfig
 
@@ -48,6 +48,8 @@ MAX_DEFAULT_CAMERAS: int = 4
 """Cameras chosen at first when a segment has many; the page shows them all."""
 MAX_RUNS: int = 8
 """Runs that are open at once: one works, the others wait where Stop reaches them."""
+READ_SECONDS: float = 60.0
+"""Time a catalog has to give the cameras and the frame index of a segment."""
 PUMP_SECONDS: float = 0.2
 """How often new recording bytes go to the viewer."""
 SEND_FRAMES: int = 15
@@ -229,7 +231,8 @@ def list_segments(url: str | None, dataset: str | None) -> tuple[dict[str, objec
     if not url or not dataset:
         return gr.update(choices=[], value=None), gr.skip()
     try:
-        segments: list[str] = sorted(CatalogClient(catalog_address(url)).get_dataset(name=dataset).segment_ids())
+        address: str = catalog_address(url)
+        segments: list[str] = within(ANSWER_SECONDS, address, lambda: sorted(CatalogClient(address).get_dataset(name=dataset).segment_ids()))
     except READ_ERRORS as error:
         return gr.update(choices=[], value=None), f"Cannot read this dataset: {str(error).splitlines()[0]}"
     return gr.update(choices=segments, value=segments[0] if segments else None), gr.skip() if segments else "This dataset has no segments."
@@ -243,9 +246,13 @@ def list_cameras(url: str | None, dataset: str | None, segment: str | None) -> t
     if not url or not dataset or not segment:
         return gr.update(choices=[], value=[]), gr.skip()
     try:
-        entry: DatasetEntry = CatalogClient(catalog_address(url)).get_dataset(name=dataset)
-        cameras: list[CatalogCamera] = segment_cameras(entry, segment)
-        problem: str | None = segment_problem(catalog_components(entry.filter_segments(segment).schema()))
+        address: str = catalog_address(url)
+
+        def look() -> tuple[list[CatalogCamera], str | None]:
+            entry: DatasetEntry = CatalogClient(address).get_dataset(name=dataset)
+            return segment_cameras(entry, segment), segment_problem(catalog_components(entry.filter_segments(segment).schema()))
+
+        cameras, problem = within(ANSWER_SECONDS, address, look)
     except READ_ERRORS as error:
         return gr.update(choices=[], value=[]), f"Cannot read this segment: {str(error).splitlines()[0]}"
     fixed: list[str] = [c.name for c in default_cameras(cameras)]
@@ -355,9 +362,13 @@ class RunRequest:
 def segment_live(request: RunRequest, config: RigTrackerConfig, recording: rr.RecordingStream, say: Any) -> PeopleClip:
     """Segment a clip and log it into the page's recording; ``say(line)`` shows progress and raises when the run must stop."""
     say("Reading the segment")
-    dataset: DatasetEntry = CatalogClient(request.catalog_url).get_dataset(name=request.dataset)
-    chosen: list[CatalogCamera] = [c for c in segment_cameras(dataset, request.segment) if c.name in request.cameras]
-    source: ClipSource = ClipSource.open(dataset, request.segment, chosen, TIMELINE)
+
+    def read() -> ClipSource:
+        dataset: DatasetEntry = CatalogClient(request.catalog_url).get_dataset(name=request.dataset)
+        chosen: list[CatalogCamera] = [c for c in segment_cameras(dataset, request.segment) if c.name in request.cameras]
+        return ClipSource.open(dataset, request.segment, chosen, TIMELINE)
+
+    source: ClipSource = within(READ_SECONDS, request.catalog_url, read)  # a dead catalog must not hold the run slot
     live = LiveView(recording, source, range(source.n_frames))
     live.open()
     say("Loading the models")
@@ -370,12 +381,24 @@ def segment_live(request: RunRequest, config: RigTrackerConfig, recording: rr.Re
     clip: PeopleClip = segment_clip(source, tracker, on_frame=on_frame)
     live.flush()
     say("Sending the final ids")
-    send_final(recording, clip)
+    send_final(recording, clip, live.people)
     return clip
 
 
-def send_final(recording: rr.RecordingStream, clip: PeopleClip) -> None:
-    """Replace what changed at the end of the clip: images with joined or dropped ids, and the list of people."""
+def send_final(recording: rr.RecordingStream, clip: PeopleClip, shown: Collection[int]) -> None:
+    """Replace what changed at the end of the clip: images and places with other ids, and the list of people.
+
+    Args:
+        recording: The page's recording.
+        clip: The finished clip.
+        shown: The ids that the live view has shown; those that are nobody lose their places.
+    """
+    rows = slice(clip.frames.start, clip.frames.stop)
+    clock: list[rr.TimeColumn] = [rr.TimeColumn(TIMELINE, duration=clip.source.streams[0].times[rows])]
+    nowhere: np.ndarray = np.full((len(clip.frames), 3), np.nan, dtype=np.float32)
+    for person in sorted({*shown, *clip.people}):
+        layer.log_positions(recording, person, clip.positions.get(person, nowhere) if person in clip.people else nowhere, clock)
+    layer.log_unsure(recording, clip.unsure, clock)
     layer.log_people(recording, [c.name for c in clip.source.cameras], clip.people)
     for camera, name in enumerate(c.name for c in clip.source.cameras):
         changed: list[tuple[int, bytes]] = [
@@ -594,11 +617,20 @@ def build(config: Config) -> gr.Blocks:
                     streaming=True, panel_states={"time": "collapsed", "blueprint": "hidden", "selection": "hidden"}, height="100%", elem_id="viewer"
                 )
         page: gr.State = gr.State(None)
+        offered: gr.State = gr.State(None)  # the catalog, dataset and segment whose cameras the page shows
 
         def datasets(address: str | None) -> Generator[tuple[dict[str, object], dict[str, object], dict[str, object], str], None, None]:
             yield from list_datasets(address, config.dataset)
 
-        def run(address: str, name: str | None, clip: str | None, chosen: list[str], known: int | None, request: gr.Request) -> Generator[RunYield, None, None]:
+        def camera_choice(address: str | None, name: str | None, clip: str | None) -> tuple[Any, Any, Any]:
+            return *list_cameras(address, name, clip), (address, name, clip)
+
+        def run(
+            address: str, name: str | None, clip: str | None, chosen: list[str], known: int | None, shown: Any, request: gr.Request
+        ) -> Generator[RunYield, None, None]:
+            if name and clip and (shown is None or tuple(shown) != (address, name, clip)):  # the cameras belong to another choice
+                yield None, "The page still loads the cameras of this segment. Press Run again in a moment.", gr.skip(), gr.skip(), gr.skip()
+                return
             yield from run_app(address, name, clip, chosen, known, config, request)
 
         def save(shown: list[int], result: PageResult | None) -> tuple[Any, str, Any]:
@@ -606,13 +638,16 @@ def build(config: Config) -> gr.Blocks:
 
         # `change` comes with a choice, with Enter and when the field is left. Only the last of several addresses counts.
         gr.on([demo.load, url.change], datasets, inputs=url, outputs=[dataset, segment, cameras, status], trigger_mode="always_last")
-        dataset.change(list_segments, inputs=[url, dataset], outputs=[segment, status])
-        segment.change(list_cameras, inputs=[url, dataset, segment], outputs=[cameras, status])
+        shown_cameras: list[gr.components.Component] = [cameras, status, offered]
+        dataset.change(list_segments, inputs=[url, dataset], outputs=[segment, status], trigger_mode="always_last").then(
+            camera_choice, inputs=[url, dataset, segment], outputs=shown_cameras
+        )  # a segment with the same name in the other dataset is no change of the picker
+        segment.change(camera_choice, inputs=[url, dataset, segment], outputs=shown_cameras, trigger_mode="always_last")
         run_button.click(  # the result of the last run goes: this one can fail
             lambda: (gr.Tabs(selected="outputs"), "Running…", None, gr.update(choices=[], value=[], visible=False), gr.update(value=None, visible=False)),
             outputs=[tabs, summary, page, people, file],
             queue=False,
-        ).then(run, inputs=[url, dataset, segment, cameras, count], outputs=[viewer, status, summary, page, people], concurrency_limit=None)  # no waiting where Stop cannot reach
+        ).then(run, inputs=[url, dataset, segment, cameras, count, offered], outputs=[viewer, status, summary, page, people], concurrency_limit=None)  # no waiting where Stop cannot reach
         stop_button.click(request_stop, queue=False)  # no `cancels`: the cancelled run would write its last status over ours
         people.input(show_people, inputs=[people, page], outputs=[viewer, page, status], show_progress="hidden")
         save_button.click(save, inputs=[people, page], outputs=[page, status, file])

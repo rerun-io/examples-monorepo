@@ -352,7 +352,7 @@ The `people_masks` layer, on every clock of the videos:
 |---|---|
 | `/world/<camera>/pinhole/pred/multiview_people/segmentation` | `EncodedSegmentationImage` per video frame: 8-bit PNG at video size, 0 = background, `n + 1` = `person_n` |
 | `/world/<camera>/pinhole/pred/multiview_people` | `AnnotationContext`: names and colours |
-| `/world/pred/multiview_people/unsure` | `Scalars` per segmented frame: how many people overlap and may have each other's id |
+| `/world/pred/multiview_people/unsure` | `Scalars` per segmented frame: how many people overlap or share one body and may have each other's id |
 | `/world/pred/multiview_people/people/person_NN` | `Points3D`: centre of the body in metres, empty where fewer than two cameras see it; static `frames`, `cameras`, `confidence`, `doubtful` |
 
 A frame that was not segmented (a run over a part, or a camera that is longer than the others) has an empty
@@ -377,12 +377,12 @@ somebody else where people met: it compares looks, places and speeds (`second_lo
 0.1 s. On ten iPhone clips with two or three people, 6 of 12,568 views have a wrong id. Two things to know:
 
 - **Give the number of people when you know it** (`--tracker.identity.people`, or the box in the app): everybody in view,
-  bystanders and camera crew too. It helps most when people hold each other in a tight clinch. A number that is too low is
-  worse than none: masks go missing, and the app says that it sees more people.
+  bystanders and camera crew too. In a tight clinch it can help much or not at all: of two such clips it helped in one. A
+  number that is too low is worse than none: masks go missing, and the app says that it sees more people.
 - **In a crowd the ids are not reliable.** With more than six people at once the second look does nothing and says so.
 
-`/world/pred/multiview_people/unsure` holds one number per frame: how many people overlap there and may have each other's id
-(0 = nobody). The app and the CLI list those frames. They are places worth a look, not a list of the errors: of six frames
+`/world/pred/multiview_people/unsure` holds one number per frame: how many people overlap or share one body there and may
+have each other's id (0 = nobody). The app and the CLI list those frames. They are places worth a look, not a list of the errors: of six frames
 with a wrong id on those clips, two are among them.
 
 Known faults:

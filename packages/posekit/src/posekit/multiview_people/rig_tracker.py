@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -83,6 +84,19 @@ class FramePeople:
     """World position (centre of the body, metres) of the people whom two or more cameras see."""
 
 
+class Pass(NamedTuple):
+    """One id in one camera on one detection pass."""
+
+    frame: int
+    """Frame of the run."""
+    camera: int
+    """Camera index."""
+    person: int
+    """Id at that time."""
+    score: float | None
+    """Confidence of the detection; None when the id only had a mask."""
+
+
 @dataclass(slots=True)
 class Evidence:
     """How well the detector supports one person, over the detection passes of a clip."""
@@ -109,8 +123,8 @@ class RigPeopleTracker:
         self.identity: RigIdentity = RigIdentity(config.identity)
         self.joined: dict[int, int] = {}
         """Ids of earlier frames that turned out to be another person: ``{later id: first id}``."""
-        self.evidence: dict[int, Evidence] = {}
-        """What the detector says about each person."""
+        self.passes: list[Pass] = []
+        """What the detector said about each id in each camera."""
         self.looks: list[LookSample] = []
         """Appearance of the detections that show one person alone, for a second look at the ids afterwards."""
         self._frames_seen: int = 0
@@ -120,7 +134,7 @@ class RigPeopleTracker:
         self.engine.reset(n_cameras)
         self.identity = RigIdentity(self.config.identity)
         self.joined = {}
-        self.evidence = {}
+        self.passes = []
         self.looks = []
         self._frames_seen = 0
 
@@ -202,7 +216,7 @@ class RigPeopleTracker:
             raise ValueError(f"more than {MAX_PEOPLE} people in one clip: an id image holds uint8 ids")
         for later, first in plan.joined.items():
             self.join(later, first)
-        self._count_evidence(sightings, live, plan)
+        self._record_pass(sightings, live, plan)
         self.looks += [
             LookSample(self._frames_seen, sightings[row].camera, person_id, sightings[row].appearance)
             for row, person_id in plan.assigned.items()
@@ -228,25 +242,15 @@ class RigPeopleTracker:
     def join(self, later: int, first: int) -> None:
         """Record that two ids are one person."""
         self.joined = {i: first if to == later else to for i, to in self.joined.items()} | {later: first}
-        self.credit(later, first)
 
-    def credit(self, later: int, first: int) -> None:
-        """What the detector says for one id counts for another."""
-        old, kept = self.evidence.pop(later, Evidence()), self.evidence.setdefault(first, Evidence())
-        kept.chances, kept.hits, kept.score_sum = kept.chances + old.chances, kept.hits + old.hits, kept.score_sum + old.score_sum
-        kept.cameras |= old.cameras
-
-    def _count_evidence(self, sightings: list[Sighting], live: list[dict[int, Float32[ndarray, "4"]]], plan: IdentityPlan) -> None:
-        """Add one detection pass to :attr:`evidence`."""
-        seen: set[tuple[int, int]] = {(camera, plan.joined.get(i, i)) for camera, boxes in enumerate(live) for i in boxes}
+    def _record_pass(self, sightings: list[Sighting], live: list[dict[int, Float32[ndarray, "4"]]], plan: IdentityPlan) -> None:
+        """Add one detection pass to :attr:`passes`."""
+        found: dict[tuple[int, int], float] = {}
         for row, person_id in plan.assigned.items():
-            entry: Evidence = self.evidence.setdefault(person_id, Evidence())
-            entry.hits += 1
-            entry.score_sum += sightings[row].score
-            entry.cameras.add(sightings[row].camera)
-            seen.add((sightings[row].camera, person_id))
-        for _, person_id in seen:
-            self.evidence.setdefault(person_id, Evidence()).chances += 1
+            key: tuple[int, int] = (sightings[row].camera, person_id)
+            found[key] = max(sightings[row].score, found.get(key, 0.0))
+        held: set[tuple[int, int]] = {(camera, i) for camera, boxes in enumerate(live) for i in boxes}
+        self.passes += [Pass(self._frames_seen, camera, person, found.get((camera, person))) for camera, person in sorted(held | found.keys())]
 
     def _overlaps(
         self,

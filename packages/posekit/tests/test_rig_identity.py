@@ -429,3 +429,28 @@ def test_a_known_person_may_come_back_when_the_number_is_reached() -> None:
     alone, _ = see(rig, {1: (-0.8, 0.0)})
     plan = step(identity, rig, 10, alone, live_boxes(plan, both, len(RING)))
     assert ids_of(step(identity, rig, 20, both, live_boxes(plan, alone, len(RING))), who) == truth
+
+
+def test_two_different_bodies_on_one_ray_do_not_confirm_each_other() -> None:
+    """Camera 0 holds a person. On two passes camera 1 sees somebody else each time, both near that ray."""
+    rig = Rig(RING[:2])
+    identity = RigIdentity(RigIdentityConfig())
+    alone, _ = see(rig, {0: (0.3, 0.4)}, {(1, 0)})
+    live: list[dict[int, Float32[ndarray, "4"]]] = [{}, {}]
+    for frame in (0, 10):
+        plan: IdentityPlan = step(identity, rig, frame, alone, live)
+        live = live_boxes(plan, alone, 2)
+    away: Float64[ndarray, "2"] = np.array([0.3, 0.4]) - RING[0, :2]
+    for frame, along in ((20, 0.0), (30, -1.4)):
+        x, y = (np.array([0.3, 0.4]) + along * away / np.linalg.norm(away)).tolist()
+        other, _ = see(rig, {1: (x, y)}, {(0, 1)})
+        plan = step(identity, rig, frame, [*alone, *other], live)
+        assert plan.assigned.get(1) != 0
+
+
+def test_several_extra_people_on_one_pass_count_once() -> None:
+    rig = Rig(RING)
+    identity = RigIdentity(RigIdentityConfig(people=1))
+    sightings, _ = see(rig, {0: (0.0, 0.0), 1: (2.0, 0.0), 2: (0.0, 2.0), 3: (-2.0, 0.0)})
+    step(identity, rig, 0, sightings, [{} for _ in RING])
+    assert {s.passes for s in identity.surplus.values()} == {1}

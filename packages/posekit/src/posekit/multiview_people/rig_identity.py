@@ -163,8 +163,10 @@ class RigIdentity:
         """Detection ticks in a row in which two ids stood in one place."""
         self.surplus: dict[int, Surplus] = {}
         """Camera -> people without an id there, because the known number was reached."""
-        self._second_views: dict[tuple[int, int], int] = {}
-        """Detection ticks in a row in which one ray put a person of one camera on a free box of ``(camera, person)``."""
+        self._second_views: dict[tuple[int, int], tuple[Float32[ndarray, "4"], int]] = {}
+        """``(camera, person)`` -> the free box on which one ray put a person of one camera, and the ticks in a row it was there."""
+        self._surplus_here: set[int] = set()
+        """Cameras with somebody beyond the known number on this tick."""
 
     def update(self, frame: int, sightings: list[Sighting], live: LiveFans) -> IdentityPlan:
         """Give every detection of one frame a person id.
@@ -189,6 +191,7 @@ class RigIdentity:
         explained: set[int] = {row for row in free if self._on_known_body(sightings[row], held)}
         self._find_second_views([row for row in free if row not in explained], sightings, held, plan)
         self._new_people(frame, [row for row in free if row not in plan.assigned], explained, sightings, held, plan)
+        self._count_surplus(frame)
         self._join_doubles(sightings, held, plan)
         self._learn(frame, sightings, held, plan)
         return plan
@@ -316,7 +319,7 @@ class RigIdentity:
 
     def _find_second_views(self, free: list[int], sightings: list[Sighting], live: LiveFans, plan: IdentityPlan) -> None:
         """Rule 3 for people whom one camera holds: free detections of the other cameras."""
-        views: dict[tuple[int, int], int] = {}
+        views: dict[tuple[int, int], tuple[Float32[ndarray, "4"], int]] = {}
         for person_id, person in self.people.items():
             holders: list[int] = [camera for camera, fans in enumerate(live) if fans.get(person_id) is not None]
             if person.position is not None or len(holders) != 1:
@@ -336,8 +339,11 @@ class RigIdentity:
                 members: list[int] = [rows[i - 1] for i in group.rows if i > 0]
                 for row in members:
                     key: tuple[int, int] = (sightings[row].camera, person_id)
-                    views[key] = self._second_views.get(key, 0) + 1
-                    if len(members) >= 2 or views[key] >= self.config.confirm_ticks:
+                    old = self._second_views.get(key)
+                    box: Float32[ndarray, "4"] = sightings[row].box_xyxy
+                    same_body: bool = old is not None and box_overlap(old[0], box).iou >= 0.3
+                    views[key] = (box, 1 + (old[1] if old is not None and same_body else 0))
+                    if len(members) >= 2 or views[key][1] >= self.config.confirm_ticks:
                         plan.assigned[row] = person_id
         self._second_views = views
 
@@ -387,7 +393,7 @@ class RigIdentity:
                 continue
             person_id: int | None = self._returning(frame, rows, group.position, sightings, live, plan)
             if person_id is None and self._complete:
-                self._count_surplus(frame, {sightings[row].camera for row in rows if row not in explained})
+                self._surplus_here |= {sightings[row].camera for row in rows if row not in explained}
             elif person_id is None:
                 person_id = self._add(frame, group.position)
             if person_id is not None:
@@ -448,7 +454,7 @@ class RigIdentity:
             if self._complete:
                 pending.append((sighting, seen))
                 if seen >= self.config.confirm_ticks:
-                    self._count_surplus(frame, {sighting.camera})
+                    self._surplus_here.add(sighting.camera)
             elif n_cameras == 1 or seen >= self.config.confirm_ticks:
                 plan.assigned[row] = self._add(frame, None)
             else:
@@ -460,13 +466,14 @@ class RigIdentity:
         """Everybody whom the clip is known to show has an id."""
         return self.config.people is not None and len(self.people) >= self.config.people
 
-    def _count_surplus(self, frame: int, cameras: set[int]) -> None:
-        """Remember where people were seen who get no id."""
-        for camera in cameras:
+    def _count_surplus(self, frame: int) -> None:
+        """Remember in which cameras this tick saw people who get no id."""
+        for camera in self._surplus_here:
             if camera in self.surplus:
                 self.surplus[camera].passes += 1
             else:
                 self.surplus[camera] = Surplus(first=frame)
+        self._surplus_here = set()
 
     def _add(self, frame: int, position: Float64[ndarray, "3"] | None) -> int:
         """Start a person."""

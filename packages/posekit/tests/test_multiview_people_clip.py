@@ -8,10 +8,10 @@ import rerun as rr
 from simplecv.segmentation_media import decode_segmentation_png, encode_segmentation_png
 
 from posekit.apis.multiview_people import MultiviewPeopleConfig, main
-from posekit.multiview_people.clip import ClipSource, PeopleClip, check_synchronized, is_person, person_records
+from posekit.multiview_people.clip import ClipSource, PeopleClip, check_synchronized, count_evidence, is_person, person_records
 from posekit.multiview_people.layer import UNSURE, PersonRecord, segmentation_entity
 from posekit.multiview_people.rig_identity import Surplus
-from posekit.multiview_people.rig_tracker import Evidence
+from posekit.multiview_people.rig_tracker import Evidence, Pass
 from posekit.multiview_people.second_look import Doubt
 from posekit.multiview_people.shared_body import SharedBody
 
@@ -139,3 +139,19 @@ def test_a_second_look_renames_single_images_and_marks_frames_in_the_file(tmp_pa
     cells = table.column(f"{segmentation_entity('rig_01/cam_00')}:EncodedSegmentationImage:blob").to_pylist()
     assert [decode_segmentation_png(bytes(cell[0])).tolist() for cell in cells] == [[[1, 0, 0]]] * 2 + [[[0, 1, 0]]] * 2
     assert [cell[0] for cell in table.column(f"{UNSURE}:Scalars:scalars").to_pylist()] == [0.0, 2.0, 2.0, 0.0]
+
+
+def test_the_file_counts_everybody_who_is_unsure() -> None:
+    """Two doubts at once, and two ids on one body that no doubt covers."""
+    source: ClipSource = ClipSource.__new__(ClipSource)
+    clip = PeopleClip(source, range(6), [], {}, {}, np.arange(256, dtype=np.uint8), doubts=[Doubt(0, 2, (0, 1)), Doubt(2, 3, (2, 3))])
+    clip.shared = [SharedBody(camera=0, person=0, extra=4, first=4, last=4)]
+    assert clip.unsure.tolist() == [2, 2, 4, 2, 2, 0]
+
+
+def test_evidence_follows_the_final_ids() -> None:
+    """Person 1 was detected in two cameras; the masks of the second one turned out to be person 0."""
+    passes = [Pass(0, 0, 0, 0.9), Pass(0, 1, 0, 0.9), Pass(0, 0, 1, 0.8), Pass(0, 2, 1, 0.7), Pass(10, 0, 1, None)]
+    evidence = count_evidence(passes, lambda camera, _row, person: 0 if (camera, person) == (2, 1) else person)
+    assert evidence[0].cameras == {0, 1, 2} and evidence[1].cameras == {0}
+    assert (evidence[1].chances, evidence[1].hits, evidence[1].score_sum) == (2, 1, 0.8)
