@@ -231,6 +231,29 @@ def _geodesic_median_so3(mats: Float64[ndarray, "t 3 3"], n_iters: int = 12) -> 
     return rot
 
 
+def _rescale_trunk_intrinsics_square(
+    intrinsics: Float64[ndarray, "c 3 3"],
+    *,
+    grid_hw: tuple[int, int],
+    image_size_wh: Int64[ndarray, "c 2"],
+) -> Float64[ndarray, "c 3 3"]:
+    """Rescale trunk-grid intrinsics to full image pixels and enforce square pixels (``fx == fy``).
+
+    Any predicted ``fx != fy`` after rescaling from the patch-16 trunk grid comes from anisotropic
+    grid rounding rather than camera optics (matching upstream ``dmap``'s ``square_pixels``).
+    """
+    grid_h, grid_w = grid_hw
+    ks_full: Float64[ndarray, "c 3 3"] = intrinsics.copy()
+    sx: Float64[ndarray, "c"] = image_size_wh[:, 0].astype(np.float64) / float(grid_w)
+    sy: Float64[ndarray, "c"] = image_size_wh[:, 1].astype(np.float64) / float(grid_h)
+    ks_full[:, 0, :] *= sx[:, None]
+    ks_full[:, 1, :] *= sy[:, None]
+    f_sq: Float64[ndarray, "c"] = np.sqrt(ks_full[:, 0, 0] * ks_full[:, 1, 1])
+    ks_full[:, 0, 0] = f_sq
+    ks_full[:, 1, 1] = f_sq
+    return ks_full
+
+
 def robust_average_rig(
     world_T_cam_ts: Float64[ndarray, "t c 4 4"],
     intrinsics_ts: Float64[ndarray, "t c 3 3"],
@@ -770,11 +793,11 @@ class DMapRefiner:
                     continue
 
                 grid_h, grid_w = start_t.depth.shape[1:]
-                ks_full: Float64[ndarray, "c 3 3"] = start_t.intrinsics.copy()
-                sx: Float64[ndarray, "c"] = image_size_wh[:, 0].astype(np.float64) / float(grid_w)
-                sy: Float64[ndarray, "c"] = image_size_wh[:, 1].astype(np.float64) / float(grid_h)
-                ks_full[:, 0, :] *= sx[:, None]
-                ks_full[:, 1, :] *= sy[:, None]
+                ks_full: Float64[ndarray, "c 3 3"] = _rescale_trunk_intrinsics_square(
+                    start_t.intrinsics,
+                    grid_hw=(grid_h, grid_w),
+                    image_size_wh=image_size_wh,
+                )
                 lm_poses_all.append(start_t.world_T_cam.copy())
                 lm_ks_all.append(ks_full)
 

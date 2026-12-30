@@ -295,6 +295,21 @@ def test_solve_shared_rig_ba_rejects_disconnected_groups_and_asymmetric_shared_p
         )
 
 
+def test_calibrate_rig_enforces_square_pixels_on_anisotropic_trunk_grid() -> None:
+    """Anisotropic patch-16 trunk grid rescaling must enforce fx == fy == sqrt(fx * fy)."""
+    from monopriors.models.multiview.dmap_refinement import _rescale_trunk_intrinsics_square
+
+    # Simulate 640x480 image resized to a patch-16 trunk grid of 480x368 (aspect 1.3043 vs 1.3333).
+    img_wh = np.array([[640, 480]], dtype=np.int64)
+    k_trunk = np.array([[[280.0, 0.0, 240.0], [0.0, 280.0, 184.0], [0.0, 0.0, 1.0]]], dtype=np.float64)
+    ks_full = _rescale_trunk_intrinsics_square(k_trunk, grid_hw=(368, 480), image_size_wh=img_wh)
+    expected_f = float(np.sqrt((280.0 * 640.0 / 480.0) * (280.0 * 480.0 / 368.0)))
+    assert ks_full[0, 0, 0] == pytest.approx(expected_f)
+    assert ks_full[0, 1, 1] == pytest.approx(expected_f)
+    assert ks_full[0, 0, 2] == pytest.approx(320.0)
+    assert ks_full[0, 1, 2] == pytest.approx(240.0)
+
+
 def test_sample_sync_indices_and_calib_config_validation(tmp_path) -> None:
     assert sample_sync_indices(frame_count=100, num_frames=1, ts_idx=7) == [7]
     indices = sample_sync_indices(frame_count=100, num_frames=15, ts_idx=0)
