@@ -90,6 +90,8 @@ def quality_preset(expected_subjects: int | None = 1) -> PipelinePreset:
             reprompt_alive_on_routine=True,
             transient_hold=True,
             track_stride=1,
+            # SAM 2.1's object pointers carry temporal encodings, which copy frame indices to the device: no graph capture.
+            cuda_graph=False,
         ),
         fitter=FitterConfig(emit_stride=1),
         resize_hw=(720, 1280),
