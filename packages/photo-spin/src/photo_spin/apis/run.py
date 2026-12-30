@@ -67,8 +67,8 @@ class RunConfig:
     """Turn the person in one photo once around. Every part has a switch."""
 
     spin: Annotated[SpinConfig, tyro.conf.arg(name="")]
-    rr_config: RerunTyroConfig = field(default_factory=lambda: RerunTyroConfig(application_id="photo-spin"))
-    """The Rerun viewer or file that shows the run."""
+    rr_config: RerunTyroConfig
+    """The Rerun viewer or file that shows the run. No default: making one opens a viewer, before tyro has read the flags."""
 
 
 def run(config: SpinConfig, models: Models, results: Results, on_stage: OnStage) -> RunResult:
