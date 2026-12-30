@@ -336,8 +336,11 @@ image sizes and a single camera work too. MAMMA uses the same engine with its ow
 
 ```bash
 pixi run -e posekit --frozen posekit-multiview-people --dataset <dataset> --segment <segment> --output-dir <dir>
+# --tracker.identity.people 3 when you know that three people are in view, bystanders included
 # --register puts the layer on the catalog; --rrd <base.rrd> reads a file instead; --cameras, --start and --end choose a part
 pixi run -e posekit --frozen posekit-multiview-people-app        # Gradio: choose a segment, Run, tick the people, Save
+# --catalogs host:port host:port offers more catalogs; any address can be typed on the page. To register a layer on another
+# machine's catalog, that machine must read the file under the same path.
 ```
 
 On a shared GPU, give the app `--gpu-lock <file>`: a run stands in the queue of that `flock` file. Models that no run has
@@ -349,6 +352,7 @@ The `people_masks` layer, on every clock of the videos:
 |---|---|
 | `/world/<camera>/pinhole/pred/multiview_people/segmentation` | `EncodedSegmentationImage` per video frame: 8-bit PNG at video size, 0 = background, `n + 1` = `person_n` |
 | `/world/<camera>/pinhole/pred/multiview_people` | `AnnotationContext`: names and colours |
+| `/world/pred/multiview_people/unsure` | `Scalars` per segmented frame: how many people overlap and may have each other's id |
 | `/world/pred/multiview_people/people/person_NN` | `Points3D`: centre of the body in metres, empty where fewer than two cameras see it; static `frames`, `cameras`, `confidence`, `doubtful` |
 
 A frame that was not segmented (a run over a part, or a camera that is longer than the others) has an empty
@@ -368,14 +372,24 @@ sometimes a real person far away or half hidden (a camera operator scores like a
 the app notes "maybe not a person" and you untick it; the CLI writes it with its mark, or leaves it out with
 `--drop-doubtful`. Motion plays no part, so a person who stands still is not doubtful for that.
 
+**Made for a few people in view** (a home, a studio). Afterwards a second look at the clip puts ids right that moved to
+somebody else where people met: it compares looks, places and speeds (`second_look`), draws no new masks, and takes about
+0.1 s. On ten iPhone clips with two or three people, 6 of 12,568 views have a wrong id. Two things to know:
+
+- **Give the number of people when you know it** (`--tracker.identity.people`, or the box in the app): everybody in view,
+  bystanders and camera crew too. It helps most when people hold each other in a tight clinch. A number that is too low is
+  worse than none: masks go missing, and the app says that it sees more people.
+- **In a crowd the ids are not reliable.** With more than six people at once the second look does nothing and says so.
+
+`/world/pred/multiview_people/unsure` holds one number per frame: how many people overlap there and may have each other's id
+(0 = nobody). The app and the CLI list those frames. They are places worth a look, not a list of the errors: of six frames
+with a wrong id on those clips, two are among them.
+
 Known faults:
 
 - In close contact, a limb can get the other person's id, above all when both wear the same trousers: when one person
   carries the other, the legs of the carrier can go to the carried person. For removing *all* people this does no harm;
   for removing one person, check those frames.
-- Two ids can lie on one body in one camera: the id of a person whom at most one other camera sees also lands on
-  somebody else, and the two flicker over that body, or the wrong one covers it. Seen on the acting people of four of nine
-  clips, for 45 to 130 frames. Look at ids that come up late or in few cameras before you remove one person.
 - Right after a crossing or a lift, a mask can be missing in one camera until a detection finds the person again.
 - A person whom only one camera sees gets a mask 10 frames after they appear (two detections must agree), and none if they
   are gone by then.

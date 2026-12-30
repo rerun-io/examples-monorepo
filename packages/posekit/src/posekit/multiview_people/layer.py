@@ -8,8 +8,8 @@ The contract for a reader (a person remover above all):
 - ``AnnotationContext`` with the people's names and colours on ``<camera>/pinhole/pred/multiview_people``.
 - ``/world/pred/multiview_people/people/person_NN``: ``Points3D`` (centre of the body, metres), a row per frame, empty
   where fewer than two cameras see the person; static ``PersonRecord`` fields beside it.
-- ``/world/pred/multiview_people/unsure``: ``Scalars``, one row per segmented frame: how many people may have each other's id
-  there. 0 = the ids are clear. Whoever removes one person checks the other frames.
+- ``/world/pred/multiview_people/unsure``: ``Scalars``, one row per segmented frame: how many people overlap there and may
+  have each other's id; 0 = nobody. Places worth a look, not a list of the errors.
 
 :func:`select_people` turns an id image into the mask of chosen people. A binary ``people_mask`` (posekit.mask_layer) is
 another contract and another layer.
