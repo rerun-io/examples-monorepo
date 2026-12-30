@@ -1,4 +1,4 @@
-"""Exact BF16 warm Gemma 4 E4B captioner and pinned-host 2-slot async H3 Ref2VA text encoder."""
+"""Warm Gemma 4 E4B captioner (exact BF16, or MXFP8 language layers) and exact BF16 H3 Ref2VA text encoder, streamed from pinned host memory."""
 
 from __future__ import annotations
 
@@ -13,7 +13,14 @@ import torch.nn as nn
 from PIL import Image
 from safetensors import safe_open
 
-from viewnext_rerun.runtime.memory import HostSwap, empty_cache, pin_slots, tensor_slots
+from viewnext_rerun.kernels.quant_blackwell import quantize_linears_to_cpu
+from viewnext_rerun.runtime.memory import (
+    HostSwap,
+    PackedBlockSlabs,
+    clear_error_frames,
+    empty_cache,
+    pack_blocks,
+)
 from viewnext_rerun.runtime.placement import BlockStreamer
 
 
@@ -58,7 +65,7 @@ class FastRef2VAEncoder:
         self._lock: threading.Lock = threading.Lock()
         self._encoder: Any = None
         self._processor: Any = None
-        self._host: dict[int, list[torch.Tensor]] = {}
+        self._host: PackedBlockSlabs | None = None
 
     def ensure_loaded(self) -> None:
         if self._encoder is not None:
@@ -72,9 +79,9 @@ class FastRef2VAEncoder:
             layers: nn.ModuleList = encoder.model.language_model.layers
             encoder.model.language_model.rotary_emb.to(self.device)
             empty_cache()
-            self._host = {i: pin_slots(tensor_slots(layer)) for i, layer in enumerate(layers)}
+            self._host = pack_blocks(layers)
             self._encoder, self._processor = encoder, processor
-            print(f"fast_caption: Ref2VA (bf16, pinned-ephemeral, 50 layers) ready in {time.perf_counter() - t0:.1f} s", flush=True)
+            print(f"fast_caption: Ref2VA (bf16, pinned-slab, 50 layers) ready in {time.perf_counter() - t0:.1f} s", flush=True)
 
     @torch.inference_mode()
     def __call__(self, text: str) -> torch.Tensor:
@@ -116,11 +123,22 @@ def keep_per_layer_embeddings_on_cpu(model: nn.Module, device: torch.device) -> 
     return table
 
 
-class FastGemmaCaptioner:
-    """Warm exact-BF16 Gemma 4 E4B captioner: no audio tower, per-layer table on the CPU, pinned swap to host between captions."""
+def quantize_gemma_mxfp8(model: nn.Module, device: torch.device) -> int:
+    """Quantize 32-aligned linears in Gemma's language layers to MXFP8, leaving embeddings, vision tower, and lm_head in BF16.
 
-    def __init__(self, model_dir: Path, *, device: str = "cuda") -> None:
+    Quantization runs per-linear on `device` and returns the quantized weight to CPU so Gemma stays under ~6.1 GiB VRAM
+    (-3.4 GiB vs BF16) without a load-time spike. Returns the number of linears quantized.
+    """
+    layers: nn.Module = model.get_submodule("model.language_model.layers")
+    return quantize_linears_to_cpu([(parent, name) for parent in layers.modules() for name, _child in parent.named_children()], device)
+
+
+class FastGemmaCaptioner:
+    """Warm Gemma 4 E4B captioner: no audio tower, per-layer table on CPU, optional MXFP8 language layers, pinned swap between captions."""
+
+    def __init__(self, model_dir: Path, *, device: str = "cuda", quantize_mxfp8: bool = False) -> None:
         self.model_dir, self.device = model_dir, torch.device(device)
+        self.quantize_mxfp8: bool = quantize_mxfp8
         self._lock: threading.Lock = threading.Lock()
         self._processor: Any = None
         self._model: Any = None
@@ -139,6 +157,7 @@ class FastGemmaCaptioner:
             model = AutoModelForImageTextToText.from_pretrained(str(self.model_dir), dtype=torch.bfloat16).eval()
             for attr in ("audio_tower", "embed_audio", "audio_projector"):
                 setattr(model.model, attr, None)
+            q_count: int = quantize_gemma_mxfp8(model, self.device) if self.quantize_mxfp8 else 0
             table: nn.Module = keep_per_layer_embeddings_on_cpu(model, self.device)
             swap: HostSwap = HostSwap(
                 model, on_device=lambda _t: True, to_device=lambda t: t.to(self.device, non_blocking=True),
@@ -147,7 +166,8 @@ class FastGemmaCaptioner:
             swap.release()
             # Assigned last: a first release that fails (it pins about 9 GiB) leaves the captioner unloaded, so the next call tries again.
             self._swap, self._model = swap, model
-            print(f"fast_caption: Gemma 4 E4B (bf16) ready in {time.perf_counter() - t0:.1f} s", flush=True)
+            fmt: str = f"mxfp8 {q_count} linears" if q_count else "bf16"
+            print(f"fast_caption: Gemma 4 E4B ({fmt}) ready in {time.perf_counter() - t0:.1f} s", flush=True)
 
     @torch.inference_mode()
     def __call__(self, images: list[Image.Image], *, attempts: int = 3, max_new_tokens: int = 768) -> str:
@@ -155,8 +175,10 @@ class FastGemmaCaptioner:
 
         self.ensure_loaded()
         assert self._swap is not None
-        self._swap.restore()
+        restored: bool = False
         try:
+            self._swap.restore()
+            restored = True
             views: list[Image.Image] = [img.convert("RGB").resize(_short_side(img.size, 384)) for img in images]
             conv = [{"role": "user", "content": [*({"type": "image", "image": v} for v in views), {"type": "text", "text": INSTRUCTION.format(**WORDS)}]}]
             caption: str = ""
@@ -175,8 +197,14 @@ class FastGemmaCaptioner:
                 if caption_problem(caption) is None:
                     break
             return caption
+        except Exception as error:
+            clear_error_frames(error)
+            raise
         finally:
-            self._swap.release()
+            if restored:
+                self._swap.release()
+            else:
+                empty_cache(collect=False)
 
 
 def _short_side(size: tuple[int, int], short: int) -> tuple[int, int]:

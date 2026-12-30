@@ -7,10 +7,22 @@ Novel-view synthesis with [ViewNeXt](https://huggingface.co/spaces/Journey9ni/Vi
   token and the NSFW classifier.
 - **Rerun CLI** (`viewnext-run`): renders a Studio template or your own photos through the service's HTTP API and logs the
   views or video, the camera frustums and the input to Rerun.
-- **Fast route** (`bf16-fast`, the default on GPUs under 90 GiB that run MXFP8): the exact BF16 DiT with the blocks
-  that do not fit streamed from pinned host memory, an MXFP8 video VAE, and the caption models swapped in on demand.
+- **Low-VRAM route** (`bf16-low-vram`, the default on GPUs under 90 GiB that run MXFP8): exact BF16 DiT streamed from
+  contiguous pinned host slabs with phase-exclusive GPU residency (`video_vae`, `MoGe-2`, `token_refiner`, and stream
+  slots stay off the GPU at idle) and in-place MLP and low-VRAM attention. Idle VRAM is 0.8 GiB after a fresh start and
+  0.9 to 1.2 GiB after work; an 8-photo 6 s 768p video with a new caption peaks near 10.3 GiB, and the overall studio
+  worst case is MapAnything with 32 posed views at 17.4 GiB. Set `VIEWNEXT_DIT_ROUTE=mxfp8-low-vram` (opt-in, lossy) for
+  MXFP8 DiT + MXFP8 Gemma (~30 % faster on cached video, ~7.3 GiB on 6 s 768p video, 17.4 GiB on 32-view MapAnything,
+  ~25 GiB more free host RAM; held-out photo RMSE is +1.8 % on the mean and exceeds 6 % on one public scene, and a 480p
+  request with a new caption is about 2 s slower), or `bf16-fast` for the previous resident-block route.
 
 ## Run
+
+**System memory: this app needs about 120 GiB of free RAM.** The low-VRAM routes save GPU memory by keeping the weights in
+system memory, so a small GPU does not mean that a machine with little RAM is enough. After the first new photo or typed
+prompt the app holds about 117 GiB, 105 GiB of it locked; `bf16-fast` needs about the same, and `mxfp8-low-vram` about
+25 GiB less. A machine with less may start and then lose the app at the first new photo. These numbers are read from
+measurements on one machine with 186 GiB; they are not a tested minimum. `viewnext-start` caps the app at 130 GiB.
 
 ```bash
 export VIEWNEXT_MODELS=<weights dir>   # default: packages/viewnext-rerun/data/models; the start tasks download what is missing
@@ -98,8 +110,8 @@ models that need them are off.
 | `VIEWNEXT_DATA` | `data/outputs` | Uploads and rendered outputs |
 | `VIEWNEXT_EXAMPLES` | none | Folder with your own scenes for the example picker (see below) |
 | `VIEWNEXT_PORT` | `7871` | Server port |
-| `VIEWNEXT_DIT_ROUTE` | `auto` | `bf16-fast`, `bf16-offload` (the upstream baseline) or `bf16-resident` (90 GiB or more) |
-| `VIEWNEXT_OFFLOAD_GIB` | `21` | GPU budget for resident DiT blocks on `bf16-fast` and `bf16-offload` |
+| `VIEWNEXT_DIT_ROUTE` | `auto` | `bf16-low-vram` (default < 90 GiB on Blackwell; worst case 17.4 GiB on 32-view MapAnything), `mxfp8-low-vram` (opt-in, lossy; faster video, 17.4 GiB worst case), `bf16-fast`, `bf16-offload` or `bf16-resident` (>= 90 GiB) |
+| `VIEWNEXT_OFFLOAD_GIB` | `0` (`21` on `bf16-fast`/`bf16-offload`) | GPU budget for resident DiT blocks on small-GPU routes |
 | `VIEWNEXT_GEOMETRY` | `dmap` | Model for several photos when a request names none: `dmap`, `loopmap` or `mapanything` |
 | `VIEWNEXT_PRELOAD_CAPTION` | `0` | `1` loads the fast route's caption models at start instead of on the first new photo |
 | `VIEWNEXT_MEMORY_MAX` | `130G` | `MemoryMax` of the app unit (`viewnext-start`) |

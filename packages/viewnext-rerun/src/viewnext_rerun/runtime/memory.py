@@ -6,8 +6,9 @@ import os
 import threading
 import time
 import traceback
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol, TypeAlias, runtime_checkable
 
@@ -20,8 +21,10 @@ GIB: int = 2**30
 COMPLETE: str = "COMPLETE"
 _PIN_ALIGN: int = 256
 _SLAB_BYTES: int = 512 * 2**20
+_BLOCK_ARENA_BYTES: int = 4 * GIB
 _SlotKey: TypeAlias = tuple[int, str, bool]
 _TensorSig: TypeAlias = tuple[int, tuple[int, ...], tuple[int, ...], torch.dtype]
+SlabSlotSpec: TypeAlias = tuple[int, int, tuple[int, ...], torch.dtype]
 
 
 def _next_pow2(n: int) -> int:
@@ -54,6 +57,73 @@ def pack_pinned_tensors(tensors: list[torch.Tensor]) -> list[torch.Tensor]:
         view.copy_(t.detach())
         views.append(view)
     return views
+
+
+@dataclass(frozen=True, slots=True)
+class PackedBlockSlabs:
+    """Identical-layout blocks packed as contiguous per-block slices inside shared pinned host arenas."""
+
+    slab_bytes: int
+    """Byte length of one block's contiguous 1D uint8 slab."""
+    layout: tuple[SlabSlotSpec, ...]
+    """Per-tensor `(offset, nbytes, shape, dtype)` inside a block slab."""
+    slabs: list[torch.Tensor]
+    """One contiguous 1D uint8 pinned host slice per block."""
+    views: list[list[torch.Tensor]]
+    """Per-block tensor views carved out of `slabs`."""
+
+
+def slice_slab_views(slab: torch.Tensor, layout: tuple[SlabSlotSpec, ...]) -> list[torch.Tensor]:
+    """Carve typed tensor views out of a 1D uint8 slab (host or GPU) using `layout`."""
+    views: list[torch.Tensor] = []
+    for offset, nbytes, shape, dtype in layout:
+        if nbytes == 0:
+            views.append(torch.empty(shape, dtype=dtype, device=slab.device))
+        else:
+            views.append(slab[offset : offset + nbytes].view(dtype).view(shape))
+    return views
+
+
+def pack_block_slabs(blocks_tensors: Sequence[list[torch.Tensor]]) -> PackedBlockSlabs:
+    """Pack blocks with identical tensor layouts into contiguous per-block slices of shared pinned arenas.
+
+    Each block gets one contiguous 1D uint8 slice so streaming transfers the whole block in a single
+    `copy_(..., non_blocking=True)` DMA call, while sharing power-of-two arenas avoids per-tensor pinned rounding waste.
+    """
+    first: list[torch.Tensor] = blocks_tensors[0]
+    specs: list[SlabSlotSpec] = []
+    offset: int = 0
+    for tensor in first:
+        nbytes: int = tensor.nbytes
+        specs.append((offset, nbytes, tuple(tensor.shape), tensor.dtype))
+        if nbytes:
+            offset += -(-nbytes // _PIN_ALIGN) * _PIN_ALIGN
+    layout: tuple[SlabSlotSpec, ...] = tuple(specs)
+    slab_bytes: int = offset
+    for block_idx, tensors in enumerate(blocks_tensors[1:], start=1):
+        if len(tensors) != len(first) or any(
+            (t.nbytes, tuple(t.shape), t.dtype) != (s[1], s[2], s[3]) for t, s in zip(tensors, layout, strict=True)
+        ):
+            raise ValueError(f"block {block_idx} tensor layout differs from block 0")
+    arena_cap: int = max(_BLOCK_ARENA_BYTES, _next_pow2(slab_bytes))
+    blocks_per_arena: int = max(1, arena_cap // slab_bytes)
+    pin: bool = torch.cuda.is_available()
+    slabs: list[torch.Tensor] = []
+    views: list[list[torch.Tensor]] = []
+    total_blocks: int = len(blocks_tensors)
+    for start in range(0, total_blocks, blocks_per_arena):
+        count: int = min(blocks_per_arena, total_blocks - start)
+        arena_bytes: int = _next_pow2(count * slab_bytes)
+        arena: torch.Tensor = torch.empty(arena_bytes, dtype=torch.uint8, pin_memory=pin)
+        for local_idx in range(count):
+            slab: torch.Tensor = arena[local_idx * slab_bytes : (local_idx + 1) * slab_bytes]
+            block_views: list[torch.Tensor] = slice_slab_views(slab, layout)
+            for view, src in zip(block_views, blocks_tensors[start + local_idx], strict=True):
+                if src.nbytes:
+                    view.copy_(src.detach())
+            slabs.append(slab)
+            views.append(block_views)
+    return PackedBlockSlabs(slab_bytes=slab_bytes, layout=layout, slabs=slabs, views=views)
 
 
 @runtime_checkable
@@ -343,17 +413,72 @@ class HostSwap:
 
     def restore(self) -> None:
         on_device: dict[_SlotKey, torch.Tensor] = {}
-        for owner, name, is_p, canonical in self.released:
-            if canonical not in on_device:
-                on_device[canonical] = self.to_device(self.host[canonical])
-            point_slot(owner, name, is_p, on_device[canonical])
+        try:
+            for owner, name, is_p, canonical in self.released:
+                if canonical not in on_device:
+                    on_device[canonical] = self.to_device(self.host[canonical])
+                point_slot(owner, name, is_p, on_device[canonical])
+            if any(t.is_cuda for t in on_device.values()):
+                # Copies from pinned memory are asynchronous: wait, so the caller's timing and free-memory readings are true.
+                torch.cuda.synchronize()
+        except BaseException:
+            # A failed load (e.g. CUDA OOM midway) must leave nothing on the device and keep `self.released` intact.
+            for owner, name, is_p, canonical in self.released:
+                point_slot(owner, name, is_p, self.host[canonical])
+            on_device.clear()
+            empty_cache(collect=False)
+            raise
         self.released = []
-        if any(t.is_cuda for t in on_device.values()):
-            # Copies from pinned memory are asynchronous: wait, so the caller's timing and free-memory readings are true.
-            torch.cuda.synchronize()
         if not self.keep_host_copy:
             self.host = {}
             gc.collect()
+
+
+class OnDemandGpu:
+    """Keep a module in packed pinned host memory and move it to the GPU only inside `on_gpu()` blocks."""
+
+    def __init__(
+        self,
+        module: torch.nn.Module,
+        *,
+        device: torch.device | str = "cuda",
+        to_device: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        on_offload: Callable[[], None] | None = None,
+    ) -> None:
+        dev: torch.device = torch.device(device)
+        self._swap: HostSwap = HostSwap(
+            module,
+            on_device=lambda _t: True,
+            to_device=to_device if to_device is not None else (lambda t: t.to(dev, non_blocking=True)),
+            keep_host_copy=True,
+            pack_pinned=True,
+        )
+        self._on_offload: Callable[[], None] | None = on_offload
+        self._depth: int = 0
+        self._swap.release()
+        if self._on_offload is not None:
+            self._on_offload()
+
+    @contextmanager
+    def on_gpu(self) -> Generator[None]:
+        if self._depth == 0:
+            try:
+                self._swap.restore()
+            except BaseException:
+                if self._on_offload is not None:
+                    self._on_offload()
+                empty_cache(collect=False)
+                raise
+        self._depth += 1
+        try:
+            yield
+        finally:
+            self._depth -= 1
+            if self._depth == 0:
+                self._swap.release()
+                if self._on_offload is not None:
+                    self._on_offload()
+                empty_cache(collect=False)
 
 
 class PartialHostSwap:
@@ -392,6 +517,15 @@ def slot_tensor(o: torch.nn.Module, name: str, is_parameter: bool) -> torch.Tens
 
 def module_bytes(module: torch.nn.Module) -> int:
     return sum(t.nbytes for t in [*module.parameters(), *module.buffers()])
+
+
+def pack_blocks(blocks: Iterable[torch.nn.Module]) -> PackedBlockSlabs:
+    """Move the tensors of identical blocks into `pack_block_slabs` slabs and point the blocks at them."""
+    layouts: list[list[tuple[torch.nn.Module, str, bool]]] = [tensor_slots(block) for block in blocks]
+    packed: PackedBlockSlabs = pack_block_slabs([[slot_tensor(*slot) for slot in layout] for layout in layouts])
+    for layout, views in zip(layouts, packed.views, strict=True):
+        point_slots(layout, views)
+    return packed
 
 
 def pin_slots(layout: list[tuple[torch.nn.Module, str, bool]]) -> list[torch.Tensor]:

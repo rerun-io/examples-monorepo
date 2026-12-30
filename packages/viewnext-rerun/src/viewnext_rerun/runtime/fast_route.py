@@ -1,4 +1,4 @@
-"""The `bf16-fast` route: exact BF16 DiT, MXFP8 video VAE decoder, batched image decode and pinned caption swaps."""
+"""What the fast routes share: MXFP8 video VAE decoder, batched image decode, step cache and captions; and `bf16-fast`'s pinned DiT swap."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from viewnext_rerun.kernels.quant_blackwell import quantize_linear
 from viewnext_rerun.kernels.step_cache import install_step_cache
 from viewnext_rerun.runtime.memory import GIB, HostSwap, MemoryManager, PartialHostSwap, slot_tensor, tensor_slots
 
-FastRouteName: TypeAlias = Literal["bf16-fast"]
+FastRouteName: TypeAlias = Literal["bf16-fast", "bf16-low-vram", "mxfp8-low-vram"]
 FAST_ROUTES: tuple[FastRouteName, ...] = get_args(FastRouteName)
 # The VAE decode settings the route was measured with (SSIM >= 0.93, LPIPS <= 0.03 against bf16-offload on four scenes).
 VAE_MAX_BATCH: int = 8
@@ -78,7 +78,7 @@ def patch_batched_image_decode() -> None:
         vae = self.pipe.video_vae
         self.pipe.load_models_to_device(["video_vae"])
         decode_kwargs["tile_overlap"] = VAE_TILE_OVERLAP
-        with getattr(vae, "_decode_timer", contextlib.nullcontext)():
+        with getattr(vae, "_decode_timer", contextlib.nullcontext)(), getattr(vae, "_decode_gpu", contextlib.nullcontext)():
             px = decode_image_latents_batched(vae, torch.cat(captured, dim=2), max_batch=VAE_MAX_BATCH, image_repeat=VAE_IMAGE_REPEAT, image_frame_index=VAE_IMAGE_FRAME, **decode_kwargs)
         self.pipe.load_models_to_device([])
         return list(raw[: len(images)]) + [orig_img(px[i : i + 1], min_value=0, max_value=1) for i in range(px.shape[0])]
@@ -87,11 +87,17 @@ def patch_batched_image_decode() -> None:
     nvs_mod._viewnext_batched_decode_patched = True  # type: ignore[attr-defined]
 
 
-def prepare_fast_vae(pipe: Any, device: torch.device) -> int:
-    """Keep the video VAE resident with an MXFP8 decoder and the fast decode paths. Returns the quantized linear count."""
-    count: int = quantize_vae_decoder(pipe.video_vae, device)
-    install_fast_vae(pipe.video_vae, attention_mode="sage", max_batch=VAE_MAX_BATCH, tile_overlap_override=VAE_TILE_OVERLAP)
+def install_mxfp8_vae(vae: Any, device: torch.device) -> int:
+    """Move the video VAE to `device` with an MXFP8 decoder and the fast decode paths. Returns the quantized linear count."""
+    count: int = quantize_vae_decoder(vae, device)
+    install_fast_vae(vae, attention_mode="sage", max_batch=VAE_MAX_BATCH, tile_overlap_override=VAE_TILE_OVERLAP)
     patch_batched_image_decode()
+    return count
+
+
+def prepare_fast_vae(pipe: Any, device: torch.device) -> int:
+    """`install_mxfp8_vae`, and keep the VAE resident. Returns the quantized linear count."""
+    count: int = install_mxfp8_vae(pipe.video_vae, device)
     patch.object(pipe, "load_models_to_device", lambda _names: None).start()
     return count
 
@@ -146,18 +152,18 @@ def caption_dit_swap(dit: nn.Module, on_device: Callable[[torch.Tensor], bool] =
     return PartialHostSwap(pinned, HostSwap(dit, on_device=on_device), name="dit", min_free_bytes=GEMMA_MIN_FREE_VRAM_BYTES)
 
 
-def adapt_fast_caption(app: Any, models: Path, memory: MemoryManager, *, preload: bool) -> None:
+def adapt_fast_caption(app: Any, models: Path, memory: MemoryManager, *, preload: bool, quantize_gemma_mxfp8: bool = False, encode_beside_dit: bool = True) -> None:
     """Caption with the warm Gemma captioner and the streamed Ref2VA encoder, loaded on the first uncached caption."""
     from viewnext_rerun.runtime.fast_caption import FastGemmaCaptioner, FastRef2VAEncoder
     from viewnext_rerun.runtime.text_encoder import LocalTextEncoder
 
-    cap = FastGemmaCaptioner(models / "gemma-4-E4B-it")
+    cap = FastGemmaCaptioner(models / "gemma-4-E4B-it", quantize_mxfp8=quantize_gemma_mxfp8)
     enc = FastRef2VAEncoder(models / "MiniMax-H3" / "Ref2VA")
     if preload:
         cap.ensure_loaded()
         enc.ensure_loaded()
     embedding = LocalTextEncoder(
         memory=memory, caption=cap, encode=enc, cache_get=app._cache_get, cache_put=app._cache_put,
-        fallback=(app.EMBEDDINGS["scene"], app.DEFAULT_PROMPT), caption_view=app._caption_view, encode_beside_dit=True,
+        fallback=(app.EMBEDDINGS["scene"], app.DEFAULT_PROMPT), caption_view=app._caption_view, encode_beside_dit=encode_beside_dit,
     )
     patch.object(app, "_embedding", embedding).start()

@@ -1,10 +1,11 @@
-"""The Video VAE's MXFP8 pieces: its layers by format, and SwiGLU fused with the quantization of its result.
+"""MXFP8 pieces: the video VAE's layers by format, linears that wait on the CPU, and SwiGLU fused with the quantization of its result.
 
 The format, the layer and the plain quantization kernel are trtkit's (:mod:`trtkit.mxfp8`).
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any, Literal
 
 import torch
@@ -50,3 +51,22 @@ def quantize_linear(linear: nn.Linear, fmt: QuantFormat) -> nn.Module:
     if fmt == "mxfp8":
         return Mxfp8Linear(linear.weight.detach(), linear.bias)
     raise ValueError(f"unsupported quant format: {fmt!r}")
+
+
+@torch.no_grad()
+def quantize_linears_to_cpu(slots: Iterable[tuple[nn.Module, str]], device: torch.device) -> int:
+    """Replace each `(parent, child name)` that is a linear of 32-aligned size by its MXFP8 twin on the CPU; returns how many.
+
+    Each linear is quantized on `device` alone, so the GPU never holds more than one.
+    """
+    count: int = 0
+    try:
+        for parent, name in slots:
+            linear = getattr(parent, name)
+            if isinstance(linear, nn.Linear) and linear.in_features % 32 == 0 and linear.out_features % 32 == 0:
+                setattr(parent, name, Mxfp8Linear(linear.weight.to(device), None if linear.bias is None else linear.bias.to(device)).to("cpu"))
+                count += 1
+    finally:
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+    return count

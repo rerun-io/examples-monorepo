@@ -18,8 +18,10 @@ from viewnext_rerun.runtime.memory import (
     HostSwap,
     MemoryManager,
     ModuleSwap,
+    PackedBlockSlabs,
     PartialHostSwap,
     cgroup_headroom,
+    pack_block_slabs,
     pack_pinned_tensors,
 )
 
@@ -410,3 +412,87 @@ print(anon_mib() - before)
 def test_a_model_that_parks_gives_the_freed_host_memory_back() -> None:
     grown: str = subprocess.run([sys.executable, "-c", FREED_HEAP], check=True, capture_output=True, text=True).stdout
     assert int(grown.splitlines()[-1]) < 60  # of the 230 MiB that were freed
+
+
+def test_pack_block_slabs_packs_each_block_contiguously_in_shared_arenas(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(memory, "_BLOCK_ARENA_BYTES", 8192)
+    torch.manual_seed(0)
+    blocks: list[list[torch.Tensor]] = [
+        [torch.randn(17, 19, dtype=torch.bfloat16), torch.randn(31, dtype=torch.float32), torch.empty(0, 4, dtype=torch.float32)]
+        for _ in range(5)
+    ]
+    packed: PackedBlockSlabs = pack_block_slabs(blocks)
+    assert len(packed.slabs) == 5 and len(packed.views) == 5
+    for orig_list, slab, view_list in zip(blocks, packed.slabs, packed.views, strict=True):
+        assert slab.dtype == torch.uint8 and slab.ndim == 1 and slab.is_contiguous()
+        assert slab.nbytes == packed.slab_bytes
+        for orig, view in zip(orig_list, view_list, strict=True):
+            assert view.dtype == orig.dtype and view.shape == orig.shape
+            assert torch.equal(view, orig)
+            if orig.nbytes:
+                assert view.untyped_storage().data_ptr() == slab.untyped_storage().data_ptr()
+    # Multiple blocks share fewer backing arenas than one per block
+    arenas: set[int] = {s.untyped_storage().data_ptr() for s in packed.slabs}
+    assert len(arenas) < len(blocks)
+
+
+def test_host_swap_restore_rolls_back_moved_tensors_when_load_fails_midway() -> None:
+    module = torch.nn.Sequential(
+        torch.nn.Linear(4, 4, bias=False),
+        torch.nn.Linear(4, 4, bias=False),
+        torch.nn.Linear(4, 4, bias=False),
+    )
+    expected = {k: v.detach().clone() for k, v in module.state_dict().items()}
+    fail: list[bool] = [True]
+    device_ptrs: set[int] = set()
+
+    def to_device(t: torch.Tensor) -> torch.Tensor:
+        if fail[0] and len(device_ptrs) == 2:
+            raise RuntimeError("CUDA out of memory")
+        copy: torch.Tensor = _clone(t)
+        device_ptrs.add(copy.data_ptr())
+        return copy
+
+    swap = HostSwap(module, on_device=lambda _t: True, to_host=_clone, to_device=to_device, keep_host_copy=True)
+    swap.release()
+    host_ptrs: set[int] = {p.data_ptr() for p in module.parameters()}
+
+    with pytest.raises(RuntimeError, match="out of memory"):
+        swap.restore()
+
+    # Every already-moved tensor must be repointed back to its host copy, and swap.released kept intact.
+    assert {p.data_ptr() for p in module.parameters()} == host_ptrs
+    assert len(swap.released) == 3
+
+    fail[0] = False
+    swap.restore()
+    assert all(p.data_ptr() in device_ptrs for p in module.parameters())
+    assert all(torch.equal(v, expected[k]) for k, v in module.state_dict().items())
+
+
+@pytest.mark.integration
+def test_host_swap_restore_oom_leaves_nothing_on_cuda() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA GPU")
+    torch.cuda.empty_cache()
+    spare: int = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()  # an earlier test can leave room in the cache, which the cap allows
+    layer_count: int = 8 + spare // (64 * 2**20)
+    layers = torch.nn.ModuleList([torch.nn.Linear(4096, 4096, bias=False, dtype=torch.float32) for _ in range(layer_count)])  # 64 MiB each
+    swap = HostSwap(layers, on_device=lambda _t: True, to_device=lambda t: t.to("cuda", non_blocking=True), keep_host_copy=True, pack_pinned=True)
+    swap.release()
+    torch.cuda.empty_cache()
+    before: int = torch.cuda.memory_allocated()
+    total: int = torch.cuda.get_device_properties(0).total_memory
+    torch.cuda.set_per_process_memory_fraction((torch.cuda.memory_reserved() + 260 * 2**20) / total)
+    try:
+        with pytest.raises(torch.OutOfMemoryError):
+            swap.restore()
+        assert torch.cuda.memory_allocated() == before
+        assert all(p.device.type == "cpu" for p in layers.parameters())
+    finally:
+        torch.cuda.set_per_process_memory_fraction(1.0)
+    swap.restore()
+    try:
+        assert all(p.is_cuda for p in layers.parameters())
+    finally:
+        swap.release()

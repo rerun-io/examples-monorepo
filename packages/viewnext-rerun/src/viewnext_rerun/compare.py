@@ -75,7 +75,10 @@ def frame_picks(count: int, picks: tuple[int, ...] = SHEET_FRAMES) -> list[int]:
 
 
 def temporal_curve(frames: list[UInt8[np.ndarray, "h w 3"]]) -> Float64[np.ndarray, "t"]:
-    return np.abs(np.diff(np.stack(frames).astype(np.float64), axis=0)).mean(axis=(1, 2, 3))
+    return np.array(
+        [np.abs(frames[i + 1].astype(np.float32) - frames[i].astype(np.float32)).mean() for i in range(len(frames) - 1)],
+        dtype=np.float64,
+    )
 
 
 def read_frames(video: Path) -> list[UInt8[np.ndarray, "h w 3"]]:

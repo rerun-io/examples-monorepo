@@ -41,7 +41,7 @@ from viewnext_rerun.runtime.memory import (
     empty_cache,
 )
 from viewnext_rerun.runtime.multiview import Photo, StudioMultiView
-from viewnext_rerun.runtime.placement import OFFLOAD_BUDGET_BYTES, Route, resolve_route
+from viewnext_rerun.runtime.placement import LOW_VRAM_ROUTES, MXFP8_DIT_AND_CAPTION_ROUTES, OFFLOAD_BUDGET_BYTES, Route, resolve_route
 from viewnext_rerun.runtime.placement import install as install_placement
 from viewnext_rerun.runtime.routes import local_device, localize, smooth_seam_route
 from viewnext_rerun.runtime.safety import without_safety_checker
@@ -76,9 +76,11 @@ class ServeConfig:
         geometry: str = env.get("VIEWNEXT_GEOMETRY", "").strip() or DEFAULT_GEOMETRY
         if geometry not in GEOMETRY_MODELS:
             raise ValueError(f"VIEWNEXT_GEOMETRY must be one of {', '.join(GEOMETRY_MODELS)}, got {geometry!r}")
+        route: Route = resolve_route(env.get("VIEWNEXT_DIT_ROUTE", "auto"), gpu_total_bytes, gpu_capability)
+        default_budget: int = 0 if route in LOW_VRAM_ROUTES else OFFLOAD_BUDGET_BYTES
         return ServeConfig(
-            route=resolve_route(env.get("VIEWNEXT_DIT_ROUTE", "auto"), gpu_total_bytes, gpu_capability),
-            offload_budget_bytes=round(float(gib) * GIB) if gib else OFFLOAD_BUDGET_BYTES,
+            route=route,
+            offload_budget_bytes=round(float(gib) * GIB) if gib else default_budget,
             preload_caption=preload == "1",
             geometry=geometry,
             examples=Path(examples) if (examples := env.get("VIEWNEXT_EXAMPLES", "").strip()) else None,
@@ -149,8 +151,8 @@ def peak_logged(name: str, function: Callable[..., Any]) -> Callable[..., Any]:
     return wrapper
 
 
-def vae_offloaded_on_error(nvs: Any, function: Callable[..., Any]) -> Callable[..., Any]:
-    """On an error, send the VAE back to host memory (it has a host copy only on `bf16-offload`)."""
+def vae_offloaded_on_error(nvs: Any, function: Callable[..., Any], *, release_streamer_after: bool = False) -> Callable[..., Any]:
+    """On an error, send the VAE back to host memory; in low-VRAM mode also release stream slots and cache after every call."""
     import torch
 
     @functools.wraps(function)
@@ -162,6 +164,11 @@ def vae_offloaded_on_error(nvs: Any, function: Callable[..., Any]) -> Callable[.
                 nvs.placement.vae.offload()
             torch.cuda.empty_cache()
             raise
+        finally:
+            if release_streamer_after:
+                if nvs.placement.streamer is not None:
+                    nvs.placement.streamer.release_buffers()
+                torch.cuda.empty_cache()
 
     return wrapper
 
@@ -224,11 +231,11 @@ def install_geometry(app: Any, memory: MemoryManager, default: str, *, parked: b
     install_geometry_routes(app, GeometryModels(default=default, offered=offered))
 
 
-def wrap_gpu_entries(app: Any, memory: MemoryManager, *, offloaded: bool, step_cache_dit: Any | None = None) -> None:
+def wrap_gpu_entries(app: Any, memory: MemoryManager, *, offloaded: bool, step_cache_dit: Any | None = None, release_streamer_after: bool = False) -> None:
     for name, label in (("_render_gpu", "render"), ("_window_gpu", "video window")):
         function: Callable[..., Any] = peak_logged(label, getattr(app, name))
         if offloaded:
-            function = vae_offloaded_on_error(app.NVS, function)
+            function = vae_offloaded_on_error(app.NVS, function, release_streamer_after=release_streamer_after)
         patch.object(app, name, gpu_entry(memory, function, step_cache_dit=step_cache_dit)).start()
 
 
@@ -248,14 +255,27 @@ def adapt_offload(app: Any, models: Path, memory: MemoryManager) -> None:
     wrap_gpu_entries(app, memory, offloaded=True)
 
 
-def adapt_fast(app: Any, models: Path, memory: MemoryManager, *, preload_caption: bool) -> None:
-    """`bf16-fast`: pinned partial DiT swaps, the warm captioner, the step cache and the fast watermark."""
+def adapt_fast(app: Any, models: Path, memory: MemoryManager, route: Route, *, preload_caption: bool) -> None:
+    """`bf16-fast` / `bf16-low-vram` / `mxfp8-low-vram`: pinned swaps, warm captioner, step cache and fast watermark."""
+    import torch
+
     from viewnext_rerun.runtime.fast_postprocess import install_fast_postprocess
 
-    memory.register("dit", caption_dit_swap(app.NVS.pipe.dit))
+    low_vram: bool = route in LOW_VRAM_ROUTES
+    resident: bool = app.NVS.placement.resident_blocks > 0
+    if low_vram:
+        from viewnext_rerun.runtime.low_vram import LowVramDiTSwap, wrap_on_demand_lifter
+
+        wrap_on_demand_lifter(app.LIFTER, torch.device("cuda"))
+        inner = caption_dit_swap(app.NVS.pipe.dit) if resident else None
+        memory.register("dit", LowVramDiTSwap(streamer=app.NVS.placement.streamer, inner=inner))
+    else:
+        memory.register("dit", caption_dit_swap(app.NVS.pipe.dit))
     patch.object(app, "_lift_gpu", holding(memory, "dit", app._lift_gpu)).start()
-    adapt_fast_caption(app, models, memory, preload=preload_caption)
-    wrap_gpu_entries(app, memory, offloaded=True, step_cache_dit=app.NVS.pipe.dit)
+    adapt_fast_caption(
+        app, models, memory, preload=preload_caption, quantize_gemma_mxfp8=route in MXFP8_DIT_AND_CAPTION_ROUTES, encode_beside_dit=not (low_vram and resident)
+    )
+    wrap_gpu_entries(app, memory, offloaded=True, step_cache_dit=app.NVS.pipe.dit, release_streamer_after=low_vram)
     hook_vae_decode_profile(app)
     install_fast_postprocess(app)
 
@@ -289,7 +309,7 @@ def main() -> None:
     elif config.route == "bf16-offload":
         adapt_offload(app, models, memory)
     else:
-        adapt_fast(app, models, memory, preload_caption=config.preload_caption)
+        adapt_fast(app, models, memory, config.route, preload_caption=config.preload_caption)
     install_geometry(app, memory, config.geometry, parked=config.route != "bf16-resident")
     localize(app.app, device=local_device(torch.cuda.get_device_name(0), config.route))
     app.app.router.routes[:0] = [*local_examples, smooth_seam_route()]
