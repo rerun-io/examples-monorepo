@@ -2,22 +2,27 @@
 
 import functools
 import gc
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Literal, TypeAlias, get_args
+from typing import Literal, NamedTuple, TypeAlias, get_args
 
 import cv2
 import numpy as np
 import torch
-from jaxtyping import Float32, UInt8
+from huggingface_hub.errors import GatedRepoError, LocalEntryNotFoundError
+from jaxtyping import Bool, Float32, UInt8
 from minimax_h3.download import h3_files, lora_path, models_dir
 from numpy import ndarray
 from PIL import Image
 from torch import Tensor
 
-from photo_spin.apis.download import BIREFNET, REF2V_TURBO
+from photo_spin.apis.download import BIREFNET, CONTROL, REF2V_TURBO
+from photo_spin.body import BODY_REPO, Body, BodyModel, fit_problem
+from photo_spin.control import Control
 from photo_spin.h3 import H3, OnStage
 from photo_spin.matte import GREY, BiRefNet, CutOut
 from photo_spin.steps import StepName
+from photo_spin.turntable import Stage, Turntable
 
 Orientation: TypeAlias = Literal["auto", "portrait", "landscape"]
 CANVAS_WH: dict[str, tuple[int, int]] = {"portrait": (768, 1344), "landscape": (1344, 768)}
@@ -25,6 +30,10 @@ MARGIN: float = 0.08
 """Free border on each side, as a fraction of the canvas."""
 GPU_NEED_GB: dict[StepName, float] = {"cut_out": 3.0, "video": 19.0, "masks": 3.0, "scene": 12.0}
 """Free GPU memory that each step needs: the measured peak, with some room."""
+FOLLOW_NEED_GB: float = 27.0
+"""The same for a video that follows a 3D body."""
+CONTROL_STRENGTH: float = 0.5
+"""Of the depth and of the skeleton. At 1.0 each, H3 draws a turntable under the person and a dark studio behind."""
 PROMPT: str = (Path(__file__).parent / "prompt.txt").read_text()
 
 
@@ -32,13 +41,13 @@ class GpuBusyError(RuntimeError):
     """Another program holds the GPU."""
 
 
-def require_free_gpu(free_gb: float, todo: list[StepName]) -> None:
-    """Stop with one clear line, before anything is loaded.
+def require_free_gpu(free_gb: float, todo: list[StepName], follow: bool = False) -> None:
+    """Stop with one clear line, before anything is loaded. ``follow``: the video follows a 3D body.
 
     Raises:
         GpuBusyError: If a step of ``todo`` does not fit into ``free_gb``.
     """
-    need: float = max((GPU_NEED_GB[name] for name in todo), default=0.0)
+    need: float = max((FOLLOW_NEED_GB if follow and name == "video" else GPU_NEED_GB[name] for name in todo), default=0.0)
     if free_gb < need:
         raise GpuBusyError(f"The GPU is too full: this run needs {need:.0f} GB and {free_gb:.1f} GB are free. Close other GPU programs and try again.")
 
@@ -54,7 +63,15 @@ def free_gpu_gb() -> float:
     return (torch.cuda.mem_get_info()[0] + torch.cuda.memory_reserved() - torch.cuda.memory_allocated()) / 2**30
 
 
-def place_figure(rgb: UInt8[ndarray, "h w 3"], alpha: Float32[ndarray, "h w"], orientation: Orientation) -> UInt8[ndarray, "ch cw 3"]:
+class Reference(NamedTuple):
+    """What H3 sees of the photo."""
+
+    picture: UInt8[ndarray, "ch cw 3"]
+    person: Bool[ndarray, "ch cw"] | None = None
+    """Where the person is; None without a cut-out."""
+
+
+def place_figure(rgb: UInt8[ndarray, "h w 3"], alpha: Float32[ndarray, "h w"], orientation: Orientation) -> Reference:
     """Put a cut-out person on a plain canvas, with room to turn.
 
     The centre of the matte goes on the vertical middle line, which is where the turn axis will be, and both sides get
@@ -91,7 +108,7 @@ def place_figure(rgb: UInt8[ndarray, "h w 3"], alpha: Float32[ndarray, "h w"], o
         Image.fromarray(premultiplied, "RGBA").transform((width, height), Image.Transform.AFFINE, affine, Image.Resampling.BICUBIC), dtype=np.float32
     )
     canvas: ndarray = warped[..., :3] + np.array(GREY, dtype=np.float32) * (1 - warped[..., 3:] / 255.0)
-    return canvas.round().clip(0, 255).astype(np.uint8)
+    return Reference(canvas.round().clip(0, 255).astype(np.uint8), warped[..., 3] > 128)
 
 
 def fit_photo(photo: UInt8[ndarray, "h w 3"], size: tuple[int, int]) -> UInt8[ndarray, "ch cw 3"]:
@@ -113,7 +130,12 @@ class Models:
     @functools.cached_property
     def h3(self) -> H3:
         """For the video."""
-        return H3(h3_files("ref2va"), lora_path(REF2V_TURBO))
+        return H3(h3_files("ref2va"), lora_path(REF2V_TURBO), lora_path(CONTROL))
+
+    @functools.cached_property
+    def body(self) -> BodyModel:
+        """For the 3D body that the video follows."""
+        return BodyModel()
 
     @property
     def video_model_loaded(self) -> bool:
@@ -127,16 +149,44 @@ def canvas_wh(picture: UInt8[ndarray, "h w 3"], orientation: Orientation) -> tup
     return CANVAS_WH[("landscape" if wide else "portrait") if orientation == "auto" else orientation]
 
 
-def reference_picture(photo: UInt8[ndarray, "h w 3"], cut: CutOut | None, orientation: Orientation) -> UInt8[ndarray, "ch cw 3"]:
+def reference_picture(photo: UInt8[ndarray, "h w 3"], cut: CutOut | None, orientation: Orientation) -> Reference:
     """What H3 sees: the person on grey, or without a cut-out the photo itself."""
     if cut is None:
-        return fit_photo(photo, canvas_wh(photo, orientation))
+        return Reference(fit_photo(photo, canvas_wh(photo, orientation)))
     return place_figure(cut.rgb[0].permute(1, 2, 0).numpy(), cut.alpha[0].numpy().astype(np.float32) / 255.0, orientation)
 
 
-def draw(h3: H3, reference: UInt8[ndarray, "ch cw 3"], seed: int, orientation: Orientation, on_stage: OnStage) -> UInt8[Tensor, "n 3 h w"]:
-    """The turntable video of a :func:`reference_picture`, in RAM."""
-    return h3(reference, PROMPT, seed, canvas_wh(reference, orientation), on_stage)
+def follow_body(models: Models, picture: UInt8[ndarray, "ch cw 3"], person: Bool[ndarray, "ch cw"], on_stage: OnStage) -> list[Control] | str:
+    """The depth and the skeleton of the person's 3D body, turning once, as H3 follows them; or why there is no body to follow."""
+    on_stage("Fitting a 3D body")
+    if not person.any():
+        return "the person in the cut-out is too faint"
+    try:
+        model: BodyModel = models.body
+    except (GatedRepoError, LocalEntryNotFoundError):
+        return f"SAM 3D Body is not here: request access to huggingface.co/{BODY_REPO} and run `hf auth login`"
+    body: Body = model(picture, person)
+    stage: Stage = Stage(body, (picture.shape[1], picture.shape[0]))
+    outline: Bool[ndarray, "ch cw"] = np.isfinite(stage.depth(0.0))
+    problem: str = fit_problem(outline, body.joints_xy, person)
+    if problem:
+        return problem
+    on_stage("Turning the 3D body")
+    film: Turntable = stage.film(stage.floor(outline, person))
+    if not models.video_model_loaded:
+        on_stage("Loading the video model, only for the first video")
+    controls: list[Control] = []
+    for number, video in enumerate(film, start=1):
+        on_stage(f"Encoding the 3D body, {number} of 2")
+        controls.append(Control(models.h3.encode_control(video), CONTROL_STRENGTH))
+    return controls
+
+
+def draw(
+    h3: H3, reference: UInt8[ndarray, "ch cw 3"], seed: int, orientation: Orientation, on_stage: OnStage, controls: Sequence[Control] = ()
+) -> UInt8[Tensor, "n 3 h w"]:
+    """The turntable video of a :func:`reference_picture`, in RAM; it follows ``controls``."""
+    return h3(reference, PROMPT, seed, canvas_wh(reference, orientation), on_stage, controls)
 
 
 def png(cut: CutOut, index: int) -> bytes:

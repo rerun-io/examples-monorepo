@@ -1,6 +1,7 @@
 """MiniMax H3 (:mod:`minimax_h3`) as photo-spin uses it: one reference picture, silence and a prompt in, a video out, in 4 steps."""
 
-from collections.abc import Callable
+import functools
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, TypeAlias
 
@@ -8,16 +9,19 @@ import torch
 from diffusers.models.autoencoders.autoencoder_kl_minimax_h3_audio import AutoencoderKLMiniMaxH3Audio
 from jaxtyping import Float, Float32, UInt8
 from minimax_h3 import model
-from minimax_h3.denoise import Noise, Prompt, denoise
-from minimax_h3.layout import CELL, FPS, audio_latents, audio_length, references, video_length
-from minimax_h3.sampler import Schedule, euler
+from minimax_h3.denoise import SOUND_TIME, VISUAL_TIME, Noise, Prompt, denoise
+from minimax_h3.layout import CELL, FPS, audio_latents, audio_length, references, video_length, video_tokens
+from minimax_h3.sampler import Schedule, Step, euler
 from minimax_h3.weights import H3Files, Lora
 from numpy import ndarray
 from torch import Tensor
 
+from photo_spin.control import Control, ControlBranch, controlled, load_branch
+
 STEPS: int = 4
 VIDEO_SHIFT: float = 6.0
 """Noise shift of the video schedule: the value that the 768p LoRA was trained with (H3's own is 12)."""
+SAMPLER: list[Step] = euler(Schedule.linear(STEPS, VIDEO_SHIFT))
 NUM_FRAMES: int = 124
 
 OnStage: TypeAlias = Callable[[str], None]
@@ -49,11 +53,32 @@ def draw_noise(seed: int, picture: Float[Tensor, "24 1 ph pw"], height: int, wid
 class H3:
     """The loaded models: ``h3(picture, prompt, seed, size, on_stage)`` is a video."""
 
-    def __init__(self, files: H3Files, lora: Path) -> None:
+    def __init__(self, files: H3Files, lora: Path, control: Path) -> None:
+        self.control: Path = control
         self.core: model.H3 = model.H3(files, [Lora(lora)])
         self.silence: Float32[Tensor, "32 2 t"] = silence(files.h3)
 
-    def __call__(self, picture: UInt8[ndarray, "ph pw 3"], prompt: str, seed: int, size: tuple[int, int], on_stage: OnStage) -> UInt8[Tensor, "n 3 h w"]:
+    @functools.cached_property
+    def branch(self) -> ControlBranch:
+        """The control branch, read by the first video that follows a body; without controls it does nothing."""
+        times: list[float] = [time for step in SAMPLER for time in step.times]
+        return load_branch(self.core.transformer, self.control, torch.tensor([*times, VISUAL_TIME, SOUND_TIME]).unique())
+
+    def encode_control(self, video: UInt8[Tensor, "n 3 h w"]) -> Float[Tensor, "rows 96"]:
+        """A control video as :class:`Control` takes it; it has the size of the video to draw."""
+        with self.core.vae.on_gpu():
+            return video_tokens(self.core.vae.encode(video))
+
+    def __call__(
+        self, picture: UInt8[ndarray, "ph pw 3"], prompt: str, seed: int, size: tuple[int, int], on_stage: OnStage, controls: Sequence[Control] = ()
+    ) -> UInt8[Tensor, "n 3 h w"]:
+        """Draw one video on the GPU; with ``controls`` it follows them. The other arguments are those of :meth:`_draw`."""
+        if not controls:
+            return self._draw(picture, prompt, seed, size, on_stage)
+        with controlled(self.branch, controls):
+            return self._draw(picture, prompt, seed, size, on_stage)
+
+    def _draw(self, picture: UInt8[ndarray, "ph pw 3"], prompt: str, seed: int, size: tuple[int, int], on_stage: OnStage) -> UInt8[Tensor, "n 3 h w"]:
         """Draw one video on the GPU; it comes back in RAM.
 
         Args:
@@ -76,7 +101,7 @@ class H3:
             references([seen, self.silence]),
             NUM_FRAMES,
             draw_noise(seed, seen, height // CELL, width // CELL),
-            euler(Schedule.linear(STEPS, VIDEO_SHIFT)),
+            SAMPLER,
             on_step=lambda step, of: on_stage(f"Drawing, step {step} of {of}"),
         )[0]
         on_stage("Decoding the video")
