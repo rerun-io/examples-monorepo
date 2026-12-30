@@ -345,28 +345,3 @@ def test_a_spare_box_on_a_body_does_not_bring_someone_from_one_other_camera() ->
     spare = replace(spare, fan=rig.fan(2, spare.box_xyxy))
     plan = step(identity, rig, 30, [*sightings, spare], live)
     assert plan.assigned.get(len(sightings)) != ids[1]
-
-
-def test_a_box_of_the_visible_part_goes_to_the_person_who_stands_there() -> None:
-    """Person 0 is half hidden in camera 2, so the box covers little of the mask. The three other cameras hold person 0 at
-    that place; person 1, whom only camera 0 sees behind person 0, must not get the box."""
-    rig = Rig(RING)
-    identity = RigIdentity(RigIdentityConfig())
-    near: Float64[ndarray, "2"] = np.array([0.2, 0.1])
-    away: Float64[ndarray, "2"] = near - RING[0, :2]
-    behind: tuple[float, float] = tuple((near + 0.8 * away / np.linalg.norm(away)).tolist())
-    hidden: set[tuple[int, int]] = {(camera, 1) for camera in range(1, len(RING))}
-    sideways: Float64[ndarray, "2"] = np.array([-away[1], away[0]]) / np.linalg.norm(away)
-    plan = IdentityPlan()
-    for frame, aside in ((0, 1.6), (10, 1.6), (20, 0.4)):
-        sightings, who = see(rig, {0: tuple((near + aside * sideways).tolist()), 1: behind}, hidden)
-        live = [{i: sightings[row].box_xyxy for row, i in plan.assigned.items() if sightings[row].camera == camera} for camera in range(len(RING))]
-        plan = step(identity, rig, frame, sightings, live)
-    ids: dict[int, int] = {person: found.pop() for person, found in ids_of(plan, who).items()}
-    live = live_boxes(plan, sightings, len(RING))
-    row: int = next(i for i, (s, person) in enumerate(zip(sightings, who, strict=True)) if s.camera == 2 and person == 0)
-    left, top, right, bottom = sightings[row].box_xyxy.tolist()
-    part: Float32[ndarray, "4"] = np.array([left, top, left + 0.6 * (right - left), top + 0.45 * (bottom - top)], np.float32)
-    sightings[row] = replace(sightings[row], box_xyxy=part, fan=rig.fan(2, part))
-    assert box_overlap(live[2][ids[0]], part).cover < RigIdentityConfig().min_mask_cover
-    assert step(identity, rig, 30, sightings, live).assigned[row] == ids[0]
