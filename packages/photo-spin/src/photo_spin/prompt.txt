@@ -1,0 +1,19 @@
+subject_definitions:
+<Picture 1> is the exact reference for one motionless posed figure, shown full body like a life-size statue. Its identity, face, expression, hairstyle, outfit, shoes, accessories, hand pose and limb positions are those of the picture. If the figure is in the air, it stays in the air at the same height.
+<Audio 1> contains only silence.
+
+summary:
+[reference generation + audio reuse] The figure of <Picture 1> as an isolated cut-out on a flat, evenly lit, plain grey background. The entire figure makes exactly one smooth 360-degree rotation around one vertical axis. Fixed camera and lighting.
+
+retention_analysis:
+<Picture 1>: fully_preserved - same proportions, pose, expression, hair, clothing, materials, accessories and the same flat grey background. Return to the starting orientation.
+<Audio 1>: fully_copy - use only the source silence.
+
+detailed_description:
+[Shot 1] Keep the original framing and focal length throughout. Starting view -> right side -> back view -> left side -> exact return to the starting view, at constant speed. All visible parts, arms, legs, hands and hair included, rotate together as one rigid object. Keep the whole figure inside the frame with clear margin around it, including at the widest profile. The background is the same single flat grey colour in every pixel from edge to edge, exactly as in <Picture 1>; the figure floats in front of it. No walking, falling, landing, blinking, speaking, breathing motion, wind, fabric animation, camera move, reverse turn, zoom, cut, extra objects, logos, or text.
+
+overall_soundscape:
+Silence.
+
+non_diegetic_music:
+N/A

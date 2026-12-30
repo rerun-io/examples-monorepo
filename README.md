@@ -81,6 +81,7 @@ removes that worktree and its `.pixi` directory automatically.
 | [mast3r-slam](packages/mast3r-slam/) | Dense visual SLAM built on MASt3R reconstruction priors. |
 | [monoprior](packages/monoprior/) | Monocular relative depth, metric depth, surface-normal, and calibration tools. |
 | [mv-api](packages/mv-api/) | Full egocentric/exocentric multiview processing for raw HOCap datasets. |
+| [photo-spin](packages/photo-spin/) | One photo of a person to a turntable video with a mask and a camera per frame (MiniMax H3), with a Gradio app. |
 | [posekit](packages/posekit/) | One model API for human perception networks (detect, pose, segment, re-ID, 3D hands and whole-body 3D with SAM 3D Body) over torch/onnx/tensorrt backends. |
 | [prompt-da](packages/prompt-da/) | Prompt Depth Anything depth completion for Polycam captures and ARKitScenes catalog segments. |
 | [pyvrs-viewer](packages/pyvrs-viewer/) | VRS-to-Rerun conversion with compressed video and sensor streams. |
