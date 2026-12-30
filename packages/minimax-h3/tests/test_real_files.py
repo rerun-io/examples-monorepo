@@ -40,7 +40,8 @@ def test_minimax_names_become_exactly_diffusers_names() -> None:
 def test_the_rows_are_in_the_right_order(layer: str) -> None:
     """A wrong order has the same names and shapes; only the values show it."""
     folders: tuple[Path, Path] = (h3_files("fl2va").transformer, h3_files("ref2va").transformer)
-    shells(folders[0])  # skips without the files
+    for folder in folders:
+        shells(folder)  # skips without the files
 
     def read(folder: Path, name: str) -> torch.Tensor:
         with safe_open(folder / read_weight_map(folder)[name], framework="pt") as file:

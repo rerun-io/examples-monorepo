@@ -6,6 +6,7 @@ low rank. 66 GB become 20 GB, which serve every schedule and every LoRA.
 
 import json
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypeAlias
@@ -185,22 +186,25 @@ def prepare_transformer(files: H3Files) -> None:
     # The time path first: the small AdaLN needs it.
     names: list[str] = sorted(shard_of, key=lambda name: not name.startswith("time_embedder."))
     embedder: dict[str, Tensor] = {}
-    shards: dict[str, Any] = {name: safe_open(files.transformer / name, framework="pt", device="cuda") for name in set(shard_of.values())}
-    for source in names:
-        for name, tensor in diffusers_tensors(source, shards[shard_of[source]].get_tensor(source)).items():
-            layer, _, part = name.rpartition(".")
-            if layer.endswith("adaln_proj.linear"):
-                projections.setdefault(layer, {})[part] = tensor
-                reduce(layer)
-            elif part == "weight" and quantized(layer):
-                eight_bit: Mxfp8Linear = Mxfp8Linear(tensor, None)
-                prepared |= {f"{layer}.{key}": value.cpu() for key, value in eight_bit.state_dict().items()}
-            else:
-                prepared[name] = tensor.cpu()
-            if layer.startswith("time_embedder."):
-                embedder[name.removeprefix("time_embedder.")] = tensor.float()
-                if len(embedder) == 4:
-                    basis = time_basis(embedding_of_time(config, embedder)).to(GPU)
+    with ExitStack() as files_open:
+        shards: dict[str, Any] = {
+            name: files_open.enter_context(safe_open(files.transformer / name, framework="pt", device="cuda")) for name in set(shard_of.values())
+        }
+        for source in names:
+            for name, tensor in diffusers_tensors(source, shards[shard_of[source]].get_tensor(source)).items():
+                layer, _, part = name.rpartition(".")
+                if layer.endswith("adaln_proj.linear"):
+                    projections.setdefault(layer, {})[part] = tensor
+                    reduce(layer)
+                elif part == "weight" and quantized(layer):
+                    eight_bit: Mxfp8Linear = Mxfp8Linear(tensor, None)
+                    prepared |= {f"{layer}.{key}": value.cpu() for key, value in eight_bit.state_dict().items()}
+                else:
+                    prepared[name] = tensor.cpu()
+                if layer.startswith("time_embedder."):
+                    embedder[name.removeprefix("time_embedder.")] = tensor.float()
+                    if len(embedder) == 4:
+                        basis = time_basis(embedding_of_time(config, embedder)).to(GPU)
     if projections:
         raise ValueError(f"{files.transformer} is not complete: {len(projections)} AdaLN projections have no weight or no bias")
     files.prepared.parent.mkdir(parents=True, exist_ok=True)
@@ -245,6 +249,7 @@ def load_transformer(files: H3Files, loras: list[Lora]) -> MiniMaxH3Transformer3
     """The transformer in RAM, with its LoRAs; its blocks go to the GPU one at a time. The first call prepares the file."""
     if not is_prepared(files):
         prepare_transformer(files)
+        torch.cuda.empty_cache()
     model: MiniMaxH3Transformer3DModel = transformer_shell(json.loads(files.transformer_config.read_text()))
     model.load_state_dict(load_file(files.prepared), strict=True, assign=True)
     attach_loras(model, loras)

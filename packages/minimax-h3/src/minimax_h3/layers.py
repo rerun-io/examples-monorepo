@@ -59,6 +59,9 @@ class LowRankLinear(torch.nn.Module):
 
     H3's AdaLN projections see only embeddings of a time between 0 and 1. That curve needs 16 directions of 2688, so 0.5 GB
     per block become 7 MB, for any schedule. The error is smaller than that of the original's bf16 arithmetic.
+
+    ``viewnext_rerun.runtime.adaln.LowRankLinear`` is its twin for ViewNeXt's blocks. It is made from a layer and returns the
+    type of its input.
     """
 
     def __init__(self, basis: Float32[Tensor, "in r"], weight: Float32[Tensor, "out r"], bias: Float32[Tensor, "out"]) -> None:

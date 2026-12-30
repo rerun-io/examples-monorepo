@@ -1,13 +1,14 @@
 """H3's video VAE for videos of any length: it works in clips of 17 frames, so only one clip has to be on the GPU."""
 
-from collections.abc import Generator, Iterator
-from contextlib import contextmanager
+from collections.abc import Iterator
+from contextlib import AbstractContextManager
 from typing import Any
 
 import torch
 from diffusers.models.autoencoders.autoencoder_kl_minimax_h3 import AutoencoderKLMiniMaxH3
 from jaxtyping import Float, UInt8
 from torch import Tensor
+from trtkit.on_demand import OnDemandGpu
 
 from minimax_h3.layout import CLIP_FRAMES, CLIP_TOKENS
 
@@ -26,20 +27,15 @@ class VideoVae:
         self.model: Any = model
         config: Any = model.config
         self.device: torch.device = device
+        self._weights: OnDemandGpu = OnDemandGpu(model, device=device)
         self.mean: Float[Tensor, "24 1 1 1"] = torch.tensor(config.latents_mean, device=device)[:, None, None, None]
         self.std: Float[Tensor, "24 1 1 1"] = torch.tensor(config.latents_std, device=device)[:, None, None, None]
         self.pixel_mean: Float[Tensor, "3 1 1"] = torch.tensor([0.485, 0.456, 0.406], device=device)[:, None, None]
         self.pixel_std: Float[Tensor, "3 1 1"] = torch.tensor([0.229, 0.224, 0.225], device=device)[:, None, None]
 
-    @contextmanager
-    def on_gpu(self) -> Generator[None]:
+    def on_gpu(self) -> AbstractContextManager[None]:
         """Keep the VAE on its device for the length of a ``with`` block; outside it waits in RAM."""
-        try:
-            self.model.to(self.device)
-            yield
-        finally:
-            self.model.cpu()
-            torch.cuda.empty_cache()
+        return self._weights.on_gpu()
 
     @torch.no_grad()
     def _encode_clip(self, frames: Tensor) -> Float[Tensor, "24 t h w"]:

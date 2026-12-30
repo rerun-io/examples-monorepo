@@ -25,20 +25,6 @@ def whole(vae: VideoVae, pixels: torch.Tensor) -> torch.Tensor:
     return vae.model.encode(normal.transpose(0, 1)[None], return_dict=False)[0].mode()[0]
 
 
-def test_a_vae_that_does_not_fit_goes_back_to_ram(vae: VideoVae, monkeypatch: pytest.MonkeyPatch) -> None:
-    moves: list[str] = []
-
-    def full(_device: torch.device) -> None:
-        moves.append("to")
-        raise torch.OutOfMemoryError
-
-    monkeypatch.setattr(vae.model, "to", full)
-    monkeypatch.setattr(vae.model, "cpu", lambda: moves.append("cpu"))
-    with pytest.raises(torch.OutOfMemoryError), vae.on_gpu():
-        pass
-    assert moves == ["to", "cpu"]
-
-
 def test_encoding_by_clips_equals_diffusers_encode(vae: VideoVae) -> None:
     latents: torch.Tensor = vae.encode(PIXELS)
     assert latents.shape == (24, 12, 4, 6)

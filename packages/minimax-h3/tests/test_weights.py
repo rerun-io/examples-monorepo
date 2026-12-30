@@ -1,5 +1,6 @@
 """Loading: names and row orders of MiniMax's own files, LoRAs beside 8-bit weights, one AdaLN for every time."""
 
+import json
 from pathlib import Path
 
 import pytest
@@ -7,8 +8,9 @@ import torch
 from safetensors.torch import save_file
 from trtkit.mxfp8 import Mxfp8Linear
 
+from minimax_h3 import weights
 from minimax_h3.layers import LoraLinear, LowRankLinear
-from minimax_h3.weights import FORMAT, H3Files, Lora, diffusers_tensors, is_prepared, read_lora, time_basis
+from minimax_h3.weights import FORMAT, H3Files, Lora, diffusers_tensors, is_prepared, prepare_transformer, read_lora, time_basis
 
 
 def test_minimax_attention_weights_are_split_per_head() -> None:
@@ -116,3 +118,29 @@ def test_the_other_transformer_is_not_taken_for_this_one(tmp_path: Path) -> None
 def test_too_few_directions_are_an_error() -> None:
     with pytest.raises(ValueError, match="directions leave an error"):
         time_basis(lambda times: torch.sin(times[:, None] * torch.arange(1, 65) * 3), rank=4)
+
+
+def test_a_file_that_cannot_be_read_leaves_no_other_file_open(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    still_open: set[str] = set()
+
+    class Shard:
+        def __init__(self, path: Path, **_options: str) -> None:
+            self.name: str = path.name
+            still_open.add(self.name)
+
+        def __enter__(self) -> "Shard":
+            return self
+
+        def __exit__(self, *_error: object) -> None:
+            still_open.discard(self.name)
+
+        def get_tensor(self, _name: str) -> torch.Tensor:
+            assert still_open == {"1.safetensors", "2.safetensors"}
+            raise OSError("the share is gone")
+
+    monkeypatch.setattr(weights, "safe_open", Shard)
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a.weight": "1.safetensors", "b.weight": "2.safetensors"}}))
+    with pytest.raises(OSError, match="share"):
+        prepare_transformer(H3Files("fl2va", tmp_path, tmp_path, tmp_path / "config.json", tmp_path, tmp_path / "prepared.safetensors"))
+    assert not still_open
