@@ -5,7 +5,7 @@ import pytest
 from jaxtyping import Float32
 from numpy import ndarray
 
-from posekit.multiview_people.shared_body import FrameBoxes, SharedBody, find_shared_bodies
+from posekit.multiview_people.shared_body import FrameBoxes, Repairs, SharedBody, find_shared_bodies, plan_repairs
 
 BODY: Float32[ndarray, "4"] = np.array([100, 100, 200, 400], np.float32)
 APART: Float32[ndarray, "4"] = np.array([500, 100, 600, 400], np.float32)
@@ -48,3 +48,31 @@ def test_short_overlaps_are_ignored_and_gaps_are_bridged() -> None:
     assert find_shared_bodies(passing) == []
     flicker: list[FrameBoxes] = [[{1: BODY} | ({3: beside(5)} if f % 4 else {}), {1: BODY}, {1: BODY}, {1: BODY}] for f in range(40)]
     assert find_shared_bodies(flicker) == [SharedBody(camera=0, person=1, extra=3, first=1, last=39)]
+
+
+def test_an_id_of_one_camera_that_mostly_shares_a_body_is_that_person() -> None:
+    """The carried person's head starts a second id; when both people stand again it covers the whole body."""
+    head: Float32[ndarray, "4"] = np.array([100, 100, 150, 160], np.float32)
+    frames: list[FrameBoxes] = [[{1: BODY}, {1: BODY}, {1: BODY, 5: head if f < 40 else beside(5)}] for f in range(100)]
+    repairs: Repairs = plan_repairs(frames)
+    assert repairs == Repairs(joined={5: 1}, moved=[], open=[])
+
+
+def test_a_mask_that_slides_onto_a_passer_by_is_moved_for_those_frames_only() -> None:
+    """A mannequin that two cameras see keeps its id before and elsewhere."""
+    frames: list[FrameBoxes] = [[{2: BODY}, {2: BODY}, {2: BODY, 4: APART if f < 70 else beside(5)}, {4: APART}] for f in range(100)]
+    assert plan_repairs(frames) == Repairs(joined={}, moved=[SharedBody(camera=2, person=2, extra=4, first=70, last=99)], open=[])
+
+
+def test_a_person_whom_three_cameras_once_held_is_never_merged() -> None:
+    """Two real people hug where only one other camera still sees the second one: say so, change nothing."""
+    frames: list[FrameBoxes] = [
+        [{1: BODY, 2: APART if f < 30 else beside(5)}, {1: BODY, 2: APART}, {1: BODY} | ({2: APART} if f < 30 else {}), {1: BODY}] for f in range(60)
+    ]
+    assert plan_repairs(frames) == Repairs(joined={}, moved=[], open=[SharedBody(camera=0, person=1, extra=2, first=30, last=59)])
+
+
+def test_two_figures_without_support_are_left_alone() -> None:
+    """Neither has a place in 3D, so nothing says whose body it is."""
+    frames: list[FrameBoxes] = [[{3: APART if f < 70 else BODY, 4: beside(5)}, {1: BODY}, {1: BODY}] for f in range(100)]
+    assert plan_repairs(frames) == Repairs(joined={}, moved=[], open=[SharedBody(camera=0, person=3, extra=4, first=70, last=99)])

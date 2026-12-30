@@ -85,3 +85,12 @@ def test_two_ids_on_one_body_are_named_with_camera_and_frames() -> None:
     shared = [SharedBody(camera=0, person=1, extra=4, first=90, last=171)]
     clip = PeopleClip(source, range(400, 600), [[]], {}, people, np.arange(256, dtype=np.uint8), shared=shared)
     assert clip.warnings == ["person_04 covers the same body as person_01 in rig_02/cam_00, frames 490 to 571"]
+
+
+def test_a_moved_stretch_changes_only_its_camera_and_frames() -> None:
+    """Person 4 slid onto person 1 in the second camera; elsewhere person 4 stays."""
+    source: ClipSource = ClipSource.__new__(ClipSource)
+    moved = [SharedBody(camera=1, person=1, extra=4, first=2, last=3)]
+    clip = PeopleClip(source, range(5), [[], []], {}, {}, np.arange(256, dtype=np.uint8), moved=moved)
+    assert [int(clip.table_at(1, row)[5]) for row in range(5)] == [5, 5, 2, 2, 5]
+    assert int(clip.table_at(0, 2)[5]) == 5 and int(clip.table_at(1, 2)[2]) == 2

@@ -194,9 +194,9 @@ class RigPeopleTracker:
         plan: IdentityPlan = self.identity.update(self._frames_seen, sightings, fans)
         if self.identity.people and max(self.identity.people) >= MAX_PEOPLE:
             raise ValueError(f"more than {MAX_PEOPLE} people in one clip: an id image holds uint8 ids")
-        self._count_evidence(sightings, live, plan)
         for later, first in plan.joined.items():
-            self.joined = {i: first if to == later else to for i, to in self.joined.items()} | {later: first}
+            self.join(later, first)
+        self._count_evidence(sightings, live, plan)
         for camera, person_id in plan.released:
             self.engine.forget(camera, person_id)
         prompts: list[dict[int, PersonPrompt]] = [{} for _ in frames]
@@ -214,12 +214,15 @@ class RigPeopleTracker:
                 self.engine.forget(camera, later)
         return prompts
 
+    def join(self, later: int, first: int) -> None:
+        """Record that two ids are one person."""
+        self.joined = {i: first if to == later else to for i, to in self.joined.items()} | {later: first}
+        old, kept = self.evidence.pop(later, Evidence()), self.evidence.setdefault(first, Evidence())
+        kept.chances, kept.hits, kept.score_sum = kept.chances + old.chances, kept.hits + old.hits, kept.score_sum + old.score_sum
+        kept.cameras |= old.cameras
+
     def _count_evidence(self, sightings: list[Sighting], live: list[dict[int, Float32[ndarray, "4"]]], plan: IdentityPlan) -> None:
         """Add one detection pass to :attr:`evidence`."""
-        for later, first in plan.joined.items():
-            old, kept = self.evidence.pop(later, Evidence()), self.evidence.setdefault(first, Evidence())
-            kept.chances, kept.hits, kept.score_sum = kept.chances + old.chances, kept.hits + old.hits, kept.score_sum + old.score_sum
-            kept.cameras |= old.cameras
         seen: set[tuple[int, int]] = {(camera, plan.joined.get(i, i)) for camera, boxes in enumerate(live) for i in boxes}
         for row, person_id in plan.assigned.items():
             entry: Evidence = self.evidence.setdefault(person_id, Evidence())

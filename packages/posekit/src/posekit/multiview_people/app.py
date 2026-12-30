@@ -350,7 +350,7 @@ def send_final(recording: rr.RecordingStream, clip: PeopleClip) -> None:
     layer.log_people(recording, [c.name for c in clip.source.cameras], clip.people)
     for camera, name in enumerate(c.name for c in clip.source.cameras):
         changed: list[tuple[int, bytes]] = [
-            (row, new) for row, blob in enumerate(clip.images[camera]) if (new := layer.relabel(blob, clip.table)) is not blob
+            (row, new) for row, blob in enumerate(clip.images[camera]) if (new := layer.relabel(blob, clip.table_at(camera, row))) is not blob
         ]
         times = clip.source.streams[camera].times[clip.frames.start : clip.frames.stop]
         for start in range(0, len(changed), layer.LOG_BATCH):

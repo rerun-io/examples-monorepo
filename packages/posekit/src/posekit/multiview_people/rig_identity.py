@@ -294,6 +294,11 @@ class RigIdentity:
                 return True
         return False
 
+    def _on_undetected_mask(self, sighting: Sighting, sightings: list[Sighting], plan: IdentityPlan) -> bool:
+        """The box lies on a mask that no detection continues: a half-hidden person, of whom the detector sees a part."""
+        detected: set[int] = {i for row, i in plan.assigned.items() if sightings[row].camera == sighting.camera}
+        return any(overlap.iou >= self.config.crowd_iou for i, overlap in sighting.overlaps.items() if i not in detected)
+
     def _find_second_views(self, free: list[int], sightings: list[Sighting], live: LiveFans, plan: IdentityPlan) -> None:
         """Rule 3 for people whom one camera holds: free detections of the other cameras."""
         views: dict[tuple[int, int], int] = {}
@@ -370,7 +375,7 @@ class RigIdentity:
             plan.assigned |= dict.fromkeys(rows, person_id)
         waiting: list[int] = []
         for row in singles:
-            if row in explained:
+            if row in explained or self._on_undetected_mask(sightings[row], sightings, plan):
                 continue
             back = self._returning(frame, [row], None, sightings, live, plan)
             if back is None:

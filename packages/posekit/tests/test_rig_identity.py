@@ -382,3 +382,20 @@ def test_a_body_with_support_from_other_cameras_never_takes_an_id_of_one_camera(
     for frame in (20, 30, 40, 50):
         plan = step(identity, rig, frame, sightings, live)
         assert plan.assigned.get(row) in (None, ids[0]) and set(identity.people) == set(ids.values())
+
+
+def test_a_half_hidden_person_of_one_camera_does_not_get_a_second_id() -> None:
+    """Somebody walks in front: the detector's box covers less than half of the mask, twice in a row."""
+    rig = Rig(RING)
+    identity = RigIdentity(RigIdentityConfig())
+    sightings, _ = see(rig, {0: (0.3, 0.4)}, {(camera, 0) for camera in range(1, len(RING))})
+    live: list[dict[int, Float32[ndarray, "4"]]] = [{} for _ in RING]
+    for frame in (0, 10):
+        plan: IdentityPlan = step(identity, rig, frame, sightings, live)
+        live = live_boxes(plan, sightings, len(RING))
+    x1, y1, x2, y2 = sightings[0].box_xyxy
+    upper: Float32[ndarray, "4"] = np.array([x1, y1, x2, y1 + 0.45 * (y2 - y1)], np.float32)
+    part: Sighting = replace(sightings[0], box_xyxy=upper, fan=rig.fan(0, upper))
+    for frame in (20, 30, 40):
+        step(identity, rig, frame, [part], live)
+    assert list(identity.people) == [0]

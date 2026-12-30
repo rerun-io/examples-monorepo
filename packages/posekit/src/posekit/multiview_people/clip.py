@@ -27,7 +27,7 @@ from torch import Tensor
 from posekit.multiview_people import layer
 from posekit.multiview_people.lens import RigCamera, camera_from_catalog
 from posekit.multiview_people.rig_tracker import Evidence, FramePeople, RigPeopleTracker
-from posekit.multiview_people.shared_body import FrameBoxes, SharedBody, find_shared_bodies
+from posekit.multiview_people.shared_body import FrameBoxes, Repairs, SharedBody, plan_repairs
 
 DECODE_CHUNK: int = 15
 """Frames per camera and decoder call."""
@@ -180,13 +180,23 @@ class PeopleClip:
     """Pixel value of the run -> final pixel value: joined ids are renamed, dropped ones become background."""
     timing: ClipTiming = field(default_factory=ClipTiming)
     """Cost."""
+    moved: list[SharedBody] = field(default_factory=list)
+    """Stretches in which one id slid onto the body of another: those pixels get the other's id."""
     shared: list[SharedBody] = field(default_factory=list)
-    """Where two ids lie on one body: whoever removes one of them has to look at the other."""
+    """Where two ids lie on one body and nothing decides whose it is: whoever removes one of them has to look at the other."""
 
     @property
     def doubtful(self) -> list[int]:
         """The people whose record is doubtful."""
         return [i for i, record in self.people.items() if record.doubtful]
+
+    def table_at(self, camera: int, row: int) -> UInt8[ndarray, "256"]:
+        """Pixel value of the run -> final pixel value, for one image."""
+        table: UInt8[ndarray, "256"] = self.table
+        for s in self.moved:
+            if s.camera == camera and s.first <= row <= s.last:
+                table = np.where(table == s.extra + 1, s.person + 1, table).astype(np.uint8)
+        return table
 
     @property
     def warnings(self) -> list[str]:
@@ -206,14 +216,16 @@ class PeopleClip:
         """Write the ``people_masks`` layer file (atomically), all people or all but some, and return its path."""
         names: list[str] = [c.name for c in self.source.cameras]
         people: dict[int, layer.PersonRecord] = {i: record for i, record in self.people.items() if i not in without}
-        table: UInt8[ndarray, "256"] = np.where(np.isin(self.table, [i + 1 for i in without]), 0, self.table).astype(np.uint8)
+        hidden: list[int] = [i + 1 for i in without]
         with (
             ThreadPoolExecutor(ENCODE_THREADS) as pool,
             atomic_recording(path, application_id="posekit", recording_id=self.source.segment, send_properties=False, optimize=True) as recording,
         ):
             layer.log_people(recording, names, people)
             for camera, name in enumerate(names):
-                blobs: list[bytes] = layer.relabel_all(self.images[camera], table, pool)
+                finals: list[UInt8[ndarray, "256"]] = [self.table_at(camera, row) for row in range(len(self.images[camera]))]
+                tables: list[UInt8[ndarray, "256"]] = [np.where(np.isin(table, hidden), 0, table).astype(np.uint8) for table in finals]
+                blobs: list[bytes] = layer.relabel_all(self.images[camera], tables, pool)
                 for start in range(0, len(blobs), layer.LOG_BATCH):
                     rows = slice(start, start + layer.LOG_BATCH)
                     layer.log_id_images(recording, name, blobs[rows], self.indexes(camera, rows))
@@ -302,6 +314,9 @@ def segment_clip(source: ClipSource, tracker: RigPeopleTracker, *, frames: range
         blobs: list[list[bytes]] = [[blob.result() for blob in camera] for camera in images]
         timing.encode_wait = time.perf_counter() - waited
     timing.total, timing.decode_wait = time.perf_counter() - start, decoded.wait_s
+    repairs: Repairs = plan_repairs([[{tracker.joined.get(i, i): box for i, box in views.items()} for views in cameras] for cameras in boxes])
+    for later, first in repairs.joined.items():
+        tracker.join(later, first)
     for later, first in tracker.joined.items():
         seen.setdefault(first, set()).update(seen.pop(later, set()))
         track: Float32[ndarray, "n 3"] | None = positions.pop(later, None)
@@ -315,8 +330,8 @@ def segment_clip(source: ClipSource, tracker: RigPeopleTracker, *, frames: range
     for value in range(1, 256):
         if table[value] and int(table[value]) - 1 not in people:
             table[value] = 0
-    final: list[FrameBoxes] = [[{int(table[i + 1]) - 1: box for i, box in views.items() if table[i + 1]} for views in cameras] for cameras in boxes]
-    return PeopleClip(source, wanted, blobs, {i: p for i, p in positions.items() if i in people}, people, table, timing, find_shared_bodies(final))
+    moved, shared = ([s for s in stretches if s.person in people and s.extra in people] for stretches in (repairs.moved, repairs.open))
+    return PeopleClip(source, wanted, blobs, {i: p for i, p in positions.items() if i in people}, people, table, timing, moved, shared)
 
 
 def is_person(evidence: Evidence) -> bool:

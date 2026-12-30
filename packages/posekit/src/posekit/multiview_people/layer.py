@@ -137,9 +137,10 @@ def log_records(recording: rr.RecordingStream, people: Mapping[int, PersonRecord
     recording.send_property(LAYER, rr.AnyValues(people=len(people), method=METHOD, encoding="8-bit PNG id image at video size: 0 background, n + 1 = person_n"))
 
 
-def relabel_all(blobs: Sequence[bytes], table: UInt8[ndarray, "256"], pool: ThreadPoolExecutor) -> list[bytes]:
-    """:func:`relabel` for a whole stream."""
-    return list(blobs) if np.array_equal(table, np.arange(256)) else list(pool.map(lambda blob: relabel(blob, table), blobs))
+def relabel_all(blobs: Sequence[bytes], tables: Sequence[UInt8[ndarray, "256"]], pool: ThreadPoolExecutor) -> list[bytes]:
+    """:func:`relabel` for a whole stream, with a table per image."""
+    same: ndarray = np.arange(256)
+    return list(pool.map(lambda blob, table: blob if np.array_equal(table, same) else relabel(blob, table), blobs, tables))
 
 
 def grow_mask(mask: Bool[ndarray, "h w"], radius_px: int) -> Bool[ndarray, "h w"]:

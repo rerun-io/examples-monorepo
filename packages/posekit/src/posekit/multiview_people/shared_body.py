@@ -6,7 +6,7 @@ have masks there, while an id that slid onto somebody else's body is held by one
 
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import combinations
 from typing import TypeAlias
 
@@ -24,6 +24,8 @@ MIN_FRAMES: int = 10
 """Frames two ids must share a body: somebody who walks past a figure shares its place for less."""
 MAX_GAP: int = 12
 """Frames without a shared box inside one stretch; ids on one body flicker."""
+SAME_PERSON: float = 0.5
+"""Part of its life that an id of one camera must share a body with a person to be that person."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,3 +74,47 @@ def find_shared_bodies(frames: Sequence[FrameBoxes]) -> list[SharedBody]:
             person, extra = (b, a) if held_b > held_a else (a, b)
             found.append(SharedBody(camera=camera, person=person, extra=extra, first=stretch[0][0], last=stretch[-1][0]))
     return sorted(found, key=lambda s: (s.first, s.camera, s.extra))
+
+
+@dataclass(slots=True)
+class Repairs:
+    """What to do about ids that share a body."""
+
+    joined: dict[int, int] = field(default_factory=dict)
+    """Ids that are another person all their life: ``{extra id: person id}``."""
+    moved: list[SharedBody] = field(default_factory=list)
+    """Stretches in which the extra id's pixels belong to the person."""
+    open: list[SharedBody] = field(default_factory=list)
+    """Stretches that boxes alone cannot decide: somebody has to look."""
+
+
+def plan_repairs(frames: Sequence[FrameBoxes]) -> Repairs:
+    """Decide what the shared bodies of a clip mean.
+
+    An id that three cameras once held at the same time is a real person and is never changed: people in contact can hide
+    each other from most cameras. Of the others, the id gives way to a person whom three cameras held.
+
+    Args:
+        frames: Mask boxes per frame and camera.
+
+    Returns:
+        The repairs; ids that need none do not appear.
+    """
+    held: dict[int, int] = defaultdict(int)
+    views: dict[int, set[int]] = defaultdict(set)
+    life: dict[int, int] = defaultdict(int)
+    for cameras in frames:
+        for i in {i for boxes in cameras for i in boxes}:
+            holders: list[int] = [camera for camera, boxes in enumerate(cameras) if i in boxes]
+            held[i], life[i] = max(held[i], len(holders)), life[i] + 1
+            views[i].update(holders)
+    repairs = Repairs()
+    for s in find_shared_bodies(frames):
+        if held[s.extra] >= 3 or held[s.person] < 3:
+            repairs.open.append(s)
+        elif len(views[s.extra]) == 1 and s.last - s.first + 1 >= SAME_PERSON * life[s.extra]:
+            repairs.joined[s.extra] = s.person
+        else:
+            repairs.moved.append(s)
+    repairs.moved = [s for s in repairs.moved if s.extra not in repairs.joined]
+    return repairs
