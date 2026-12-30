@@ -66,8 +66,8 @@ def _assert_same_mask(device: str) -> None:
     kept: Bool[ndarray, "num_cams h w"] = edge_free_mask(torch.from_numpy(depth).to(device), torch.from_numpy(K).to(device)).numpy(force=True)
 
     assert 0.02 < (~expected).mean() < 0.5
-    # Angles within float32 rounding of the threshold may fall on either side.
-    assert (kept != expected).mean() <= 1e-4
+    # An angle within float32 rounding of the threshold may fall on either side: one of the 192,000 pixels at most.
+    assert (kept != expected).sum() <= 1
 
 
 def test_mask_equals_loopmaps_numpy_rule() -> None:
