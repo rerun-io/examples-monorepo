@@ -12,16 +12,10 @@ import torch
 import torch.nn as nn
 from PIL import Image
 from safetensors import safe_open
+from trtkit.on_demand import OnDemandGpu, empty_cache
+from trtkit.streaming import BlockStreamer, PackedBlockSlabs, pack_blocks
 
 from viewnext_rerun.kernels.quant_blackwell import quantize_linears_to_cpu
-from viewnext_rerun.runtime.memory import (
-    HostSwap,
-    PackedBlockSlabs,
-    clear_error_frames,
-    empty_cache,
-    pack_blocks,
-)
-from viewnext_rerun.runtime.placement import BlockStreamer
 
 
 def load_ref2va_text_layers_only(ref2va_root: Path, *, num_layers: int = 50) -> tuple[Any, Any]:
@@ -142,7 +136,7 @@ class FastGemmaCaptioner:
         self._lock: threading.Lock = threading.Lock()
         self._processor: Any = None
         self._model: Any = None
-        self._swap: HostSwap | None = None
+        self._weights: OnDemandGpu | None = None
 
     def ensure_loaded(self) -> None:
         if self._model is not None:
@@ -159,13 +153,8 @@ class FastGemmaCaptioner:
                 setattr(model.model, attr, None)
             q_count: int = quantize_gemma_mxfp8(model, self.device) if self.quantize_mxfp8 else 0
             table: nn.Module = keep_per_layer_embeddings_on_cpu(model, self.device)
-            swap: HostSwap = HostSwap(
-                model, on_device=lambda _t: True, to_device=lambda t: t.to(self.device, non_blocking=True),
-                keep_host_copy=True, exclude=(table,), pack_pinned=True,
-            )
-            swap.release()
-            # Assigned last: a first release that fails (it pins about 9 GiB) leaves the captioner unloaded, so the next call tries again.
-            self._swap, self._model = swap, model
+            # Assigned last: a guard that fails (it pins about 9 GiB) leaves the captioner unloaded, so the next call tries again.
+            self._weights, self._model = OnDemandGpu(model, device=self.device, exclude=(table,)), model
             fmt: str = f"mxfp8 {q_count} linears" if q_count else "bf16"
             print(f"fast_caption: Gemma 4 E4B ({fmt}) ready in {time.perf_counter() - t0:.1f} s", flush=True)
 
@@ -174,11 +163,8 @@ class FastGemmaCaptioner:
         from inference.captions import INSTRUCTION, WORDS, caption_problem, revision_instruction
 
         self.ensure_loaded()
-        assert self._swap is not None
-        restored: bool = False
-        try:
-            self._swap.restore()
-            restored = True
+        assert self._weights is not None
+        with self._weights.on_gpu():
             views: list[Image.Image] = [img.convert("RGB").resize(_short_side(img.size, 384)) for img in images]
             conv = [{"role": "user", "content": [*({"type": "image", "image": v} for v in views), {"type": "text", "text": INSTRUCTION.format(**WORDS)}]}]
             caption: str = ""
@@ -197,14 +183,6 @@ class FastGemmaCaptioner:
                 if caption_problem(caption) is None:
                     break
             return caption
-        except Exception as error:
-            clear_error_frames(error)
-            raise
-        finally:
-            if restored:
-                self._swap.release()
-            else:
-                empty_cache(collect=False)
 
 
 def _short_side(size: tuple[int, int], short: int) -> tuple[int, int]:

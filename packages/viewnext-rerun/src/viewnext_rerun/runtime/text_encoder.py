@@ -13,8 +13,9 @@ from typing import TypeAlias
 import torch
 from diffsynth.core import ModelConfig
 from PIL import Image
+from trtkit.on_demand import empty_cache
 
-from viewnext_rerun.runtime.memory import GIB, MemoryManager, empty_cache
+from viewnext_rerun.runtime.memory import GIB, MemoryManager
 
 Embedded: TypeAlias = tuple[torch.Tensor, str]
 BeartypeException: tuple[type[Exception], ...] = (sys.modules["beartype.roar"].BeartypeException,) if "beartype.roar" in sys.modules else ()

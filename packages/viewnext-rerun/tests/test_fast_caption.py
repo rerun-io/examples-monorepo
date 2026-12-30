@@ -6,10 +6,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from trtkit.on_demand import HostSwap, OnDemandGpu
 
 from viewnext_rerun.runtime import fast_caption
 from viewnext_rerun.runtime.fast_route import DIT_RELEASE_FOR_GEMMA_BYTES, adapt_fast_caption, caption_dit_swap, resident_tail_blocks
-from viewnext_rerun.runtime.memory import HostSwap, MemoryManager, PartialHostSwap
+from viewnext_rerun.runtime.memory import MemoryManager, PartialHostSwap
 
 
 class _FakeDiT(torch.nn.Module):
@@ -190,17 +191,15 @@ def test_fast_gemma_captioner_releases_partial_restore_when_load_fails(tmp_path:
         moved.append(copy)
         return copy
 
-    swap = HostSwap(module, on_device=lambda _t: True, to_device=flaky_to_device, keep_host_copy=True)
-    swap.release()
+    weights = OnDemandGpu(module, to_device=flaky_to_device)
     host_ptrs: set[int] = {p.data_ptr() for p in module.parameters()}
 
     cap = fast_caption.FastGemmaCaptioner(tmp_path, device="cpu")
     cap._model = module
-    cap._swap = swap
+    cap._weights = weights
 
     with pytest.raises(RuntimeError, match="out of memory"):
         cap([])
 
     # No tensor may stay pointed at the device copy after a failed restore.
     assert {p.data_ptr() for p in module.parameters()} == host_ptrs
-    assert len(swap.released) == 3

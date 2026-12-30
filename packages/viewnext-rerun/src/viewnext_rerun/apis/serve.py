@@ -24,6 +24,8 @@ from monopriors.models.multiview.multiview_predictor import (
     is_multiview_model_name,
 )
 from starlette.routing import BaseRoute
+from trtkit.on_demand import HostSwap, empty_cache
+from trtkit.streaming import disable_huge_pages
 
 from viewnext_rerun.download import models_dir
 from viewnext_rerun.kernels.attention import UPSTREAM_ATTENTION, install_sdpa
@@ -33,12 +35,9 @@ from viewnext_rerun.runtime.geometry import GeometryModels, LoadedGeometry, Offe
 from viewnext_rerun.runtime.hub import LocalHub
 from viewnext_rerun.runtime.memory import (
     GIB,
-    HostSwap,
     MemoryManager,
     ModuleSwap,
-    disable_huge_pages,
     discrete_gpu_probe,
-    empty_cache,
 )
 from viewnext_rerun.runtime.multiview import Photo, StudioMultiView
 from viewnext_rerun.runtime.placement import LOW_VRAM_ROUTES, MXFP8_DIT_AND_CAPTION_ROUTES, OFFLOAD_BUDGET_BYTES, Route, resolve_route
@@ -160,8 +159,8 @@ def vae_offloaded_on_error(nvs: Any, function: Callable[..., Any], *, release_st
         try:
             return function(*args, **kwargs)
         except Exception:
-            if nvs.placement.vae is not None:
-                nvs.placement.vae.offload()
+            if nvs.placement.offload_vae is not None:
+                nvs.placement.offload_vae()
             torch.cuda.empty_cache()
             raise
         finally:

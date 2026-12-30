@@ -47,7 +47,10 @@ def choose_rank(time_embedder: torch.nn.Module, candidates: tuple[int, ...] = CA
 
 
 class LowRankLinear(torch.nn.Module):
-    """`(W V)(V^T x) + b` in float32, returned in input dtype."""
+    """`(W V)(V^T x) + b` in float32, returned in input dtype.
+
+    `minimax_h3.layers.LowRankLinear` is its twin for H3's own blocks. It is made from tensors, not from a layer, and returns bf16.
+    """
 
     def __init__(self, basis: Float32[torch.Tensor, "i r"], weight: Float32[torch.Tensor, "o r"], bias: Float32[torch.Tensor, "o"]) -> None:
         super().__init__()

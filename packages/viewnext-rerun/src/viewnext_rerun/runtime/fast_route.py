@@ -12,11 +12,13 @@ from unittest.mock import patch
 
 import torch
 import torch.nn as nn
+from trtkit.on_demand import HostSwap
+from trtkit.streaming import slot_tensor, tensor_slots
 
 from viewnext_rerun.kernels.fast_vae import decode_image_latents_batched, install_fast_vae
 from viewnext_rerun.kernels.quant_blackwell import quantize_linear
 from viewnext_rerun.kernels.step_cache import install_step_cache
-from viewnext_rerun.runtime.memory import GIB, HostSwap, MemoryManager, PartialHostSwap, slot_tensor, tensor_slots
+from viewnext_rerun.runtime.memory import GIB, MemoryManager, PartialHostSwap
 
 FastRouteName: TypeAlias = Literal["bf16-fast", "bf16-low-vram", "mxfp8-low-vram"]
 FAST_ROUTES: tuple[FastRouteName, ...] = get_args(FastRouteName)

@@ -5,6 +5,7 @@ import io
 import threading
 import time
 import weakref
+from types import SimpleNamespace
 from typing import ClassVar, Literal
 
 import numpy as np
@@ -127,29 +128,17 @@ def test_a_model_that_cannot_load_is_offered_with_the_reason_and_without_cli_fla
     assert offered_model("dmap", FakeLifter([], gpu.memory), gpu.memory, parked=True).loaded == "It is gated: run `hf auth login`."
 
 
-class FakeVae:
-    def __init__(self) -> None:
-        self.offloaded = 0
-
-    def offload(self) -> None:
-        self.offloaded += 1
-
-
-class FakeNvs:
-    def __init__(self) -> None:
-        self.placement = type("Placement", (), {"vae": FakeVae()})()
-
-
 def test_a_failed_render_puts_the_vae_back_in_host_memory_and_still_raises() -> None:
-    nvs = FakeNvs()
+    offloads: list[int] = []
+    nvs = SimpleNamespace(placement=SimpleNamespace(offload_vae=lambda: offloads.append(1)))
 
     def render() -> None:
         raise RuntimeError("CUDA out of memory")
 
     with pytest.raises(RuntimeError, match="out of memory"):
         vae_offloaded_on_error(nvs, render)()
-    assert nvs.placement.vae.offloaded == 1
-    assert vae_offloaded_on_error(nvs, lambda: "views")() == "views" and nvs.placement.vae.offloaded == 1
+    assert len(offloads) == 1
+    assert vae_offloaded_on_error(nvs, lambda: "views")() == "views" and len(offloads) == 1
 
 
 class FakeDit(nn.Module):
