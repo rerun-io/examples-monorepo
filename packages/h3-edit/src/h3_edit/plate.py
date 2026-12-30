@@ -40,6 +40,8 @@ SAME_COLOUR: float = 0.08
 """Largest difference between the channels' brightness that a light shadow has; at twice this it is another thing."""
 DEEPER: float = 0.25
 """What a deep shadow adds to it, per lost brightness: there the light comes from other sides."""
+SAME_DETAIL: float = 0.7
+"""Correlation of the fine detail of plate and frame from which the camera stands still. 14 real clips: 0.91 and more, or 0.46 and less."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,18 +211,24 @@ def fill_from_plate(
     return torch.stack(filled), holes & ~plate.seen
 
 
+def _fine(picture: UInt8[Tensor, "3 h w"]) -> Float[Tensor, "h w"]:
+    """The grey picture less its blur."""
+    grey: Float[Tensor, "1 1 h w"] = picture.float().mean(dim=0)[None, None]
+    return (grey - torch.nn.functional.avg_pool2d(torch.nn.functional.pad(grey, (2, 2, 2, 2), mode="replicate"), 5, 1))[0, 0]
+
+
 def is_fixed(video: UInt8[Tensor, "n 3 h w"], person: Bool[Tensor, "n h w"]) -> bool:
-    """Whether the camera stands still: every sampled frame fits the plate best without a shift."""
+    """Whether the camera stands still: the median of the frames then shows the fine detail of each of them, else it is a blur.
+
+    A clip that is too dark or too noisy to tell counts as moving, where H3 draws and nothing relies on the plate.
+    """
     chosen: list[int] = torch.linspace(0, len(video) - 1, min(len(video), 12)).round().long().tolist()
     plate: Plate = _median(video[chosen], ~grown(person[chosen], GROW))
-    picture: Float[Tensor, "1 h w"] = plate.picture.float().mean(dim=0, keepdim=True) / 255
-    good: int = 0
+    of_plate: Float[Tensor, "h w"] = _fine(plate.picture)
+    most: float = 3 * float(of_plate[plate.seen].abs().mean()) if plate.seen.any() else 0.0  # so that the edge of a shadow does not outweigh the scene
+    likeness: list[float] = []
     for index in chosen:
-        grey: Float[Tensor, "1 h w"] = video[index].float().mean(dim=0, keepdim=True) / 255
         fair: Bool[Tensor, "h w"] = ~grown(person[index : index + 1], GROW)[0] & plate.seen
-        fair[:2], fair[-2:], fair[:, :2], fair[:, -2:] = False, False, False, False
-        gain: Tensor = (grey[0][fair].mean() / picture[0][fair].mean().clamp_min(1e-6)) if fair.any() else torch.tensor(1.0)
-        shifts: list[tuple[int, int]] = [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)]
-        errors: list[float] = [float((torch.roll(picture, shift, dims=(1, 2))[0] * gain - grey[0])[fair].abs().mean()) for shift in shifts]
-        good += errors[0] == min(errors)
-    return good >= 0.9 * len(chosen)
+        ours, theirs = of_plate[fair].clamp(-most, most), _fine(video[index])[fair].clamp(-most, most)
+        likeness.append(float(ours @ theirs / (ours.norm() * theirs.norm()).clamp_min(1e-6)))
+    return sorted(likeness)[len(likeness) // 2] > SAME_DETAIL

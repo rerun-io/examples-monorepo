@@ -171,6 +171,22 @@ def test_a_moving_camera_is_noticed(room: UInt8[Tensor, "3 h w"]) -> None:
     assert not is_fixed(moving, person)
 
 
+@pytest.mark.parametrize("speed", [1, 4, 12])
+def test_a_camera_that_pans_over_a_detailed_scene_is_not_fixed(speed: int) -> None:
+    """The median of such a clip is a blur, and no small shift makes a blur fit better."""
+    scene: UInt8[Tensor, "3 h wide"] = (torch.rand(3, 96, 900, generator=torch.Generator().manual_seed(0)) * 120 + 60).byte()
+    scene = torch.nn.functional.avg_pool2d(scene[None].float(), 3, 1, 1)[0].byte()
+    video: UInt8[Tensor, "n 3 h w"] = torch.stack([scene[:, :, speed * index : speed * index + 128] for index in range(60)])
+    assert not is_fixed(video, torch.zeros(60, 96, 128, dtype=torch.bool))
+
+
+def test_a_fixed_camera_may_be_noisy_and_change_its_exposure(room: UInt8[Tensor, "3 h w"]) -> None:
+    draw: torch.Generator = torch.Generator().manual_seed(0)
+    scene: Float[Tensor, "3 h w"] = room.float() + 40 * (torch.nn.functional.avg_pool2d(torch.rand(1, 3, 96, 128, generator=draw), 3, 1, 1)[0] - 0.5)
+    frames: list[Tensor] = [scene * (0.8 + 0.01 * index) + 2 * torch.randn(3, 96, 128, generator=draw) for index in range(30)]
+    assert is_fixed(torch.stack(frames).clamp(0, 255).byte(), torch.zeros(30, 96, 128, dtype=torch.bool))
+
+
 def test_a_person_to_keep_is_not_touched(room: UInt8[Tensor, "3 h w"]) -> None:
     video, person, _ = walk(room)
     keep: Bool[Tensor, "n h w"] = torch.zeros_like(person)
