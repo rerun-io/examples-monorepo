@@ -250,6 +250,8 @@ def test_the_page_offers_the_configured_catalogs_and_takes_others() -> None:
 
 def test_the_page_has_one_streaming_viewer_and_stop_is_not_queued() -> None:
     demo = app.build(app.Config())
+    (number,) = [block for block in demo.blocks.values() if isinstance(block, gr.Number)]
+    assert number.value == 0 and number.preprocess(0) == 0  # the browser sends an empty box as 0, and Gradio must not refuse it
     viewers: list[Rerun] = [block for block in demo.blocks.values() if isinstance(block, Rerun)]
     assert len(viewers) == 1 and viewers[0].streaming
     events = {function.name: function for function in demo.fns.values()}
@@ -298,7 +300,7 @@ def test_a_run_leaves_no_clip_in_the_tracker(monkeypatch: pytest.MonkeyPatch, cl
     assert tracker.resets == 1
 
 
-@pytest.mark.parametrize(("typed", "known"), [(None, None), (3, 3)])
+@pytest.mark.parametrize(("typed", "known"), [(None, None), (0, None), (3, 3)])
 def test_the_number_of_people_reaches_the_run(monkeypatch: pytest.MonkeyPatch, clip: PeopleClip, typed: int | None, known: int | None) -> None:
     quick = QuickRun(clip)
     monkeypatch.setattr(app, "segment_live", quick)
@@ -306,8 +308,8 @@ def test_the_number_of_people_reaches_the_run(monkeypatch: pytest.MonkeyPatch, c
     assert quick.seen[0].people == known
 
 
-def test_a_number_below_one_is_refused() -> None:
-    (step,) = list(app.run_app("rerun+http://nowhere:1", "data", "clip", ["rig_01/cam_00"], 0, app.Config(), page("mine")))
+def test_a_negative_number_is_refused() -> None:
+    (step,) = list(app.run_app("rerun+http://nowhere:1", "data", "clip", ["rig_01/cam_00"], -1, app.Config(), page("mine")))
     assert "1 or more" in str(step[1])
 
 

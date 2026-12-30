@@ -422,13 +422,13 @@ def run_app(
     if not dataset or not segment or not cameras:
         yield None, "Choose a dataset, a segment and at least one camera first.", skip, skip, skip
         return
-    if count is not None and count < 1:
-        yield None, "The number of people must be 1 or more, or empty.", skip, skip, skip
+    if count is not None and count < 0:
+        yield None, "The number of people must be 1 or more, or 0 when you do not know it.", skip, skip, skip
         return
     stop: threading.Event = threading.Event()
     SLOT.stops.add((request.session_hash, stop))
     try:
-        yield from _run_in_turn(RunRequest(catalog_address(url), dataset, segment, tuple(cameras), count), config, stop)
+        yield from _run_in_turn(RunRequest(catalog_address(url), dataset, segment, tuple(cameras), count or None), config, stop)
     finally:
         stop.set()  # a closed page ends this generator: its worker stops at the next frame and frees the slot
         SLOT.stops.discard((request.session_hash, stop))
@@ -599,7 +599,7 @@ def build(config: Config) -> gr.Blocks:
                         segment: gr.Dropdown = gr.Dropdown(label="Segment", choices=[], filterable=True)
                         cameras: gr.CheckboxGroup = gr.CheckboxGroup(label="Cameras", choices=[])
                         count: gr.Number = gr.Number(
-                            label="People in view, bystanders and camera crew included (empty = find out)", value=None, precision=0, minimum=1
+                            label="People in view, bystanders and camera crew included (0 = find out)", value=0, precision=0
                         )
                     with gr.Tab("People", id="outputs"):
                         summary: gr.Markdown = gr.Markdown("No run yet.", elem_id="run-summary")
