@@ -1,6 +1,10 @@
 """Block streaming: packed pinned memory, a streamer that survives failures at any step, and whole models that leave the GPU."""
 
 import gc
+import re
+import subprocess
+import sys
+import weakref
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
@@ -15,7 +19,17 @@ from torch import Tensor
 
 from trtkit import streaming
 from trtkit.mxfp8 import Mxfp8Linear
-from trtkit.streaming import BlockStreamer, PackedBlockSlabs, pack_block_slabs, pack_blocks, pack_pinned_tensors, release_pinned, stream_model
+from trtkit.streaming import (
+    BlockStreamer,
+    PackedBlockSlabs,
+    pack_block_slabs,
+    pack_blocks,
+    pack_pinned_tensors,
+    release_pinned,
+    slot_tensor,
+    stream_model,
+    tensor_slots,
+)
 
 
 def test_pack_pinned_tensors_keeps_order_values_and_dtypes_in_few_buffers(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -303,6 +317,29 @@ def test_a_streamer_that_cannot_start_leaves_nothing_behind_and_works_next_time(
         assert all(not parameter.is_cuda for parameter in blocks.parameters())
 
 
+def test_packing_blocks_gives_each_blocks_old_memory_back_before_the_next_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A model of 50 GB must not need 100 GB of RAM while it loads: parameters and buffers of a packed block are free at once."""
+    monkeypatch.setattr(streaming, "_BLOCK_ARENA_BYTES", 1)  # an arena per block
+    blocks: list[torch.nn.Module] = [torch.nn.BatchNorm1d(64) for _ in range(4)]
+    old: list[weakref.ref[torch.UntypedStorage]] = [weakref.ref(slot_tensor(*slot).untyped_storage()) for block in blocks for slot in tensor_slots(block)]
+    per_block: int = len(old) // len(blocks)
+    alive: list[int] = []
+    real_empty: Callable[..., Tensor] = torch.empty
+
+    def empty(*args: Any, **kwargs: Any) -> Tensor:
+        alive.append(sum(ref() is not None for ref in old) // per_block)
+        return real_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", empty)
+    pack_blocks(blocks)
+    assert alive == [4, 3, 2, 1]
+
+
+def test_blocks_without_tensors_are_refused() -> None:
+    with pytest.raises(ValueError, match="no tensors"):
+        pack_blocks([torch.nn.Identity(), torch.nn.Identity()])
+
+
 @pytest.mark.parametrize("stopped_at", [0, 1, 3])
 def test_a_streamer_that_is_stopped_while_it_takes_hold_of_the_blocks_lets_go_of_them(monkeypatch: pytest.MonkeyPatch, stopped_at: int) -> None:
     """The text encoder makes a streamer per caption on layers that stay loaded: a hook left on them would run in the next one."""
@@ -402,6 +439,31 @@ def test_a_streamed_model_works_after_ctrl_c() -> None:
     assert torch.cuda.memory_allocated() == before
 
 
+@pytest.mark.integration
+def test_the_call_after_ctrl_c_holds_the_other_weights_once() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA GPU")
+    blocks = torch.nn.ModuleList([torch.nn.Linear(8, 8) for _ in range(2)])
+    model: torch.nn.Module = torch.nn.Sequential(torch.nn.Linear(4096, 4096, bias=False), blocks)
+    big: int = 4096 * 4096 * 4
+    model.forward = lambda x, stop=False: blocks[1](blocks[0](interrupt(x, stop)))  # type: ignore[method-assign]
+
+    def interrupt(x: Tensor, stop: bool) -> Tensor:
+        if stop:
+            raise KeyboardInterrupt
+        return x
+
+    stream_model(model, blocks)
+    x: Tensor = torch.ones(1, 8, device="cuda")
+    x @ x.T  # cuBLAS takes 32 MiB with the first product and keeps them
+    before: int = torch.cuda.memory_allocated()
+    with pytest.raises(KeyboardInterrupt):
+        model(x, stop=True)
+    torch.cuda.reset_peak_memory_stats()
+    model(x)
+    assert torch.cuda.max_memory_allocated() - before < 1.5 * big
+
+
 @pytest.mark.parametrize("allocations", [0, 1])
 def test_a_model_that_does_not_fit_into_ram_keeps_no_hooks(monkeypatch: pytest.MonkeyPatch, allocations: int) -> None:
     model: torch.nn.Module = torch.nn.Module()
@@ -439,3 +501,10 @@ def test_a_dropped_model_gives_its_pinned_memory_back() -> None:
     model = None
     release_pinned()
     assert pinned_kib() - before < 1024
+
+
+def test_a_process_that_asks_gets_no_transparent_huge_pages() -> None:
+    """In a child process, because the setting stays for the life of a process."""
+    code: str = "from trtkit.streaming import disable_huge_pages; disable_huge_pages(); print(open('/proc/self/status').read())"
+    status: str = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
+    assert re.search(r"^THP_enabled:\s+0$", status, re.MULTILINE)

@@ -1,8 +1,11 @@
 """Route choice and the bf16-offload streaming plan (pure parts; the golden test runs the GPU parts)."""
 
-import pytest
+from types import SimpleNamespace
 
-from viewnext_rerun.runtime.placement import GIB, SMALL_GPU_ROUTE, plan_streaming, resolve_route
+import pytest
+import torch
+
+from viewnext_rerun.runtime.placement import GIB, SMALL_GPU_ROUTE, attach_vae_host_copy, plan_streaming, resolve_route
 
 BLACKWELL, ADA = (12, 0), (8, 9)
 
@@ -71,3 +74,19 @@ def test_an_odd_block_count_that_cannot_stream_in_whole_slot_cycles_raises_not_a
 def test_plan_streaming_allows_zero_resident_blocks_when_only_slots_fit() -> None:
     plan = plan_streaming(num_blocks=6, block_bytes=10, other_bytes=5, budget_bytes=25, slots=2)
     assert plan.resident == () and plan.streamed == (0, 1, 2, 3, 4, 5) and plan.gpu_bytes == 25
+
+
+def test_the_vae_waits_in_host_memory_and_drops_its_cached_weights_when_another_model_runs() -> None:
+    vae = torch.nn.Conv2d(2, 2, 1)
+    expected: torch.Tensor = vae.weight.detach().clone()
+    loads: list[object] = []
+    pipe = SimpleNamespace(load_models_to_device=loads.append)
+    offload = attach_vae_host_copy(pipe, vae, torch.device("cpu"))
+    waiting: int = vae.weight.data_ptr()
+
+    pipe.load_models_to_device(["video_vae"])
+    vae.__dict__["_frame_weight"] = torch.zeros(1)
+    pipe.load_models_to_device(["dit"])
+    assert "_frame_weight" not in vae.__dict__ and vae.weight.data_ptr() == waiting
+    offload()  # a failed run may ask again
+    assert torch.equal(vae.weight, expected) and loads == [["video_vae"], ["dit"]]

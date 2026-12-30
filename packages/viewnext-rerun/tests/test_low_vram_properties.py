@@ -12,14 +12,13 @@ from hypothesis import example, given
 from hypothesis import strategies as st
 from jaxtyping import Float, Float32, Int32
 from torch import Tensor
+from trtkit.on_demand import HostSwap, OnDemandGpu
 from trtkit.streaming import slot_tensor, tensor_slots
 
 from viewnext_rerun.runtime.fast_caption import FastGemmaCaptioner
 from viewnext_rerun.runtime.low_vram import install_low_vram_attention, install_low_vram_mlp
 from viewnext_rerun.runtime.memory import (
-    HostSwap,
     MemoryManager,
-    OnDemandGpu,
     PartialHostSwap,
 )
 
@@ -347,8 +346,7 @@ def test_a_caption_that_fails_leaves_no_weights_on_the_gpu(shape: tuple[int, boo
 
     captioner: FastGemmaCaptioner = FastGemmaCaptioner(Path("unused"), device="cpu")
     captioner._processor, captioner._model = Processor(), Model()
-    captioner._swap = HostSwap(weights.module, on_device=lambda _t: True, to_device=weights.gpu, keep_host_copy=True, pack_pinned=True)
-    captioner._swap.release()
+    captioner._weights = OnDemandGpu(weights.module, to_device=weights.gpu)
     for fails_after, generate_fails[0] in [*captions, (None, False)]:
         weights.gpu.fail_after(fails_after)
         if generate_fails[0] or (fails_after is not None and fails_after < weights.copies):

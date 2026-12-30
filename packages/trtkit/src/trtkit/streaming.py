@@ -7,9 +7,11 @@ diffusers has the same as ``apply_group_offloading(use_stream=True)``, but in 0.
 have arrived.
 """
 
+import ctypes
 import functools
 import gc
-from collections.abc import Iterable, Sequence
+import os
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import TypeAlias
 
@@ -104,11 +106,16 @@ def slice_slab_views(slab: torch.Tensor, layout: tuple[SlabSlotSpec, ...]) -> li
     return views
 
 
-def pack_block_slabs(blocks_tensors: Sequence[list[torch.Tensor]]) -> PackedBlockSlabs:
+def pack_block_slabs(blocks_tensors: Sequence[list[torch.Tensor]], packed: Callable[[int, list[torch.Tensor]], None] | None = None) -> PackedBlockSlabs:
     """Pack blocks with identical tensor layouts into contiguous per-block slices of shared pinned arenas.
 
     Each block gets one contiguous 1D uint8 slice so streaming transfers the whole block in a single
     `copy_(..., non_blocking=True)` DMA call, while sharing power-of-two arenas avoids per-tensor pinned rounding waste.
+
+    `packed(index, views)` is called right after each block's copy, so that its owner can let go of the source before the next arena.
+
+    Raises:
+        ValueError: If the layouts differ, or the blocks have no tensors.
     """
     first: list[torch.Tensor] = blocks_tensors[0]
     specs: list[SlabSlotSpec] = []
@@ -125,6 +132,8 @@ def pack_block_slabs(blocks_tensors: Sequence[list[torch.Tensor]]) -> PackedBloc
             (t.nbytes, tuple(t.shape), t.dtype) != (s[1], s[2], s[3]) for t, s in zip(tensors, layout, strict=True)
         ):
             raise ValueError(f"block {block_idx} tensor layout differs from block 0")
+    if not slab_bytes:
+        raise ValueError("the blocks have no tensors to pack")
     arena_cap: int = max(_BLOCK_ARENA_BYTES, _next_pow2(slab_bytes))
     blocks_per_arena: int = max(1, arena_cap // slab_bytes)
     pin: bool = torch.cuda.is_available()
@@ -141,18 +150,27 @@ def pack_block_slabs(blocks_tensors: Sequence[list[torch.Tensor]]) -> PackedBloc
             for view, src in zip(block_views, blocks_tensors[start + local_idx], strict=True):
                 if src.nbytes:
                     view.copy_(src.detach())
+                del src
             slabs.append(slab)
             views.append(block_views)
+            if packed is not None:
+                packed(start + local_idx, block_views)
     return PackedBlockSlabs(slab_bytes=slab_bytes, layout=layout, slabs=slabs, views=views)
 
 
 def pack_blocks(blocks: Iterable[torch.nn.Module]) -> PackedBlockSlabs:
-    """Move the tensors of identical blocks into `pack_block_slabs` slabs and point the blocks at them."""
+    """Move the tensors of identical blocks into `pack_block_slabs` slabs and point the blocks at them, one block after the other.
+
+    A model never needs its size twice in RAM: only the arena that is being filled exists beside the old tensors.
+    """
     layouts: list[list[tuple[torch.nn.Module, str, bool]]] = [tensor_slots(block) for block in blocks]
-    packed: PackedBlockSlabs = pack_block_slabs([[slot_tensor(*slot) for slot in layout] for layout in layouts])
-    for layout, views in zip(layouts, packed.views, strict=True):
-        point_slots(layout, views)
-    return packed
+    sources: list[list[torch.Tensor]] = [[slot_tensor(*slot) for slot in layout] for layout in layouts]
+
+    def let_go(index: int, views: list[torch.Tensor]) -> None:
+        point_slots(layouts[index], views)
+        sources[index].clear()
+
+    return pack_block_slabs(sources, let_go)
 
 
 class BlockStreamer:
@@ -285,7 +303,7 @@ def stream_model(owner: torch.nn.Module, blocks: torch.nn.ModuleList) -> None:
     point_slots(rest, host)
 
     def enter(_owner: torch.nn.Module, _args: tuple) -> None:
-        streamer.release_buffers()  # a call that Ctrl-C ended left them: PyTorch then skips `leave`
+        leave(owner, (), None)  # a call that Ctrl-C ended left its weights on the GPU: PyTorch then skips `leave`
         point_slots(rest, [tensor.to(device, non_blocking=True) for tensor in host])
         streamer.ensure_buffers()
 
@@ -302,3 +320,16 @@ def release_pinned() -> None:
     gc.collect()  # a streamed model and its hooks hold each other
     if torch.cuda.is_available():
         torch._C._host_emptyCache()
+
+
+def disable_huge_pages() -> None:
+    """Switch transparent huge pages off for this process and its threads.
+
+    For a service that pins most of the host's memory: pinned pages cannot move. numpy asks for huge pages for large arrays,
+    and the kernel then tries to move pages to make room, in vain, at every page fault. In ViewNeXt's studio, with about
+    100 GB pinned, 8 large photos took 65 s before a render instead of 0.5 s.
+    """
+    pr_set_thp_disable: int = 41
+    if ctypes.CDLL(None, use_errno=True).prctl(pr_set_thp_disable, 1, 0, 0, 0) != 0:
+        error: int = ctypes.get_errno()
+        raise OSError(error, f"prctl(PR_SET_THP_DISABLE): {os.strerror(error)}")

@@ -11,10 +11,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from trtkit.mxfp8 import Mxfp8Linear
+from trtkit.on_demand import OnDemandGpu, empty_cache
 
 from viewnext_rerun.kernels.quant_blackwell import quantize_linears_to_cpu, swiglu_quant_mxfp8_triton
 from viewnext_rerun.runtime.fast_route import install_mxfp8_vae
-from viewnext_rerun.runtime.memory import OnDemandGpu, Swappable, empty_cache
+from viewnext_rerun.runtime.memory import Swappable
 
 
 def quantize_dit_blocks_mxfp8(dit: nn.Module, device: torch.device) -> int:
