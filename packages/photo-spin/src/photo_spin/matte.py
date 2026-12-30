@@ -1,12 +1,13 @@
 """Person cut-outs with BiRefNet: soft mattes, and foreground colours without the old background."""
 
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import torch
 import torch.nn.functional as F
 from jaxtyping import Float, Float32, UInt8
 from torch import Tensor
+from trtkit.on_demand import OnDemandGpu
 
 MODEL_SIZE: int = 1024
 GREY: tuple[int, int, int] = (160, 160, 160)
@@ -24,16 +25,18 @@ class CutOut(NamedTuple):
     """Soft mattes, 0 to 255."""
 
 
-
-def load_birefnet(snapshot: Path) -> torch.nn.Module:
-    """BiRefNet from a local Hugging Face snapshot, fp16 on the GPU (0.5 GB).
+class BiRefNet:
+    """BiRefNet from a local Hugging Face snapshot, in fp16 (0.5 GB). It waits in RAM and visits the GPU for each :func:`cut_out`.
 
     The twin of ``open4dgs.masks.load_birefnet``, whose package brings a 4D trainer with it.
     """
-    from transformers import AutoModelForImageSegmentation
 
-    model: torch.nn.Module = AutoModelForImageSegmentation.from_pretrained(str(snapshot.resolve()), local_files_only=True, trust_remote_code=True)
-    return model.eval().half().cuda()
+    def __init__(self, snapshot: Path) -> None:
+        from transformers import AutoModelForImageSegmentation
+
+        net: Any = AutoModelForImageSegmentation.from_pretrained(str(snapshot.resolve()), local_files_only=True, trust_remote_code=True)
+        self.net: torch.nn.Module = net.eval().half()
+        self.weights: OnDemandGpu = OnDemandGpu(self.net)
 
 
 def _box_blur(image: Float[Tensor, "1 c h w"], size: int) -> Float[Tensor, "1 c h w"]:
@@ -55,19 +58,19 @@ def _foreground(image: Float[Tensor, "1 3 h w"], alpha: Float[Tensor, "1 1 h w"]
     return foreground
 
 
-@torch.inference_mode()
-def cut_out(model: torch.nn.Module, images: UInt8[Tensor, "n 3 h w"]) -> CutOut:
+def cut_out(model: BiRefNet, images: UInt8[Tensor, "n 3 h w"]) -> CutOut:
     """Cut the person out of every image on the GPU, one image at a time; the result is in RAM."""
-    mean, std = (torch.tensor(values, device="cuda").view(1, 3, 1, 1) for values in (MEAN, STD))
-    colours: list[Tensor] = []
-    alphas: list[Tensor] = []
-    for single in images.split(1):
-        image: Float[Tensor, "1 3 h w"] = single.cuda().float() / 255.0
-        small: Tensor = F.interpolate(image, size=(MODEL_SIZE, MODEL_SIZE), mode="bilinear", antialias=True, align_corners=False)
-        logits: Tensor = model(((small - mean) / std).half())[-1].float()
-        alpha: Tensor = F.interpolate(logits.sigmoid(), size=image.shape[2:], mode="bilinear", align_corners=False)
-        colours.append((_foreground(image, alpha) * 255.0).round().to(torch.uint8).cpu())
-        alphas.append((alpha[:, 0] * 255.0).round().to(torch.uint8).cpu())
+    with model.weights.on_gpu(), torch.inference_mode():
+        mean, std = (torch.tensor(values, device="cuda").view(1, 3, 1, 1) for values in (MEAN, STD))
+        colours: list[Tensor] = []
+        alphas: list[Tensor] = []
+        for single in images.split(1):
+            image: Float[Tensor, "1 3 h w"] = single.cuda().float() / 255.0
+            small: Tensor = F.interpolate(image, size=(MODEL_SIZE, MODEL_SIZE), mode="bilinear", antialias=True, align_corners=False)
+            logits: Tensor = model.net(((small - mean) / std).half())[-1].float()
+            alpha: Tensor = F.interpolate(logits.sigmoid(), size=image.shape[2:], mode="bilinear", align_corners=False)
+            colours.append((_foreground(image, alpha) * 255.0).round().to(torch.uint8).cpu())
+            alphas.append((alpha[:, 0] * 255.0).round().to(torch.uint8).cpu())
     return CutOut(torch.cat(colours), torch.cat(alphas))
 
 

@@ -54,7 +54,7 @@ class H3:
         self.silence: Float32[Tensor, "32 2 t"] = silence(files.h3)
 
     def __call__(self, picture: UInt8[ndarray, "ph pw 3"], prompt: str, seed: int, size: tuple[int, int], on_stage: OnStage) -> UInt8[Tensor, "n 3 h w"]:
-        """Draw one video on the GPU.
+        """Draw one video on the GPU; it comes back in RAM.
 
         Args:
             picture: The reference; both sides a multiple of 32.
@@ -81,4 +81,4 @@ class H3:
         )[0]
         on_stage("Decoding the video")
         with core.vae.on_gpu():
-            return torch.cat([(frames * 255.0).round().to(torch.uint8) for frames in core.vae.decode(latents)])
+            return torch.cat([(frames * 255.0).round().to(torch.uint8).cpu() for frames in core.vae.decode(latents)])

@@ -206945,6 +206945,7 @@ packages:
   - minimax-h3 @ ./packages/minimax-h3
   - monopriors @ ./packages/monoprior
   - simplecv @ ./packages/simplecv
+  - trtkit @ ./packages/trtkit
   requires_python: '>=3.12'
 - pypi: ./packages/pipelines
   name: pipelines

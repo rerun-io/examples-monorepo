@@ -57,7 +57,11 @@ class Made:
 
 @dataclass(slots=True)
 class Results:
-    """The latest photos and videos."""
+    """The latest photos and videos.
+
+    Only the run that holds the app's slot writes here, and the page reads with single look-ups; so there is no lock. (Gradio copies
+    the first one for every page, and a lock cannot be copied.)
+    """
 
     cuts: dict[str, CutOut] = field(default_factory=dict)
     videos: dict[VideoKey, Made] = field(default_factory=dict)

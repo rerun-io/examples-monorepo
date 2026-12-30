@@ -2,6 +2,7 @@
 
 import time
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import gradio as gr
@@ -147,6 +148,24 @@ def test_one_run_too_many_is_told_so_at_once(monkeypatch: pytest.MonkeyPatch) ->
     assert "Too many" in str(step[1])
     for run in reversed(runs):
         run.close()
+    assert slot_is_free()
+
+
+def test_runs_that_come_at_the_same_moment_are_counted_one_by_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    class SlowSet(set[object]):
+        def __len__(self) -> int:
+            count: int = super().__len__()
+            time.sleep(0.05)  # the other pages look now
+            return count
+
+    monkeypatch.setattr(app.SLOT, "stops", SlowSet())
+    quick: QuickRun = QuickRun(hold=True)
+    runs = [start(monkeypatch, quick, str(number)) for number in range(app.MAX_RUNS + 3)]
+    with ThreadPoolExecutor(len(runs)) as pool:
+        lines: list[str] = [str(step[1]) for step in pool.map(next, runs)]
+    for run in runs:
+        run.close()
+    assert sum("Too many" in line for line in lines) == 3
     assert slot_is_free()
 
 

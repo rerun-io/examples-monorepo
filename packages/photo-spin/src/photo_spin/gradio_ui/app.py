@@ -78,6 +78,29 @@ class _RunSlot:
         self.lock: threading.Lock = threading.Lock()
         self.stops: set[tuple[str | None, threading.Event]] = set()
         """The page and the stop event of every open run, so that Stop ends only runs of the page that pressed it."""
+        self._stops_lock: threading.Lock = threading.Lock()
+
+    def enter(self, page: str | None) -> threading.Event | None:
+        """The stop event of one more run; None when :data:`MAX_RUNS` are open."""
+        with self._stops_lock:
+            if len(self.stops) >= MAX_RUNS:
+                return None
+            stop: threading.Event = threading.Event()
+            self.stops.add((page, stop))
+            return stop
+
+    def leave(self, page: str | None, stop: threading.Event) -> None:
+        """Forget a run, and stop its worker if it still runs."""
+        stop.set()
+        with self._stops_lock:
+            self.stops.discard((page, stop))
+
+    def stop_page(self, page: str | None) -> None:
+        """Ask all runs of a page to stop."""
+        with self._stops_lock:
+            for owner, stop in self.stops:
+                if owner == page:
+                    stop.set()
 
 
 SLOT: _RunSlot = _RunSlot()
@@ -121,16 +144,14 @@ def run_app(
     if not steps.on():
         yield None, "Switch on at least one part.", skip, skip
         return
-    if len(SLOT.stops) >= MAX_RUNS:
+    stop: threading.Event | None = SLOT.enter(request.session_hash)
+    if stop is None:
         yield None, "Too many runs are waiting. Try again in a few minutes.", skip, skip
         return
-    stop: threading.Event = threading.Event()
-    SLOT.stops.add((request.session_hash, stop))
     try:
         yield from _run_in_turn(SpinConfig(Path(photo), seed=int(seed or 0), orientation=orientation, steps=steps), page_results, stop)
     finally:
-        stop.set()  # a closed page ends this generator: its worker stops at the next step and frees the slot
-        SLOT.stops.discard((request.session_hash, stop))
+        SLOT.leave(request.session_hash, stop)  # a closed page ends this generator: its worker stops at the next step and frees the slot
 
 
 def _run_in_turn(settings: SpinConfig, page_results: Results, stop: threading.Event) -> Generator[RunYield, None, None]:
@@ -208,9 +229,7 @@ def _run_in_turn(settings: SpinConfig, page_results: Results, stop: threading.Ev
 
 def request_stop(request: gr.Request) -> None:
     """Ask this page's runs to stop, the waiting ones too. A run reports it itself, at its next step."""
-    for page, stop in list(SLOT.stops):
-        if page == request.session_hash:
-            stop.set()
+    SLOT.stop_page(request.session_hash)
 
 
 def build(examples: list[Path] | None = None) -> gr.Blocks:

@@ -5,12 +5,13 @@ description = "One photo of a person to a turntable video with a matte per frame
 requires-python = ">=3.12"
 # common: numpy, av, py-opencv, rerun-sdk, gradio, gradio-rerun, huggingface_hub, transformers
 # cuda: pytorch-gpu; minimax-h3 feature: diffusers; photo-spin feature: timm, kornia, einops
-dependencies = ["minimax-h3", "monopriors", "simplecv"]
+dependencies = ["minimax-h3", "monopriors", "simplecv", "trtkit"]
 
 [tool.uv.sources]
 minimax-h3 = { path = "../minimax-h3", editable = true }
 monopriors = { path = "../monoprior", editable = true }
 simplecv = { path = "../simplecv", editable = true }
+trtkit = { path = "../trtkit", editable = true }
 
 [build-system]
 requires = ["hatchling"]

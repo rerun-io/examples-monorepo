@@ -16,7 +16,7 @@ from torch import Tensor
 
 from photo_spin.apis.download import BIREFNET, REF2V_TURBO
 from photo_spin.h3 import H3, OnStage
-from photo_spin.matte import GREY, CutOut, load_birefnet
+from photo_spin.matte import GREY, BiRefNet, CutOut
 from photo_spin.steps import StepName
 
 Orientation: TypeAlias = Literal["auto", "portrait", "landscape"]
@@ -106,9 +106,9 @@ class Models:
     """The models, each loaded by the first step that needs it and then kept in RAM."""
 
     @functools.cached_property
-    def birefnet(self) -> torch.nn.Module:
-        """For the cut-out and the masks; 0.5 GB, stays on the GPU."""
-        return load_birefnet(models_dir() / BIREFNET.folder)
+    def birefnet(self) -> BiRefNet:
+        """For the cut-out and the masks."""
+        return BiRefNet(models_dir() / BIREFNET.folder)
 
     @functools.cached_property
     def h3(self) -> H3:
@@ -136,7 +136,7 @@ def reference_picture(photo: UInt8[ndarray, "h w 3"], cut: CutOut | None, orient
 
 def draw(h3: H3, reference: UInt8[ndarray, "ch cw 3"], seed: int, orientation: Orientation, on_stage: OnStage) -> UInt8[Tensor, "n 3 h w"]:
     """The turntable video of a :func:`reference_picture`, in RAM."""
-    return h3(reference, PROMPT, seed, canvas_wh(reference, orientation), on_stage).cpu()
+    return h3(reference, PROMPT, seed, canvas_wh(reference, orientation), on_stage)
 
 
 def png(cut: CutOut, index: int) -> bytes:
