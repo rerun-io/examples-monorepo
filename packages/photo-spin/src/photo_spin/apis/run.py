@@ -125,7 +125,7 @@ def run(config: SpinConfig, models: Models, results: Results, on_stage: OnStage)
             body = results.bodies[key.photo, config.orientation]
         controls, body_note = ([], body) if isinstance(body, str) else (body, "")
         if body_note:
-            body_note = f"Without a 3D body to follow: {body_note}."
+            body_note = f"The video may zoom or turn unevenly, because it follows no 3D body: {body_note}."
             on_stage(body_note)
         if not models.video_model_loaded:
             on_stage("Loading the video model, only for the first video")

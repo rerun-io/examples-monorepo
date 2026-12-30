@@ -153,6 +153,7 @@ def test_a_body_that_does_not_fit_gives_todays_video_and_one_line(photo: Path, m
     results: Results = Results()
     result: RunResult = spin(photo, results, Steps(True, True, False, False))
     assert "does not fit" in result.body_note and drawn == [[]]
+    assert "may zoom or turn unevenly" in result.body_note and "\n" not in result.body_note
     assert spin(photo, results, Steps(True, True, False, False)).body_note == result.body_note
     monkeypatch.setattr(run_module, "free_gpu_gb", lambda: 20.0)  # enough for a video without a body, and we know that there is none
     assert spin(photo, results, Steps(True, True, False, False), seed=2).ran == ["video"]

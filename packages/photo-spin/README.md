@@ -46,7 +46,8 @@ The video model alone often turns the person twice, the other way, or not evenly
 The video is made without it, and the run says so in one line, when the cut-out is off, when the body does not fit the photo
 (under 85 % of the body or 90 % of its joints on the person: often a close portrait), or when the weights are not there.
 
-On three photos with three seeds each, 9 of 9 videos made one clean turn; without the body 3 of 9.
+On three photos with three seeds each, 9 of 9 videos made one clean turn. Without the body it was 5 of 9, and 3 of 9 zoomed in or got
+a dark studio behind the person; so the line also says that the video may zoom or turn unevenly.
 
 - It adds about 75 s to the first video of a photo, most of it for the encoding of the two videos, and 8 s to the next seeds.
 - **A hand that holds a foot can let go** in the views that the photo does not show: the body does not know about the hold.
@@ -61,5 +62,5 @@ On three photos with three seeds each, 9 of 9 videos made one clean turn; withou
 - **Loose hair and extreme poses are weak:** the person can change while turning. The 3D part is then wrong too.
 - **Uploads and results stay on the disk** (Gradio's temporary folder and `data/app-runs`): the app deletes nothing.
 - **RAM:** each open page keeps its last three videos, up to 0.5 GB each until their 3D part is done, until about an hour after it is closed.
-- The video needs 26 GB of free GPU memory (19 GB without the 3D body), and the process keeps about 80 GB of RAM (60 GB
+- The video needs 27 GB of free GPU memory (19 GB without the 3D body), and the process keeps about 80 GB of RAM (60 GB
   without it): all its weights stay there, and `trtkit.streaming` brings them to the GPU block by block.

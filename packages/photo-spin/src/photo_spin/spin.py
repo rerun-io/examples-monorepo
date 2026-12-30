@@ -30,7 +30,7 @@ MARGIN: float = 0.08
 """Free border on each side, as a fraction of the canvas."""
 GPU_NEED_GB: dict[StepName, float] = {"cut_out": 3.0, "video": 19.0, "masks": 3.0, "scene": 12.0}
 """Free GPU memory that each step needs: the measured peak, with some room."""
-FOLLOW_NEED_GB: float = 26.0
+FOLLOW_NEED_GB: float = 27.0
 """The same for a video that follows a 3D body."""
 CONTROL_STRENGTH: float = 0.5
 """Of the depth and of the skeleton. At 1.0 each, H3 draws a turntable under the person and a dark studio behind."""
