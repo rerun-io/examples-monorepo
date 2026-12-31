@@ -14,6 +14,7 @@ import fcntl
 import json
 import os
 import shutil
+import subprocess
 import threading
 import time
 import traceback
@@ -27,6 +28,7 @@ import gradio as gr
 import rerun as rr
 from gradio_rerun import Rerun
 from simplecv.app_theme import APP_CSS, DARK_HEAD, EXAMPLES_PER_PAGE, app_title, run_table
+from simplecv.rerun_web_assets import rerun_web_assets_kwargs
 from simplecv.run_record import start_run
 
 from fdanyone.errors import RunCancelled
@@ -147,6 +149,24 @@ def _release(gpu_lock: int | None) -> None:
     SLOT.lock.release()
 
 
+def _wait_in_line(gpu_lock: int, stop: threading.Event) -> bool:
+    """Take the flock on the open file ``gpu_lock`` in turn; False when ``stop`` was set first.
+
+    A ``LOCK_NB`` poll never gets the lock while other jobs stand in the kernel's line for it, and a blocking
+    :func:`fcntl.flock` cannot be cancelled. So a child process stands in line: the lock belongs to the open file, which
+    it shares with us, so we hold the lock when the child exits, and killing the child gives up the place.
+    """
+    waiter: subprocess.Popen[bytes] = subprocess.Popen(["flock", "--exclusive", str(gpu_lock)], pass_fds=(gpu_lock,))
+    while waiter.poll() is None:
+        if stop.wait(PUMP_SECONDS):
+            waiter.kill()
+            waiter.wait()
+            return False
+    if waiter.returncode != 0:
+        raise subprocess.CalledProcessError(waiter.returncode, waiter.args)
+    return True
+
+
 def run_app(
     video: str | None, views_per_layer: int | float, seed: int | float, train: bool, steps: int | float, prior: bool
 ) -> Generator[RunYield, None, None]:
@@ -160,40 +180,47 @@ def run_app(
     person: PersonConfig | None = dataclasses.replace(PersonConfig().with_steps(int(steps)), prior=prior) if train else None
     while not SLOT.lock.acquire(timeout=PUMP_SECONDS):
         yield b"", "Waiting for the previous run to stop…", skip, skip
-    # The slot is ours: whatever fails before the worker owns it releases it (and the GPU flock) here.
-    gpu_lock: int | None = None
-    try:
-        if SLOT.gpu_lock is not None:
-            gpu_lock = os.open(SLOT.gpu_lock, os.O_RDWR | os.O_CREAT, 0o664)
-            while True:
-                try:
-                    fcntl.flock(gpu_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    yield b"", "Waiting for the GPU (another job holds it)…", skip, skip
-                    time.sleep(PUMP_SECONDS)
-        SLOT.recording = None
-        RUNS_DIR.mkdir(parents=True, exist_ok=True)
-        saved: Path = RUNS_DIR / f"{config.segment}.rrd"
-        # Each stage's stream writes its layer file and the bytes the viewer gets (one byte stream per stage stream).
-        streams: list[rr.BinaryStream] = []
+    # The slot is ours, and the worker's as soon as it starts: it waits for the GPU too, because a Stop leaves this
+    # generator where it is, and whatever it held would stay held.
+    SLOT.recording = None
+    saved: Path = RUNS_DIR / f"{config.segment}.rrd"
+    # Each stage's stream writes its layer file and the bytes the viewer gets (one byte stream per stage stream).
+    streams: list[rr.BinaryStream] = []
 
-        def live(recording: rr.RecordingStream) -> list[rr.BinaryStream]:
-            streams.append(recording.binary_stream())
-            return [streams[-1]]
+    def live(recording: rr.RecordingStream) -> list[rr.BinaryStream]:
+        streams.append(recording.binary_stream())
+        return [streams[-1]]
 
-        layers: RunLayers = RunLayers(
-            config.segment, LayerTarget(output_dir=RUNS_DIR, dataset=APPLICATION_ID, catalog_url=None), live, start_run(config, source=Path(__file__))
-        )
-        streamer: RunStreamer = RunStreamer(config, layers, previews=True, person=person)
-    except BaseException:
-        _release(gpu_lock)
-        raise
+    stop: threading.Event = threading.Event()
+    queued: threading.Event = threading.Event()
+    """Set while another job holds the GPU."""
+    streamer: RunStreamer | None = None
+    layers: RunLayers | None = None
+    """The run and its layer files, once it has the GPU."""
+    started: float = time.perf_counter()
     errors: list[BaseException] = []
 
     def work() -> None:
+        nonlocal streamer, layers, started
+        gpu_lock: int | None = None
         try:
-            streamer.run()
+            if SLOT.gpu_lock is not None:
+                gpu_lock = os.open(SLOT.gpu_lock, os.O_RDWR | os.O_CREAT, 0o664)
+                try:
+                    fcntl.flock(gpu_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    queued.set()
+                    if not _wait_in_line(gpu_lock, stop):
+                        return
+                    queued.clear()
+            started = time.perf_counter()  # the wait is not the run's time
+            RUNS_DIR.mkdir(parents=True, exist_ok=True)
+            target: LayerTarget = LayerTarget(output_dir=RUNS_DIR, dataset=APPLICATION_ID, catalog_url=None)
+            layers = RunLayers(config.segment, target, live, start_run(config, source=Path(__file__)))
+            run: RunStreamer = RunStreamer(config, layers, previews=True, person=person)
+            run.stop = stop
+            streamer = run
+            run.run()
         except RunCancelled:
             pass  # a Stop; keeping it would keep its frames, the trainer's GPU memory among them, alive
         except BaseException as error:  # re-raised by the generator below, beartype violations included
@@ -204,21 +231,20 @@ def run_app(
             _release(gpu_lock)
 
     worker: threading.Thread = threading.Thread(target=work, name=f"fdanyone-{config.run_id}", daemon=True)
-    started: float = time.perf_counter()
     try:
         worker.start()
     except BaseException:
-        _release(gpu_lock)
+        SLOT.lock.release()
         raise
     SLOT.worker = worker
-    SLOT.stop = streamer.stop
+    SLOT.stop = stop
     logged: int = 0
     lines_shown: deque[str] = deque(maxlen=RUN_LOG_LINES)
 
     def log_text() -> Update:
         """The run log textbox after this poll: new progress lines stamped with the seconds since Run, newest first."""
         nonlocal logged
-        new: list[str] = streamer.messages[logged:]
+        new: list[str] = streamer.messages[logged:] if streamer is not None else []
         if not new:
             return skip
         logged += len(new)
@@ -233,12 +259,15 @@ def run_app(
     try:
         while worker.is_alive():
             worker.join(PUMP_SECONDS)
-            latest: str = streamer.messages[-1] if streamer.messages else "starting"
+            if queued.is_set():
+                yield b"", "Waiting for the GPU (another job holds it)…", skip, skip
+                continue
+            latest: str = streamer.messages[-1] if streamer is not None and streamer.messages else "starting"
             yield pending(), f"{latest} ({time.perf_counter() - started:.0f} s)", skip, log_text()
         if errors:
             raise errors[0]
         wall_s: float = time.perf_counter() - started
-        if streamer.stop.is_set():
+        if stop.is_set() or streamer is None or layers is None:
             yield pending(), f"Stopped after {wall_s:.0f} s", "Stopped.", log_text()
             return
         merge_layers(layers, saved, streamer.final_layout)  # one file to download: every layer of the run
@@ -254,7 +283,7 @@ def run_app(
     finally:
         # A closed page ends this generator (a Stop sets the stop event in stop_status): the worker stops its subprocess
         # at once, the rest at the next stage, denoising step or training step, and frees the slot when it has.
-        streamer.stop.set()
+        stop.set()
 
 
 def latest_recording() -> gr.File:
@@ -343,5 +372,6 @@ def launch(demo: gr.Blocks, config: Config) -> None:
         css=APP_CSS + NOTICE_CSS,
         head=DARK_HEAD,
         js=WEBGPU_CHECK_JS,
+        app_kwargs=rerun_web_assets_kwargs(),  # the viewer as a cached file: an iPad cannot load it from the component's script
         show_error=True,
     )
