@@ -90,25 +90,26 @@ pixi run -e fdanyone-rerun fdanyone-soma-motion --soma soma.npz --camera camera.
 pixi run -e fdanyone-rerun fdanyone-run --run.video front.mp4 --run.motion motion.json
 ```
 
-In Python: `convert(read_soma_motion(path), camera, source_fps=..., clip_fps=..., ...)` in `fdanyone_rerun.soma_motion`. Pass the
-run's `--start-time` to both commands.
+In Python: `convert(read_soma_motion(path), camera, source_fps=..., clip_fps=..., ...)` in `fdanyone_rerun.soma_motion`. Give
+both commands the same start: `--start-time 2` here, `--run.start-time 2` to `fdanyone-run`.
 
 `--soma` is SOMA-X's own animation file (`soma.io.save_soma_npz`; FORM-HOI ships it):
 
 | Key | Shape | Meaning |
 | --- | --- | --- |
-| `poses` | `[n, 77, 3]` or `[n, 77, 3, 3]` | rotation per joint, axis-angle in radians or matrices, as `rotation_repr` (`rotvec`, `matrix`) says. With 78 joints the first, `Root`, is dropped |
+| `poses` | `[n, 77, 3]` or `[n, 77, 3, 3]` | rotation per joint, axis-angle in radians or matrices, as `rotation_repr` (`rotvec`, `matrix`) says. With 78 joints the first, `Root`, must be the identity and is dropped |
 | `joint_names` | `[77]` | SOMA-X's public joints in its order: `Hips`, `Spine1` ... `RightToeEnd` |
 | `absolute_pose` | bool | false: relative to the T-pose; true: relative to the parent joint's axes |
 | `transl` | `[n, 3]` | hips position in `unit` (`meters`, `centimeters`, `millimeters`) |
 | `identity_model_type` | string | `mhr`, `soma` or `smplx` (neutral) |
 | `identity_coeffs` | `[1 or n, 45 / 128 / 10]` | the shape; it must be the same in every frame |
-| `scale_params` | `[1 or n, 68]` for `mhr` | body-part scales, the same in every frame; required for `mhr`, optional for `soma` |
-| `bone_length_flexibles`, `global_scale` | `[1 or n, 6]`, number | optional |
+| `scale_params` | `[1 or n, 68]` for `mhr` | body-part scales, the same in every frame; required for `mhr`, optional for `soma`, refused for `smplx` |
+| `bone_length_flexibles` | `[1 or n, 6]` | optional, `mhr` only |
+| `global_scale` | number above 0 | optional |
 
 The file has no frame rate: give it with `--source-fps`. Without it the command assumes 30 and says so. It prints the length of the
-motion and of the clip, warns when the motion and the main video are not equally long, and refuses a motion that does not cover the clip. Its frame 0 is the main video at 0 s. The clip's 121 frames are
-source frames as they are when the times agree, else rotations are interpolated along the shortest arc; the command prints which.
+motion and of the clip, warns when the motion and the main video are not equally long, and refuses a motion that does not cover the clip. Its frame 0 is the main video at 0 s. The body is taken
+at the time of each of the 121 pictures the run takes from the video. They are source frames as they are when the times agree, else rotations are interpolated along the shortest arc; the command prints which.
 
 `--camera` is the main video's camera in the SOMA file's world: `{"K": [1 or n, 3, 3], "cam_T_world": [1 or n, 4, 4], "up": [x, y, z]}`,
 OpenCV axes, metres, pixels of the upright full frame. `up` points against gravity in that world (default `[0, 1, 0]`); the output world is turned so that it is +Y.

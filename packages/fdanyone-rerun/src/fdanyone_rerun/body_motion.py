@@ -14,7 +14,7 @@ from typing import Literal, TypeAlias
 
 import numpy as np
 import torch
-from jaxtyping import Float32, Float64
+from jaxtyping import Float, Float32, Float64
 from numpy import ndarray
 from serde import SerdeError, serde
 from serde.json import from_json, to_json
@@ -29,6 +29,24 @@ ROTATION_TOLERANCE: float = 1e-3
 """Largest entry of ``R R^T - I`` a pose may have."""
 BODY_TOLERANCE: float = 1e-4
 """Largest gap between the pose and shape of a file's two tracks (GVHMR writes the same values into both)."""
+
+
+def check_pinhole(K: Float[ndarray, "n 3 3"], name: str) -> None:
+    """Refuse intrinsics that are not finite pinhole matrices."""
+    if not (np.isfinite(K).all() and (K[:, [0, 1], [0, 1]] > 0).all() and np.allclose(K[:, 1, 0], 0) and np.allclose(K[:, 2], [0, 0, 1])):
+        raise ValueError(f"{name} is not a pinhole matrix (finite, positive focal lengths, zero below the diagonal, last row 0 0 1)")
+
+
+def check_rigid(transform: Float[ndarray, "n 4 4"], name: str) -> None:
+    """Refuse extrinsics that are not finite rigid transforms."""
+    rotation: Float[ndarray, "n 3 3"] = transform[:, :3, :3]
+    if not (
+        np.isfinite(transform).all()
+        and np.abs(rotation @ rotation.transpose(0, 2, 1) - np.eye(3)).max() < ROTATION_TOLERANCE
+        and (np.linalg.det(rotation) > 0).all()
+        and np.allclose(transform[:, 3], [0, 0, 0, 1])
+    ):
+        raise ValueError(f"{name} is not a rigid transform (finite, rotation without scale or mirror, last row 0 0 0 1)")
 
 
 @serde(deny_unknown_fields=True)
@@ -100,15 +118,11 @@ class BodyMotionFile:
             lengths["keypoints_2d"] = len(self.keypoints_2d)
         if self.cam_T_world is not None:
             lengths["cam_T_world"] = len(self.cam_T_world)
-            rotation: Float32[ndarray, "frames 3 3"] = self.cam_T_world[:, :3, :3]
-            error: ndarray = np.abs(rotation @ rotation.transpose(0, 2, 1) - np.eye(3, dtype=np.float32))
-            if not (error.max() < ROTATION_TOLERANCE and (np.linalg.det(rotation) > 0).all() and np.allclose(self.cam_T_world[:, 3], [0, 0, 0, 1])):
-                raise ValueError("cam_T_world is not a rigid transform (rotation without scale or mirror, last row 0 0 0 1)")
+            check_rigid(self.cam_T_world, "cam_T_world")
         for name, count in lengths.items():
             if count != frames:
                 raise ValueError(f"{name} has {count} frames, world {frames}")
-        if not ((self.camera_K[:, [0, 1], [0, 1]] > 0).all() and np.allclose(self.camera_K[:, 2], [0, 0, 1])):
-            raise ValueError("camera_K is not a pinhole matrix (positive focal lengths, last row 0 0 1)")
+        check_pinhole(self.camera_K, "camera_K")
 
 
 def read_body_motion(path: Path) -> BodyMotionFile:

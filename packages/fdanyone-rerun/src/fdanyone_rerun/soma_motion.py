@@ -19,15 +19,17 @@ from typing import Literal, TypeAlias
 
 import numpy as np
 import torch
-from jaxtyping import Float32, Float64
+from jaxtyping import Float32, Float64, Int
 from numpy import ndarray
 from scipy.spatial.transform import Rotation, Slerp
 from serde import SerdeError, serde
 from serde.json import from_json, to_json
+from simplecv.video_io import TorchCodecVideoReader
 from torch import Tensor
 
 from fdanyone.config import INFERENCE
-from fdanyone_rerun.body_motion import BodyMotionFile, SmplxTrack
+from fdanyone.video import decode_canonical_clip
+from fdanyone_rerun.body_motion import BodyMotionFile, SmplxTrack, check_pinhole, check_rigid
 
 SOMA_X_REPO_ID: str = "nvidia/SOMA-X"
 SOMA_X_REVISION: str = "f81a01796f652260ff930d5318d6c6b845a505ed"
@@ -47,7 +49,7 @@ REGIONS: dict[str, tuple[int, ...]] = {
 FIT_WEIGHTS: dict[str, float] = {"fingers": 0.0, "head": 0.3}
 """Weight of a region's vertices in the fit (others 1): fingers stay at rest, and head shape differs between the models."""
 MAX_BODY_ERROR_M: float = 0.05
-"""A mean body error above this is not a conversion: the input or its conventions are wrong."""
+"""A frame whose mean body error is above this is not a conversion: the input or its conventions are wrong."""
 MAX_REGRESSOR_GAIN: float = 3.0
 """Keypoints whose regressor weights sum to more than this (absolute values) are not scored."""
 MATRIX_TOLERANCE: float = 0.05
@@ -75,6 +77,10 @@ class MainCamera:
     def __post_init__(self) -> None:
         if not 0.5 < float(np.linalg.norm(self.up)) < 2.0:
             raise ValueError(f"up must be a direction of length 1, got {self.up.tolist()}")
+        if not (len(self.K) and len(self.cam_T_world)):
+            raise ValueError("K and cam_T_world need at least one row")
+        check_pinhole(self.K, "K")
+        check_rigid(self.cam_T_world, "cam_T_world")
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,11 +159,26 @@ def _checked_soma(path: Path) -> SomaMotion:
     unit: str = str(data["unit"])
     if unit not in UNITS:
         raise ValueError(f"unit is {unit!r}; expected one of {', '.join(UNITS)}")
+    representation: str = str(data["rotation_repr"])
+    if representation not in ("rotvec", "matrix"):
+        raise ValueError(f"rotation_repr is {representation!r}; expected rotvec or matrix")
+    absolute: ndarray = data["absolute_pose"]
+    if absolute.size != 1 or absolute.dtype.kind not in "biu" or absolute.item() not in (0, 1):
+        raise ValueError(f"absolute_pose is {absolute.tolist()!r}; expected true or false")
+    global_scale: ndarray = data.get("global_scale", np.ones(()))
+    if global_scale.size != 1 or not (np.isfinite(global_scale).all() and (global_scale > 0).all()):
+        raise ValueError(f"global_scale is {global_scale.tolist()!r}; expected one positive number")
+    if model == "smplx" and "scale_params" in data and np.any(data["scale_params"]):
+        raise ValueError("scale_params are set, but SOMA-X's smplx identity model takes none")
+    if model != "mhr" and "bone_length_flexibles" in data and np.any(data["bone_length_flexibles"]):
+        raise ValueError(f"bone_length_flexibles are set, but only the mhr identity model takes them, not {model}")
     names: list[str] = [str(name) for name in data["joint_names"]]
     poses: ndarray = data["poses"]
-    if poses.ndim not in (3, 4) or poses.shape[1] != len(names) or poses.shape[2:] not in ((3,), (3, 3)) or (poses.ndim == 4) != (str(data["rotation_repr"]) == "matrix"):
-        raise ValueError(f"poses {poses.shape} do not fit {len(names)} joint_names and rotation_repr {str(data['rotation_repr'])!r}")
+    if poses.ndim not in (3, 4) or poses.shape[1] != len(names) or poses.shape[2:] not in ((3,), (3, 3)) or (poses.ndim == 4) != (representation == "matrix"):
+        raise ValueError(f"poses {poses.shape} do not fit {len(names)} joint_names and rotation_repr {representation!r}")
     if names and names[0] == "Root":
+        if not np.allclose(poses[:, 0], np.eye(3) if poses.ndim == 4 else 0.0, atol=1e-4):
+            raise ValueError("Root is not the identity, as SOMA-X defines it: put its rotation into Hips")
         names, poses = names[1:], poses[:, 1:]
     if tuple(names) != soma_joint_names():
         wrong: int = next((i for i, (a, b) in enumerate(zip(names, soma_joint_names(), strict=False)) if a != b), min(len(names), 77))
@@ -189,10 +210,10 @@ def _checked_soma(path: Path) -> SomaMotion:
         transl=(transl * UNITS[unit]).astype(np.float32),
         identity_model=model,
         identity=constant("identity_coeffs", IDENTITY_WIDTHS[model]),
-        scale=constant("scale_params", 68 if model == "mhr" else None) if "scale_params" in data else None,
+        scale=constant("scale_params", 68 if model == "mhr" else None) if "scale_params" in data and model != "smplx" else None,
         flexibles=_flexibles(data["bone_length_flexibles"], frames) if model == "mhr" and "bone_length_flexibles" in data else None,
-        global_scale=float(data["global_scale"]) if "global_scale" in data else 1.0,
-        absolute_pose=str(data["absolute_pose"]) == "True",
+        global_scale=float(global_scale.item()),
+        absolute_pose=bool(absolute.item()),
     )
 
 
@@ -233,10 +254,11 @@ def read_main_camera(path: Path) -> MainCamera:
 
 
 def _rows_at(rows: Float64[ndarray, "n ..."], source_frames: int, at: Float64[ndarray, "frames"], name: str) -> ndarray:
-    """A camera's rows at the source positions ``at``: the one row, or the nearest per-frame row."""
+    """A camera's rows at the source positions ``at``: the one row, or the nearest per-frame row (of two equally near ones the
+    earlier, as the video's frames are taken)."""
     if len(rows) not in (1, source_frames):
         raise ValueError(f"the camera has {len(rows)} {name} rows; expected 1 or the motion's {source_frames}")
-    return np.repeat(rows, len(at), axis=0) if len(rows) == 1 else rows[np.rint(at).astype(np.int64)]
+    return np.repeat(rows, len(at), axis=0) if len(rows) == 1 else rows[np.ceil(at - 0.5 - 1e-6).astype(np.int64)]
 
 
 def resample(motion: SomaMotion, at: Float64[ndarray, "frames"]) -> tuple[SomaMotion, bool]:
@@ -254,6 +276,28 @@ def resample(motion: SomaMotion, at: Float64[ndarray, "frames"]) -> tuple[SomaMo
 
     flexibles = None if motion.flexibles is None else linear(motion.flexibles)
     return dataclasses.replace(motion, poses=poses.astype(np.float32), transl=linear(motion.transl), flexibles=flexibles), True
+
+
+@dataclass(frozen=True, slots=True)
+class ClipPictures:
+    """The pictures a run takes from its main video."""
+
+    fps: Fraction
+    """The clip's rate."""
+    times: Float64[ndarray, "frames"]
+    """When each picture was taken, seconds from the video's first frame."""
+    video_seconds: float
+    """The whole video's length."""
+
+
+def clip_pictures(video: Path, start_time: float) -> ClipPictures:
+    """The pictures ``fdanyone-run --run.video <video> --run.start-time <start_time>`` takes, from the run's own decoder: a
+    picture can lie up to half a frame from its nominal ``start_time + k / fps``, and the body must be the one in the picture."""
+    clip = decode_canonical_clip(video, num_frames=INFERENCE.num_frames, start_time=start_time, device="cpu")
+    with TorchCodecVideoReader(video, device="cpu", seek_mode="exact") as reader:
+        origin: float = float(reader.get_frames_in_range_with_pts(0, 1)[1][0])
+        seconds: float = len(reader) / float(reader.fps)
+    return ClipPictures(fps=clip.fps, times=np.array([float(frame.source_timestamp) for frame in clip.frames]) - origin, video_seconds=seconds)
 
 
 def rate_notes(frames: int, source_fps: Fraction, video_seconds: float, *, assumed: bool) -> list[str]:
@@ -331,10 +375,14 @@ def _axis_angle(rotations: Float64[ndarray, "frames joints 3 3"]) -> Float64[nda
     frames, joints = rotations.shape[:2]
     vectors: Float64[ndarray, "frames joints 3"] = Rotation.from_matrix(rotations.reshape(-1, 3, 3)).as_rotvec().reshape(frames, joints, 3)
     for frame in range(1, frames):
+        before: Float64[ndarray, "joints 3"] = vectors[frame - 1]
         angle: Float64[ndarray, "joints 1"] = np.linalg.norm(vectors[frame], axis=1, keepdims=True)
-        other: Float64[ndarray, "joints 3"] = vectors[frame] * (1.0 - 2.0 * np.pi / np.maximum(angle, 1e-9))
-        closer: ndarray = np.linalg.norm(other - vectors[frame - 1], axis=1) < np.linalg.norm(vectors[frame] - vectors[frame - 1], axis=1)
-        vectors[frame, closer & (angle[:, 0] > 1e-3)] = other[closer & (angle[:, 0] > 1e-3)]
+        length: Float64[ndarray, "joints 1"] = np.linalg.norm(before, axis=1, keepdims=True)
+        # Near the identity a rotation has no axis of its own: it keeps the last one, and with it the whole turns made.
+        tiny: ndarray = angle < 1e-6
+        axis: Float64[ndarray, "joints 3"] = np.where(tiny, before / np.maximum(length, 1e-12), vectors[frame] / np.maximum(angle, 1e-12))
+        turns: Float64[ndarray, "joints 1"] = np.rint(((before * axis).sum(axis=1, keepdims=True) - angle) / (2.0 * np.pi))
+        vectors[frame] = np.where(turns != 0, axis * (angle + 2.0 * np.pi * turns), vectors[frame])
     return vectors
 
 
@@ -426,7 +474,7 @@ def _solve(
         return parts.of(parts.body.vertices(unknowns[69:], turned[None], (shift + unknowns[66:69])[None])[0])
 
     def cost(shape: Tensor, rotation: Tensor, shift: Tensor) -> float:
-        return float(parts.of(parts.body.vertices(shape, rotation, shift) - target).square().sum())
+        return float(parts.of(parts.body.vertices(shape, rotation, shift) - target).square().sum() + BETA_PRIOR * shape.square().sum())
 
     jacobian = torch.func.vmap(torch.func.jacfwd(frame_residual), in_dims=(None, 0, 0))
     damping: float = 1e-3
@@ -474,6 +522,7 @@ def convert(
     source_fps: Fraction,
     clip_fps: Fraction,
     start_time: float = 0.0,
+    times: Float64[ndarray, "frames"] | None = None,
     gvhmr_root: Path,
     regressor: Path,
     steps: int = 30,
@@ -488,6 +537,8 @@ def convert(
         source_fps: The animation's frame rate.
         clip_fps: The run's clip rate (``fdanyone.video.choose_canonical_fps`` of the main video's rate).
         start_time: The run's ``start_time``, seconds.
+        times: When the clip's pictures were taken, seconds from the main video's first frame (:func:`clip_pictures`). None:
+            ``start_time + k / clip_fps``, which is the same when that falls on the video's frames.
         gvhmr_root: GVHMR's tree (``fdanyone_rerun.assets.gvhmr_root``): the SMPL-X model the pipeline poses.
         regressor: The MHR70 keypoint regressor (``fdanyone.assets.MHR70_REGRESSOR``).
         steps: Gauss-Newton steps at most.
@@ -503,15 +554,20 @@ def convert(
     where: torch.device = torch.device(device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu"))
     source_frames: int = len(motion.poses)
     frames: int = INFERENCE.num_frames
-    at: Float64[ndarray, "frames"] = np.array([float((Fraction(str(start_time)) + Fraction(k) / clip_fps) * source_fps) for k in range(frames)])
+    if source_fps <= 0 or clip_fps <= 0:
+        raise ValueError(f"frame rates must be positive, got source {source_fps}, clip {clip_fps}")
+    if times is not None and len(times) != frames:
+        raise ValueError(f"times has {len(times)} rows, a clip has {frames} pictures")
+    nominal: list[float] = [float((Fraction(str(start_time)) + Fraction(k) / clip_fps) * source_fps) for k in range(frames)]
+    at: Float64[ndarray, "frames"] = np.array(nominal) if times is None else times * float(source_fps)
     last: float = (source_frames - 1) / float(source_fps)
     end: float = at[-1] / float(source_fps)
     report(f"[soma-motion] SOMA motion: {source_frames} frames at {float(source_fps):g} frames/s = 0.00 to {last:.2f} s")
-    report(f"[soma-motion] the clip:    {frames} frames at {float(clip_fps):g} frames/s = {start_time:.2f} to {end:.2f} s of the main video")
-    if at[0] < 0 or at[-1] > source_frames - 1 + RATE_TOLERANCE:
+    report(f"[soma-motion] the clip:    {frames} frames at {float(clip_fps):g} frames/s = {at[0] / float(source_fps):.2f} to {end:.2f} s of the main video")
+    if not at[0] >= 0 or not at[-1] <= source_frames - 1 + RATE_TOLERANCE or (np.diff(at) < 0).any():
         raise ValueError(
             f"the motion does not cover the clip: it has {source_frames} frames at {float(source_fps):g} frames/s (0.00 to {last:.2f} s), "
-            f"the clip needs {start_time:.2f} to {end:.2f} s"
+            f"the clip needs {at[0] / float(source_fps):.2f} to {end:.2f} s"
         )
     at = np.minimum(at, source_frames - 1)
     K: Float64[ndarray, "frames 3 3"] = _rows_at(camera.K, source_frames, at, "K")
@@ -570,8 +626,7 @@ def convert(
         errors: dict[str, RegionError] = {"body": _error(distance[:, ~region["fingers"]]), **{name: _error(distance[:, mask]) for name, mask in region.items()}}
         made_points, target_points = keypoints(made), keypoints(target)
         jitter: tuple[float, float] = (_jitter(target_points), _jitter(made_points))
-    if errors["body"].mean > MAX_BODY_ERROR_M * 1000.0:
-        raise ValueError(f"the converted body is {errors['body'].mean:.0f} mm off on average: the SOMA file's rotations, units or identity do not mean what it says")
+    _check_fit(distance[:, ~region["fingers"]].mean(dim=1).double().cpu().numpy())
     cam_T_yup: Float64[ndarray, "frames 4 4"] = cam_T_world.copy()
     cam_T_yup[:, :3, :3] = cam_T_world[:, :3, :3] @ turn.as_matrix().T
     result = Conversion(
@@ -595,6 +650,16 @@ def convert(
         report(f"[soma-motion] {name:<14} {error.mean:6.1f} {error.p95:6.1f} {error.worst:6.1f}")
     report(f"[soma-motion] keypoint jitter, mm/frame^2: SOMA {jitter[0]:.2f}, converted {jitter[1]:.2f}")
     return result
+
+
+def _check_fit(errors_mm: Float64[ndarray, "frames"]) -> None:
+    """Refuse a result that is not the same body in any one frame (each frame's mean body error, millimetres)."""
+    bad: Int[ndarray, "n"] = np.flatnonzero(~(errors_mm <= MAX_BODY_ERROR_M * 1000.0))
+    if len(bad):
+        raise ValueError(
+            f"the converted body is {errors_mm[bad[0]]:.0f} mm off on average in clip frame {bad[0]} ({len(bad)} of {len(errors_mm)} frames are bad): "
+            "the SOMA file's rotations, units or identity do not mean what it says"
+        )
 
 
 def _error(distance: Float32[Tensor, "frames n"]) -> RegionError:

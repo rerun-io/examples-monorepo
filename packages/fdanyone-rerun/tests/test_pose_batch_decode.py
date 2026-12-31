@@ -72,3 +72,4 @@ def test_views_are_encoded_one_at_a_time_in_order(monkeypatch: pytest.MonkeyPatc
 
     assert seen == [1] * 6
     assert torch.equal(encoded, videos * 2)
+    assert encoded.device.type == "cpu" and encoded.dtype == torch.bfloat16 and encoded.is_contiguous()
