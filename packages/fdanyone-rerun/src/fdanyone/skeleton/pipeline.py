@@ -19,7 +19,7 @@ from open4dgs.birefnet_snapshot import BIREFNET_REPO_ID, BIREFNET_REVISION
 from fdanyone.assets import DOWNLOAD_COMMAND
 from fdanyone.config import CAMERA, CROP, FOREGROUND, INFERENCE, SKELETON, CameraConfig
 from fdanyone.errors import AssetError, FourDAnyoneError, VideoContractError, raise_if_stopped
-from fdanyone.foreground import predict_foreground_masks
+from fdanyone.foreground import LoadedForegroundModel, open_foreground_model, predict_foreground_masks
 from fdanyone.geometry.cameras import (
     CAMERA_FRAME,
     WORLD_FRAME,
@@ -197,7 +197,13 @@ def _foreground_crop(masks: Tensor) -> Crop:
 
 
 def _prepare_references(
-    paths: tuple[Path, ...], clip: CanonicalClip, foreground_model_path: str | Path, root: Path, cancel: Event | None
+    paths: tuple[Path, ...],
+    clip: CanonicalClip,
+    foreground_model_path: str | Path,
+    root: Path,
+    cancel: Event | None,
+    *,
+    foreground_model: LoadedForegroundModel | None = None,
 ) -> tuple[list[Tensor | None], list[dict]]:
     """Sample each input video on the source's clock (same start time and rate) and fit one crop to its person; one
     video's frames are on the GPU at a time (~3 GB at 4K). Each crop's half-size copy is for the run's Rerun view."""
@@ -215,7 +221,7 @@ def _prepare_references(
             )
         except VideoContractError as exc:
             raise VideoContractError(f"Reference {index + 1} ({path.name}): {exc}") from exc
-        crop = _foreground_crop(predict_foreground_masks(reference.pixels, foreground_model_path))
+        crop = _foreground_crop(predict_foreground_masks(reference.pixels, foreground_model_path, model=foreground_model))
         records.append(
             {
                 "filename": path.name,
@@ -470,10 +476,12 @@ def build_skeleton_conditioning(
     root = Path(output_dir).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
 
-    reference_videos, reference_records = _prepare_references(reference_video_paths, clip, foreground_model_path, root, cancel)
-
-    LOGGER.info("Estimating source foreground masks with BiRefNet")
-    masks = predict_foreground_masks(clip.pixels, foreground_model_path)
+    with open_foreground_model(foreground_model_path, clip.pixels.device) as fg_model:
+        reference_videos, reference_records = _prepare_references(
+            reference_video_paths, clip, foreground_model_path, root, cancel, foreground_model=fg_model
+        )
+        LOGGER.info("Estimating source foreground masks with BiRefNet")
+        masks = predict_foreground_masks(clip.pixels, foreground_model_path, model=fg_model)
     raise_if_stopped(cancel)
     geometry = _body_geometry(motion, Path(regressor_path), gvhmr_root, device)
     raise_if_stopped(cancel)

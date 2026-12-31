@@ -55,3 +55,27 @@ def test_device_masks_match_the_released_pil_loop(monkeypatch: pytest.MonkeyPatc
     # The resizes agree within one level (two passes, rounded between, as Pillow); the stand-in's gain (3 / 0.229 + 1 / 0.224
     # per unit, ~4.4 output levels per input level at the sigmoid's steepest) turns that into a few output levels.
     assert difference.max() <= 6 and difference.mean() < 0.3, (difference.max(), difference.mean())
+
+
+def test_open_foreground_model_reuses_one_load_across_clips(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import transformers
+
+    loads: list[Path] = []
+
+    def fake_load(path: str, **_kwargs: object) -> _Model:
+        loads.append(Path(path))
+        return _Model()
+
+    monkeypatch.setattr(transformers.AutoModelForImageSegmentation, "from_pretrained", fake_load)
+    monkeypatch.setattr(foreground, "FOREGROUND", type("F", (), {"image_size": (64, 48), "batch_size": 4})())
+    generator = np.random.default_rng(1)
+    first = torch.from_numpy(generator.integers(0, 256, (6, 3, 64, 48), dtype=np.uint8))
+    second = torch.from_numpy(generator.integers(0, 256, (5, 3, 64, 48), dtype=np.uint8))
+
+    with foreground.open_foreground_model(tmp_path, first.device) as loaded:
+        m1 = foreground.predict_foreground_masks(first, tmp_path, model=loaded)
+        m2 = foreground.predict_foreground_masks(second, tmp_path, model=loaded)
+
+    assert len(loads) == 1
+    assert torch.equal(m1, foreground.predict_foreground_masks(first, tmp_path))
+    assert torch.equal(m2, foreground.predict_foreground_masks(second, tmp_path))
