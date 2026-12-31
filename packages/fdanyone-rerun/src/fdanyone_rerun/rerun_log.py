@@ -509,10 +509,10 @@ def log_prior_view(
     """One view's MoGe-2 depth (turbo, over the view's own 1-99 % range) and normals, at half size, coloured and encoded
     on the maps' device (the GPU)."""
     height, width = depth.shape[1] // 4 * 2, depth.shape[2] // 4 * 2  # half size, even sides (4:2:0 H.264)
-    metres: Float32[Tensor, "frames h w"] = depth[:, ::2, ::2][:, :height, :width].float()  # sliced before widening
-    valid: Float32[Tensor, " n"] = metres[metres > 0]
+    half_depth: Float16[Tensor, "frames h w"] = depth[:, ::2, ::2][:, :height, :width]
+    valid: Float16[Tensor, " n"] = half_depth[half_depth > 0]
     lo, hi = percentiles(valid, (1.0, 99.0)) if valid.numel() else (0.0, 1.0)
-    _log_clip_frames(turbo_depth(metres, lo, hi).permute(0, 3, 1, 2), fps, recording, f"{PRIOR}/{view:02d}/depth/video")
+    _log_clip_frames(turbo_depth(half_depth, lo, hi).permute(0, 3, 1, 2), fps, recording, f"{PRIOR}/{view:02d}/depth/video")
     half: UInt8[Tensor, "frames h w 3"] = normals[:, ::2, ::2][:, :height, :width]
     _log_clip_frames(half.permute(0, 3, 1, 2), fps, recording, f"{PRIOR}/{view:02d}/normals/video")
 
