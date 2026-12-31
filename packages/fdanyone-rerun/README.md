@@ -33,6 +33,56 @@ video: one person, full or upper body, mild camera motion, at least 121 frames; 
 view count must be a multiple of six (upstream denoises groups of six; more than six views first generate six reference
 proposals).
 
+## Several input cameras
+
+```bash
+pixi run -e fdanyone-rerun fdanyone-run --run.video front.mp4 --run.reference-video-paths left.mp4 back.mp4 right.mp4
+```
+
+```python
+run_views(RunConfig(video=Path("front.mp4"), reference_video_paths=(Path("left.mp4"), Path("back.mp4"))), Path("out"))
+```
+
+One main video and up to four references: five cameras (upstream PR #62, `--reference_video_paths`). The main video
+drives the motion and the clock; the references only show the model how the person looks from there. No calibration.
+
+- **Sync**: every reference is sampled on the main video's clock: same `start_time`, same clip rate, 121 frames, nearest
+  frame. The files must start at the same moment and be long enough; their frame rates and sizes may differ.
+- **Order**: it names no angle; the model gets no camera pose for a reference.
+- **Free places**: the model reads the main video alone, or with exactly four references. Generated views fill the rest,
+  at these yaws (0 faces the person): one reference: 180, 285, 60; two: 180, 285; three: 180. With four references the
+  proposal pass is skipped; with one to three it runs, for six views too.
+- **One person**: each reference is cropped to what BiRefNet finds. Crop bystanders away first.
+
+## External body motion
+
+```bash
+pixi run -e fdanyone-rerun fdanyone-run --run.video front.mp4 --run.save-motion motion.json   # write GVHMR's estimate
+pixi run -e fdanyone-rerun fdanyone-run --run.video front.mp4 --run.motion motion.json        # use a motion file; GVHMR does not run
+```
+
+In Python: `RunConfig(motion=Path("motion.json"))`. The file is JSON (`fdanyone_rerun.body_motion.BodyMotionFile`; build
+one in Python and write `serde.json.to_json(file)`). Unknown keys, wrong shapes and non-finite values are refused.
+
+| Key | Shape | Meaning |
+| --- | --- | --- |
+| `format` | string | `fdanyone.smplx-motion.v1` |
+| `fps` | string | `num/den`; must equal the clip rate (48/50/60/120 fps videos become 24/25/30/30) |
+| `world` | object | the body in a fixed world: metres, **+Y up**. Origin and heading are free |
+| `camera` or `cam_T_world` | object, or `[121, 4, 4]` | exactly one: the same body in the main camera, or that camera's extrinsics (world point to camera point). OpenCV axes: x right, y down, z forward; metres |
+| `camera_K` | `[121, 3, 3]` | the main video's pinhole intrinsics, pixels of the upright full frame |
+| `keypoints_2d` | `[121, 17, 3]`, optional | COCO-17 `x y score` seen in the main video; without it the body's own joints are projected |
+| `source` | string, optional | what fitted the motion; the run records it (`property:episode:body_source`) |
+
+A body object holds SMPL-X parameters (neutral model, 10 betas), float32, one row per frame: `betas` `[121, 10]`,
+`body_pose` `[121, 63]` (axis-angle, radians), `global_orient` `[121, 3]` (axis-angle), `transl` `[121, 3]` (metres, added
+after the body turns about its pelvis, as the `smplx` package does). Frame `k` is the main video at `start_time + k / fps`.
+
+- **Works**: SMPL-X. **Does not work**: SOMA (convert it to SMPL-X first; this repository has no converter), ready skeleton
+  videos (the camera ring is computed from the 3D body, so there is no body to frame), gendered or template SMPL-X (fit
+  neutral betas), finger poses (hands stay at the model's mean).
+- The camera is needed because the framing of the generated views copies how much of the body the main video shows.
+
 ## Recording and catalog
 
 The run logs straight into the catalog's `exoego:v2` rig layout, so the live recording is the catalog segment
@@ -53,6 +103,8 @@ layers.
 | `train` | `/train/preview`, `/train/loss_rgb` on `train_step` | not with `--no-train` |
 | `asog` | `/world/person/splats`: Animated SOG + a one-pose stock preview; properties `person:*`, `timing:*` | not with `--no-train` |
 
+`skeletons` (conditioning) also holds `/input/reference_NN/video`: what the model sees of each reference video, half size.
+
 Clip data sits on `frame_index` and `video_time`; `/log` holds the progress lines of each layer's stage. Every layer
 carries its run record (`run_<layer>`, `simplecv.run_record`).
 
@@ -61,16 +113,36 @@ carries its run record (`run_<layer>`, `simplecv.run_record`).
 After the views, `fdanyone-run` (and the app's second step) trains a 4D Gaussian model of the person on the generated views
 (`fdanyone_rerun.person4d`, Open4DGS / TRiGS from `packages/open4dgs`): every view at 704x1280 with the GVHMR SMPL-X body
 as the person, BiRefNet mattes in a crop around the projected body, a body-surface init, optionally the MoGe-2 prior,
-then TRiGS. The model is encoded as Animated SOG and logged as the run's `asog` layer; there is no other output file.
-The custom gsplat viewer (`packages/gsplat-rust-renderer`) plays it on `video_time`; a stock viewer shows one still pose. The
-app embeds that viewer: its gradio-rerun comes from `recipes/gradio-rerun-src` (the fdanyone envs do not take the PyPI
-wheel). CLI defaults: 20,000 steps of the 25,000-step schedule (`--person.train.schedule-steps`), prior on (`--person.no-prior`); the app starts at 5,000 steps with the prior on (about 3 to 3.5 min on an
+then TRiGS. It trains on the generated views only; the input videos are not training views. The model is encoded as
+Animated SOG and logged as the run's `asog` layer; there is no other output file.
+CLI defaults: 20,000 steps of the 25,000-step schedule (`--person.train.schedule-steps`), prior on (`--person.no-prior`); the app starts at 5,000 steps with the prior on (about 3 to 3.5 min on an
 RTX 5090; held-out normal error 30° -> 16°). "Depth + normal prior (MoGe-2)" under Advanced settings turns it off for a faster run.
 MoGe-2 runs through TensorRT when monopriors' engine cache already holds an engine for the frames' size on this machine
 (built by an earlier `MoGeV2TrtPredictor` run), else through torch. BiRefNet's engine (`open4dgs.birefnet_trt`) is
 built on the first run, once per machine (ONNX export ~40-50 s on the CPU, engine build 81 s on an RTX 5090); the
 mattes then take 16 ms per frame instead of 42 ms. If the engine cannot be built or loaded, the mattes run in torch and
 the run says why; `--person.matte-backend torch` skips TensorRT.
+
+### How the 4D Gaussians are logged
+
+One entity, `/world/person/splats`, in layer `asog` (`<layers-dir>/<segment>/asog.rrd`), logged once, **static**: no
+timeline has rows on it. It carries two archetypes (`gsplat_rust_renderer.sog3d.log_asog`):
+
+| Component | Type | Content |
+| --- | --- | --- |
+| `AnimatedSogSplats3D:format` | Utf8 x1 | `asog/1` |
+| `AnimatedSogSplats3D:asog` | UInt8 xN | the whole `.asog` file: Gaussians and their motion |
+| `AnimatedSogSplats3D:frame_origin` | Float64 x1 | `0`: the `frame_index` at clip time 0 |
+| `AnimatedSogSplats3D:active_threshold` | Float32 x1 | `0.05`: a Gaussian with less temporal weight is not drawn |
+| `GaussianSplats3D:centers`, `:quaternions` (xyzw), `:scales`, `:colors` | stock Rerun | a preview: at most 16,384 Gaussians in one pose, the middle of the clip |
+
+`AnimatedSogSplats3D` is our own archetype, not a stock Rerun one. The viewer evaluates the motion at the time cursor, so
+the person plays on `video_time` (seconds) and `frame_index` (0-120) with the body and the views in `/world` (metres, Y
+up). During training `/train/splats` gets a stock `GaussianSplats3D` snapshot on `train_step`.
+
+**Viewer**: `rerun-canonical` 0.46.1 (`packages/canonical-viewer`; the fleet installs the conda package) plays it.
+The app and web pages embed the same build (`gradio-rerun-canonical`, `/rerun-viewer/embed.js`). A stock Rerun viewer shows
+only the still preview. In a browser it needs WebGPU.
 
 ## Tests
 
