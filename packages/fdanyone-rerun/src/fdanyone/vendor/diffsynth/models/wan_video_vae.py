@@ -4,6 +4,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from fdanyone.model import fused
+
 CACHE_T = 2
 
 
@@ -31,13 +33,16 @@ class CausalConv3d(nn.Conv3d):
 
     def _forward_prepared(self, x, cache_x):
         """Convolve an input already converted to the consumer's precision."""
-        padding = list(self._padding)
-        if cache_x is not None and self._padding[4] > 0:
+        pad_w_l, pad_w_r, pad_h_l, pad_h_r, pad_t_l, pad_t_r = self._padding
+        if cache_x is not None and pad_t_l > 0:
             cache_x = cache_x.to(x.device)
             x = torch.cat([cache_x, x], dim=2)
-            padding[4] -= cache_x.shape[2]
-        x = F.pad(x, padding)
-
+            pad_t_l -= cache_x.shape[2]
+        if fused.VAE_ENABLED and pad_w_l == pad_w_r and pad_h_l == pad_h_r:
+            if pad_t_l > 0 or pad_t_r > 0:
+                x = F.pad(x, (0, 0, 0, 0, pad_t_l, pad_t_r))
+            return F.conv3d(x, self.weight, self.bias, self.stride, (0, pad_h_l, pad_w_l), self.dilation, self.groups)
+        x = F.pad(x, (pad_w_l, pad_w_r, pad_h_l, pad_h_r, pad_t_l, pad_t_r))
         return super().forward(x)
 
     @staticmethod
@@ -85,6 +90,8 @@ class RMS_norm(nn.Module):
         self.bias = nn.Parameter(torch.zeros(shape)) if bias else 0.
 
     def forward(self, x):
+        if _can_fuse_rms_norm(self, x):
+            return fused.vae_rms_norm(x, self.gamma, self.scale, silu=False)
         return F.normalize(
             x, dim=(1 if self.channel_first else
                     -1)) * self.scale * self.gamma + self.bias
@@ -261,6 +268,35 @@ class Resample38(Resample):
         else:
             self.resample = nn.Identity()
 
+def _can_fuse_rms_norm(norm, x) -> bool:
+    """Whether ``norm`` can run through ``fused.vae_rms_norm`` on ``x``."""
+    return (
+        isinstance(norm, RMS_norm)
+        and norm.channel_first
+        and isinstance(norm.bias, float)
+        and norm.bias == 0.0
+        and fused.vae_active(x)
+    )
+
+
+def _run_sequential(layers: nn.Sequential, x, feat_cache=None, feat_idx=None):
+    """Run a VAE sequential block, fusing adjacent ``(RMS_norm, SiLU)`` pairs when ``fused.VAE_ENABLED``."""
+    i = 0
+    n = len(layers)
+    while i < n:
+        layer = layers[i]
+        if i + 1 < n and isinstance(layers[i + 1], nn.SiLU) and _can_fuse_rms_norm(layer, x):
+            x = fused.vae_rms_norm(x, layer.gamma, layer.scale, silu=True)
+            i += 2
+            continue
+        if check_is_instance(layer, CausalConv3d) and feat_cache is not None:
+            x = layer.forward_cached(x, feat_cache, feat_idx)
+        else:
+            x = layer(x)
+        i += 1
+    return x
+
+
 class ResidualBlock(nn.Module):
 
     def __init__(self, in_dim, out_dim, dropout=0.0):
@@ -279,11 +315,7 @@ class ResidualBlock(nn.Module):
 
     def forward(self, x, feat_cache=None, feat_idx=[0]):
         h = self.shortcut(x)
-        for layer in self.residual:
-            if check_is_instance(layer, CausalConv3d) and feat_cache is not None:
-                x = layer.forward_cached(x, feat_cache, feat_idx)
-            else:
-                x = layer(x)
+        x = _run_sequential(self.residual, x, feat_cache, feat_idx)
         return add_residual(x, h)
 
 
@@ -581,13 +613,7 @@ class Encoder3d_38(nn.Module):
                 x = layer(x)
 
         ## head
-        for layer in self.head:
-            if check_is_instance(layer, CausalConv3d) and feat_cache is not None:
-                x = layer.forward_cached(x, feat_cache, feat_idx)
-            else:
-                x = layer(x)
-
-        return x
+        return _run_sequential(self.head, x, feat_cache, feat_idx)
 
 
 class Decoder3d_38(nn.Module):
@@ -657,12 +683,7 @@ class Decoder3d_38(nn.Module):
                 x = layer(x)
 
         ## head
-        for layer in self.head:
-            if check_is_instance(layer, CausalConv3d) and feat_cache is not None:
-                x = layer.forward_cached(x, feat_cache, feat_idx)
-            else:
-                x = layer(x)
-        return x
+        return _run_sequential(self.head, x, feat_cache, feat_idx)
 
 
 def count_conv3d(model):

@@ -40,6 +40,9 @@ class InferenceConfig:
     modulation (written frame-major for the multiview attention), gated residuals, and one FP8 row quantization per
     projection input (GELU folded into the FFN's). Same BF16 rounding points as the eager code; the FP8 path is
     bit-exact. RTX 5090, six-view group: one forward 20 -> 11.6 s. ``FDANYONE_DIT_FUSED=0`` runs the eager code."""
+    vae_fused: bool = os.environ.get("FDANYONE_VAE_FUSED", "0") == "1"
+    """Fused Triton WanVAE ``RMS_norm`` + ``SiLU`` and native cuDNN spatial conv3d padding. Opt-in
+    (``FDANYONE_VAE_FUSED=1``; off by default to keep the default path bit-identical to eager BF16)."""
     dit_regional_compile: bool = False
     """``torch.compile`` each DiT block in place (static shapes). Off by default: on an RTX 5090 a cold
     max-autotune compile took ~690 s, and with upstream's six-view groups the compiled blocks ran out of the 32 GB
