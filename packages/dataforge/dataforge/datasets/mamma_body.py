@@ -18,46 +18,19 @@ from jaxtyping import Bool, Float32, Int64, UInt32
 from numpy import ndarray
 from simplecv.ops.smplx.smplx_coco133 import smplx_joints_to_coco133_xyzc
 
-from dataforge import meshes, transports
+from dataforge import meshes
 from dataforge.datasets.mamma_source import PersonFit, SmplxModel, flags
 from dataforge.smpl import BODY_MODELS_REPO, BODY_MODELS_REVISION
-from dataforge.transports import HfRepoType
+from dataforge.smplx_body import V1_1_MIRROR, V1_1_NEUTRAL, V1_1_REVISION, ModelFile, fetch_model_files, pose_batches, smplx_faces, smplx_layer
 
-
-@dataclass(frozen=True, slots=True)
-class ModelFile:
-    """One SMPL-X model file pinned on the Hub."""
-
-    repo: str
-    """Hub repo holding it."""
-    repo_type: HfRepoType
-    revision: str
-    """Pinned commit."""
-    path: str
-    """Repo-relative path."""
-    local_dir: str
-    """Directory under the model root that ``path`` lands in."""
-
-    def local(self, model_root: Path) -> Path:
-        return model_root / self.local_dir / self.path
-
-
-V1_1_MIRROR: str = "camenduru/SMPLer-X"
-"""Public model repo with SMPL-X v1.1 for all three genders at its root."""
-V1_1_REVISION: str = "9e5548b70b48efe6992faa3b2a418df108542bf7"
 MODEL_FILES: dict[SmplxModel, ModelFile] = {
     "locked_head_neutral": ModelFile(BODY_MODELS_REPO, "dataset", BODY_MODELS_REVISION, "body_models/smplx_lockedhead/SMPLX_NEUTRAL.npz", ""),
     "v1_1_male": ModelFile(V1_1_MIRROR, "model", V1_1_REVISION, "SMPLX_MALE.npz", "smplx_v1_1"),
     "v1_1_female": ModelFile(V1_1_MIRROR, "model", V1_1_REVISION, "SMPLX_FEMALE.npz", "smplx_v1_1"),
-    "v1_1_neutral": ModelFile(V1_1_MIRROR, "model", V1_1_REVISION, "SMPLX_NEUTRAL.npz", "smplx_v1_1"),
+    "v1_1_neutral": V1_1_NEUTRAL,
 }
 """Every model a MAMMA fit uses: the locked-head neutral (private repo; MPI neutral fits, MammaSyn renders) and v1.1 male,
 female (MPI gendered template fits) and neutral (BEDLAM) from the public mirror."""
-EXPRESSION_COEFFS: int = 10
-"""Expression coefficients of the model; the release fits none, so they stay zero."""
-FORWARD_BATCH: int = 256
-"""Frames per SMPL-X forward."""
-
 
 LANDMARK_FILE: ModelFile = ModelFile(BODY_MODELS_REPO, "dataset", BODY_MODELS_REVISION, "body_models/downsampled_verts/verts_512.pkl", "")
 """MammaNet's 512 surface landmarks (farthest-point samples of SMPL-X, MAMMA paper Fig. 3): a pickled torch [512, 10475]
@@ -97,13 +70,7 @@ BODY_FILES: tuple[ModelFile, ...] = (*MODEL_FILES.values(), LANDMARK_FILE)
 
 def fetch_models(model_root: Path) -> int:
     """Fetch ``BODY_FILES`` under ``model_root`` unless already there with their pinned sha256; return how many were fetched."""
-    fetched: int = 0
-    for model in BODY_FILES:
-        (file,) = transports.hf_lfs_files(model.repo, [model.path], revision=model.revision, repo_type=model.repo_type)
-        fetched += transports.hf_fetch_verified(
-            model.repo, file, local_dir=model_root / model.local_dir, revision=model.revision, repo_type=model.repo_type
-        )
-    return fetched
+    return fetch_model_files(model_root, BODY_FILES)
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,28 +106,20 @@ class SmplxBody:
         self.model_root: Path = model_root
         self.landmark_ids: Int64[ndarray, "512"] = landmark_vertices(model_root)
         """MammaNet's landmarks as vertex ids; every pose keeps them at every row."""
-        with np.load(MODEL_FILES["locked_head_neutral"].local(model_root), allow_pickle=False) as model:
-            self.faces: UInt32[ndarray, "20908 3"] = model["f"].astype(np.uint32)  # every SMPL-X file shares this topology
+        self.faces: UInt32[ndarray, "20908 3"] = smplx_faces(MODEL_FILES["locked_head_neutral"].local(model_root))
         self.layers: dict[tuple[SmplxModel, bool, int], torch.nn.Module] = {}
         """Layers by (model, flat hand mean, betas): loading one costs 0.35 s, a 26-frame forward 0.02 s."""
 
     def layer(self, person: PersonFit) -> torch.nn.Module:
         """The smplx layer for ``person``'s settings; one of its own when it carries a template, which replaces the model's."""
-        import smplx
-
         key: tuple[SmplxModel, bool, int] = (person.model, person.flat_hand_mean, len(person.betas))
         if person.v_template is None and key in self.layers:
             return self.layers[key]
-        layer = smplx.create(
-            str(MODEL_FILES[person.model].local(self.model_root)),
-            model_type="smplx",
-            ext="npz",
-            use_pca=False,
-            flat_hand_mean=person.flat_hand_mean,
+        layer: torch.nn.Module = smplx_layer(
+            MODEL_FILES[person.model].local(self.model_root),
             num_betas=len(person.betas),
-            num_expression_coeffs=EXPRESSION_COEFFS,
-            use_face_contour=True,
-            v_template=None if person.v_template is None else torch.from_numpy(person.v_template.astype(np.float32)),
+            flat_hand_mean=person.flat_hand_mean,
+            v_template=person.v_template,
         )
         if person.v_template is None:
             self.layers[key] = layer
@@ -177,28 +136,18 @@ class SmplxBody:
         joints: Float32[ndarray, "t 144 3"] = np.full((len(rows), 144, 3), np.nan, dtype=np.float32)
         vertices: list[Float32[ndarray, "c 10475 3"]] = []
         landmarks: Float32[ndarray, "t 512 3"] = np.full((len(rows), len(self.landmark_ids), 3), np.nan, dtype=np.float32)
-        betas: torch.Tensor = torch.from_numpy(person.betas.astype(np.float32))[None]
-        for start in range(0, len(posed), FORWARD_BATCH):
-            batch: Int64[ndarray, "b"] = posed[start : start + FORWARD_BATCH]
-            pose: torch.Tensor = torch.from_numpy(person.pose[rows[batch]].astype(np.float32))
-            with torch.no_grad():
-                output = layer(
-                    betas=betas.expand(len(batch), -1),
-                    global_orient=pose[:, 0:3],
-                    body_pose=pose[:, 3:66],
-                    jaw_pose=pose[:, 66:69],
-                    leye_pose=pose[:, 69:72],
-                    reye_pose=pose[:, 72:75],
-                    left_hand_pose=pose[:, 75:120],
-                    right_hand_pose=pose[:, 120:165],
-                    transl=torch.from_numpy(person.trans[rows[batch]].astype(np.float32)),
-                    expression=torch.zeros(len(batch), EXPRESSION_COEFFS),
-                )
-            joints[batch] = output.joints.numpy()
-            coco133[batch] = smplx_joints_to_coco133_xyzc(output.joints.numpy())[..., :3]
-            posed_vertices: Float32[ndarray, "b 10475 3"] = output.vertices.numpy()
-            vertices.append(posed_vertices[np.isin(batch, mesh_rows)])
-            landmarks[batch] = posed_vertices[:, self.landmark_ids]
+        kept: Int64[ndarray, "p"] = rows[posed]
+        for output in pose_batches(
+            layer,
+            betas=person.betas.astype(np.float32),
+            pose=person.pose[kept].astype(np.float32),
+            transl=person.trans[kept].astype(np.float32),
+        ):
+            batch: Int64[ndarray, "b"] = posed[output.rows]
+            joints[batch] = output.joints
+            coco133[batch] = smplx_joints_to_coco133_xyzc(output.joints)[..., :3]
+            vertices.append(output.vertices[np.isin(batch, mesh_rows)])
+            landmarks[batch] = output.vertices[:, self.landmark_ids]
         return PosedPerson(
             index=person.index,
             coco133=coco133,
