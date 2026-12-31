@@ -18,7 +18,11 @@ def test_turbo_depth_equals_opencv() -> None:
     np.testing.assert_array_equal(turbo_depth(torch.from_numpy(depth), lo, hi).numpy(), expected)
 
 
-@pytest.mark.parametrize("values", [[3.0], [1.0, 2.0], [5.0, 5.0, 1.0, 5.0], list(np.random.default_rng(1).normal(size=1001))])
-def test_percentiles_equal_numpy(values: list[float]) -> None:
-    tensor: torch.Tensor = torch.tensor(values, dtype=torch.float32)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+@pytest.mark.parametrize(
+    "values",
+    [[3.0], [1.0, 2.0], [5.0, 5.0, 1.0, 5.0], [-0.0, 0.0, -2.5, 2.5, 1e-4], list(np.random.default_rng(1).normal(size=1001))],
+)
+def test_percentiles_equal_numpy(values: list[float], dtype: torch.dtype) -> None:
+    tensor: torch.Tensor = torch.tensor(values, dtype=dtype)
     np.testing.assert_allclose(percentiles(tensor, (1.0, 50.0, 99.0)), np.percentile(tensor.numpy().astype(np.float64), [1, 50, 99]), atol=1e-5)
