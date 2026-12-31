@@ -27,6 +27,8 @@ MAX_DEPTH_M: float = 100.0
 """A pelvis farther from the camera than this is not in metres."""
 ROTATION_TOLERANCE: float = 1e-3
 """Largest entry of ``R R^T - I`` a pose may have."""
+BODY_TOLERANCE: float = 1e-4
+"""Largest gap between the pose and shape of a file's two tracks (GVHMR writes the same values into both)."""
 
 
 @serde(deny_unknown_fields=True)
@@ -86,6 +88,11 @@ class BodyMotionFile:
         if Fraction(self.fps) <= 0:
             raise ValueError(f"fps must be positive, got {self.fps}")
         frames: int = len(self.world.betas)
+        if self.camera is not None and len(self.camera.betas) == frames:
+            for name in ("betas", "body_pose"):
+                gap: float = float(np.abs(getattr(self.camera, name) - getattr(self.world, name)).max())
+                if gap > BODY_TOLERANCE:
+                    raise ValueError(f"camera and world are two different bodies: their {name} differ by up to {gap:.3g} (only global_orient and transl may differ)")
         lengths: dict[str, int] = {"camera_K": len(self.camera_K)}
         if self.camera is not None:
             lengths["camera"] = len(self.camera.betas)
@@ -197,7 +204,7 @@ def motion_for_clip(file: BodyMotionFile, clip: CanonicalClip, gvhmr_root: Path,
         smpl_params_incam=camera.tensors(),
         K_fullimg=torch.from_numpy(np.array(file.camera_K)),
         observed_keypoints_2d=torch.zeros((frames, 17, 3)) if file.keypoints_2d is None else torch.from_numpy(np.array(file.keypoints_2d)),
-        method=file.source,
+        method=f"external: {file.source}",
     )
     if file.keypoints_2d is None:
         geometry = _body_geometry(motion, regressor, gvhmr_root, str(clip.pixels.device))

@@ -4,7 +4,7 @@ Upstream owns these files (``cameras.json``, ``metadata.json``); we read the fie
 """
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -123,7 +123,7 @@ class MotionRecord:
     """``metadata.json`` ``motion``: where the body motion came from."""
 
     method: str
-    """``GVHMR``, or an external motion file's ``source``."""
+    """``GVHMR``, or ``external: `` and an external motion file's ``source``."""
 
 
 @serde
@@ -230,7 +230,7 @@ class ConditioningMetadata:
     fps_num: int
     fps_den: int
     source_crop: SourceCrop
-    references: list[ReferenceVideo]
+    references: list[ReferenceVideo] = field(default_factory=list)
     """The synchronized input videos beside the source, in input order."""
 
     @property
