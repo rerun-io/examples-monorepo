@@ -182,8 +182,10 @@ rows/s with pose and errors, 3.4 GB of GPU memory); its records are in `timing/s
 ## Known gaps
 
 - The two clock faults above: labels sit on the exo index, uncorrected per camera, and the ego views carry no label.
-- **Up is -Y in the recordings of 2021-02-08** (9053-c08b and 9054-c01a here), but the parent's root states +Y for every sequence.
-  These segments open upside down. The parent has to fix it.
+- **The recordings of 2021-02-08 lie in a turned world** (9053-c08b and 9054-c01a here; [assembly101.md](assembly101.md#layers-and-entities)). The
+  labels share that frame, so the projections are right. Its base needs the `/world` transform of the current converter to stand upright. In the
+  small tier the parent's file lacks it, and the catalog holds a corrected copy of 9053-c08b's base from this dataset's own `base/`,
+  swapped in with `dataforge-swap-layer`. A register from nothing takes the parent's file again: repeat the swap until the parent is converted again.
 - The legs are seldom observed, and the face is not annotated.
 - Where Assembly101's own hands and the label's differ by tens of centimetres, Assembly101's are usually the wrong ones (seen in 9015, 9021
   and 9053): do not use `hand_pose` as the truth there.

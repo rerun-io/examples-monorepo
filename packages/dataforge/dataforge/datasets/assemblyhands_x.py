@@ -224,7 +224,7 @@ def scene_view(name: str, *, without: tuple[str, ...], videos: bool = True) -> r
     ]
     return rrb.Spatial3DView(
         name=name,
-        origin="/world",
+        origin="/",
         contents=["+ /world/**", *flat, *(f"- {path}/**" for path in without), *([] if videos else blueprints.video_exclusions(camera_slots()))],
         overrides={schema.coco133_xyz_path(): PARENT_HANDS},
         eye_controls=SCENE_EYE,

@@ -147,6 +147,12 @@ mm to m. World up is +Y, using `world_up.WORLD_UP_VIEW_COORDINATES`; Assembly101
 has no ingested accelerometer for the gravity estimator. The source measurement
 (headset above wrists in +Y) supports this choice; pixel validation remains required.
 
+**One session lies in another world.** The 18 recordings of 2021-02-08 are turned by 134.3 degrees and shifted by about 1 m against
+all others (their up is (-0.72, -0.69, -0.02), so no signed axis can state it). The converter fits the eight exo camera centres to
+the common rig (`assembly101_world.py`; 3 mm residual for that session). Where the turn exceeds 10 degrees it logs a static
+`Transform3D` on `/world` into the common rig frame, and `property:world:*` (`note`, `turned_deg`, `fit_residual_mm`). Every pose below
+`/world` stays as shipped, so a reader of the numbers gets the turned frame. The 3D views have the origin `/`, so the transform applies.
+
 Exo lenses resolve only through matching `camera_extrinsics_fixed` sets (absolute
 tolerance 1e-3 in source mm, zero relative tolerance). Each camera uses its own
 nimble record. The 20 nimble files cover 11 sessions / 249 pose sequences; 88 pose
@@ -282,4 +288,5 @@ Registration time is added when `assembly101-sample` is registered.
 - The exo and ego videos drift apart in many sequences, because the exo videos lack frames: up to 11 frames in the six labelled
   sequences of the small tier, 96 (1.6 s) in 9026-c12b. The ego poses and hand poses follow the ego videos. See
   [assemblyhands-x.md](assemblyhands-x.md#clocks).
-- The recordings of 2021-02-08 have -Y up, but the root states +Y, so they open upside down.
+- The registered `dataforge.small.assembly101` and the full tree were converted before the `/world` transform below: their recordings of
+  2021-02-08 (5 of 75, 18 of 354) still open turned.
