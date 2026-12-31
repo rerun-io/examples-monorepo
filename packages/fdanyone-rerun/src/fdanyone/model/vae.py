@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from fractions import Fraction
 from pathlib import Path
-from threading import BoundedSemaphore, Event
+from threading import BoundedSemaphore, Event, Lock
 from typing import TYPE_CHECKING, TypeVar
 
 from simplecv.video_encoder import encode_h264
@@ -131,6 +131,7 @@ class VaeExecutor:
         num_views: int,
         operation: Callable[[int, str, tuple[int, ...], Event], None],
         stopped: Event | None = None,
+        empty_cache: bool = True,
     ) -> None:
         import torch
 
@@ -168,10 +169,68 @@ class VaeExecutor:
         # Do not let a completed worker release cached mappings while a peer is
         # still executing.  This raced with expandable segments in low-memory
         # multi-GPU inference.  Join every worker before serial cache cleanup.
-        for worker_index in range(worker_count):
-            torch.cuda.set_device(int(self.devices[worker_index].removeprefix("cuda:")))
-            torch.cuda.empty_cache()
+        if empty_cache:
+            for worker_index in range(worker_count):
+                torch.cuda.set_device(int(self.devices[worker_index].removeprefix("cuda:")))
+                torch.cuda.empty_cache()
         self.last_peak_vram_bytes = peaks
+
+    @staticmethod
+    def _move_encoder(model: WanVideoVAE38, device: str) -> None:
+        """Move only the encode path (encoder + conv1, ~300 MB) rather than the unused 1.1 GB decoder."""
+        model.model.encoder.to(device)
+        model.model.conv1.to(device)
+
+    @contextmanager
+    def encoding_session(self) -> Iterator[Callable[[Tensor], Tensor]]:
+        """Keep worker encoders resident on their CUDA devices across all ``encode`` calls in this block."""
+        import torch
+
+        resident: set[int] = set()
+        resident_lock = Lock()
+
+        def encode_batch(videos: Tensor) -> Tensor:
+            if videos.ndim != 5:
+                raise FourDAnyoneError(f"VAE input must be [V,C,F,H,W], got {tuple(videos.shape)}.")
+            outputs: list[Tensor | None] = [None] * videos.shape[0]
+
+            def operation(worker_index: int, device: str, indices: tuple[int, ...], stopped: Event) -> None:
+                model = self._models[worker_index]
+                with resident_lock:
+                    needs_move = worker_index not in resident
+                    if needs_move:
+                        # Register before moving so a partial OOM on conv1 still cleans up encoder on exit.
+                        resident.add(worker_index)
+                if needs_move:
+                    self._move_encoder(model, device)
+                with torch.inference_mode(), _bf16_autocast():
+                    for index in indices:
+                        if stopped.is_set():
+                            return
+                        encoded = self._encode_view(model, videos[index], device)
+                        outputs[index] = encoded[0].detach().to(device="cpu").contiguous()
+                        del encoded
+
+            self._ensure_models(self._worker_count(videos.shape[0], len(self.devices)))
+            self._run_workers(num_views=videos.shape[0], operation=operation, empty_cache=False)
+            if any(output is None for output in outputs):
+                raise RuntimeError("VAE encode completed without every canonical view.")
+            return torch.stack(outputs)  # type: ignore[arg-type]
+
+        try:
+            yield encode_batch
+        finally:
+            first_error: BaseException | None = None
+            for worker_index in sorted(resident):
+                try:
+                    self._move_encoder(self._models[worker_index], "cpu")
+                    torch.cuda.set_device(int(self.devices[worker_index].removeprefix("cuda:")))
+                    torch.cuda.empty_cache()
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
+            if first_error is not None:
+                raise first_error
 
     @contextmanager
     def _wan_on(self, worker_index: int, device: str) -> Iterator[WanVideoVAE38]:
@@ -214,26 +273,8 @@ class VaeExecutor:
     def encode(self, videos: Tensor) -> Tensor:
         """Encode views (``[V,C,F,H,W]`` on the CPU or a worker's GPU) and gather latents by input index."""
 
-        import torch
-
-        if videos.ndim != 5:
-            raise FourDAnyoneError(f"VAE input must be [V,C,F,H,W], got {tuple(videos.shape)}.")
-        outputs: list[Tensor | None] = [None] * videos.shape[0]
-
-        def operation(worker_index: int, device: str, indices: tuple[int, ...], stopped: Event) -> None:
-            with self._wan_on(worker_index, device) as model, torch.inference_mode(), _bf16_autocast():
-                for index in indices:
-                    if stopped.is_set():
-                        return
-                    encoded = self._encode_view(model, videos[index], device)
-                    outputs[index] = encoded[0].detach().to(device="cpu").contiguous()
-                    del encoded
-
-        self._ensure_models(self._worker_count(videos.shape[0], len(self.devices)))
-        self._run_workers(num_views=videos.shape[0], operation=operation)
-        if any(output is None for output in outputs):
-            raise RuntimeError("VAE encode completed without every canonical view.")
-        return torch.stack(outputs)  # type: ignore[arg-type]
+        with self.encoding_session() as encode_batch:
+            return encode_batch(videos)
 
     def _decode_and_publish(
         self,
