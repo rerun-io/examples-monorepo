@@ -250,5 +250,8 @@ versus 0.897 for the default).
   as `fdanyone-rerun/golden/example-fp8.rrd` in the shared storage area, outside this repository (RTX 5090, 2026-11-15).
 - The band is per-view SSIM at frames 0/30/60/90/120, calibrated from a same-code repeat of the default build
   (see `tests/test_golden.py`). FP8 (dynamic activation scales) and SageAttention do not give bit-identical runs.
+- The skeletons are encoded one view at a time. Six in one call want 20 GB: when that is not free, PyTorch catches cuDNN's
+  out-of-memory error and tries another convolution, so the views changed with the free GPU memory (worst view 0.905 or
+  0.888 for the same code). `tests/test_pose_encoder_memory.py` holds this down.
 - The earlier BF16 + full-VAE reference stays banked beside it as `fdanyone-rerun/golden/example.rrd`: against it the
   default scores 0.897 mean SSIM.

@@ -56,3 +56,19 @@ def test_batch_rows_follow_camera_order(monkeypatch: pytest.MonkeyPatch) -> None
     for index in range(5):
         assert torch.all(batch[index] == index)
     assert torch.all(batch[5] == -1)  # the packed null slot keeps its fill, prefix included
+
+
+def test_views_are_encoded_one_at_a_time_in_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pose_conditioning, "POSE_FEATURE_SHAPE", (3, 5, 2, 2))
+    seen: list[int] = []
+
+    def encoder(videos: torch.Tensor) -> torch.Tensor:
+        seen.append(videos.shape[0])
+        return videos * 2
+
+    videos = torch.arange(6, dtype=torch.bfloat16).view(6, 1, 1, 1, 1).expand(6, 3, 5, 2, 2)
+
+    encoded = pose_conditioning._encode_pose_batch(encoder, videos)
+
+    assert seen == [1] * 6
+    assert torch.equal(encoded, videos * 2)

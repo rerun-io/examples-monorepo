@@ -93,9 +93,9 @@ class PoseEncodingPlan:
 def plan_pose_encoding(*, num_features: int, group_size: int, packed_views: int) -> PoseEncodingPlan:
     """Partition camera indices while reserving packed-view null inputs.
 
-    Every PoseEncoder call uses the same batch shape.  This preserves the
-    released CUDA convolution path while bounding full-resolution inputs to six
-    videos.  Camera indices remain the only identity used after decoding.
+    Every batch has the same shape, which bounds full-resolution inputs to six
+    videos; ``_encode_pose_batch`` encodes it one view at a time.  Camera
+    indices remain the only identity used after decoding.
     """
 
     if num_features <= 0:
@@ -229,12 +229,17 @@ class _PoseFeatureBuilder:
 
 
 def _encode_pose_batch(pose_encoder, videos):
-    """Encode one bounded batch and return its CPU-resident BF16 features."""
+    """Encode one bounded batch and return its CPU-resident BF16 features.
+
+    One view per call. Six at once want 20 GB; when that is not free, PyTorch catches cuDNN's out-of-memory error and
+    takes another convolution algorithm without a word, so the features changed with the free GPU memory (0.12 %, which
+    moved a generated view's SSIM from 0.905 to 0.888). One view needs 4 GB beside the batch and is no slower.
+    """
 
     import torch
 
     with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-        encoded = pose_encoder(videos)
+        encoded = torch.cat([pose_encoder(video) for video in videos.split(1)])
     expected = (videos.shape[0], *POSE_FEATURE_SHAPE)
     if tuple(encoded.shape) != expected or encoded.dtype != torch.bfloat16:
         raise FourDAnyoneError(
