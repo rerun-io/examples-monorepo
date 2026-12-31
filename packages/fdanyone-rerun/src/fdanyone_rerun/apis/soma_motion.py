@@ -7,6 +7,7 @@ from pathlib import Path
 from fdanyone.assets import MHR70_REGRESSOR
 from fdanyone.download import create_classic_gvhmr_links
 from fdanyone_rerun.assets import gvhmr_root, model_dir
+from fdanyone_rerun.body_motion import refuse_overwriting, save_body_motion
 from fdanyone_rerun.soma_motion import (
     ClipPictures,
     Conversion,
@@ -15,7 +16,6 @@ from fdanyone_rerun.soma_motion import (
     rate_notes,
     read_main_camera,
     read_soma_motion,
-    write_conversion,
 )
 
 ASSUMED_FPS: Fraction = Fraction(30)
@@ -42,6 +42,7 @@ class Config:
 
 def main(config: Config) -> Conversion:
     """Convert, print the errors, write the motion file."""
+    refuse_overwriting(config.output, (config.soma, config.camera, config.video))
     motion = read_soma_motion(config.soma)
     camera = read_main_camera(config.camera)
     pictures: ClipPictures = clip_pictures(config.video, config.start_time)
@@ -62,6 +63,6 @@ def main(config: Config) -> Conversion:
         gvhmr_root=root,
         regressor=models / MHR70_REGRESSOR,
     )
-    write_conversion(conversion, config.output)
+    save_body_motion(conversion.file, config.output)
     print(f"[soma-motion] wrote {config.output}")
     return conversion

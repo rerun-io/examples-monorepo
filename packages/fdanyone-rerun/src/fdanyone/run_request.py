@@ -9,6 +9,7 @@ from pathlib import Path
 from fdanyone.errors import ConfigurationError
 from fdanyone.inputs import normalize_reference_paths, validate_input_files
 from fdanyone.io import sha256_file, write_json
+from fdanyone.views import MAX_REFERENCE_VIDEOS
 
 REQUEST_FILE = ".4danyone-request.json"
 REQUEST_VERSION = 2
@@ -31,7 +32,7 @@ def read_run_request(directory: str | Path) -> dict | None:
         references = value["options"].get("reference_video_paths")
         if references is None:
             references = []
-        if not isinstance(references, list) or len(references) > 4:
+        if not isinstance(references, list) or len(references) > MAX_REFERENCE_VIDEOS:
             raise ValueError("Invalid saved reference paths")
         identities = value.get("references", [])
         if not isinstance(identities, list) or len(identities) != len(references):

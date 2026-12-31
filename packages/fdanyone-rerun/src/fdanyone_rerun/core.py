@@ -24,7 +24,7 @@ from fdanyone.motion.result import MotionResult
 from fdanyone.video import CanonicalClip, validate_clip_options
 from fdanyone.views import resolve_view_plan
 from fdanyone_rerun.assets import EXAMPLE_VIDEO, gvhmr_root, model_dir
-from fdanyone_rerun.body_motion import BodyMotionFile, motion_for_clip, read_body_motion, write_body_motion
+from fdanyone_rerun.body_motion import BodyMotionFile, motion_for_clip, read_body_motion, refuse_overwriting, write_body_motion
 from fdanyone_rerun.catalog import clip_name, segment_id
 from fdanyone_rerun.outputs import RunMetadata, read_run_metadata
 
@@ -123,10 +123,7 @@ class RunConfig:
         if self.motion is not None:
             read_body_motion(self.motion)
         if self.save_motion is not None:
-            inputs: tuple[Path, ...] = (self.video, *self.reference_video_paths, *(() if self.motion is None else (self.motion,)))
-            for path in inputs:
-                if self.save_motion.exists() and path.exists() and self.save_motion.samefile(path):
-                    raise ConfigurationError(f"save_motion would overwrite the input {path}.")
+            refuse_overwriting(self.save_motion, (self.video, *self.reference_video_paths, *(() if self.motion is None else (self.motion,))))
         segment_id(self.clip_name, self.layout.num_views, self.seed, self.run_id)
 
     @property
