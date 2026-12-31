@@ -1,7 +1,7 @@
 """``dataforge-register``: register a dataset's rrd layers into a local Rerun catalog.
 
-One catalog dataset holds every layer under ``output_root()``, keyed by the
-directory it sits in: ``base`` is the sensor recording each converter writes and
+One catalog dataset holds every layer under ``output_root()`` (and a sub-dataset's parent
+layers, from the parent's output root), keyed by the directory it sits in: ``base`` is the sensor recording each converter writes and
 is required. Each dataset declares its derived layers, which share the base
 recording identity. A declared layer with no files is not registered.
 """
@@ -65,12 +65,12 @@ def main(config: Config) -> None:
     tiers.require_tier_root(config.tier, output_root)
     # dataforge-trail and dataforge-preview write the derived trail and preview layers
     layers: tuple[str, ...] = tuple(dict.fromkeys((*dataset.layers, TRAIL_LAYER, preview.PREVIEW_LAYER)))
-    paths_by_layer: dict[str, list[Path]] = {layer: paths.layer_files(output_root / layer, name) for layer in layers}
+    paths_by_layer: dict[str, list[Path]] = dataset.layer_files(layers)
     if dataset_config.sequences is not None:
-        wanted: set[str] = {path.stem for path in select_recordings(paths_by_layer[paths.BASE_LAYER], name, dataset_config.sequences)}
+        wanted: set[str] = {path.stem for path in select_recordings(paths_by_layer[paths.BASE_LAYER], dataset_config.recording_prefix, dataset_config.sequences)}
         paths_by_layer = {layer: [path for path in files_of_layer if path.stem in wanted] for layer, files_of_layer in paths_by_layer.items()}
     if not paths_by_layer[paths.BASE_LAYER]:
-        raise FileNotFoundError(f"no {paths.BASE_LAYER}-layer rrds for {name} under {output_root / paths.BASE_LAYER}")
+        raise FileNotFoundError(f"no {paths.BASE_LAYER}-layer rrds for {name} under {dataset.layer_root(paths.BASE_LAYER) / paths.BASE_LAYER}")
 
     catalog_name: str = config.catalog_name or tiers.catalog_name(name, config.tier)
     client: CatalogClient = CatalogClient(config.catalog_url)

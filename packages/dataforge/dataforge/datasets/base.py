@@ -87,6 +87,11 @@ class DataforgeDatasetConfig:
         """
         return self.command
 
+    @property
+    def recording_prefix(self) -> str:
+        """The dataset part of the recording ids, and so of the layer file names: ``name``, or a sub-dataset's parent."""
+        return self.name
+
     def setup(self) -> DataforgeDataset:
         """Instantiate the dataset this config describes."""
         dataset: DataforgeDataset = self._target(self)
@@ -99,6 +104,36 @@ class FrameLimitedConfig(DataforgeDatasetConfig):
 
     frame_limit: int | None = None
     """Convert only the first N frames, into output_root/preview-first<N>/, so a preview never overwrites or skips a full conversion."""
+
+
+@dataclass
+class SubDatasetConfig(DataforgeDatasetConfig):
+    """Config of a sub-dataset: labels for some of another dataset's segments, under that parent's recording ids.
+
+    ``dataforge-register`` puts the parent's own files (``DataforgeDataset.parent_layers``) beside the sub-dataset's layers,
+    by URI, in a catalog dataset of its own. The parent's tree is only read, and its catalog dataset does not change.
+    """
+
+    parent: ClassVar[str]
+    """``name`` of the dataset whose segments these are: the prefix of the recording ids."""
+    parent_root: Path | None = None
+    """The parent's output root; None takes the folder ``<parent>`` beside this dataset's own output root, the same tier's."""
+
+    @property
+    def recording_prefix(self) -> str:
+        return self.parent
+
+    @property
+    def parent_tree(self) -> Path:
+        """The parent's output root.
+
+        Raises:
+            ValueError: This dataset's output root lies in it.
+        """
+        output_root: Path = paths.output_root()
+        tree: Path = self.parent_root if self.parent_root is not None else output_root.parent / self.parent
+        paths.require_outside([output_root], roots=[tree])
+        return tree
 
 
 @serde(deny_unknown_fields=True)
@@ -218,6 +253,10 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
     layers: tuple[str, ...] = paths.LAYERS
     """Layers this dataset publishes, in loading order."""
 
+    parent_layers: ClassVar[tuple[str, ...]] = ()
+    """The ones of ``layers`` whose files are the parent's (a dataset with a ``SubDatasetConfig``): registered from its
+    output root and never written here. A segment the parent has no such file for goes without that layer."""
+
     def __init__(self, config: ConfigT) -> None:
         self.config: ConfigT = config
         self.timer: SequenceTimer = SequenceTimer()
@@ -232,9 +271,40 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
 
     def targets(self, identity: SequenceIdentity, *, force: bool = False) -> dict[str, Path]:
         """Layer files for one sequence (``paths.write_target``): the current version of each written layer, and under
-        ``force`` a new version beside it, never the registered file; a ``FrameLimitedConfig`` preview lands in its own tree."""
+        ``force`` a new version beside it, never the registered file; a ``FrameLimitedConfig`` preview lands in its own tree.
+        A parent layer's is the parent's current file, to read (``pending_layers`` never offers it for writing)."""
         frame_limit: int | None = self.config.frame_limit if isinstance(self.config, FrameLimitedConfig) else None
-        return {layer: paths.write_target(target, force=force) for layer, target in paths.layer_targets(identity, self.layers, frame_limit=frame_limit).items()}
+        targets: dict[str, Path] = paths.layer_targets(identity, self.layers, frame_limit=frame_limit)
+        return {
+            layer: paths.current_version(paths.rrd_path(self.layer_root(layer), layer=layer, identity=identity))
+            if layer in self.parent_layers
+            else paths.write_target(target, force=force)
+            for layer, target in targets.items()
+        }
+
+    def layer_root(self, layer: str) -> Path:
+        """The output root that holds ``layer``'s directory: the parent's for a parent layer, else this dataset's own."""
+        if layer not in self.parent_layers:
+            return paths.output_root()
+        if not isinstance(self.config, SubDatasetConfig):
+            raise TypeError(f"{type(self).__name__} names parent_layers, so its config must be a SubDatasetConfig")
+        return self.config.parent_tree
+
+    def layer_files(self, layers: Iterable[str]) -> dict[str, list[Path]]:
+        """The current files of ``layers`` (``paths.layer_files``), as ``dataforge-register`` registers them. A sub-dataset keeps
+        only the segments it has a layer of its own for.
+
+        Raises:
+            FileNotFoundError: A sub-dataset has a layer for a segment whose base the parent lacks.
+        """
+        found: dict[str, list[Path]] = {layer: paths.layer_files(self.layer_root(layer) / layer, self.config.recording_prefix) for layer in layers}
+        if not self.parent_layers:
+            return found
+        own: set[str] = {path.stem for layer in self.layers if layer not in self.parent_layers for path in found.get(layer, [])}
+        orphans: list[str] = sorted(own - {path.stem for path in found.get(paths.BASE_LAYER, [])})
+        if orphans:
+            raise FileNotFoundError(f"{self.config.name}: no parent {paths.BASE_LAYER} under {self.layer_root(paths.BASE_LAYER)} for {', '.join(orphans)}")
+        return {layer: [path for path in files if path.stem in own] for layer, files in found.items()}
 
     def pending_layers(self, identity: SequenceIdentity, *, force: bool, roots: Iterable[Path]) -> tuple[dict[str, Path], list[str]]:
         """First half of a conversion: the sequence's targets and, in order, the layers it still has to write.
@@ -244,8 +314,9 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
         only under ``force``.
         """
         targets: dict[str, Path] = self.targets(identity, force=force)
-        paths.require_outside([*targets.values(), paths.work_root()], roots=roots)
-        pending: list[str] = [layer for layer, target in targets.items() if not writing.should_skip(target, force=force)]
+        own: dict[str, Path] = {layer: target for layer, target in targets.items() if layer not in self.parent_layers}
+        paths.require_outside([*own.values(), paths.work_root()], roots=[*roots, *{self.layer_root(layer) for layer in self.parent_layers}])
+        pending: list[str] = [layer for layer, target in own.items() if not writing.should_skip(target, force=force)]
         return targets, pending
 
     def write_layers(

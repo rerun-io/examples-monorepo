@@ -30,9 +30,8 @@ def main(config: Config) -> None:
     if not dataset.trail_rigs:
         raise SystemExit(f"{dataset_config.name} declares no trail_rigs: its pose layers write their own trails, or nothing moves")
     root: Path = paths.output_root()
-    bases: list[Path] = paths.layer_files(root / paths.BASE_LAYER, dataset_config.name)
-    bases = select_recordings(bases, dataset_config.name, dataset_config.sequences)
-    layers: dict[str, dict[str, Path]] = {layer: {path.stem: path for path in paths.layer_files(root / layer, dataset_config.name)} for layer in dataset.layers}
+    layers: dict[str, dict[str, Path]] = {layer: {path.stem: path for path in files} for layer, files in dataset.layer_files(dataset.layers).items()}
+    bases: list[Path] = select_recordings(list(layers[paths.BASE_LAYER].values()), dataset_config.recording_prefix, dataset_config.sequences)
     for base in bases:
         target: Path | None = paths.rebuild_target(root / TRAIL_LAYER, base.stem, force=config.force)
         if target is None:

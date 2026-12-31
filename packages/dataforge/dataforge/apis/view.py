@@ -35,9 +35,8 @@ def main(config: Config) -> None:
     dataset_config: DataforgeDatasetConfig = config.dataset
     dataset: DataforgeDataset = dataset_config.setup()
     name: str = dataset_config.name
-    output_root: Path = paths.output_root()
-    base_root: Path = output_root / paths.BASE_LAYER
-    candidates: list[Path] = select_recordings(paths.layer_files(base_root, name), name, dataset_config.sequences)
+    base_root: Path = dataset.layer_root(paths.BASE_LAYER) / paths.BASE_LAYER
+    candidates: list[Path] = select_recordings(dataset.layer_files(dataset.layers)[paths.BASE_LAYER], dataset_config.recording_prefix, dataset_config.sequences)
     if not candidates:
         raise FileNotFoundError(f"no {paths.BASE_LAYER}-layer rrd for {name} under {base_root}")
     if dataset_config.sequences is not None and len(candidates) > 1:
@@ -46,7 +45,7 @@ def main(config: Config) -> None:
     # The file name is the recording id, and the sibling layers are that same
     # name under another layer directory.
     selected: Path = candidates[0]
-    versions: list[Path] = [paths.current_version(output_root / layer / selected.name) for layer in dataset.layers]
+    versions: list[Path] = [paths.current_version(dataset.layer_root(layer) / layer / selected.name) for layer in dataset.layers]
     found: list[Path] = [path for path in versions if path.suffix == ".rrd" and path.is_file()]  # a dropped layer's is its tombstone
     print(f"viewing {', '.join(str(path) for path in found)}")
     for layer_path in found:
