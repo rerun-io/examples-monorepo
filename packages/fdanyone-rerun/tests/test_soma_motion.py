@@ -4,6 +4,7 @@ import json
 from fractions import Fraction
 from pathlib import Path
 
+import av
 import numpy as np
 import pytest
 import torch
@@ -12,9 +13,13 @@ from numpy import ndarray
 from scipy.spatial.transform import Rotation
 
 from fdanyone_rerun.soma_motion import (
+    ClipPictures,
     MainCamera,
     SomaMotion,
     _axis_angle,
+    _check_fit,
+    _rows_at,
+    clip_pictures,
     convert,
     rate_notes,
     read_main_camera,
@@ -78,12 +83,42 @@ def test_a_soma_file_reads_in_metres_and_without_root(tmp_path: Path) -> None:
         ({"identity_coeffs": np.zeros((1, 45), dtype=np.float32)}, "identity_coeffs is"),
         ({"identity_coeffs": np.arange(FRAMES * 128, dtype=np.float32).reshape(FRAMES, 128)}, "one person keeps one shape"),
         ({"identity_model_type": "mhr", "identity_coeffs": np.zeros((1, 45), dtype=np.float32)}, "missing scale_params"),
+        ({"rotation_repr": "euler"}, "rotation_repr is 'euler'"),
+        ({"absolute_pose": "yes"}, "absolute_pose is"),
+        ({"global_scale": np.float32(0.0)}, "global_scale is"),
+        ({"global_scale": np.float32("nan")}, "global_scale is"),
+        ({"identity_model_type": "smplx", "identity_coeffs": np.zeros((1, 10), dtype=np.float32), "scale_params": np.ones((1, 68), dtype=np.float32)}, "scale_params"),
+        ({"bone_length_flexibles": np.full((1, 6), 0.1, dtype=np.float32)}, "bone_length_flexibles"),
     ],
 )
 def test_a_wrong_soma_file_is_refused_with_its_name(tmp_path: Path, changes: dict, message: str) -> None:
     with pytest.raises(ValueError, match=message) as error:
         read_soma_motion(_write(tmp_path / "bad.npz", **changes))
     assert "bad.npz" in str(error.value)
+
+
+def test_a_turned_root_is_refused_and_a_number_reads_as_the_truth_value_soma_x_gives_it(tmp_path: Path) -> None:
+    turned: Float32[ndarray, "frames 78 3"] = np.concatenate([np.full((FRAMES, 1, 3), 0.5, dtype=np.float32), _poses()], axis=1)
+    with pytest.raises(ValueError, match="Root is not the identity"):
+        read_soma_motion(_write(tmp_path / "a.npz", poses=turned, joint_names=np.array(("Root", *soma_joint_names())), keep_root=True))
+    assert read_soma_motion(_write(tmp_path / "b.npz", absolute_pose=np.array(1))).absolute_pose
+
+
+@pytest.mark.parametrize(
+    ("K", "turn", "shift", "message"),
+    [
+        ([[1000, 1000, 540], [1000, 1000, 960], [0, 0, 1]], np.eye(3), 0.0, "K is not a pinhole"),
+        ([[1000, 0, np.nan], [0, 1000, 960], [0, 0, 1]], np.eye(3), 0.0, "K is not a pinhole"),
+        (np.diag([1000, 1000, 1]), np.diag([-1.0, 1.0, 1.0]), 0.0, "cam_T_world is not a rigid"),
+        (np.diag([1000, 1000, 1]), 2 * np.eye(3), 0.0, "cam_T_world is not a rigid"),
+        (np.diag([1000, 1000, 1]), np.eye(3), np.inf, "cam_T_world is not a rigid"),
+    ],
+)
+def test_a_camera_that_is_none_is_refused_before_the_fit(K: object, turn: Float64[ndarray, "3 3"], shift: float, message: str) -> None:
+    cam_T_world: Float64[ndarray, "1 4 4"] = np.eye(4)[None].copy()
+    cam_T_world[0, :3, :3], cam_T_world[0, 0, 3] = turn, shift
+    with pytest.raises(ValueError, match=message):
+        MainCamera(K=np.array(K, dtype=np.float64)[None], cam_T_world=cam_T_world)
 
 
 def test_a_wrong_camera_is_refused(tmp_path: Path) -> None:
@@ -117,6 +152,40 @@ def test_a_motion_that_does_not_cover_the_clip_is_refused_after_both_lengths_are
     assert f"{start_time:.2f} to {start_time + 4:.2f} s of the main video" in said[1]
 
 
+@pytest.mark.parametrize("fps", [0, -30])
+def test_a_rate_that_is_not_positive_is_refused(tmp_path: Path, fps: int) -> None:
+    camera = MainCamera(K=np.eye(3)[None], cam_T_world=np.eye(4)[None])
+    with pytest.raises(ValueError, match="must be positive"):
+        convert(read_soma_motion(_write(tmp_path / "a.npz")), camera, source_fps=Fraction(fps), clip_fps=Fraction(30), gvhmr_root=tmp_path, regressor=tmp_path)
+
+
+def test_the_body_and_the_camera_are_taken_at_the_pictures_the_run_takes(tmp_path: Path) -> None:
+    """Half a frame into a 30 frames/s video the run takes the earlier picture of each tie; so do the motion and a moving camera."""
+    video: Path = tmp_path / "video.mp4"
+    with av.open(str(video), "w") as container:
+        stream = container.add_stream("libx264", rate=30)
+        stream.width, stream.height, stream.pix_fmt = 64, 64, "yuv420p"
+        for _ in range(140):
+            container.mux(stream.encode(av.VideoFrame.from_ndarray(np.zeros((64, 64, 3), dtype=np.uint8), format="rgb24")))
+        container.mux(stream.encode())
+    pictures: ClipPictures = clip_pictures(video, start_time=0.05)
+    assert pictures.fps == 30 and abs(pictures.video_seconds - 140 / 30) < 1e-6
+    at: Float64[ndarray, "frames"] = pictures.times * 30
+    np.testing.assert_allclose(at, np.arange(121) + 1, atol=1e-3)
+    rows: Float64[ndarray, "n 1"] = np.arange(150.0)[:, None]
+    assert np.array_equal(_rows_at(rows, 150, at, "K")[:, 0], np.arange(121) + 1)
+    assert np.array_equal(_rows_at(rows, 150, np.arange(5) + 0.5, "K")[:, 0], np.arange(5))  # a tie takes the earlier row, as the video
+
+
+def test_one_broken_frame_is_not_hidden_by_the_mean() -> None:
+    errors_mm: Float64[ndarray, "frames"] = np.full(121, 10.0)
+    _check_fit(errors_mm)
+    for broken in (1000.0, np.nan):
+        errors_mm[7] = broken
+        with pytest.raises(ValueError, match="clip frame 7"):
+            _check_fit(errors_mm)
+
+
 def test_an_assumed_or_unlikely_rate_is_said() -> None:
     assert rate_notes(300, Fraction(60), 5.0, assumed=False) == []
     (assumed,) = rate_notes(150, Fraction(30), 5.0, assumed=True)
@@ -126,8 +195,8 @@ def test_an_assumed_or_unlikely_rate_is_said() -> None:
 
 
 def test_rotation_vectors_do_not_jump_through_a_full_turn() -> None:
-    angles: Float64[ndarray, "frames"] = np.linspace(0.0, 2 * np.pi - 0.05, 80)
-    matrices = Rotation.from_rotvec(np.stack([np.zeros(80), angles, np.zeros(80)], axis=1)).as_matrix()[:, None]
+    angles: Float64[ndarray, "frames"] = np.linspace(0.0, 6 * np.pi, 241)  # three whole turns, through the identity
+    matrices = Rotation.from_rotvec(np.stack([np.zeros(241), angles, np.zeros(241)], axis=1)).as_matrix()[:, None]
     vectors = _axis_angle(matrices)
     assert np.linalg.norm(np.diff(vectors, axis=0), axis=2).max() < 0.1
     np.testing.assert_allclose(Rotation.from_rotvec(vectors[:, 0]).as_matrix(), matrices[:, 0], atol=1e-9)

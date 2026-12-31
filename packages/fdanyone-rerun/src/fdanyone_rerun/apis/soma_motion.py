@@ -4,13 +4,19 @@ from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 
-from simplecv.video_io import TorchCodecVideoReader
-
 from fdanyone.assets import MHR70_REGRESSOR
 from fdanyone.download import create_classic_gvhmr_links
-from fdanyone.video import choose_canonical_fps
 from fdanyone_rerun.assets import gvhmr_root, model_dir
-from fdanyone_rerun.soma_motion import Conversion, convert, rate_notes, read_main_camera, read_soma_motion, write_conversion
+from fdanyone_rerun.soma_motion import (
+    ClipPictures,
+    Conversion,
+    clip_pictures,
+    convert,
+    rate_notes,
+    read_main_camera,
+    read_soma_motion,
+    write_conversion,
+)
 
 ASSUMED_FPS: Fraction = Fraction(30)
 """The rate of a SOMA file without ``--source-fps`` (as FORM-HOI)."""
@@ -38,11 +44,11 @@ def main(config: Config) -> Conversion:
     """Convert, print the errors, write the motion file."""
     motion = read_soma_motion(config.soma)
     camera = read_main_camera(config.camera)
-    with TorchCodecVideoReader(config.video, device="cpu") as reader:
-        clip_fps: Fraction = choose_canonical_fps(Fraction(reader.fps).limit_denominator(1_000_000))
-        video_seconds: float = len(reader) / float(reader.fps)
+    pictures: ClipPictures = clip_pictures(config.video, config.start_time)
     source_fps: Fraction = ASSUMED_FPS if config.source_fps is None else Fraction(config.source_fps)
-    for note in rate_notes(len(motion.poses), source_fps, video_seconds, assumed=config.source_fps is None):
+    if source_fps <= 0:
+        raise ValueError(f"--source-fps must be positive, got {config.source_fps}")
+    for note in rate_notes(len(motion.poses), source_fps, pictures.video_seconds, assumed=config.source_fps is None):
         print(f"[soma-motion] {note}")
     models: Path = model_dir()
     root: Path = gvhmr_root(models)
@@ -51,8 +57,8 @@ def main(config: Config) -> Conversion:
         motion,
         camera,
         source_fps=source_fps,
-        clip_fps=clip_fps,
-        start_time=config.start_time,
+        clip_fps=pictures.fps,
+        times=pictures.times,
         gvhmr_root=root,
         regressor=models / MHR70_REGRESSOR,
     )
