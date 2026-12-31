@@ -267,7 +267,12 @@ class SelfAttention(nn.Module):
         self.norm_q = RMSNorm(dim, eps=eps)
         self.norm_k = RMSNorm(dim, eps=eps)
 
-    def forward(self, x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        freqs: torch.Tensor,
+        rope_tables: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         if fused.active(x):
             projections = (self.q, self.k, self.v)
             if all(isinstance(p, Fp8RowwiseLinear) for p in projections):
@@ -275,7 +280,7 @@ class SelfAttention(nn.Module):
             else:
                 q, k, v = (projection(x) for projection in projections)
             del x  # the modulation slab, released before attention
-            tables = fused.rope_tables(freqs)
+            tables = fused.rope_tables(freqs) if rope_tables is None else rope_tables
             q = fused.rms_norm_rope_(q, self.norm_q.weight, self.norm_q.eps, tables)
             k = fused.rms_norm_rope_(k, self.norm_k.weight, self.norm_k.eps, tables)
         else:
@@ -399,6 +404,8 @@ class DiTBlock(nn.Module):
         spatial_freqs: torch.Tensor,
         multiview_freqs: torch.Tensor,
         shape: tuple[int, int, int, int],
+        spatial_rope: tuple[torch.Tensor, torch.Tensor] | None = None,
+        multiview_rope: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
             self.modulation.to(dtype=time_modulation.dtype, device=time_modulation.device) + time_modulation
@@ -406,7 +413,7 @@ class DiTBlock(nn.Module):
 
         x = self._add_residual(
             x,
-            self.self_attn(normalized_modulation(self.norm1, x, shift_msa, scale_msa), spatial_freqs),
+            self.self_attn(normalized_modulation(self.norm1, x, shift_msa, scale_msa), spatial_freqs, spatial_rope),
             gate_msa,
         )
 
@@ -417,7 +424,9 @@ class DiTBlock(nn.Module):
         if fused.active(x):
             frames = shape[1]
             tokens = fused.layer_norm_modulation(x, shift_mvs, scale_mvs, self.norm1_mvs.eps, frames=frames)
-            x = fused.gated_residual_(x, self.self_attn_mvs(tokens, multiview_freqs), gate_mvs, frames=frames)
+            x = fused.gated_residual_(
+                x, self.self_attn_mvs(tokens, multiview_freqs, multiview_rope), gate_mvs, frames=frames
+            )
         else:
             x = self._add_residual(
                 x,
@@ -679,9 +688,11 @@ class FourDAnyoneDiT(nn.Module):
         )
         total_views = target_views + packed_views
         multiview_freqs = self._multiview_frequencies(total_views, height, width, x.device)
+        spatial_rope = fused.rope_tables(spatial_freqs) if fused.active(x) else None
+        multiview_rope = fused.rope_tables(multiview_freqs) if fused.active(x) else None
         shape = (total_views, frames, height, width)
         for block in self.blocks:
-            x = block(x, context, time_modulation, spatial_freqs, multiview_freqs, shape)
+            x = block(x, context, time_modulation, spatial_freqs, multiview_freqs, shape, spatial_rope, multiview_rope)
 
         x = x[:target_views]
         time_embedding = time_embedding[:target_views]

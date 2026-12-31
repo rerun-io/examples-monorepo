@@ -95,6 +95,8 @@ class VaeExecutor:
             raise FourDAnyoneError("VAE execution requires at least one CUDA device.")
         self.devices = devices
         self._models = [model]
+        self._encoders_resident: bool = False
+        self._resident_encoder_workers: set[int] = set()
         self.last_peak_vram_bytes: dict[str, dict[str, int]] = {}
 
     @classmethod
@@ -168,10 +170,54 @@ class VaeExecutor:
         # Do not let a completed worker release cached mappings while a peer is
         # still executing.  This raced with expandable segments in low-memory
         # multi-GPU inference.  Join every worker before serial cache cleanup.
-        for worker_index in range(worker_count):
-            torch.cuda.set_device(int(self.devices[worker_index].removeprefix("cuda:")))
-            torch.cuda.empty_cache()
+        if not self._encoders_resident:
+            for worker_index in range(worker_count):
+                torch.cuda.set_device(int(self.devices[worker_index].removeprefix("cuda:")))
+                torch.cuda.empty_cache()
         self.last_peak_vram_bytes = peaks
+
+    @staticmethod
+    def _move_encoder(model: WanVideoVAE38, device: str) -> None:
+        """Move only the encode path (encoder + conv1, ~300 MB) rather than the unused 1.1 GB decoder."""
+        model.model.encoder.to(device)
+        model.model.conv1.to(device)
+
+    @contextmanager
+    def keep_encoders_on_device(self) -> Iterator[None]:
+        """Keep worker encoders resident on their CUDA devices across consecutive ``encode`` calls."""
+        import torch
+
+        if self._encoders_resident:
+            yield
+            return
+        self._encoders_resident = True
+        try:
+            yield
+        finally:
+            self._encoders_resident = False
+            workers = sorted(self._resident_encoder_workers)
+            self._resident_encoder_workers.clear()
+            for worker_index in workers:
+                self._move_encoder(self._models[worker_index], "cpu")
+                torch.cuda.set_device(int(self.devices[worker_index].removeprefix("cuda:")))
+                torch.cuda.empty_cache()
+
+    @contextmanager
+    def _wan_encoder_on(self, worker_index: int, device: str) -> Iterator[WanVideoVAE38]:
+        """Worker ``worker_index``'s Wan encoder on ``device``, returned to CPU unless kept resident."""
+
+        model = self._models[worker_index]
+        if self._encoders_resident:
+            if worker_index not in self._resident_encoder_workers:
+                self._move_encoder(model, device)
+                self._resident_encoder_workers.add(worker_index)
+            yield model
+            return
+        self._move_encoder(model, device)
+        try:
+            yield model
+        finally:
+            self._move_encoder(model, "cpu")
 
     @contextmanager
     def _wan_on(self, worker_index: int, device: str) -> Iterator[WanVideoVAE38]:
@@ -221,7 +267,7 @@ class VaeExecutor:
         outputs: list[Tensor | None] = [None] * videos.shape[0]
 
         def operation(worker_index: int, device: str, indices: tuple[int, ...], stopped: Event) -> None:
-            with self._wan_on(worker_index, device) as model, torch.inference_mode(), _bf16_autocast():
+            with self._wan_encoder_on(worker_index, device) as model, torch.inference_mode(), _bf16_autocast():
                 for index in indices:
                     if stopped.is_set():
                         return

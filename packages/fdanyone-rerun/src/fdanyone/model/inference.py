@@ -239,6 +239,28 @@ def _denoise_targets_single(
     source = src_latents.to(dtype=denoiser.dtype, device=device)
     context = context.to(dtype=denoiser.dtype, device=device)
     null_pose_feature = pose_features.null_features
+    canonical_order = tuple(range(num_views))
+    single_canonical_group = all(len(groups) == 1 and tuple(groups[0]) == canonical_order for groups in routes)
+    if single_canonical_group:
+        # All target views fit in one group on every step: keep latents resident on GPU and pass the canonical
+        # pose bank directly without 1 GB/step host copies or per-step CPU<->GPU latent round-trips.
+        local_latents = latents.to(device)
+        with torch.inference_mode(), _bf16_autocast():
+            for step_index, _ in enumerate(tqdm(routes, desc=f"Generate {num_views} target views")):
+                local_latents = denoise_group(
+                    denoiser,
+                    local_latents,
+                    source,
+                    context,
+                    pose_features.features,
+                    null_pose_feature,
+                    step_index,
+                    view_indices=canonical_order,
+                )
+        latents.copy_(local_latents.to("cpu"))
+        del local_latents
+        return latents
+
     group_size = len(routes[0][0])
     pose_feature_batch = pose_features.allocate_group(group_size, "cpu")
 
@@ -411,7 +433,8 @@ def generate_views(
 
         with metrics.stage("model_load"):
             if prefetch is not None:
-                denoiser = prefetch.take_denoiser() if plan.needs_primary_denoiser else None
+                # Take the VAE now; defer take_denoiser() until after VAE encoding so the 13.6 s DiT load continues
+                # overlapping with source/reference encoding even when conditioning finishes early.
                 vae = VaeExecutor(prefetch.take_vae(), plan.candidate_devices)
             else:
                 denoiser = (
@@ -426,20 +449,28 @@ def generate_views(
                 )
                 vae = VaeExecutor.load(assets.vae, plan.candidate_devices)
 
-        with metrics.stage("source_encode"):
-            source_video = _channels_last_source_layout(conditioning.take_source_video())
-            source_latents = vae.encode(source_video)
-            del source_video
-        _merge_view_stage_peak(metrics, "source_encode", vae)
-
         references: list[Tensor] = []
-        if plan.view_plan.external_reference_count:
-            with metrics.stage("reference_encode"):
-                for index in range(plan.view_plan.external_reference_count):
-                    reference_video = _channels_last_source_layout(conditioning.take_reference_video(index))
-                    references.append(vae.encode(reference_video))
-                    del reference_video
-                    _merge_view_stage_peak(metrics, "reference_encode", vae)
+        with vae.keep_encoders_on_device():
+            with metrics.stage("source_encode"):
+                source_video = _channels_last_source_layout(conditioning.take_source_video())
+                source_latents = vae.encode(source_video)
+                del source_video
+            _merge_view_stage_peak(metrics, "source_encode", vae)
+
+            if plan.view_plan.external_reference_count:
+                with metrics.stage("reference_encode"):
+                    for index in range(plan.view_plan.external_reference_count):
+                        reference_video = _channels_last_source_layout(conditioning.take_reference_video(index))
+                        references.append(vae.encode(reference_video))
+                        del reference_video
+                        _merge_view_stage_peak(metrics, "reference_encode", vae)
+
+        if prefetch is not None and plan.needs_primary_denoiser:
+            import time
+
+            wait_started = time.monotonic()
+            denoiser = prefetch.take_denoiser()
+            metrics.elapsed_seconds["model_load"] += time.monotonic() - wait_started
 
         if plan.view_plan.enable_rcp:
             if denoiser is None or rcp_pose_features is None:
