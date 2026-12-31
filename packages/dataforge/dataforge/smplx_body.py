@@ -102,7 +102,7 @@ def pose_batches(
     transl: Float32[ndarray, "p 3"],
     batch_rows: int = FORWARD_BATCH,
 ) -> Iterator[PosedBatch]:
-    """Pose every row, ``batch_rows`` at a time, so the caller keeps only the vertices it needs.
+    """Pose every row on ``layer``'s device, ``batch_rows`` at a time, so the caller keeps only the vertices it needs.
 
     Args:
         layer: ``smplx_layer`` with as many betas as ``betas``.
@@ -112,10 +112,10 @@ def pose_batches(
         transl: Float32[ndarray, "p 3"] smplx ``transl``, metres.
         batch_rows: Rows per forward.
     """
-    shape: torch.Tensor = torch.from_numpy(betas)[None]
+    shape: torch.Tensor = torch.from_numpy(betas)[None].to(next(layer.buffers()).device)
     for start in range(0, len(pose), batch_rows):
         rows: slice = slice(start, min(start + batch_rows, len(pose)))
-        batch: torch.Tensor = torch.from_numpy(pose[rows])
+        batch: torch.Tensor = torch.from_numpy(pose[rows]).to(shape.device)
         with torch.no_grad():
             output = layer(
                 betas=shape.expand(len(batch), -1),
@@ -126,7 +126,7 @@ def pose_batches(
                 reye_pose=batch[:, 72:75],
                 left_hand_pose=batch[:, 75:120],
                 right_hand_pose=batch[:, 120:165],
-                transl=torch.from_numpy(transl[rows]),
-                expression=torch.zeros(len(batch), EXPRESSION_COEFFS),
+                transl=torch.from_numpy(transl[rows]).to(shape.device),
+                expression=torch.zeros(len(batch), EXPRESSION_COEFFS, device=shape.device),
             )
-        yield PosedBatch(rows=rows, joints=output.joints.numpy(), vertices=output.vertices.numpy())
+        yield PosedBatch(rows=rows, joints=output.joints.cpu().numpy(), vertices=output.vertices.cpu().numpy())
