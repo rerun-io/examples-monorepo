@@ -93,6 +93,7 @@ def test_the_world_body_lands_where_the_camera_sees_it() -> None:
         ({"cam_T_world": (_poses() * 2).tolist()}, "rigid transform"),
         ({"cam_T_world": _poses()[:, :3].tolist()}, "cam_T_world"),
         ({"camera_K": np.zeros((FRAMES, 3, 3)).tolist()}, "pinhole"),
+        ({"keypoints_2d": [[[None, 0.0, 0.0]] * 17] * FRAMES}, "keypoints_2d has non-finite"),
     ],
 )
 def test_a_wrong_file_is_refused_with_its_name_and_the_field(tmp_path: Path, change: dict, message: str) -> None:

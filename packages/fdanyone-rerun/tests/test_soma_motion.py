@@ -1,6 +1,7 @@
 """SOMA animation -> SMPL-X motion file: what is refused, how frames are taken, and (integration) the round trip."""
 
 import json
+import zipfile
 from fractions import Fraction
 from pathlib import Path
 
@@ -12,6 +13,8 @@ from jaxtyping import Float32, Float64
 from numpy import ndarray
 from scipy.spatial.transform import Rotation
 
+from fdanyone.errors import ConfigurationError
+from fdanyone_rerun.apis.soma_motion import Config, main
 from fdanyone_rerun.soma_motion import (
     ClipPictures,
     MainCamera,
@@ -19,16 +22,18 @@ from fdanyone_rerun.soma_motion import (
     _axis_angle,
     _check_fit,
     _rows_at,
+    _SmplxBody,
     clip_pictures,
     convert,
     rate_notes,
     read_main_camera,
     read_soma_motion,
     resample,
+    soma_assets,
     soma_joint_names,
 )
 
-pytest.importorskip("soma", reason="py-soma-x (the soma-runtime feature)")
+save_soma_npz = pytest.importorskip("soma.io", reason="py-soma-x (the soma-runtime feature)").save_soma_npz
 
 FRAMES: int = 150
 
@@ -48,14 +53,21 @@ def _poses(frames: int = FRAMES) -> Float32[ndarray, "frames 77 3"]:
     return poses
 
 
-def _write(path: Path, **changes: object) -> Path:
-    data: dict[str, object] = {
-        "poses": _poses(), "transl": np.tile(np.array([[0.1, 0.9, 0.2]], dtype=np.float32), (FRAMES, 1)), "joint_names": np.array(soma_joint_names()),
-        "identity_model_type": "soma", "identity_coeffs": np.zeros((1, 128), dtype=np.float32), "rotation_repr": "rotvec", "absolute_pose": False,
-        "unit": "meters", "keep_root": False,
-    }  # fmt: skip
-    data.update(changes)
-    np.savez(path, **{name: value for name, value in data.items() if value is not None})  # pyrefly: ignore[bad-argument-type]
+def _write(path: Path, poses: ndarray | None = None, **changes: object) -> Path:
+    """A file from SOMA-X's own writer; ``changes`` replace its arrays, or take one out (None)."""
+    rooted: Float32[ndarray, "frames 78 3"] = np.concatenate([np.zeros((FRAMES, 1, 3), dtype=np.float32), _poses()], axis=1)
+    gone: list[str] = [name for name, value in changes.items() if value is None]
+    save_soma_npz(
+        path, rooted, np.tile(np.array([[0.1, 0.9, 0.2]], dtype=np.float32), (FRAMES, 1)), joint_names=("Root", *soma_joint_names()),
+        identity_model_type="soma", identity_coeffs=np.zeros((1, 128), dtype=np.float32),
+        extra_arrays={"absolute_pose": False} | ({} if poses is None else {"poses": poses}) | {name: value for name, value in changes.items() if value is not None},
+    )  # fmt: skip
+    if gone:
+        with zipfile.ZipFile(path) as whole:
+            kept: dict[str, bytes] = {name: whole.read(name) for name in whole.namelist() if name.removesuffix(".npy") not in gone}
+        with zipfile.ZipFile(path, "w") as part:
+            for name, data in kept.items():
+                part.writestr(name, data)
     return path
 
 
@@ -81,6 +93,7 @@ def test_a_soma_file_reads_in_metres_and_without_root(tmp_path: Path) -> None:
         ({"transl": np.zeros((3, 3), dtype=np.float32)}, "transl is"),
         ({"poses": np.full((FRAMES, 77, 3), np.nan, dtype=np.float32)}, "finite"),
         ({"identity_coeffs": np.zeros((1, 45), dtype=np.float32)}, "identity_coeffs is"),
+        ({"identity_coeffs": np.zeros((1, 128, 1), dtype=np.float32)}, "identity_coeffs is"),
         ({"identity_coeffs": np.arange(FRAMES * 128, dtype=np.float32).reshape(FRAMES, 128)}, "one person keeps one shape"),
         ({"identity_model_type": "mhr", "identity_coeffs": np.zeros((1, 45), dtype=np.float32)}, "missing scale_params"),
         ({"rotation_repr": "euler"}, "rotation_repr is 'euler'"),
@@ -95,6 +108,19 @@ def test_a_wrong_soma_file_is_refused_with_its_name(tmp_path: Path, changes: dic
     with pytest.raises(ValueError, match=message) as error:
         read_soma_motion(_write(tmp_path / "bad.npz", **changes))
     assert "bad.npz" in str(error.value)
+
+
+@pytest.mark.parametrize("name", ["soma.npz", "camera.json", "front.mp4"])
+def test_the_converter_never_overwrites_an_input(tmp_path: Path, name: str) -> None:
+    inputs: list[Path] = [tmp_path / part for part in ("soma.npz", "camera.json", "front.mp4")]
+    for path in inputs:
+        path.write_bytes(b"mine")
+    link: Path = tmp_path / "motion.json"
+    link.symlink_to(tmp_path / name)
+    for output in (tmp_path / name, link):
+        with pytest.raises(ConfigurationError, match="overwrite the input"):
+            main(Config(soma=inputs[0], camera=inputs[1], video=inputs[2], output=output))
+    assert all(path.read_bytes() == b"mine" for path in inputs)
 
 
 def test_a_turned_root_is_refused_and_a_number_reads_as_the_truth_value_soma_x_gives_it(tmp_path: Path) -> None:
@@ -227,18 +253,18 @@ def test_a_known_soma_motion_converts_and_the_pipelines_body_agrees(tmp_path: Pa
     assert "taken as they are" in result.resampled
     assert result.keypoints.mean < 15.0 and result.vertices["body"].mean < 15.0
     assert result.jitter_mm[1] < result.jitter_mm[0] * 1.2 + 0.1
-    with _gvhmr_geometry_context(root):
+    with np.load(soma_assets() / "SOMA_neutral.npz", allow_pickle=False) as rig:
+        assert tuple(map(str, rig["t_pose_world__v0.2.0__joint_names"])) == ("Root", *soma_joint_names())
+    world = result.file.world
+    vectors: Float32[ndarray, "frames 22 3"] = np.concatenate([world.global_orient, world.body_pose], axis=1).reshape(-1, 22, 3)
+    rotations = torch.from_numpy(Rotation.from_rotvec(vectors.reshape(-1, 3)).as_matrix().reshape(-1, 22, 3, 3)).float()
+    with _gvhmr_geometry_context(root), torch.inference_mode():
         from hmr4d.utils.smplx_utils import make_smplx  # pyrefly: ignore[missing-import]
 
-        with torch.inference_mode():
-            posed: ndarray = make_smplx("supermotion")(**result.file.world.tensors()).vertices.numpy()
-    distance = np.linalg.norm(posed - result.target_vertices, axis=2)
-    assert abs(float(distance.mean()) - 1e-3 * _all_mean(result.vertices)) < 0.02, "the pipeline's body is the body the converter scored"
+        pipelines = make_smplx("supermotion")(**world.tensors()).vertices
+        converters = _SmplxBody(root, torch.device("cpu")).vertices(torch.from_numpy(world.betas[0].copy()), rotations, torch.from_numpy(world.transl.copy()))
+    assert float((pipelines - converters).norm(dim=-1).max()) < 1e-4, "the converter scores the very body the pipeline poses"
     seen_T = result.file.cam_T_world
     assert seen_T is not None
     untilted = tilt.inv().as_matrix()
     np.testing.assert_allclose(seen_T[0, :3, :3] @ untilted, cam_T_world[0, :3, :3], atol=1e-5)
-
-
-def _all_mean(vertices: dict) -> float:
-    return float(vertices["body"].mean)

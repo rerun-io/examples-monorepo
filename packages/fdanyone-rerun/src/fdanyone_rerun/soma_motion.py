@@ -23,7 +23,7 @@ from jaxtyping import Float32, Float64, Int
 from numpy import ndarray
 from scipy.spatial.transform import Rotation, Slerp
 from serde import SerdeError, serde
-from serde.json import from_json, to_json
+from serde.json import from_json
 from simplecv.video_io import TorchCodecVideoReader
 from torch import Tensor
 
@@ -124,8 +124,6 @@ class Conversion:
     """Mean frame-to-frame change of keypoint velocity: SOMA body, converted body."""
     resampled: str
     """How the clip's frames were taken from the source."""
-    target_vertices: Float32[ndarray, "frames 10475 3"]
-    """The SOMA body on SMPL-X's vertices, in the output world."""
 
 
 def read_soma_motion(path: Path) -> SomaMotion:
@@ -197,7 +195,7 @@ def _checked_soma(path: Path) -> SomaMotion:
 
     def constant(name: str, width: int | None) -> Float32[ndarray, "c"]:
         rows: ndarray = np.atleast_2d(data[name])
-        if len(rows) not in (1, frames) or (width is not None and rows.shape[1] != width) or not np.isfinite(rows).all():
+        if rows.ndim != 2 or len(rows) not in (1, frames) or (width is not None and rows.shape[1] != width) or not np.isfinite(rows).all():
             raise ValueError(f"{name} is {data[name].shape}, expected (1 or {frames}, {width if width is not None else 'S'}), finite")
         if np.ptp(rows, axis=0).max() > 1e-4:
             raise ValueError(f"{name} changes over the clip: one person keeps one shape")
@@ -329,9 +327,9 @@ def soma_assets() -> Path:
     return Path(snapshot_download(SOMA_X_REPO_ID, revision=SOMA_X_REVISION, allow_patterns=list(SOMA_X_FILES)))
 
 
-def _soma_on_smplx(motion: SomaMotion, smplx_model: Path, device: torch.device) -> tuple[Tensor, Tensor, Tensor]:
-    """The SOMA body on SMPL-X's vertices, and a first SMPL-X pose: ``(vertices [f, 10475, 3], rotations [f, 55, 3, 3],
-    pelvis translation)``, from SOMA-X's correspondence and its pose inversion."""
+def _soma_on_smplx(motion: SomaMotion, smplx_model: Path, device: torch.device) -> tuple[Tensor, Tensor]:
+    """The SOMA body on SMPL-X's vertices, and a first SMPL-X pose: ``(vertices [f, 10475, 3], rotations [f, 55, 3, 3])``,
+    from SOMA-X's correspondence and its pose inversion."""
     from soma.body import SOMALayer
     from soma.fitting.pose_inversion import PoseInversion
     from soma.smpl import create_smpl_family_layer
@@ -367,7 +365,7 @@ def _soma_on_smplx(motion: SomaMotion, smplx_model: Path, device: torch.device) 
         inversion = PoseInversion(target, low_lod=False)
         inversion.prepare_identity(torch.zeros(1, 10, device=device))
         fit = inversion.fit(moved, batch_size=64)
-    return moved, fit["rotations"], fit["root_translation"]
+    return moved, fit["rotations"]
 
 
 def _axis_angle(rotations: Float64[ndarray, "frames joints 3 3"]) -> Float64[ndarray, "frames joints 3"]:
@@ -579,7 +577,7 @@ def convert(
 
     started: float = time.perf_counter()
     model: Path = gvhmr_root / "inputs/checkpoints/body_models/smplx/SMPLX_NEUTRAL.npz"
-    target, first, first_transl = _soma_on_smplx(clip_motion, model, where)
+    target, first = _soma_on_smplx(clip_motion, model, where)
     # The output world: the source's, turned so that up is +Y.
     turn: Rotation = Rotation.align_vectors([[0.0, 1.0, 0.0]], [camera.up / np.linalg.norm(camera.up)])[0]
     yup: Tensor = torch.from_numpy(turn.as_matrix()).float().to(where)
@@ -642,7 +640,6 @@ def convert(
         keypoints=_error((made_points - target_points).norm(dim=-1) * 1000.0),
         jitter_mm=jitter,
         resampled=how,
-        target_vertices=target.cpu().numpy(),
     )
     report(f"[soma-motion] fitted {frames} frames in {seconds:.1f} s; betas {' '.join(f'{beta:.2f}' for beta in world.betas[0])}")
     report("[soma-motion] error, mm        mean    p95  worst")
@@ -669,9 +666,3 @@ def _error(distance: Float32[Tensor, "frames n"]) -> RegionError:
 
 def _jitter(points: Float32[Tensor, "frames n 3"]) -> float:
     return float((points[2:] - 2 * points[1:-1] + points[:-2]).norm(dim=-1).mean() * 1000.0)
-
-
-def write_conversion(conversion: Conversion, path: Path) -> None:
-    """Write the motion file ``--run.motion`` reads."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(to_json(conversion.file), encoding="utf-8")

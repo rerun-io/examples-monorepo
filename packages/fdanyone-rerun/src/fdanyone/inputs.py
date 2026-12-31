@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from fdanyone.errors import ConfigurationError
+from fdanyone.views import MAX_REFERENCE_VIDEOS
 
 
 def normalize_reference_paths(values: Sequence[str | Path] | None, *, base_dir: Path | None = None) -> tuple[Path, ...]:
@@ -13,9 +14,9 @@ def normalize_reference_paths(values: Sequence[str | Path] | None, *, base_dir: 
     if values is None:
         return ()
     if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
-        raise ConfigurationError("reference_video_paths must be a list of up to 4 video paths.")
-    if len(values) > 4:
-        raise ConfigurationError("Provide at most 4 reference videos.")
+        raise ConfigurationError(f"reference_video_paths must be a list of up to {MAX_REFERENCE_VIDEOS} video paths.")
+    if len(values) > MAX_REFERENCE_VIDEOS:
+        raise ConfigurationError(f"Provide at most {MAX_REFERENCE_VIDEOS} reference videos.")
     if any(not isinstance(value, (str, Path)) or not str(value).strip() for value in values):
         raise ConfigurationError("Each reference video must have a non-empty file path.")
     paths = tuple(Path(value).expanduser() for value in values)

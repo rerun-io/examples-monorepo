@@ -7,6 +7,7 @@ motion in this format (``--run.save-motion``); fed back in, it gives the same bo
 
 import dataclasses
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -18,7 +19,9 @@ from jaxtyping import Float, Float32, Float64
 from numpy import ndarray
 from serde import SerdeError, serde
 from serde.json import from_json, to_json
+from simplecv.catalog_layers import atomic_write
 
+from fdanyone.errors import ConfigurationError
 from fdanyone.motion.result import SMPL_PARAMETER_NAMES, MotionResult
 from fdanyone.video import CanonicalClip
 
@@ -119,6 +122,8 @@ class BodyMotionFile:
         if self.cam_T_world is not None:
             lengths["cam_T_world"] = len(self.cam_T_world)
             check_rigid(self.cam_T_world, "cam_T_world")
+        if self.keypoints_2d is not None and not np.isfinite(self.keypoints_2d).all():
+            raise ValueError("keypoints_2d has non-finite values")
         for name, count in lengths.items():
             if count != frames:
                 raise ValueError(f"{name} has {count} frames, world {frames}")
@@ -137,6 +142,19 @@ def read_body_motion(path: Path) -> BodyMotionFile:
         raise ValueError(f"{path}: not a body motion file: {error}") from error
 
 
+def refuse_overwriting(output: Path, inputs: Iterable[Path]) -> None:
+    """Refuse an output path that is one of the run's inputs, also through a link."""
+    for path in inputs:
+        if output.exists() and path.exists() and output.samefile(path):
+            raise ConfigurationError(f"{output} would overwrite the input {path}.")
+
+
+def save_body_motion(file: BodyMotionFile, path: Path) -> None:
+    """Write a motion file; an interrupted write leaves what was there."""
+    with atomic_write(path) as temp:
+        temp.write_text(to_json(file), encoding="utf-8")
+
+
 def write_body_motion(motion: MotionResult, path: Path) -> None:
     """Write a run's motion (``<run directory>/gvhmr``, :meth:`MotionResult.load`) as a motion file."""
 
@@ -152,8 +170,7 @@ def write_body_motion(motion: MotionResult, path: Path) -> None:
         keypoints_2d=motion.observed_keypoints_2d.float().numpy(),
         source=motion.method,
     )
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(to_json(file), encoding="utf-8")
+    save_body_motion(file, path)
 
 
 def camera_track(world: SmplxTrack, cam_T_world: Float32[ndarray, "frames 4 4"], pelvis: Float64[ndarray, "frames 3"]) -> SmplxTrack:
@@ -191,9 +208,13 @@ def motion_for_clip(file: BodyMotionFile, clip: CanonicalClip, gvhmr_root: Path,
         raise ValueError(f"the body motion runs at {file.fps} frames/s, the clip at {clip.fps.numerator}/{clip.fps.denominator}: resample the motion")
     if len(file.world.betas) != frames:
         raise ValueError(f"the body motion has {len(file.world.betas)} frames, the clip {frames} (frame k at start_time + k / fps)")
-    pelvis: Float64[ndarray, "frames 3"] = rest_pelvis(file.world.betas, gvhmr_root)
-    camera: SmplxTrack = file.camera if file.camera is not None else camera_track(file.world, _required(file.cam_T_world), pelvis)
-    seen: Float64[ndarray, "frames 3"] = (pelvis if file.camera is None else rest_pelvis(camera.betas, gvhmr_root)) + camera.transl
+    pelvis: Float64[ndarray, "frames 3"] = rest_pelvis((file.camera or file.world).betas, gvhmr_root)
+    if file.camera is not None:
+        camera: SmplxTrack = file.camera
+    else:
+        assert file.cam_T_world is not None, "BodyMotionFile has a camera or cam_T_world"
+        camera = camera_track(file.world, file.cam_T_world, pelvis)
+    seen: Float64[ndarray, "frames 3"] = pelvis + camera.transl
     if not ((seen[:, 2] > 0).all() and (seen[:, 2] < MAX_DEPTH_M).all()):
         raise ValueError(
             f"the body is {seen[:, 2].min():.2f} to {seen[:, 2].max():.2f} m in front of the main camera; expected 0 to {MAX_DEPTH_M:.0f}: "
@@ -225,11 +246,6 @@ def motion_for_clip(file: BodyMotionFile, clip: CanonicalClip, gvhmr_root: Path,
         motion = dataclasses.replace(motion, observed_keypoints_2d=torch.from_numpy(_projected_coco(geometry.keypoints_incam, file.camera_K)))
     motion.validate(expected_frames=frames)
     return motion
-
-
-def _required(value: Float32[ndarray, "frames 4 4"] | None) -> Float32[ndarray, "frames 4 4"]:
-    assert value is not None, "BodyMotionFile has a camera or cam_T_world"
-    return value
 
 
 def _projected_coco(keypoints: Float32[ndarray, "frames 70 3"], K: Float32[ndarray, "frames 3 3"]) -> Float32[ndarray, "frames 17 3"]:
