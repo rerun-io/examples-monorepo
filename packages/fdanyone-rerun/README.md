@@ -78,10 +78,58 @@ A body object holds SMPL-X parameters (neutral model, 10 betas), float32, one ro
 `body_pose` `[121, 63]` (axis-angle, radians), `global_orient` `[121, 3]` (axis-angle), `transl` `[121, 3]` (metres, added
 after the body turns about its pelvis, as the `smplx` package does). Frame `k` is the main video at `start_time + k / fps`.
 
-- **Works**: SMPL-X. **Does not work**: SOMA (convert it to SMPL-X first; this repository has no converter), ready skeleton
-  videos (the camera ring is computed from the 3D body, so there is no body to frame), gendered or template SMPL-X (fit
-  neutral betas), finger poses (hands stay at the model's mean).
+- **Works**: SMPL-X, and SOMA after conversion (below). **Does not work**: ready skeleton videos (the camera ring is
+  computed from the 3D body, so there is no body to frame), gendered or template SMPL-X (fit neutral betas), finger poses
+  (hands stay at the model's mean).
 - The camera is needed because the framing of the generated views copies how much of the body the main video shows.
+
+### SOMA to SMPL-X
+
+```bash
+pixi run -e fdanyone-rerun fdanyone-soma-motion --soma soma.npz --camera camera.json --video front.mp4 --output motion.json
+pixi run -e fdanyone-rerun fdanyone-run --run.video front.mp4 --run.motion motion.json
+```
+
+In Python: `convert(read_soma_motion(path), camera, source_fps=..., clip_fps=..., ...)` in `fdanyone_rerun.soma_motion`. Pass the
+run's `--start-time` to both commands.
+
+`--soma` is SOMA-X's own animation file (`soma.io.save_soma_npz`; FORM-HOI ships it):
+
+| Key | Shape | Meaning |
+| --- | --- | --- |
+| `poses` | `[n, 77, 3]` or `[n, 77, 3, 3]` | rotation per joint, axis-angle in radians or matrices, as `rotation_repr` (`rotvec`, `matrix`) says. With 78 joints the first, `Root`, is dropped |
+| `joint_names` | `[77]` | SOMA-X's public joints in its order: `Hips`, `Spine1` ... `RightToeEnd` |
+| `absolute_pose` | bool | false: relative to the T-pose; true: relative to the parent joint's axes |
+| `transl` | `[n, 3]` | hips position in `unit` (`meters`, `centimeters`, `millimeters`) |
+| `identity_model_type` | string | `mhr`, `soma` or `smplx` (neutral) |
+| `identity_coeffs` | `[1 or n, 45 / 128 / 10]` | the shape; it must be the same in every frame |
+| `scale_params` | `[1 or n, 68]` for `mhr` | body-part scales, the same in every frame; required for `mhr`, optional for `soma` |
+| `bone_length_flexibles`, `global_scale` | `[1 or n, 6]`, number | optional |
+
+The file has no frame rate: `--source-fps` (default 30). Its frame 0 is the main video at 0 s. The clip's 121 frames are
+source frames as they are when the times agree, else rotations are interpolated along the shortest arc; the command prints which.
+
+`--camera` is the main video's camera in the SOMA file's world: `{"K": [1 or n, 3, 3], "cam_T_world": [1 or n, 4, 4], "up": [x, y, z]}`,
+OpenCV axes, metres, pixels of the upright full frame. `up` points against gravity in that world (default `[0, 1, 0]`); the output world is turned so that it is +Y.
+
+How it works: SOMA-X poses its mesh and carries it to SMPL-X's vertices with its published correspondence; a Gauss-Newton
+fit then finds every frame's SMPL-X pose and one neutral shape for the clip, on the SMPL-X model the pipeline poses.
+
+Measured on five public FORM-HOI clips (121 frames each, real SOMA fits), millimetres, mean / 95th percentile / worst. "Skin" and
+"keypoints" compare with the SOMA body on SMPL-X's vertices; "MHR" is the mean distance to FORM-HOI's own MHR70 body keypoints, which the converter never sees:
+
+| Clip | keypoints | skin without fingers | thighs (worst region) | MHR |
+| --- | ---: | ---: | ---: | ---: |
+| squat | 4.6 / 11 / 16 | 7.9 / 22 / 66 | 16 / 35 / 66 | 13.8 |
+| kneeling, back to the camera | 5.2 / 13 / 19 | 9.8 / 30 / 93 | 31 / 59 / 93 | 14.8 |
+| sitting on the floor, leg up | 5.7 / 16 / 24 | 10.3 / 30 / 100 | 39 / 81 / 100 | 16.5 |
+| ball lifted overhead | 4.1 / 9 / 19 | 7.4 / 19 / 62 | 10 / 24 / 44 | 9.8 |
+| turning with a ball | 3.6 / 7 / 14 | 6.5 / 16 / 31 | 9 / 16 / 31 | 9.8 |
+
+The motion is as steady as the source (frame-to-frame jitter equal within 1 %). Round trip SMPL-X -> SOMA -> SMPL-X on a MAMMA clip: the 30
+drawn body keypoints come back 10.6 mm off (p95 27, worst 34). The rest is the difference between the two models' skins (14-28 mm at torso,
+arms and thighs), not the fit: on a mesh SMPL-X can reach exactly it lands within 0.9 mm. Scores leave out the shoulder and
+hip centres: their regressor weighs skin vertices by up to +-200, so skin detail of millimetres shows as centimetres.
 
 ## Recording and catalog
 
