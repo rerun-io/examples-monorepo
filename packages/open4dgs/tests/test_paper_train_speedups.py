@@ -71,7 +71,7 @@ def test_strided_frames_index_follows_the_active_offset() -> None:
 
     state = StrideState()
     frames = {f: [torch.arange(f * 100, f * 100 + 30).reshape(5, 6), torch.zeros(5, 6, 3)] for f in range(3)}
-    view = strided_frames(frames, state)
+    view = strided_frames(frames, state, torch.device("cpu"))
     assert torch.equal(view[1][0], frames[1][0])
     state.offset = (1, 0)
     assert torch.equal(view[1][0], frames[1][0][1::2, 0::2])

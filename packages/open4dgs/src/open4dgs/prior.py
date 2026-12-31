@@ -35,6 +35,7 @@ from jaxtyping import Bool, Float16, Float32, Int64, UInt8
 from numpy import ndarray
 from torch import Tensor
 
+from open4dgs.cropped import CroppedPriors, CroppedStack, frame_on
 from open4dgs.strided import STRIDE_OFFSETS, strided_intrinsics, strided_pixels
 
 
@@ -269,12 +270,13 @@ class MonoPriorLoss:
 
     On the first call the maps move to the render's device and stay there for the run: prior depth (fp16), coded
     normals (uint8) and the render-independent gate (``static_valid``, bool), 6 bytes per pixel per camera and frame;
-    the masks are not kept. Scalars accumulate as GPU tensors and are read once per logged step.
+    the masks are not kept. Maps cropped to the person (``CroppedStack``) stay where they are, their gate beside them; a
+    step expands its own cameras' maps of one frame. Scalars accumulate as GPU tensors and are read once per logged step.
     """
 
     config: PriorConfig
-    priors: ClipPriors
-    masks: tuple[Float32[Tensor, "frames h w"], ...]
+    priors: ClipPriors | CroppedPriors
+    masks: tuple[Float32[Tensor, "frames h w"] | CroppedStack, ...]
     """Person masks of the cameras in ``priors``, same order."""
     positions: tuple[int, ...]
     K: Float32[Tensor, "cams 3 3"]
@@ -283,20 +285,24 @@ class MonoPriorLoss:
     _step: int = -1
     _sums: Tensor | None = None
     _device: torch.device | None = None
-    _depth: tuple[Tensor, ...] = ()
-    _normals: tuple[Tensor, ...] = ()
-    _static: tuple[Tensor, ...] = ()
+    _depth: tuple[Tensor | CroppedStack, ...] = ()
+    _normals: tuple[Tensor | CroppedStack, ...] = ()
+    _static: tuple[Tensor | CroppedStack, ...] = ()
     _K: Tensor | None = None
     _K_strided: dict[tuple[int, int], Tensor] = field(default_factory=dict)
 
     def _to_device(self, device: torch.device) -> None:
         self._device = device
-        self._depth = tuple(d.to(device) for d in self.priors.depth)
-        self._normals = tuple(n.to(device) for n in self.priors.normals)
-        self._static = tuple(
-            torch.stack([static_valid(m[f].to(device).float(), d[f].float(), self.config) for f in range(d.shape[0])])
-            for m, d in zip(self.masks, self._depth, strict=True)
-        )
+        self._depth = tuple(d if isinstance(d, CroppedStack) else d.to(device) for d in self.priors.depth)
+        self._normals = tuple(n if isinstance(n, CroppedStack) else n.to(device) for n in self.priors.normals)
+
+        def gate(mask: Tensor | CroppedStack, depth: Tensor | CroppedStack) -> Tensor | CroppedStack:
+            full: Bool[Tensor, "frames h w"] = torch.stack(
+                [static_valid(frame_on(mask, f, device).float(), frame_on(depth, f, device).float(), self.config) for f in range(depth.shape[0])]
+            )
+            return CroppedStack.crop(full, depth.tiles, depth.data.device) if isinstance(depth, CroppedStack) else full
+
+        self._static = tuple(gate(m, d) for m, d in zip(self.masks, self._depth, strict=True))
         self._K = self.K.to(device)
         self._K_strided = {offset: strided_intrinsics(self._K, offset) for offset in STRIDE_OFFSETS}
 
@@ -355,8 +361,8 @@ class MonoPriorLoss:
         assert self._K is not None
         slots: list[int] = [self.positions.index(c) for c in cams]
         Ks: Tensor = self._K if offset is None else self._K_strided[offset]
-        maps: list[tuple[Tensor, Tensor, Tensor]] = [
-            (self._normals[s][frame_idx], self._static[s][frame_idx], self._depth[s][frame_idx]) for s in slots
+        maps: list[tuple[Tensor, ...]] = [
+            tuple(frame_on(maps[s], frame_idx, depth.device) for maps in (self._normals, self._static, self._depth)) for s in slots
         ]
         if offset is not None:
             maps = [(strided_pixels(n, offset), strided_pixels(v, offset), strided_pixels(d, offset)) for n, v, d in maps]

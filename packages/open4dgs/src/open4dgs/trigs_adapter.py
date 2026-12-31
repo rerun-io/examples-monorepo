@@ -39,6 +39,7 @@ from trigs.core.trainer import TrigsTrainer, TrigsTrainingConfig
 from trigs.init.from_colmap import build_canonical_from_npz
 
 from open4dgs.catalog_clip import MultiViewClip
+from open4dgs.cropped import CroppedFrame, CroppedStack
 from open4dgs.init_cloud import InitCloud
 from open4dgs.prior import MonoPriorLoss
 from open4dgs.trigs_trainer import HostSizedCameraConfig, Open4dgsTrainer
@@ -586,8 +587,12 @@ def train_clip(
     prior: MonoPriorLoss | None = None,
     capture_times: Float64[ndarray, "cams frames"] | None = None,
     on_step: StepCallback | None = None,
+    cropped: tuple[tuple[CroppedStack, ...], tuple[CroppedStack, ...]] | None = None,
 ) -> TrainedClip:
     """Train TRiGS on the clip's training cameras (every camera not in ``holdout_names``).
+
+    ``cropped`` (optional): each camera's frames and mattes cropped to the person, read instead of ``clip.frames`` (which
+    then only give the sizes) and ``masks`` (which may be empty); they stay on the device they are on. Without held-out cameras.
 
     ``prior`` (optional): the MoGe-2 prior loss holding maps of TRAINING cameras only; the trainer then renders
     ``RGB+ED`` and adds the loss per camera (recipe patch 0003); its ``prior/*`` scalars join ``scalars``.
@@ -598,11 +603,19 @@ def train_clip(
     dev: torch.device = device if device is not None else torch.device("cuda")
     require_fused_ssim()
     num_frames: int = int(clip.frame_indices.shape[0])
-    if len(masks) != len(clip.camera_names) or any(m.shape[0] != num_frames for m in masks):
+    if cropped is None and (len(masks) != len(clip.camera_names) or any(m.shape[0] != num_frames for m in masks)):
         raise ValueError("masks must be one (frames, h, w) tensor per clip camera")
-    gt_images, gt_alphas, holdout_positions = trainer_frames(
-        clip, masks, holdout_names, resident_device(clip, masks, holdout_names, dev) if config.resident_frames else None
-    )
+    gt_images: Mapping[int, Sequence[Tensor | CroppedFrame]]
+    gt_alphas: Mapping[int, Sequence[Tensor | CroppedFrame]]
+    if cropped is None:
+        gt_images, gt_alphas, holdout_positions = trainer_frames(
+            clip, masks, holdout_names, resident_device(clip, masks, holdout_names, dev) if config.resident_frames else None
+        )
+    else:
+        if holdout_names:
+            raise ValueError("cropped frames have no held-out cameras")
+        holdout_positions = ()
+        gt_images, gt_alphas = ({f: [CroppedFrame(stack, f) for stack in stacks] for f in range(num_frames)} for stacks in cropped)
     if prior is not None:
         leaked: set[int] = set(prior.positions) & set(holdout_positions)
         if leaked:
