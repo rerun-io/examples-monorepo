@@ -34,14 +34,13 @@ from dataforge.soma_body import (
     joint_errors_mm,
     smplx_vertex_regions,
 )
-from dataforge.soma_x import soma_x_snapshot
+from dataforge.soma_x import LOD, soma_x_snapshot
 
 SOMA_X_FILES: tuple[str, ...] = ("SOMA_neutral.npz", "SOMA_procedural_transforms.json", "SOMA_template_rig.usda", "SMPLX/*")
 """The pinned files the ``smplx`` identity reads (no pose correctives)."""
 FIT_LOD: str = "low"
 """Same error as mid, a quarter of the vertices. ``PoseInversion`` cannot build its own low layer (py-soma-x 0.3.0 imports a
 module that is gone), so the layer it gets is low already."""
-LOD: str = "xlo"
 DAMPING: tuple[float, ...] = (1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1)
 """Extra damping of a system Cholesky refuses, as a fraction of its mean diagonal, tried in order."""
 BINS_PER_MM: int = 50

@@ -85,7 +85,8 @@ Inventory: [assembly101.md](assembly101.md#raw-inventory).
 
 ![AssemblyHands-X: the SMPL-X body and skeleton among the cameras, and the projected skeleton in the exo views](media/datasets/assemblyhands-x.webp)
 
-STILL_CAPTION
+*9012-c07c at 144.9 s in the viewer: the SMPL-X mesh and skeleton among the cameras (top left), the parent's ego views with its
+own hands (right), the projected skeleton in the eight exo views (bottom).*
 
 SMPL-X body and hand labels for 20 Assembly101 sequences: a sub-dataset that shows Assembly101's own videos, hands and actions.
 **Logged:** the SMPL-X parameters as shipped, keypoints, mesh and exo projections, and our SOMA-X conversion.

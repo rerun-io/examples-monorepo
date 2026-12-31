@@ -73,7 +73,6 @@ def posed_body(rows: int = ROWS) -> PosedBody:
     mesh_rows: ndarray = np.arange(0, rows, 3)
     return PosedBody(
         coco133=coco133,
-        joints=np.zeros((rows, 144, 3), dtype=np.float32),
         mesh_rows=mesh_rows,
         vertices=rng.normal(size=(len(mesh_rows), 10475, 3)).astype(np.float32),
         faces=rng.integers(0, 10475, (20908, 3)).astype(np.uint32),

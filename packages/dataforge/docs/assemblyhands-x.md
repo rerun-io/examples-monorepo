@@ -2,7 +2,8 @@
 
 ![AssemblyHands-X: the SMPL-X body and skeleton among the cameras, and the projected skeleton in the exo views](media/datasets/assemblyhands-x.webp)
 
-STILL_CAPTION
+*9012-c07c at 144.9 s in the viewer: the SMPL-X mesh and skeleton among the cameras (top left), the parent's ego views with its
+own hands (right), the projected skeleton in the eight exo views (bottom).*
 
 SMPL-X body and hand labels for 20 sequences of [Assembly101](assembly101.md). It is a **sub-dataset**: a catalog dataset
 of its own that shows the parent's files with our label layers beside them.
@@ -140,7 +141,16 @@ inside C10379's image.
 
 **SOMA-X.** `/world/pred/soma_x/people/person_00/body/soma/{mesh,joints,params}`: the SMPL-X body refitted with the SOMA-X rig, mesh
 at level `xlo`. It is under `pred` because the conversion changes the numbers; the fit errors are in `params` and in
-`property:soma:*`. The SMPL-X layer stays beside it as the reference.
+`property:soma:*`. The SMPL-X layer stays beside it as the reference. Each row is fitted on its own at level `low`, without pose correctives.
+Range of the six sequence means, then the worst value of any row (mm, 74,257 rows, 2026-12-31):
+
+| error | body (torso, arms) | hands | head | legs |
+| --- | --- | --- | --- | --- |
+| vertex, same surface point (`low` mesh) | 10.7 to 12.4, worst 66 | 2.4 to 2.8, worst 24 | 2.2 to 3.0, worst 19 | 2.7 to 8.6, worst 68 |
+| SMPL-X vertex to the logged `xlo` surface | 9.2 to 10.6, worst 46 | 2.3 to 2.4, worst 18 | 3.6 to 3.8, worst 20 | 7.2 to 10.3, worst 50 |
+| joint, constant offset per bone removed | 3.8 to 5.4, worst 47 | 1.2 to 1.6, worst 21 | 1.3 to 2.7, worst 16 | 1.2 to 3.6, worst 28 |
+
+The two rigs place a joint differently in the same body, so the raw joint distance (`*_joint_raw_mm_mean`) is larger and is no fit error.
 
 **Blueprints.** The default layout has the parent's arrangement: the scene with the SMPL-X mesh and skeleton, the four ego views, the eight
 exo views with the projected skeleton, and the current fine action. The parent's 3D hands are orange dots. Its 2D hands show in the ego
@@ -165,8 +175,9 @@ None: see above. The checks of `tests/test_assemblyhands_x_real.py` take its pla
 
 Read `<output_root>/timing/convert.jsonl` with `dataforge.timing.load_records(path, ConvertRecord)`. 9012-c07c (8,174 rows, 272 s
 of capture) on 2026-12-31, dataforge-dev, without a GPU: 8.1 s in total, 1.8 s per capture-minute; 6.0 s of it is the SMPL-X forward,
-0.9 s the mesh and 1.1 s the projections. Output: `body_pose` 19 MB, `body_mesh` 364 MB, `projections` 55 MB. At this rate the 20 sequences
-make about 12.6 GB without the `soma` layer.
+0.9 s the mesh and 1.1 s the projections. Output: `body_pose` 19 MB, `body_mesh` 364 MB, `projections` 55 MB. The six small sequences
+make 4.7 GB: `body_pose` 0.17, `body_mesh` 3.3, `projections` 0.53, `soma` 0.70. The `soma` step took 170 s of GPU for the six (RTX 5090, 400 to 560
+rows/s with pose and errors, 3.4 GB of GPU memory); its records are in `timing/soma_x.jsonl`.
 
 ## Known gaps
 

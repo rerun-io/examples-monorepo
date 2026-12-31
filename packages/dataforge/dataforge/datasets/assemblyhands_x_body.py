@@ -21,8 +21,6 @@ class PosedBody:
 
     coco133: Float32[ndarray, "t 133 3"]
     """COCO-133 keypoints regressed from the posed model, world metres."""
-    joints: Float32[ndarray, "t 144 3"]
-    """The model's joints (127, then the 17 face-contour points), world metres."""
     mesh_rows: Int64[ndarray, "k"]
     """Label rows that keep their mesh: every ``mesh_stride``-th one (10 Hz)."""
     vertices: Float32[ndarray, "k 10475 3"]
@@ -66,7 +64,6 @@ def pose_body(labels: SmplxLabels, model_root: Path, *, mesh_stride: int = meshe
     joints: Float32[ndarray, "t 144 3"] = np.concatenate(joint_batches)
     return PosedBody(
         coco133=smplx_joints_to_coco133_xyzc(joints)[..., :3],
-        joints=joints,
         mesh_rows=np.arange(0, len(labels.frames), mesh_stride, dtype=np.int64),
         vertices=np.concatenate(vertices),
         faces=smplx_faces(V1_1_NEUTRAL.local(model_root)),

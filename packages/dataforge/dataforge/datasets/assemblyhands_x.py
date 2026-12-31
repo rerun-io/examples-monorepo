@@ -22,6 +22,7 @@ from dataforge.datasets.base import DataforgeDataset, RemoteSequence, SubDataset
 from dataforge.identity import SequenceIdentity
 from dataforge.layer_validation import LayerSpec
 from dataforge.smplx_body import V1_1_NEUTRAL, fetch_model_files
+from dataforge.soma_x import LOD as SOMA_X_LOD
 from dataforge.transports import FetchReport, HfFileInfo
 
 PARENT_LAYERS: tuple[str, ...] = (paths.BASE_LAYER, paths.HAND_POSE_LAYER, paths.ACTIONS_LAYER)
@@ -99,16 +100,15 @@ class AssemblyhandsXDataset(DataforgeDataset[AssemblyhandsXConfig, Assemblyhands
     """``discover()`` tells a sequence without labels from one the parent lacks."""
     download_selects = True
 
-    final_per_raw = 105.0
-    """9012-c07c (2026-12-31): 439 MB of label layers from its 4.9 MB file, 90 of these, plus an estimated 15 for the SOMA-X
-    mesh at 30 Hz (9.3 KB a row, not measured yet)."""
+    final_per_raw = 106.0
+    """The small tier (2026-12-31): 4.7 GB of layers, ``soma`` included, from 44 MB of labels."""
 
     gpu_reads_raw: ClassVar[bool] = True
     gpu_step: ClassVar[str] = "dataforge-assemblyhands-x-soma"
     gpu_layers: ClassVar[tuple[str, ...]] = (ahx.SOMA_LAYER,)
     gpu_layer_specs: ClassVar[dict[str, LayerSpec]] = {
         ahx.SOMA_LAYER: LayerSpec(
-            properties={"soma:lod": ahx.SOMA_LOD},
+            properties={"soma:lod": SOMA_X_LOD},
             temporal_components={
                 f"{SOMA_PATH}/mesh": ("Mesh3D:vertex_positions",),
                 f"{SOMA_PATH}/joints": ("Points3D:positions",),

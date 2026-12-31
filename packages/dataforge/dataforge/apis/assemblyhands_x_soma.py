@@ -24,8 +24,8 @@ from dataforge.datasets.base import RUN_ENVIRONMENT
 from dataforge.layer_validation import layer_problem
 from dataforge.smplx_body import V1_1_NEUTRAL
 from dataforge.soma_body import REGIONS, SomaBodyFit, log_soma_body
-from dataforge.soma_body_fit import FIT_LOD, LOD, SmplxToSoma
-from dataforge.soma_x import segment_record
+from dataforge.soma_body_fit import FIT_LOD, SmplxToSoma
+from dataforge.soma_x import LOD, segment_record
 from dataforge.timing import SequenceTimer, append_record
 
 # Beartype runs only under pytest (pytest-beartype imports it); its violations must escape broad handlers then.

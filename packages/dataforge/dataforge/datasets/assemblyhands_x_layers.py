@@ -30,8 +30,6 @@ SOMA_LAYER: str = "soma"
 """Our SOMA-X conversion, written by the GPU step (``dataforge-assemblyhands-x-soma``)."""
 SOMA_PRED: str = "soma_x"
 """``pred`` name of the conversion: it changes the numbers, so it is no label (``schema.person_body_path``)."""
-SOMA_LOD: str = "xlo"
-"""Mesh level of the ``soma`` layer; the fit runs at ``low``."""
 EXO_SERIALS: tuple[str, ...] = ("C10095", "C10115", "C10118", "C10119", "C10379", "C10390", "C10395", "C10404")
 """The parent's fixed cameras in rig order: ``rig_00`` to ``rig_07``, each ``cam_00``."""
 SELDOM_OBSERVED: tuple[str, ...] = ("left_hip", "right_hip", "left_knee", "right_knee", "left_ankle", "right_ankle", "left_foot", "right_foot")
