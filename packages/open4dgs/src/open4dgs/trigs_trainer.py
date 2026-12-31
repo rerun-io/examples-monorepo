@@ -42,7 +42,7 @@ backpropagates into a zero tensor of the whole batch) and the row gather is ``in
 import random
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, NamedTuple
+from typing import Any, Literal, NamedTuple, cast
 
 import torch
 import torch._inductor.config
@@ -53,6 +53,7 @@ from trigs.core.camera import CameraConfig
 from trigs.core.trainer import TrigsTrainer, TrigsTrainingConfig, TrigsTrainingResult
 from trigs.strategy.motion_guided_relocation import MotionGuidedRelocationStrategy
 
+from open4dgs.cropped import CroppedFrame
 from open4dgs.fused_deform import DEFORM_KEYS, compiled_gather_deform
 from open4dgs.fused_loss import masked_composite_terms
 from open4dgs.fused_regularisers import ZETA_KEYS, RegulariserTerms, ScaleRows, compiled_core_regularisers
@@ -356,21 +357,25 @@ def strided_camera_config(cameras: CameraConfig, offset: tuple[int, int]) -> Cam
     return HostSizedCameraConfig.from_matrices(viewmats=cameras.viewmats, Ks=Ks, widths=widths, heights=heights)
 
 
-class _StridedRow(list[Tensor]):
-    """One frame's per-camera images or masks; indexing slices to the active stride offset when one is set."""
+class _StridedRow(list[Tensor | CroppedFrame]):
+    """One frame's per-camera images or masks; indexing expands a cropped one on the training device and slices to the
+    active stride offset when one is set."""
 
-    def __init__(self, items: Sequence[Tensor], state: StrideState) -> None:
+    def __init__(self, items: Sequence[Tensor | CroppedFrame], state: StrideState, device: torch.device) -> None:
         super().__init__(items)
         self._state = state
+        self._device = device
 
     def __getitem__(self, cam: int) -> Tensor:  # pyrefly: ignore[bad-override]  # the trainer indexes one camera
-        item: Tensor = super().__getitem__(cam)
+        stored: Tensor | CroppedFrame = super().__getitem__(cam)
+        item: Tensor = stored.to(self._device) if isinstance(stored, CroppedFrame) else stored
         return item if self._state.offset is None else strided_pixels(item, self._state.offset)
 
 
-def strided_frames(frames: Mapping[int, Sequence[Tensor]], state: StrideState) -> dict[int, list[Tensor]]:
+def strided_frames(frames: Mapping[int, Sequence[Tensor | CroppedFrame]], state: StrideState, device: torch.device) -> dict[int, list[Tensor]]:
     """``frames[f][c]`` as the trainer indexes it, sliced to ``state.offset`` while a strided step runs."""
-    return {f: _StridedRow(row, state) for f, row in frames.items()}
+    # A row holds cropped frames too, but whoever indexes it gets tensors.
+    return cast("dict[int, list[Tensor]]", {f: _StridedRow(row, state, device) for f, row in frames.items()})
 
 
 class Open4dgsTrainer(TrigsTrainer):
@@ -427,17 +432,18 @@ class Open4dgsTrainer(TrigsTrainer):
     def train_from_params(  # pyrefly: ignore[bad-override]  # keyword-only: every caller (TRiGS's train too) passes keywords
         self,
         *,
-        gt_images_per_frame: dict[int, list[Tensor]],
-        gt_alphas_per_frame: dict[int, list[Tensor]],
+        gt_images_per_frame: Mapping[int, Sequence[Tensor | CroppedFrame]],
+        gt_alphas_per_frame: Mapping[int, Sequence[Tensor | CroppedFrame]],
         **kwargs: Any,  # the rest of TrigsTrainer.train_from_params, passed through
     ) -> TrigsTrainingResult:
-        """Lever 4: with ``pixel_stride=2`` the train loop reads every frame and mask through ``strided_frames``."""
-        if self.pixel_stride > 1:
-            gt_images_per_frame = strided_frames(gt_images_per_frame, self.stride_state)
-            gt_alphas_per_frame = strided_frames(gt_alphas_per_frame, self.stride_state)
+        """The train loop reads every frame and mask through ``strided_frames``: sliced with ``pixel_stride=2`` (lever 4),
+        and expanded when they are cropped."""
+        device: torch.device = torch.device(self.device)
+        images: dict[int, list[Tensor]] = strided_frames(gt_images_per_frame, self.stride_state, device)
+        alphas: dict[int, list[Tensor]] = strided_frames(gt_alphas_per_frame, self.stride_state, device)
         return super().train_from_params(
-            gt_images_per_frame=gt_images_per_frame,
-            gt_alphas_per_frame=gt_alphas_per_frame,
+            gt_images_per_frame=images,
+            gt_alphas_per_frame=alphas,
             **kwargs,
         )
 

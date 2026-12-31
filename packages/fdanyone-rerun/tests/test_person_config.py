@@ -14,3 +14,11 @@ def test_default_trains_20k_steps_of_the_25k_schedule_and_with_steps_spans_the_n
     app = PersonConfig().with_steps(5_000)
     assert (app.train.steps, app.train.horizon) == (5_000, 5_000)
     assert PersonConfig().with_steps(40_000).train.horizon == 40_000
+
+
+def test_the_first_views_go_to_host_memory_until_the_rest_fits_the_gpu() -> None:
+    from fdanyone_rerun.person4d import host_views
+
+    assert host_views([300] * 6, 1800) == 0
+    assert host_views([300, 100, 300, 300], 650) == 2
+    assert host_views([300] * 3, -5) == 3, "a full GPU: all of them"
