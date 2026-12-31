@@ -119,6 +119,13 @@ def camera_transforms(
     return interpolate_poses(stamps, world_T_rig[:, :3, 3], Rotation.from_matrix(world_T_rig[:, :3, :3]), times_s, EGO_POSE_MAX_GAP_S).transforms @ rig_T_cam
 
 
+def calibrated_radius(K: Float64[ndarray, "3 3"], distortion: Float64[ndarray, "c"], size: tuple[int, int]) -> float:
+    """How far off axis (``hypot(x, y) / z``) a lens is calibrated: 5% past its image corners' rays. ``distortion`` is in OpenCV order."""
+    width, height = size
+    corners = np.array([[0.0, 0.0], [width - 1.0, 0.0], [0.0, height - 1.0], [width - 1.0, height - 1.0]]).reshape(-1, 1, 2)
+    return 1.05 * float(np.linalg.norm(cv2.undistortPoints(corners, K, distortion).reshape(-1, 2), axis=1).max())
+
+
 def project_ego(camera: EgoCamera, times_s: Float64[ndarray, "n"], xyz: Float32[ndarray, "n j 3"]) -> Float32[ndarray, "n j 2"]:
     """World points at each time through the rig pose (lerp + slerp) and the full OAK lens model; missing when unprojectable.
 
@@ -127,9 +134,7 @@ def project_ego(camera: EgoCamera, times_s: Float64[ndarray, "n"], xyz: Float32[
     """
     transforms: Float64[ndarray, "n 4 4"] = camera_transforms(times_s, camera.times_s, camera.world_T_rig, camera.rig_T_cam)
     local = np.einsum("njk,nkl->njl", xyz.astype(np.float64) - transforms[:, None, :3, 3], transforms[:, :3, :3])
-    width, height = camera.size
-    corners = np.array([[0.0, 0.0], [width - 1.0, 0.0], [0.0, height - 1.0], [width - 1.0, height - 1.0]]).reshape(-1, 1, 2)
-    max_radius = 1.05 * float(np.linalg.norm(cv2.undistortPoints(corners, camera.K, camera.distortion).reshape(-1, 2), axis=1).max())
+    max_radius: float = calibrated_radius(camera.K, camera.distortion, camera.size)
     with np.errstate(divide="ignore", invalid="ignore"):
         normalized = local[..., :2] / local[..., 2:3]
     good = (local[..., 2] > 1e-3) & np.isfinite(normalized).all(-1) & (np.linalg.norm(normalized, axis=-1) <= max_radius)

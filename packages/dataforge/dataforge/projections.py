@@ -87,11 +87,17 @@ class BrownConradyLens:
     """Optional Brown-Conrady rational/tangential/prism/tilt distortion; None for ideal pinhole."""
     size: tuple[int, int]
     """Image ``(width, height)`` in pixels."""
+    max_radius: float | None = None
+    """Points farther off axis than this ``hypot(x, y) / z`` become NaN (``triangulation.calibrated_radius``): beyond the image
+    corners' rays the polynomial can fold them back into the image. None applies the equations everywhere."""
 
     def project_cam(
         self, points_cam: Float64[ndarray, "n 3"], frame_indices: Int64[ndarray, "n"] | None = None
     ) -> Float32[ndarray, "n 2"]:
-        return _clip_pixels_f32(project_brown_conrady(points_cam, self.K, self.distortion), self.size)
+        pixels: Float32[ndarray, "n 2"] = _clip_pixels_f32(project_brown_conrady(points_cam, self.K, self.distortion), self.size)
+        if self.max_radius is not None:
+            pixels[np.hypot(points_cam[:, 0], points_cam[:, 1]) > self.max_radius * points_cam[:, 2]] = np.nan
+        return pixels
 
 
 @dataclass(frozen=True, slots=True)

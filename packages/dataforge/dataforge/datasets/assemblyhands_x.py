@@ -25,12 +25,16 @@ from dataforge.smplx_body import V1_1_NEUTRAL, fetch_model_files
 from dataforge.transports import FetchReport, HfFileInfo
 
 PARENT_LAYERS: tuple[str, ...] = (paths.BASE_LAYER, paths.HAND_POSE_LAYER, paths.ACTIONS_LAYER)
-EXO_SERIALS: tuple[str, ...] = ("C10095", "C10115", "C10118", "C10119", "C10379", "C10390", "C10395", "C10404")
-"""The parent's fixed cameras in rig order: ``rig_00`` to ``rig_07``, each ``cam_00``."""
 EGO_RIG: int = 8
 """The parent's headset rig, 4 cameras."""
 SCENE_EYE: rrb.EyeControls3D = blueprints.eye_controls_from_pose((1.17, 1.57, -0.62), (0.29, 0.6, 0.13), (0.0, 1.0, 0.0))
 """The parent's oblique eye: the exo cameras and the table (+Y up)."""
+CARD_RIG: int = 2
+"""The card's exo camera, C10118: it faces the person."""
+PARENT_HANDS: rr.Points3D = rr.Points3D.from_fields(colors=(255, 140, 0), class_ids=1)
+"""The parent's own 3D hand keypoints: orange dots without the skeleton lines of the label's (the root AnnotationContext has
+no class 1, so nothing connects them)."""
+SMPLX_MESH: str = schema.person_body_path(ahx.PERSON, "mesh")
 SOMA_PATH: str = schema.person_body_path(ahx.PERSON, ahx.SOMA_LAYER, pred=ahx.SOMA_PRED)
 
 
@@ -95,8 +99,9 @@ class AssemblyhandsXDataset(DataforgeDataset[AssemblyhandsXConfig, Assemblyhands
     """``discover()`` tells a sequence without labels from one the parent lacks."""
     download_selects = True
 
-    final_per_raw = 90.0
-    """Not measured yet: about 12.5 GB of meshes (SMPL-X 10 Hz, SOMA-X 30 Hz) for the 20 sequences' 0.14 GB of labels."""
+    final_per_raw = 105.0
+    """9012-c07c (2026-12-31): 439 MB of label layers from its 4.9 MB file, 90 of these, plus an estimated 15 for the SOMA-X
+    mesh at 30 Hz (9.3 KB a row, not measured yet)."""
 
     gpu_reads_raw: ClassVar[bool] = True
     gpu_step: ClassVar[str] = "dataforge-assemblyhands-x-soma"
@@ -179,27 +184,24 @@ class AssemblyhandsXDataset(DataforgeDataset[AssemblyhandsXConfig, Assemblyhands
         return base
 
     def default_blueprint(self) -> rrb.Blueprint:
-        return blueprints.exoego_blueprint(
-            rrb.Spatial3DView(name="AssemblyHands-X", origin="/world", contents=world_contents(), eye_controls=SCENE_EYE),
-            ego_panes=[blueprints.camera_view(f"Ego {cam}", EGO_RIG, cam) for cam in range(4)],
-            exo_panes=[blueprints.camera_view(serial, rig, 0) for rig, serial in enumerate(EXO_SERIALS)],
-            instruction=rrb.TextDocumentView(name="Fine actions", origin=schema.actions_path("fine")),
-        )
+        """The SMPL-X mesh and skeleton in the scene, the projected skeleton in the exo panes, the current fine action."""
+        return segment_layout(scene_view("AssemblyHands-X", without=(SOMA_PATH,)))
+
+    def extra_blueprints(self) -> list[tuple[str, rrb.Blueprint]]:
+        """``SOMA-X``: the default layout with our conversion's body in place of the SMPL-X mesh."""
+        return [("SOMA-X", segment_layout(scene_view("SOMA-X", without=(SMPLX_MESH,))))]
 
     def table_blueprint(self) -> rrb.Blueprint:
-        mesh: str = schema.person_body_path(ahx.PERSON, "mesh")
-        return blueprints.exoego_table_blueprint(
-            rrb.Spatial3DView(
-                name="Scene",
-                origin="/world",
-                contents=[*world_contents(), f"- {mesh}", *blueprints.video_exclusions(camera_slots())],
-                eye_controls=SCENE_EYE,
-            ),
-            blueprints.camera_view(EXO_SERIALS[0], 0, 0),
-        )
+        """The skeleton (no mesh: a card draws every visible row) beside the camera that faces the person."""
+        return blueprints.exoego_table_blueprint(scene_view("Scene", without=(SOMA_PATH, SMPLX_MESH), videos=False), exo_pane(CARD_RIG))
 
     def table_fields(self) -> writing.TableFields:
-        fields: tuple[writing.TableField, ...] = (writing.TableField("property:capture:num_frames", "frames"),)
+        fields: tuple[writing.TableField, ...] = (
+            writing.TableField("property:capture:num_frames", "frames"),
+            writing.TableField("property:body_pose:num_rows", "label rows"),
+            writing.TableField("property:body_pose:first_frame", "first label frame"),
+            writing.TableField("property:body_pose:last_frame", "last label frame"),
+        )
         return writing.TableFields(cards=fields, table=fields)
 
 
@@ -210,12 +212,34 @@ def label_files() -> dict[str, HfFileInfo]:
 
 def camera_slots() -> list[tuple[int, int]]:
     """``(rig, cam)`` of the parent's 8 exo and 4 ego cameras."""
-    return [(rig, 0) for rig in range(len(EXO_SERIALS))] + [(EGO_RIG, cam) for cam in range(4)]
+    return [(rig, 0) for rig in range(len(ahx.EXO_SERIALS))] + [(EGO_RIG, cam) for cam in range(4)]
 
 
-def world_contents() -> list[str]:
-    """The scene without 2D keypoints (they belong to their panes) and without the SOMA-X body, which would lie on the SMPL-X one."""
+def scene_view(name: str, *, without: tuple[str, ...], videos: bool = True) -> rrb.Spatial3DView:
+    """The scene without 2D keypoints (they belong to their panes) and without the subtrees ``without``: the SMPL-X mesh and
+    the SOMA-X body would lie on each other. The parent's own hands keep their place, as ``PARENT_HANDS``."""
     flat: list[str] = [
         rule for rig, cam in camera_slots() for rule in (f"- {schema.coco133_uv_path(rig, cam)}", f"- {schema.coco133_uv_projected_path(rig, cam)}/**")
     ]
-    return ["+ /world/**", *flat, f"- {SOMA_PATH}/**"]
+    return rrb.Spatial3DView(
+        name=name,
+        origin="/world",
+        contents=["+ /world/**", *flat, *(f"- {path}/**" for path in without), *([] if videos else blueprints.video_exclusions(camera_slots()))],
+        overrides={schema.coco133_xyz_path(): PARENT_HANDS},
+        eye_controls=SCENE_EYE,
+    )
+
+
+def exo_pane(rig: int) -> rrb.Spatial2DView:
+    """One exo camera with the label's skeleton; the parent's own 2D hands start hidden (they run on the ego clock), one click away."""
+    return blueprints.camera_view(ahx.EXO_SERIALS[rig], rig, 0, overrides={schema.coco133_uv_path(rig, 0): rrb.EntityBehavior(visible=False)})
+
+
+def segment_layout(scene: rrb.Spatial3DView) -> rrb.Blueprint:
+    """The parent's arrangement around ``scene``; the ego panes show the parent's own hands, on their own clock."""
+    return blueprints.exoego_blueprint(
+        scene,
+        ego_panes=[blueprints.camera_view(f"Ego {cam}", EGO_RIG, cam) for cam in range(4)],
+        exo_panes=[exo_pane(rig) for rig in range(len(ahx.EXO_SERIALS))],
+        instruction=rrb.TextDocumentView(name="Fine actions", origin=schema.actions_path("fine")),
+    )
