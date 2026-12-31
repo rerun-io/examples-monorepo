@@ -216,23 +216,30 @@ def _prepare_references(
         except VideoContractError as exc:
             raise VideoContractError(f"Reference {index + 1} ({path.name}): {exc}") from exc
         crop = _foreground_crop(predict_foreground_masks(reference.pixels, foreground_model_path))
-        video = _source_video(reference.pixels, crop)
-        videos.append(video.cpu())
-        preview = root / f"reference-{index:02d}.preview.mp4"
-        seen = video[0].permute(1, 0, 2, 3).float().add_(1.0).mul_(127.5).clamp_(0.0, 255.0).to(torch.uint8)
-        half = opencv_area_downscale_uint8(seen.permute(0, 2, 3, 1).contiguous(), (INFERENCE.height // 4 * 2, INFERENCE.width // 4 * 2))
-        encode_h264(half.permute(0, 3, 1, 2), float(clip.fps), preview)
         records.append(
             {
                 "filename": path.name,
-                "preview": preview.name,
+                "preview": f"reference-{index:02d}.preview.mp4",
                 "crop": asdict(crop),
                 "input_fps": f"{reference.input_rate.numerator}/{reference.input_rate.denominator}",
                 "width": reference.width,
                 "height": reference.height,
             }
         )
-        del reference, video, seen, half
+        video = _source_video(reference.pixels, crop)
+        del reference  # the full-size frames go before the preview is made
+        videos.append(video.cpu())
+        half = torch.cat(
+            [
+                opencv_area_downscale_uint8(
+                    chunk.permute(1, 2, 3, 0).float().add_(1.0).mul_(127.5).clamp_(0.0, 255.0).to(torch.uint8).contiguous(),
+                    (INFERENCE.height // 4 * 2, INFERENCE.width // 4 * 2),
+                )
+                for chunk in video[0].split(MEDIA_PREP_CHUNK_FRAMES, dim=1)
+            ]
+        )
+        encode_h264(half.permute(0, 3, 1, 2), float(clip.fps), root / records[-1]["preview"])
+        del video, half
     return videos, records
 
 

@@ -203,6 +203,13 @@ def run_pipeline(
             if output.motion_dir.exists():
                 LOGGER.info("Reusing GVHMR motion from %s", output.motion_dir)
                 motion = MotionResult.load(output.motion_dir)
+                # The saved motion must be the one this request asks for: a retry may bring another motion file, or none.
+                if (motion.method != "GVHMR") if external_motion is None else not motion.same_body(
+                    external_motion(clip, gvhmr_root, regressor, gvhmr_revision)
+                ):
+                    raise ConfigurationError(
+                        f"{output.motion_dir} holds another body motion ({motion.method}) than this run asks for. Choose a new output directory."
+                    )
             elif external_motion is not None:
                 save_run_request(destination, request_options)
                 motion = external_motion(clip, gvhmr_root, regressor, gvhmr_revision)

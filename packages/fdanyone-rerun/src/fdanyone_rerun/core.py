@@ -122,6 +122,11 @@ class RunConfig:
         normalize_reference_paths(self.reference_video_paths)
         if self.motion is not None:
             read_body_motion(self.motion)
+        if self.save_motion is not None:
+            inputs: tuple[Path, ...] = (self.video, *self.reference_video_paths, *(() if self.motion is None else (self.motion,)))
+            for path in inputs:
+                if self.save_motion.exists() and path.exists() and self.save_motion.samefile(path):
+                    raise ConfigurationError(f"save_motion would overwrite the input {path}.")
         segment_id(self.clip_name, self.layout.num_views, self.seed, self.run_id)
 
     @property
