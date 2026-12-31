@@ -8,6 +8,8 @@ import numpy as np
 import pyarrow as pa
 import rerun.chunk as rrc
 
+from dataforge.clocks import frame_times
+
 
 @dataclass(frozen=True, slots=True)
 class LayerSpec:
@@ -21,6 +23,9 @@ class LayerSpec:
     """Required non-empty static components per entity."""
     require_temporal: bool = True
     """Whether the layer must contain at least one temporal row."""
+    label_fps: int | None = None
+    """For a layer of labels on some of the base's frames: the rate of the clock ``frame_index`` counts. Every temporal component
+    must then have the same rows, each at ``frame_index / label_fps`` seconds; None demands a row on every frame of the base."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,16 +139,20 @@ def layer_problem(
     recording_id: str,
     spec: LayerSpec,
     expected_times_ns: np.ndarray | None = None,
+    expected_frames: np.ndarray | None = None,
     base: Path | None = None,
 ) -> str | None:
-    """Return a reason ``target`` does not satisfy ``spec`` for ``recording_id``, or None when valid."""
+    """Return a reason ``target`` does not satisfy ``spec`` for ``recording_id``, or None when valid.
+
+    ``expected_frames`` are the label frames of a ``label_fps`` layer; without them its components only have to agree.
+    """
     if not target.is_file() or not target.stat().st_size:
         return "no file"
     try:
         n_frames: int | None
         times_ns: np.ndarray | None
         if base is not None:
-            base_err, n_frames, times_ns = _base_clock(base, recording_id, need_times=bool(spec.temporal_components))
+            base_err, n_frames, times_ns = _base_clock(base, recording_id, need_times=bool(spec.temporal_components) and spec.label_fps is None)
             if base_err is not None:
                 return base_err
         else:
@@ -166,7 +175,20 @@ def layer_problem(
             missing: list[str] = [c for c in required if c not in scan.static_components.get(ent, set())]
             if missing:
                 return f"missing static {ent} components {missing}"
-        if spec.temporal_components:
+        if spec.temporal_components and spec.label_fps is not None:
+            frames: np.ndarray | None = expected_frames
+            for ent, required in spec.temporal_components.items():
+                for comp in required:
+                    parts = scan.temporal_components.get((ent, comp))
+                    if not parts:
+                        return f"missing temporal component {ent}:{comp}"
+                    si, st = _sorted_clock(parts)
+                    frames = si if frames is None else frames
+                    if not np.array_equal(si, frames):
+                        return f"{ent}:{comp} has {len(si)} rows, not the {len(frames)} label frames"
+                    if not np.array_equal(st, frame_times(si, spec.label_fps)):
+                        return f"mismatched video_time for {ent}:{comp}"
+        elif spec.temporal_components:
             if not n_frames or n_frames <= 0 or times_ns is None or len(times_ns) != n_frames:
                 return "missing expected frame count or video_time clock"
             wanted: np.ndarray = np.arange(n_frames, dtype=np.int64)

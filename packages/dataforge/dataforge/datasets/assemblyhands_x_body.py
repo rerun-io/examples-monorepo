@@ -42,7 +42,7 @@ def full_pose(labels: SmplxLabels) -> Float32[ndarray, "t 165"]:
     )
 
 
-def posed_batches(labels: SmplxLabels, model_root: Path, *, batch_rows: int = FORWARD_BATCH) -> Iterator[PosedBatch]:
+def posed_batches(labels: SmplxLabels, model_root: Path, *, batch_rows: int = FORWARD_BATCH, device: str = "cpu") -> Iterator[PosedBatch]:
     """Pose every label row, a batch at a time: every vertex of a long sequence at once is 3 GB.
 
     Raises:
@@ -51,7 +51,7 @@ def posed_batches(labels: SmplxLabels, model_root: Path, *, batch_rows: int = FO
     model_file: Path = V1_1_NEUTRAL.local(model_root)
     if not model_file.is_file():
         raise FileNotFoundError(f"no SMPL-X v1.1 neutral at {model_file}; run dataforge-download assemblyhands-x or set --model-root")
-    layer: torch.nn.Module = smplx_layer(model_file, num_betas=len(labels.betas), flat_hand_mean=False)
+    layer: torch.nn.Module = smplx_layer(model_file, num_betas=len(labels.betas), flat_hand_mean=False).to(device)
     yield from pose_batches(layer, betas=labels.betas, pose=full_pose(labels), transl=labels.transl, batch_rows=batch_rows)
 
 
