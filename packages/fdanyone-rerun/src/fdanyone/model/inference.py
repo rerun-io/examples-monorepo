@@ -398,11 +398,13 @@ def generate_views(
             context = load_prompt_context(assets.prompt_context)
 
         with metrics.stage("pose_conditioning"):
-            pose_cache = build_pose_feature_cache(
-                conditioning=conditioning,
-                checkpoint_path=checkpoint_path,
-                devices=plan.candidate_devices,
-            )
+            pose_cache = conditioning.take_pose_cache()
+            if pose_cache is None:
+                pose_cache = build_pose_feature_cache(
+                    conditioning=conditioning,
+                    checkpoint_path=checkpoint_path,
+                    devices=plan.candidate_devices,
+                )
             rcp_pose_features = pose_cache.rcp
             target_pose_features = pose_cache.target
             del pose_cache
