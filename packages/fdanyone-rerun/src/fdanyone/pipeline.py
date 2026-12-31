@@ -88,12 +88,13 @@ def _free_cuda() -> None:
 
 @dataclass
 class PipelineResult:
-    """A finished run: its summary, and the generated views' frames, still on the GPU."""
+    """A finished run: its summary, and the generated views' frames."""
 
     summary: dict
-    views: list[Tensor]
+    views: list[Tensor] | None
     """Each view's uint8 ``[frames, H, W, 3]`` frames as the decoder made them (the published MP4s are NVENC copies),
-    in camera order. A consumer takes them out of the list (``pop``) so no reference outlives its use."""
+    in camera order, where ``keep_frames`` put them; None when it did not keep every view. A consumer takes them out of
+    the list (``pop``) so no reference outlives its use."""
 
 
 def run_pipeline(
@@ -119,14 +120,17 @@ def run_pipeline(
     reference_video_paths: list[str] | None = None,
     external_motion: Callable[[CanonicalClip, Path, Path, str], MotionResult] | None = None,
     cancel: Event | None = None,
+    keep_frames: Callable[[Tensor], Tensor | None] = lambda frames: frames,
 ) -> PipelineResult:
     """Execute inference for one clip, retaining reusable motion, in this process; a set ``cancel`` stops the run at the
     next stage boundary (``RunCancelled``). ``external_motion(clip, gvhmr_root, regressor, gvhmr_revision)`` gives the
-    body motion in place of GVHMR's estimate."""
+    body motion in place of GVHMR's estimate. ``keep_frames`` takes each finished view's GPU frames and returns what the
+    result keeps of them (other memory, or None)."""
 
     request_options = locals().copy()
     request_options.pop("external_motion")
     request_options.pop("cancel")
+    request_options.pop("keep_frames")
     references = normalize_reference_paths(reference_video_paths)
     pipeline_started = time.monotonic()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
@@ -304,6 +308,7 @@ def run_pipeline(
                 devices=devices,
                 seed=seed,
                 prefetch=prefetch,
+                keep_frames=keep_frames,
             )
             PROGRESS.info("Saving and validating generated videos", extra={"fraction": 0.92})
             summary = write_output(
@@ -323,4 +328,5 @@ def run_pipeline(
             _discard_scratch(scratch)
     summary["output_dir"] = str(destination)
     PROGRESS.info("Inference complete", extra={"fraction": 1.0})
-    return PipelineResult(summary=summary, views=list(generated.target_frames))
+    views = [frames for frames in generated.target_frames if frames is not None]
+    return PipelineResult(summary=summary, views=views if len(views) == len(generated.targets) else None)

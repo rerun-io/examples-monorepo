@@ -243,9 +243,9 @@ def run_app(
                 continue
             latest: str = streamer.messages[-1] if streamer is not None and streamer.messages else "starting"
             yield pending(), f"{latest} ({time.perf_counter() - started:.0f} s)", skip, log_text(), streamer is not None
-        if errors:
-            raise errors[0]
         wall_s: float = time.perf_counter() - started
+        if errors and (streamer is None or layers is None or streamer.views_kept == 0):
+            raise errors[0]
         if stop.is_set() or streamer is None or layers is None:
             yield pending(), f"Stopped after {wall_s:.0f} s", "Stopped.", log_text(), skip
             return
@@ -253,8 +253,13 @@ def run_app(
         shutil.rmtree(layers.directory)  # the app registers nothing: the merged file is the run's one copy
         SLOT.recording = saved
         views_made: int = config.layout.num_views
+        if errors:  # it failed while making the views, but some were finished
+            views_made = streamer.views_kept
         done: str = f"Done in {wall_s:.0f} s: {views_made} views{' and the 4D person' if person is not None else ''}."
-        if streamer.person_error is not None:
+        if errors:
+            reason: str = str(errors[0]).partition("\n")[0] or type(errors[0]).__name__
+            done = f"The run failed after {wall_s:.0f} s: {reason} The {views_made} of {config.layout.num_views} views it had finished are kept."
+        elif streamer.person_error is not None:
             done = f"The {views_made} views are done ({wall_s:.0f} s), but the 4D person could not be trained: {streamer.person_error}"
         yield (
             pending(),

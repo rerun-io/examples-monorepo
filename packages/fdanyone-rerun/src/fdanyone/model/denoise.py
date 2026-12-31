@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -18,6 +19,9 @@ view_indices names the target views of the group (None for RCP proposals);
 clean_estimate is the step's x_0 estimate on the denoising device. Hooks must not
 modify it.
 """
+VIEW_HOOKS: list[Callable[[int, Path], None]] = []
+"""Observers of every finished target view: hook(camera_id, video), on the codec thread that wrote the video. The file goes
+with the run's scratch directory: a hook that needs it later links it."""
 
 
 def denoise_group(
