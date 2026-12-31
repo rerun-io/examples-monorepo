@@ -12,6 +12,7 @@ import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Literal, TypeAlias
 
@@ -19,9 +20,11 @@ import torch
 
 from fdanyone.errors import ConfigurationError
 from fdanyone.inputs import normalize_reference_paths
+from fdanyone.motion.result import MotionResult
 from fdanyone.video import CanonicalClip, validate_clip_options
 from fdanyone.views import resolve_view_plan
 from fdanyone_rerun.assets import EXAMPLE_VIDEO, gvhmr_root, model_dir
+from fdanyone_rerun.body_motion import BodyMotionFile, motion_for_clip, read_body_motion, write_body_motion
 from fdanyone_rerun.catalog import clip_name, segment_id
 from fdanyone_rerun.outputs import RunMetadata, read_run_metadata
 
@@ -90,6 +93,11 @@ class RunConfig:
     """Up to four more videos of the same performance from other cameras (upstream's ``--reference_video_paths``): they
     show the model how the person looks from there. They start at the same moment as ``video`` and last as long; frame
     rate and size may differ, and no calibration is needed. Generated reference views fill the places up to four."""
+    motion: Path | None = None
+    """A body motion fitted elsewhere, instead of the run's own GVHMR estimate: an SMPL-X sequence in the JSON format of
+    ``fdanyone_rerun.body_motion`` (README, "External body motion")."""
+    save_motion: Path | None = None
+    """Write the run's body motion to this file, in the format ``motion`` reads."""
     clip: str | None = None
     """Short name of the clip, the first part of the segment id (lower-case letters, digits, dashes); None: the video's
     file name."""
@@ -112,6 +120,8 @@ class RunConfig:
             raise ConfigurationError(f"seed must be non-negative, got {self.seed}.")
         validate_clip_options(start_time=self.start_time, fps=None)
         normalize_reference_paths(self.reference_video_paths)
+        if self.motion is not None:
+            read_body_motion(self.motion)
         segment_id(self.clip_name, self.layout.num_views, self.seed, self.run_id)
 
     @property
@@ -195,6 +205,7 @@ def run_views(
     from fdanyone.pipeline import run_pipeline
 
     models: Path = model_dir()
+    external: BodyMotionFile | None = None if config.motion is None else read_body_motion(config.motion)
     with observers(on_stage, on_step):
         result = run_pipeline(
             video_path=str(config.video.expanduser().resolve()),
@@ -216,6 +227,9 @@ def run_views(
             enable_tcr=True,
             enable_turbo=True,
             reference_video_paths=[str(path) for path in config.reference_video_paths],
+            external_motion=None if external is None else partial(motion_for_clip, external),
             cancel=cancel,
         )
+    if config.save_motion is not None:
+        write_body_motion(MotionResult.load(output_dir / "gvhmr"), config.save_motion)
     return ViewsRun(metadata=read_run_metadata(output_dir), views=result.views)

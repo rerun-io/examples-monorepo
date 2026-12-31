@@ -35,6 +35,8 @@ class MotionResult:
     person_crops_xys: Any = None
     """The square crop ViTPose and the image features saw per frame: centre ``x y`` and side, pixels; None as above."""
     motion_world: str = "gvhmr_gravity_aligned_y_up"
+    method: str = "GVHMR"
+    """What estimated the motion: GVHMR, or an external motion file's ``source``."""
 
     @property
     def num_frames(self) -> int:
@@ -160,6 +162,7 @@ class MotionResult:
             "image_height": self.image_height,
             "image_width": self.image_width,
             "motion_world": self.motion_world,
+            "method": self.method,
             "tensor_file": tensor_path.name,
         }
         (root / "motion.json").write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
@@ -197,6 +200,7 @@ class MotionResult:
             person_boxes_xyxy=owned.get("person_boxes_xyxy"),
             person_crops_xys=owned.get("person_crops_xys"),
             motion_world=str(metadata["motion_world"]),
+            method=str(metadata.get("method", "GVHMR")),
         )
         result.validate()
         return result

@@ -19,6 +19,11 @@ FULL_BODY_BOTTOM = 0.82
 CLOSE_UP_BOTTOM = 0.35
 HALF_BODY_BOTTOM = 0.42
 _ANATOMY_COORDS = (0.0, 0.18, 0.45, 0.72, 0.94, 1.0)
+COCO_NAMES = (
+    "nose", "left-eye", "right-eye", "left-ear", "right-ear", "left-shoulder", "right-shoulder", "left-elbow", "right-elbow",
+    "left-wrist", "right-wrist", "left-hip", "right-hip", "left-knee", "right-knee", "left-ankle", "right-ankle",
+)  # fmt: skip
+"""ViTPose's COCO-17 order."""
 _FINGER_TOKENS = ("thumb", "index", "middle", "ring", "pinky")
 
 
@@ -260,27 +265,8 @@ def _alignment_error(
     width: int,
     height: int,
 ) -> float | None:
-    coco_names = (
-        "nose",
-        "left-eye",
-        "right-eye",
-        "left-ear",
-        "right-ear",
-        "left-shoulder",
-        "right-shoulder",
-        "left-elbow",
-        "right-elbow",
-        "left-wrist",
-        "right-wrist",
-        "left-hip",
-        "right-hip",
-        "left-knee",
-        "right-knee",
-        "left-ankle",
-        "right-ankle",
-    )
     mapping = _name_index(names)
-    if any(name not in mapping for name in coco_names):
+    if any(name not in mapping for name in COCO_NAMES):
         return None
     detector = np.asarray(vitpose, dtype=np.float64)
     valid = (
@@ -292,7 +278,7 @@ def _alignment_error(
     )
     if not valid.any():
         return None
-    errors = np.linalg.norm(projected[:, [mapping[name] for name in coco_names]] - detector[..., :2], axis=-1)
+    errors = np.linalg.norm(projected[:, [mapping[name] for name in COCO_NAMES]] - detector[..., :2], axis=-1)
     return float(np.median(errors[valid]) / height)
 
 

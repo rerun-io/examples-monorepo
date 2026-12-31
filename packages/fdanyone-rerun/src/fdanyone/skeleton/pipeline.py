@@ -269,6 +269,21 @@ def _gvhmr_geometry_context(gvhmr_root: Path):
     yield
 
 
+def rest_pelvis(betas: np.ndarray, gvhmr_root: Path) -> np.ndarray:
+    """The unposed SMPL-X pelvis of each frame's shape (``[frames, 10]`` betas), float64 ``[frames, 3]``: the point the
+    model turns the body about."""
+
+    import torch
+
+    with _gvhmr_geometry_context(gvhmr_root):
+        from hmr4d.utils.smplx_utils import make_smplx
+
+        body = make_smplx("supermotion").bm
+    row = body.J_regressor[0].double()
+    basis = torch.einsum("v,vck->ck", row, body.shapedirs[:, :, :10].double())
+    return (row @ body.v_template.double() + torch.from_numpy(np.asarray(betas, dtype=np.float64)) @ basis.T).numpy()
+
+
 def _body_geometry(
     motion: MotionResult,
     regressor_path: Path,
