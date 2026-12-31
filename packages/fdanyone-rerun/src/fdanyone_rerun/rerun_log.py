@@ -170,10 +170,20 @@ def log_rig(cameras: Sequence[CameraGeometry], recording: rr.RecordingStream) ->
         )
 
 
+def log_ring(rig: CameraRig, _output_dir: Path, recording: rr.RecordingStream) -> None:
+    """:func:`log_rig` of the run's cameras, for a views layer that has its videos already."""
+    log_rig(rig.cameras, recording)
+
+
+def log_view_video(view: int, video: Path, recording: rr.RecordingStream) -> None:
+    """One generated view's video, under its pinhole."""
+    log_video(video, Path(f"{pinhole_entity(view)}/video"), timeline=VIDEO_TIME, recording=recording, frame_index=FRAME_INDEX)
+
+
 def log_view_videos(rig: CameraRig, output_dir: Path, recording: rr.RecordingStream) -> None:
     """Every generated view's video, under its pinhole."""
     for camera in rig.cameras:
-        log_video(output_dir / camera.video, Path(f"{pinhole_entity(camera.camera_id)}/video"), timeline=VIDEO_TIME, recording=recording, frame_index=FRAME_INDEX)
+        log_view_video(camera.camera_id, output_dir / camera.video, recording)
 
 
 DETECTIONS: str = f"{SOURCE_PINHOLE}/detections"

@@ -25,6 +25,7 @@ class QuickStreamer:
 
     hold: bool = False
     person_error: str | None = None
+    views_kept: int = 0
 
     def __init__(self, _config: object, layers: RunLayers, **_kwargs: object) -> None:
         self.layers: RunLayers = layers
@@ -97,6 +98,19 @@ def test_a_run_saves_a_valid_recording_and_offers_it_by_name(runs: Path) -> None
     assert logs and logs[0].endswith(" s  starting")  # each line stamped with the seconds since Run
     offered = app.latest_recording()
     assert offered.visible and saved.name in str(offered.value)
+
+
+def test_a_run_that_failed_late_offers_the_views_it_finished(runs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class Failing(QuickStreamer):
+        def run(self) -> None:
+            super().run()
+            self.views_kept = 4
+            raise RuntimeError("CUDA out of memory.\nmore")
+
+    monkeypatch.setattr(app, "RunStreamer", Failing)
+    last: app.RunYield = list(start(runs))[-1]
+    assert "failed" in status(last) and "CUDA out of memory. The 4 of 6 views" in status(last)
+    assert app.latest_recording().visible
 
 
 def test_a_run_whose_training_failed_offers_its_views(runs: Path, monkeypatch: pytest.MonkeyPatch) -> None:

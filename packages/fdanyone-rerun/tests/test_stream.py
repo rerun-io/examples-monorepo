@@ -247,6 +247,46 @@ def test_a_failed_training_keeps_the_views(tmp_path: Path, monkeypatch: pytest.M
     assert streamer.final_layout is not None and stream.stage_layouts(12, None)[-1][0] == VIEWS_LAYOUT
 
 
+def test_a_run_that_fails_late_keeps_the_views_it_had_finished(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Three of twelve views are finished when the run fails: their videos are in a closed views layer, and it shows them."""
+    from fdanyone_rerun import stream
+
+    logged: list[tuple[int, bytes]] = []
+
+    def run_views(config: RunConfig, output_dir: Path, *, on_stage: Callable[..., None], on_view: Callable[[int, Path], None], **_: object) -> ViewsRun:
+        on_stage("Recovering human motion with GVHMR", 0.15, StageRecord())
+        on_stage(GENERATION_STAGE, 0.45, StageRecord())
+        for view in range(3):
+            video: Path = tmp_path / f"made-{view}.mp4"
+            video.write_bytes(b"%d" % view)
+            on_view(view, video)
+            video.unlink()  # upstream deletes its scratch directory
+        raise torch.OutOfMemoryError("CUDA out of memory")
+
+    monkeypatch.setattr(stream, "run_views", run_views)
+    monkeypatch.setattr(stream, "log_view_video", lambda view, video, recording: logged.append((view, video.read_bytes())))
+    streamer = _streamer(tmp_path)
+    with pytest.raises(torch.OutOfMemoryError):
+        streamer.run()
+    assert logged == [(0, b"0"), (1, b"1"), (2, b"2")]
+    assert streamer.views_kept == 3 and streamer.final_layout is not None
+    assert not streamer.layers.is_open("views") and streamer.layers.path("views").is_file()
+    assert "3 of 12 views" in streamer.messages[-1]
+
+
+def test_a_run_that_fails_before_any_view_keeps_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fdanyone_rerun import stream
+
+    def run_views(*_: object, **__: object) -> ViewsRun:
+        raise RuntimeError("no person found")
+
+    monkeypatch.setattr(stream, "run_views", run_views)
+    streamer = _streamer(tmp_path)
+    with pytest.raises(RuntimeError, match="no person found"):
+        streamer.run()
+    assert streamer.views_kept == 0 and streamer.final_layout is None
+
+
 def test_a_stop_during_training_still_stops_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from fdanyone_rerun.person4d import PersonConfig
 

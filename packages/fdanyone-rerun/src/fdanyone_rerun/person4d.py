@@ -194,7 +194,7 @@ def read_run_clip(
     come cropped, as 8-bit values, in the third item (the second is empty; else the third is), and the frames still whole (the init and MoGe-2 read them so), the first ones in host
     memory when not all fit the GPU. :func:`_crop_views` crops them after that.
 
-    ``views``: the views' frames as the pipeline made them (uint8, on the GPU, camera order): the person trains on them
+    ``views``: the views' frames as the pipeline made them (uint8, camera order, on the GPU or in host memory): the person trains on them
     uncompressed. The list is consumed (each view is popped once read), so a resized view frees its full-size frames.
     None (a finished run directory) decodes the run's MP4s on NVDEC. Mattes are computed at the stored
     704x1280 and resized like the frames (``resample_images``), so their pixels agree. A set ``cancel`` stops before the
@@ -218,7 +218,7 @@ def read_run_clip(
     width, height = fit_max_side(rig.cameras[0].image_width, rig.cameras[0].image_height, max_side)
     pixels: int = num_frames * height * width
     # The pipeline's views are on the GPU already: they are part of the room.
-    room: int = _view_room() + (0 if views is None else sum(view.nbytes for view in views))
+    room: int = _view_room() + (0 if views is None else sum(view.nbytes for view in views if view.is_cuda))
     # Full size: frames 3 bytes a pixel and mattes 4 (float32); the prior's depth 2, normals 3 and gate 1.
     crop: bool = storage == "host" or (storage == "auto" and len(rig.cameras) * pixels * (13 if prior else 7) > room)
     off_gpu: int = 0 if not crop else len(rig.cameras) if storage == "host" else host_views([4 * pixels] * len(rig.cameras), room)

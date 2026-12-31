@@ -119,3 +119,35 @@ def test_partial_encoder_transfer_failure_still_returns_encoder_to_cpu(monkeypat
     with pytest.raises(RuntimeError, match="simulated OOM"):
         executor.encode(videos)
     assert ("encoder", "cpu") in moves
+
+
+def test_each_view_is_handed_over_as_soon_as_its_video_is_written(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The second view fails to encode: the first one was reported before that, and its frames went where ``keep_frames`` put them."""
+    from fractions import Fraction
+
+    from fdanyone.model import vae as vae_module
+    from fdanyone.model.denoise import VIEW_HOOKS
+
+    events: list[tuple[str, int]] = []
+
+    def encode_h264(_frames, _fps, path, **_settings):
+        if path.stem == "01":
+            raise RuntimeError("no encoder left")
+        path.write_bytes(b"video")
+        return path
+
+    def decode(_self, latents, sink, **_settings):
+        return tuple(sink(index, torch.zeros((1, 2, 2, 3), dtype=torch.uint8)) for index in range(len(latents)))
+
+    monkeypatch.setattr(vae_module, "encode_h264", encode_h264)
+    monkeypatch.setattr(vae_module.VaeExecutor, "_decode_and_publish", decode)
+    VIEW_HOOKS.append(lambda view, video: events.append((video.read_bytes().decode(), view)))
+    executor = vae_module.VaeExecutor.__new__(vae_module.VaeExecutor)
+    try:
+        ((path, kept),) = executor.publish_targets(torch.zeros(1), tmp_path / "ok", Fraction(25), keep_frames=lambda frames: frames + 1)
+        assert path.is_file() and kept is not None and int(kept.sum()) == 12
+        with pytest.raises(RuntimeError, match="no encoder left"):
+            executor.publish_targets(torch.zeros(2), tmp_path / "bad", Fraction(25), keep_frames=lambda _frames: None)
+    finally:
+        VIEW_HOOKS.clear()
+    assert events == [("video", 0), ("video", 0)]
