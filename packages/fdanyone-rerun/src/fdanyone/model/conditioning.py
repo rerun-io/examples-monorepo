@@ -341,7 +341,7 @@ def build_pose_feature_cache(
     target_jobs, target_builder = _pose_jobs(
         skeletons=conditioning.target_skeletons,
         group_size=VIEWS_PER_GROUP,
-        packed_views=2 if view_plan.enable_rcp else 1,
+        packed_views=view_plan.target_packed_views,
     )
     jobs = (*rcp_jobs, *target_jobs)
     worker_count = min(len(jobs), len(devices))

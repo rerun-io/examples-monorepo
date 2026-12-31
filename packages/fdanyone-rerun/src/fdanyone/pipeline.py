@@ -28,6 +28,7 @@ from fdanyone.config import BASE24, INFERENCE, RANK64_DELTA4
 from fdanyone.device import select_cuda_devices
 from fdanyone.download import create_classic_gvhmr_links
 from fdanyone.errors import ConfigurationError, raise_if_stopped
+from fdanyone.inputs import normalize_reference_paths, validate_input_files
 from fdanyone.io import remove_tree, resolve_output_path
 from fdanyone.motion.gvhmr import preload_gvhmr, run_gvhmr, validate_gvhmr
 from fdanyone.motion.result import MotionResult
@@ -114,6 +115,7 @@ def run_pipeline(
     enable_rcp: bool,
     enable_tcr: bool,
     enable_turbo: bool,
+    reference_video_paths: list[str] | None = None,
     cancel: Event | None = None,
 ) -> PipelineResult:
     """Execute inference for one clip, retaining reusable motion, in this process; a set ``cancel`` stops the run at the
@@ -121,6 +123,7 @@ def run_pipeline(
 
     request_options = locals().copy()
     request_options.pop("cancel")
+    references = normalize_reference_paths(reference_video_paths)
     pipeline_started = time.monotonic()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
     PROGRESS.info("Checking input and settings", extra={"fraction": 0.02})
@@ -136,11 +139,15 @@ def run_pipeline(
         yaw_span=yaw_span,
         enable_rcp=enable_rcp,
         enable_tcr=enable_tcr,
+        external_reference_count=len(references),
     )
     canonical_fps = validate_clip_options(
         start_time=start_time,
         fps=None if str(target_fps).lower() == "auto" else target_fps,
     )
+    validate_input_files(video_path, references)
+    if references:
+        LOGGER.info("Using %d input videos; RCP %s", 1 + len(references), "on" if view_plan.enable_rcp else "off")
     checkpoint = resolve_checkpoint(checkpoint_path, model_dir=model_dir) if checkpoint_path is not None else None
     destination = _resolve_output_dir(output_dir, video_path)
     clip_name = Path(video_path).stem
@@ -250,6 +257,7 @@ def run_pipeline(
                 output_dir=scratch / "conditioning",
                 device=device,
                 view_plan=view_plan,
+                reference_video_paths=references,
                 cancel=cancel,
             )
             _free_cuda()

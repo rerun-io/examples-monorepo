@@ -202,12 +202,25 @@ class SourceCrop:
 
 @serde
 @dataclass(frozen=True, slots=True)
+class ReferenceVideo:
+    """One synchronized input video beside the source."""
+
+    filename: str
+    """Input video file name."""
+    preview: str
+    """What the model sees of it (its crop, half size), relative to the conditioning directory."""
+
+
+@serde
+@dataclass(frozen=True, slots=True)
 class ConditioningMetadata:
     """The skeleton stage's ``metadata.json``: the fields we read."""
 
     fps_num: int
     fps_den: int
     source_crop: SourceCrop
+    references: list[ReferenceVideo]
+    """The synchronized input videos beside the source, in input order."""
 
     @property
     def fps(self) -> Fraction:
