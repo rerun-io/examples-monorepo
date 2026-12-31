@@ -106,7 +106,8 @@ run's `--start-time` to both commands.
 | `scale_params` | `[1 or n, 68]` for `mhr` | body-part scales, the same in every frame; required for `mhr`, optional for `soma` |
 | `bone_length_flexibles`, `global_scale` | `[1 or n, 6]`, number | optional |
 
-The file has no frame rate: `--source-fps` (default 30). Its frame 0 is the main video at 0 s. The clip's 121 frames are
+The file has no frame rate: give it with `--source-fps`. Without it the command assumes 30 and says so. It prints the length of the
+motion and of the clip, warns when the motion and the main video are not equally long, and refuses a motion that does not cover the clip. Its frame 0 is the main video at 0 s. The clip's 121 frames are
 source frames as they are when the times agree, else rotations are interpolated along the shortest arc; the command prints which.
 
 `--camera` is the main video's camera in the SOMA file's world: `{"K": [1 or n, 3, 3], "cam_T_world": [1 or n, 4, 4], "up": [x, y, z]}`,

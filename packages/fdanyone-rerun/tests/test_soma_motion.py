@@ -11,7 +11,17 @@ from jaxtyping import Float32, Float64
 from numpy import ndarray
 from scipy.spatial.transform import Rotation
 
-from fdanyone_rerun.soma_motion import MainCamera, SomaMotion, _axis_angle, read_main_camera, read_soma_motion, resample, soma_joint_names
+from fdanyone_rerun.soma_motion import (
+    MainCamera,
+    SomaMotion,
+    _axis_angle,
+    convert,
+    rate_notes,
+    read_main_camera,
+    read_soma_motion,
+    resample,
+    soma_joint_names,
+)
 
 pytest.importorskip("soma", reason="py-soma-x (the soma-runtime feature)")
 
@@ -93,6 +103,28 @@ def test_frames_are_resampled_only_between_source_frames(tmp_path: Path) -> None
     np.testing.assert_allclose(turn.magnitude(), np.pi / (FRAMES - 1), atol=1e-4)  # half of one source step
 
 
+@pytest.mark.parametrize(("fps", "start_time"), [(60, 0.0), (30, 2.0), (30, -0.5)])
+def test_a_motion_that_does_not_cover_the_clip_is_refused_after_both_lengths_are_said(tmp_path: Path, fps: int, start_time: float) -> None:
+    said: list[str] = []
+    camera = MainCamera(K=np.eye(3)[None], cam_T_world=np.eye(4)[None])
+    missing: Path = tmp_path / "no-models"  # the check comes before any model is read
+    with pytest.raises(ValueError, match="does not cover the clip"):
+        convert(
+            read_soma_motion(_write(tmp_path / "a.npz")), camera, source_fps=Fraction(fps), clip_fps=Fraction(30), start_time=start_time,
+            gvhmr_root=missing, regressor=missing, device="cpu", report=said.append,
+        )  # fmt: skip
+    assert f"{FRAMES} frames at {fps} frames/s = 0.00 to {(FRAMES - 1) / fps:.2f} s" in said[0]
+    assert f"{start_time:.2f} to {start_time + 4:.2f} s of the main video" in said[1]
+
+
+def test_an_assumed_or_unlikely_rate_is_said() -> None:
+    assert rate_notes(300, Fraction(60), 5.0, assumed=False) == []
+    (assumed,) = rate_notes(150, Fraction(30), 5.0, assumed=True)
+    assert "30 frames/s is ASSUMED" in assumed and "--source-fps" in assumed
+    _, unlikely = rate_notes(300, Fraction(30), 5.0, assumed=True)
+    assert "10.00 s" in unlikely and "5.00 s" in unlikely and "60.00 frames/s" in unlikely
+
+
 def test_rotation_vectors_do_not_jump_through_a_full_turn() -> None:
     angles: Float64[ndarray, "frames"] = np.linspace(0.0, 2 * np.pi - 0.05, 80)
     matrices = Rotation.from_rotvec(np.stack([np.zeros(80), angles, np.zeros(80)], axis=1)).as_matrix()[:, None]
@@ -109,7 +141,6 @@ def test_a_known_soma_motion_converts_and_the_pipelines_body_agrees(tmp_path: Pa
     from fdanyone.download import create_classic_gvhmr_links
     from fdanyone.skeleton.pipeline import _gvhmr_geometry_context
     from fdanyone_rerun.assets import gvhmr_root, model_dir
-    from fdanyone_rerun.soma_motion import convert
 
     models: Path = model_dir()
     if not torch.cuda.is_available() or not (models / MHR70_REGRESSOR).is_file():

@@ -54,6 +54,8 @@ MATRIX_TOLERANCE: float = 0.05
 """Largest entry of ``R R^T - I`` in the file (SOMA-X's own fits reach 0.014); the nearest rotation is taken."""
 BETA_PRIOR: float = 1e-4
 """Pull of the shape coefficients to 0 (the residuals are metres, summed over the clip's mean vertex)."""
+LENGTH_TOLERANCE_S: float = 0.1
+"""A motion this much longer or shorter than the main video gets a warning (a few frames are cut at either end in practice)."""
 RATE_TOLERANCE: float = 1e-3
 """How far (in source frames) a clip frame may lie from a source frame and still take it as it is."""
 
@@ -252,6 +254,21 @@ def resample(motion: SomaMotion, at: Float64[ndarray, "frames"]) -> tuple[SomaMo
 
     flexibles = None if motion.flexibles is None else linear(motion.flexibles)
     return dataclasses.replace(motion, poses=poses.astype(np.float32), transl=linear(motion.transl), flexibles=flexibles), True
+
+
+def rate_notes(frames: int, source_fps: Fraction, video_seconds: float, *, assumed: bool) -> list[str]:
+    """What a person must see about the frame rate, which the SOMA file does not hold: that it was assumed, and that the motion
+    is not as long as the main video (as a wrong rate makes it)."""
+    seconds: float = frames / float(source_fps)
+    notes: list[str] = []
+    if assumed:
+        notes.append(f"NOTE: the SOMA file holds no frame rate; {float(source_fps):g} frames/s is ASSUMED. Give the true one with --source-fps")
+    if abs(seconds - video_seconds) > LENGTH_TOLERANCE_S:
+        notes.append(
+            f"WARNING: the motion lasts {seconds:.2f} s at {float(source_fps):g} frames/s, the main video {video_seconds:.2f} s; "
+            f"they would be equally long at {frames / video_seconds:.2f} frames/s. Check --source-fps"
+        )
+    return notes
 
 
 def soma_assets() -> Path:
@@ -487,10 +504,14 @@ def convert(
     source_frames: int = len(motion.poses)
     frames: int = INFERENCE.num_frames
     at: Float64[ndarray, "frames"] = np.array([float((Fraction(str(start_time)) + Fraction(k) / clip_fps) * source_fps) for k in range(frames)])
-    if at[-1] > source_frames - 1 + RATE_TOLERANCE:
+    last: float = (source_frames - 1) / float(source_fps)
+    end: float = at[-1] / float(source_fps)
+    report(f"[soma-motion] SOMA motion: {source_frames} frames at {float(source_fps):g} frames/s = 0.00 to {last:.2f} s")
+    report(f"[soma-motion] the clip:    {frames} frames at {float(clip_fps):g} frames/s = {start_time:.2f} to {end:.2f} s of the main video")
+    if at[0] < 0 or at[-1] > source_frames - 1 + RATE_TOLERANCE:
         raise ValueError(
-            f"the motion has {source_frames} frames at {source_fps} frames/s ({(source_frames - 1) / float(source_fps):.2f} s); "
-            f"the clip needs it from {start_time:.2f} to {at[-1] / float(source_fps):.2f} s"
+            f"the motion does not cover the clip: it has {source_frames} frames at {float(source_fps):g} frames/s (0.00 to {last:.2f} s), "
+            f"the clip needs {start_time:.2f} to {end:.2f} s"
         )
     at = np.minimum(at, source_frames - 1)
     K: Float64[ndarray, "frames 3 3"] = _rows_at(camera.K, source_frames, at, "K")
