@@ -110,6 +110,7 @@ class AssemblyhandsXDataset(DataforgeDataset[AssemblyhandsXConfig, Assemblyhands
                 f"{SOMA_PATH}/params": ("rotations", "root_translation", "fit_error_mm"),
             },
             static_components={f"{SOMA_PATH}/mesh": ("Mesh3D:triangle_indices",)},
+            label_fps=FRAME_RATE,
         )
     }
 
