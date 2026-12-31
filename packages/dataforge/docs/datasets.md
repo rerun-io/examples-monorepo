@@ -15,6 +15,7 @@ prints the counts, and `tests/test_doc_inventory.py` checks this table against t
 | [Aria Gen2 pilot](aria_gen2_pilot.md#raw-inventory) | ✅ RGB, 4 SLAM · ❌ eye | ❌ | ✅ 2 IMUs | ✅ MPS SLAM | ✅ MPS hand tracking | — | ❌ hand-object | ❌ diarization | 8 of 28 |
 | [ARKitScenes](arkitscenes.md#raw-inventory) | ✅ wide, ultrawide (iPad Pro) | ✅ ARKit depth (AV1 video), confidence | ✅ | ✅ ARKit | — | — | ✅ 3D boxes, ARKit mesh | — | 16 of 20 |
 | [Assembly101](assembly101.md#raw-inventory) | ✅ 8 exo, 4 ego | — | — | ✅ ego extrinsics | ✅ 3D and 2D keypoints | — | — | ✅ fine and coarse actions | 11 of 23 |
+| [AssemblyHands-X](assemblyhands-x.md#raw-inventory) | — (Assembly101's) | — | — | — | ✅ in SMPL-X | ✅ SMPL-X | — | — | 4 of 6 |
 | [Ego-Exo4D](egoexo4d.md#raw-inventory) | ✅ GoPros, Aria RGB, SLAM, eye | — | ❌ in the VRS | ✅ Aria trajectory | ✅ SMPL-H hands | ✅ SMPL-H | — | ❌ annotations | 14 of 20 |
 | [EPFL Smart Kitchen](epfl.md#raw-inventory) | ✅ 9 exo, HoloLens | ❌ | ❌ | ✅ HoloLens | ✅ MANO | ✅ SMPL | — | ✅ actions | 16 of 24 |
 | [EuRoC MAV](euroc.md#raw-inventory) | ⚠️ stereo pairs only | — | ✅ | ✅ ground truth | — | — | — | — | 6 of 16 |
@@ -79,6 +80,17 @@ Toy assembly and disassembly, recorded by 8 exo and 4 ego cameras.
 **Logged:** the 720p videos, calibration, ego camera poses, 3D and 2D hand keypoints, and the fine and coarse action labels.
 **Not logged yet:** hand boxes, the official full-resolution videos, features, and the label splits.
 Inventory: [assembly101.md](assembly101.md#raw-inventory).
+
+## AssemblyHands-X
+
+![AssemblyHands-X: the SMPL-X body and skeleton among the cameras, and the projected skeleton in the exo views](media/datasets/assemblyhands-x.webp)
+
+STILL_CAPTION
+
+SMPL-X body and hand labels for 20 Assembly101 sequences: a sub-dataset that shows Assembly101's own videos, hands and actions.
+**Logged:** the SMPL-X parameters as shipped, keypoints, mesh and exo projections, and our SOMA-X conversion.
+**Not logged yet:** nothing of the labels; the ego views carry none, because they run on another clock.
+Inventory: [assemblyhands-x.md](assemblyhands-x.md#raw-inventory).
 
 ## Ego-Exo4D
 

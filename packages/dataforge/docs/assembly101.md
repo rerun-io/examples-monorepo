@@ -20,7 +20,8 @@ Three pinned Hugging Face sources, all fetched by `dataforge-download`:
   **Gated:** accept the terms on the dataset page and run `hf auth login`. Without access the
   download prints a warning and continues; conversion then writes no actions layer.
 
-The separate AssemblyHands annotation product is not ingested.
+The separate AssemblyHands annotation product is not ingested. SMPL-X body and hand labels for 20 of these sequences are a
+sub-dataset of their own, which shows the files of this one: [assemblyhands-x.md](assemblyhands-x.md).
 
 Recordings use `assembly101__<sequence>` identities. The catalog name is
 `dataforge.<tier>.assembly101`; registration supports `--catalog-name assembly101-sample` without
@@ -278,3 +279,7 @@ Registration time is added when `assembly101-sample` is registered.
   content or projected 2D.
 - The 88 sequences of the eight sessions without a nimble file have no exo Pinhole.
 - The AssemblyHands annotation product is not ingested, pending a decision.
+- The exo and ego videos drift apart in many sequences, because the exo videos lack frames: up to 11 frames in the six labelled
+  sequences of the small tier, 96 (1.6 s) in 9026-c12b. The ego poses and hand poses follow the ego videos. See
+  [assemblyhands-x.md](assemblyhands-x.md#clocks).
+- The recordings of 2021-02-08 have -Y up, but the root states +Y, so they open upside down.

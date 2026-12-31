@@ -2,7 +2,8 @@
 
 Every row sits at its release frame id on the parent's EXO clock (``SmplxLabels.frames``). The parent's ego videos, ego
 poses and hand keypoints run on another clock that departs from it by up to 96 frames (docs/assemblyhands-x.md, Clocks),
-so nothing here is projected into an ego view.
+so nothing here is projected into an ego view. An exo video that lost frames also shows a label some frames early (up to 12);
+the rows are not corrected for it.
 """
 
 from pathlib import Path
@@ -37,7 +38,7 @@ SELDOM_OBSERVED: tuple[str, ...] = ("left_hip", "right_hip", "left_knee", "right
 """The leg joints of ``body_pose``, by their SMPL-X names."""
 CLOCK: str = (
     f"frame_index is the release's frame id, a frame of the parent's {FRAME_RATE} fps exo videos (every {FRAME_STEP}nd one); video_time = frame_index / {FRAME_RATE}. "
-    "The parent's ego videos, ego poses and hand_pose rows run on another clock"
+    "An exo video that lost frames shows a label up to 12 frames early (docs/assemblyhands-x.md). The parent's ego videos, ego poses and hand_pose rows run on another clock"
 )
 """``property:body_pose:clock``."""
 
