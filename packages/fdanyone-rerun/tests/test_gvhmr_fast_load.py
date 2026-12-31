@@ -24,14 +24,36 @@ def test_meta_init_allowing_cpu_linspace_keeps_params_meta_and_linspace_on_cpu()
 
 
 def test_legacy_checkpoint_loading_is_reentrant(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
     from fdanyone.motion.gvhmr import _legacy_checkpoint_loading
 
     name = "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"
     monkeypatch.delenv(name, raising=False)
-    with _legacy_checkpoint_loading():
-        assert os.environ.get(name) == "1"
-        with _legacy_checkpoint_loading():
-            assert os.environ.get(name) == "1"
-        # Exiting the nested context must not clear the outer one.
-        assert os.environ.get(name) == "1"
+    entered = threading.Barrier(2)
+    t1_done = threading.Event()
+    errors: list[BaseException] = []
+
+    def worker(fail: bool) -> None:
+        try:
+            with _legacy_checkpoint_loading():
+                assert os.environ.get(name) == "1"
+                entered.wait(timeout=5.0)
+                if fail:
+                    raise RuntimeError("injected failure")
+                t1_done.wait(timeout=5.0)
+                assert os.environ.get(name) == "1"
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            if fail:
+                t1_done.set()
+
+    t_fail = threading.Thread(target=worker, args=(True,))
+    t_ok = threading.Thread(target=worker, args=(False,))
+    t_fail.start()
+    t_ok.start()
+    t_fail.join(timeout=5.0)
+    t_ok.join(timeout=5.0)
+    assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
     assert name not in os.environ

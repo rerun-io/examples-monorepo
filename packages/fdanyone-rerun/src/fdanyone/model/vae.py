@@ -197,10 +197,17 @@ class VaeExecutor:
             self._encoders_resident = False
             workers = sorted(self._resident_encoder_workers)
             self._resident_encoder_workers.clear()
+            first_error: BaseException | None = None
             for worker_index in workers:
-                self._move_encoder(self._models[worker_index], "cpu")
-                torch.cuda.set_device(int(self.devices[worker_index].removeprefix("cuda:")))
-                torch.cuda.empty_cache()
+                try:
+                    self._move_encoder(self._models[worker_index], "cpu")
+                    torch.cuda.set_device(int(self.devices[worker_index].removeprefix("cuda:")))
+                    torch.cuda.empty_cache()
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
+            if first_error is not None:
+                raise first_error
 
     @contextmanager
     def _wan_encoder_on(self, worker_index: int, device: str) -> Iterator[WanVideoVAE38]:
@@ -209,12 +216,13 @@ class VaeExecutor:
         model = self._models[worker_index]
         if self._encoders_resident:
             if worker_index not in self._resident_encoder_workers:
-                self._move_encoder(model, device)
+                # Register before moving so a partial OOM on conv1 still cleans up encoder on context exit.
                 self._resident_encoder_workers.add(worker_index)
+                self._move_encoder(model, device)
             yield model
             return
-        self._move_encoder(model, device)
         try:
+            self._move_encoder(model, device)
             yield model
         finally:
             self._move_encoder(model, "cpu")

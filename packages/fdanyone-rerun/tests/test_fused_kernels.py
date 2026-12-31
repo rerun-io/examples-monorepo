@@ -270,3 +270,16 @@ def test_vae_fused_flag_defaults_off() -> None:
 
     if "FDANYONE_VAE_FUSED" not in os.environ:
         assert InferenceConfig().vae_fused is False
+
+
+def test_vae_rms_norm_rejects_overlapping_output_strides() -> None:
+    from fdanyone.model.fused import vae_rms_norm
+
+    x = torch.randn(2, 4, 2, 4, 4, device=DEVICE, dtype=torch.bfloat16)
+    gamma = torch.ones(4, device=DEVICE, dtype=torch.bfloat16)
+    expanded_c = torch.empty((2, 1, 2, 4, 4), device=DEVICE, dtype=torch.bfloat16).expand(2, 4, 2, 4, 4)
+    with pytest.raises(ValueError, match="overlapping"):
+        vae_rms_norm(x, gamma, 2.0, out=expanded_c)
+    expanded_b = torch.empty((1, 4, 2, 4, 4), device=DEVICE, dtype=torch.bfloat16).expand(2, 4, 2, 4, 4)
+    with pytest.raises(ValueError, match="overlapping"):
+        vae_rms_norm(x, gamma, 2.0, out=expanded_b)

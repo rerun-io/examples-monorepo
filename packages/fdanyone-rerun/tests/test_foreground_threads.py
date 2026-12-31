@@ -76,6 +76,9 @@ def test_open_foreground_model_reuses_one_load_across_clips(monkeypatch: pytest.
         m1 = foreground.predict_foreground_masks(first, tmp_path, model=loaded)
         m2 = foreground.predict_foreground_masks(second, tmp_path, model=loaded)
 
+    # Exiting the context must release the underlying model reference even while the caller holds ``loaded``.
+    with pytest.raises(RuntimeError, match="closed"):
+        _ = loaded.model
     assert len(loads) == 1
     assert torch.equal(m1, foreground.predict_foreground_masks(first, tmp_path))
     assert torch.equal(m2, foreground.predict_foreground_masks(second, tmp_path))

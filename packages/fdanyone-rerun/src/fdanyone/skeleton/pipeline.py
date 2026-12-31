@@ -152,29 +152,49 @@ class _NvencPool:
         """Encode ``frames_nchw`` on a side stream, keeping it alive until encoding completes."""
 
         self._slots.acquire()
-        handoff = DeviceHandoff.of(frames_nchw)
+        try:
+            handoff = DeviceHandoff.of(frames_nchw)
 
-        def run() -> Path:
-            try:
-                handoff.take()
-                if quality is None:
-                    return encode_h264(frames_nchw, fps, path)
-                return encode_h264(frames_nchw, fps, path, quality=quality)
-            finally:
-                self._slots.release()
+            def run() -> Path:
+                try:
+                    handoff.take()
+                    if quality is None:
+                        return encode_h264(frames_nchw, fps, path)
+                    return encode_h264(frames_nchw, fps, path, quality=quality)
+                finally:
+                    self._slots.release()
 
-        self._futures.append(self._pool.submit(run))
+            self._futures.append(self._pool.submit(run))
+        except BaseException:
+            self._slots.release()
+            raise
 
     def wait(self) -> None:
         """Wait for every submitted encode to finish and re-raise the first error."""
 
         pending, self._futures = self._futures, []
+        first_error: BaseException | None = None
         for future in pending:
-            future.result()
+            try:
+                future.result()
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
 
-    def close(self) -> None:
+    def close(self, *, raise_on_error: bool = False) -> None:
         try:
-            self.wait()
+            pending, self._futures = self._futures, []
+            first_error: BaseException | None = None
+            for future in pending:
+                try:
+                    future.result()
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
+            if raise_on_error and first_error is not None:
+                raise first_error
         finally:
             self._pool.shutdown(wait=True, cancel_futures=True)
 
@@ -722,9 +742,11 @@ def build_skeleton_conditioning(
             pose_cache = PoseFeatureCache(rcp=rcp_bank, target=target_bank)
         nvenc.wait()
     finally:
-        nvenc.close()
-        if inline_pose is not None:
-            inline_pose.close()
+        try:
+            nvenc.close(raise_on_error=False)
+        finally:
+            if inline_pose is not None:
+                inline_pose.close()
 
     def camera_records(
         raw_cameras: tuple[Camera, ...],

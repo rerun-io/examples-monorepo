@@ -48,7 +48,10 @@ def _percentiles_float16(values: torch.Tensor, quantiles: tuple[float, ...]) -> 
     found_keys: torch.Tensor = torch.searchsorted(cdf, target_ranks, right=False)
     decoded_u16: torch.Tensor = torch.where(found_keys >= 0x8000, found_keys & 0x7FFF, (~found_keys) & 0xFFFF)
     bounds: list[float] = decoded_u16.to(torch.int16).view(torch.float16).float().cpu().tolist()
-    return tuple(bounds[2 * i] + (bounds[2 * i + 1] - bounds[2 * i]) * (position - int(position)) for i, position in enumerate(positions))
+    return tuple(
+        bounds[2 * i] if (position - int(position)) == 0.0 else bounds[2 * i] + (bounds[2 * i + 1] - bounds[2 * i]) * (position - int(position))
+        for i, position in enumerate(positions)
+    )
 
 
 def percentiles(values: Float[torch.Tensor, " n"], quantiles: tuple[float, ...]) -> tuple[float, ...]:
@@ -67,7 +70,10 @@ def percentiles(values: Float[torch.Tensor, " n"], quantiles: tuple[float, ...])
         [values.kthvalue(rank).values for position in positions for rank in (int(position) + 1, min(int(position) + 2, count))]
     )
     bounds: list[float] = ranks.cpu().tolist()
-    return tuple(bounds[2 * i] + (bounds[2 * i + 1] - bounds[2 * i]) * (position - int(position)) for i, position in enumerate(positions))
+    return tuple(
+        bounds[2 * i] if (position - int(position)) == 0.0 else bounds[2 * i] + (bounds[2 * i + 1] - bounds[2 * i]) * (position - int(position))
+        for i, position in enumerate(positions)
+    )
 
 
 __all__ = ("percentiles", "turbo_depth", "turbo_lut")

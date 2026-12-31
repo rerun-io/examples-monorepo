@@ -225,20 +225,8 @@ def _letterbox(frames: Tensor, size: int = YOLO_IMAGE_SIZE, stride: int = 32) ->
     return out.div_(255.0)
 
 
-def _track_person(
-    frames: Tensor,
-    device: str,
-    *,
-    root: Path | None = None,
-    imported: Future[None] | None = None,
-) -> Tensor | None:
-    """GVHMR's ``Tracker.get_one_track`` on GPU frames: YOLOv8x person boxes, BoT-SORT ids, the track with the largest
-    summed area, gaps interpolated, smoothed twice. ``[frames, 4]`` xyxy on the CPU, or None when no track exists.
-
-    The detector reads the decoded clip (no second decode of the file); the boxes cross to the host for the tracker,
-    which is CPU code. Global motion compensation is off: the method assumes a static camera (``static_cam=true``),
-    and BoT-SORT's optical flow needs host frames.
-    """
+def _detect_yolo_tracks(frames: Tensor, device: str, root: Path | None = None) -> dict[int, list[tuple[int, np.ndarray]]]:
+    """Run YOLOv8x + BoT-SORT tracking without importing ``hmr4d`` or changing process cwd."""
 
     from collections import defaultdict
 
@@ -275,8 +263,30 @@ def _track_person(
                     box = np.clip(track[:4], 0.0, (width, height, width, height)).astype(np.float32)
                     history[int(track[4])].append((start + offset, box))
     del model, yolo
-    if imported is not None:
-        imported.result()
+    return history
+
+
+def _track_person(
+    frames: Tensor,
+    device: str,
+    *,
+    root: Path | None = None,
+    history: dict[int, list[tuple[int, np.ndarray]]] | None = None,
+) -> Tensor | None:
+    """GVHMR's ``Tracker.get_one_track`` on GPU frames: YOLOv8x person boxes, BoT-SORT ids, the track with the largest
+    summed area, gaps interpolated, smoothed twice. ``[frames, 4]`` xyxy on the CPU, or None when no track exists.
+
+    The detector reads the decoded clip (no second decode of the file); the boxes cross to the host for the tracker,
+    which is CPU code. Global motion compensation is off: the method assumes a static camera (``static_cam=true``),
+    and BoT-SORT's optical flow needs host frames.
+    """
+
+    import numpy as np
+    import torch
+
+    height, width = frames.shape[-2:]
+    if history is None:
+        history = _detect_yolo_tracks(frames, device, root=root)
     if not history:
         return None
     from hmr4d.utils.net_utils import moving_average_smooth
@@ -449,14 +459,13 @@ def _run_preprocess(
     device: str,
     cancel: Event | None,
     *,
-    imported: Future[None] | None = None,
+    history: dict[int, list[tuple[int, np.ndarray]]] | None = None,
     output_root: Path | None = None,
 ) -> tuple[_Preprocessed, object | None]:
     """Tracker, ViTPose and image features from the GPU clip (``[frames, 3, h, w]`` uint8).
 
-    YOLO tracking and GPU cropping run before waiting on ``imported`` (which imports ``pytorch_lightning``, ``hydra``
-    and ``DemoPL`` on a background thread). ViTPose, HMR2 and (when ``output_root`` is given) ``DemoPL`` load on
-    background threads with ``meta`` init + ``mmap=True`` + ``assign=True``.
+    ViTPose, HMR2 and (when ``output_root`` is given) ``DemoPL`` load on background threads with
+    ``meta`` init + ``mmap=True`` + ``assign=True``.
     """
 
     import time
@@ -465,7 +474,7 @@ def _run_preprocess(
 
     started = time.perf_counter()
     height, width = frames.shape[-2:]
-    bbx_xyxy = _track_person(frames, device, root=root, imported=imported)
+    bbx_xyxy = _track_person(frames, device, root=root, history=history)
     from hmr4d.utils.geo.hmr_cam import get_bbx_xys_from_xyxy
     from hmr4d.utils.pylogger import Log
 
@@ -525,21 +534,20 @@ def _load_data(preprocessed: _Preprocessed, length: int, width: int, height: int
 def preload_gvhmr(gvhmr_root: str | Path) -> None:
     """Import what ``run_gvhmr`` imports (torch, Hydra, Lightning, GVHMR, ultralytics) ahead of the request.
 
-    It runs on a thread beside the clip decode: it puts the GVHMR tree on ``sys.path`` (as an installed package would
-    be) but does not change the working directory, which every thread shares (``run_gvhmr`` does, on its own thread).
+    It runs on a thread beside the clip decode and YOLO detection: it puts the GVHMR tree on ``sys.path`` (as an
+    installed package would be) without mutating process-global ``cwd`` or ``warnings.filters``.
     """
 
     root, _ = validate_gvhmr(gvhmr_root)
     if str(root) not in sys.path:
         sys.path.append(str(root))
-    with _legacy_checkpoint_loading():
-        install_pytorch3d_compat()
-        import hydra  # noqa: F401
-        import torch  # noqa: F401
-        from hmr4d.model.gvhmr.gvhmr_pl_demo import DemoPL  # noqa: F401
+    install_pytorch3d_compat()
+    import hydra  # noqa: F401
+    import torch  # noqa: F401
+    from hmr4d.model.gvhmr.gvhmr_pl_demo import DemoPL  # noqa: F401
 
-        _register_inference_store()
-        from hmr4d.utils.preproc import tracker, vitfeat_extractor, vitpose  # noqa: F401
+    _register_inference_store()
+    from hmr4d.utils.preproc import tracker, vitfeat_extractor, vitpose  # noqa: F401
 
 
 def run_gvhmr(
@@ -557,6 +565,13 @@ def run_gvhmr(
     root, revision = validate_gvhmr(gvhmr_root)
     output_root = Path(output_dir).expanduser().resolve()
 
+    # Run YOLO while preload_gvhmr finishes importing hmr4d/Lightning, then join preload BEFORE changing cwd/sys.path/warnings.
+    with _legacy_checkpoint_loading():
+        yolo_history = _detect_yolo_tracks(clip.pixels, device, root=root)
+    if imported is not None:
+        imported.result()
+    raise_if_stopped(cancel)
+
     with gvhmr_imports(root), _legacy_checkpoint_loading():
         install_pytorch3d_compat()
         _install_optional_import_stubs()
@@ -567,7 +582,7 @@ def run_gvhmr(
             root,
             device,
             cancel,
-            imported=imported,
+            history=yolo_history,
             output_root=output_root,
         )
         raise_if_stopped(cancel)

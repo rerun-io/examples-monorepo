@@ -314,6 +314,10 @@ def vae_rms_norm(
             raise ValueError("Output buffer must be contiguous within each channel slice.")
         out_stride_b = int(out.stride(0))
         out_stride_c = int(out.stride(1))
+        if (c > 1 and out_stride_c < n) or (b > 1 and out_stride_b < c * out_stride_c):
+            raise ValueError(
+                f"Output buffer has overlapping batch/channel strides ({out_stride_b}, {out_stride_c}) for shape {tuple(out.shape)}."
+            )
     gamma_1d: Tensor = gamma.reshape(c).contiguous()
     block_n: int = 128
     block_c: int = 64 if c >= 64 else triton.next_power_of_2(c)

@@ -22,14 +22,25 @@ _TRT_IMAGE_SIZE: tuple[int, int] = (1024, 1024)
 _TRT_BATCH_SIZE: int = 8
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class LoadedForegroundModel:
     """One loaded BiRefNet instance (TensorRT engine on CUDA when available, else fp16 PyTorch)."""
 
-    model: Callable[[Tensor], Sequence[Tensor]]
-    """Callable taking fp16 ImageNet-normalised ``[b, 3, h, w]`` and returning a sequence whose last item is logits."""
+    _model: Callable[[Tensor], Sequence[Tensor]] | None
+    """Underlying callable taking fp16 ImageNet-normalised ``[b, 3, h, w]``; cleared on :meth:`close`."""
     default_batch_size: int
     """Batch size tuned for the loaded backend (8 for the static batch-8 TensorRT engine, ``FOREGROUND.batch_size`` otherwise)."""
+
+    @property
+    def model(self) -> Callable[[Tensor], Sequence[Tensor]]:
+        if self._model is None:
+            raise RuntimeError("LoadedForegroundModel has already been closed.")
+        return self._model
+
+    def close(self) -> None:
+        """Release the underlying GPU model reference immediately."""
+
+        self._model = None
 
 
 def _load_foreground_model(model_path: str | Path, device: torch.device) -> LoadedForegroundModel:
@@ -45,7 +56,7 @@ def _load_foreground_model(model_path: str | Path, device: torch.device) -> Load
 
             loaded = load_matte_model(resolved, device, backend="auto")
             batch_size = _TRT_BATCH_SIZE if isinstance(loaded, BiRefNetTrt) else FOREGROUND.batch_size
-            return LoadedForegroundModel(model=loaded, default_batch_size=batch_size)
+            return LoadedForegroundModel(_model=loaded, default_batch_size=batch_size)
         except ImportError:
             pass
     from transformers import AutoModelForImageSegmentation
@@ -55,7 +66,7 @@ def _load_foreground_model(model_path: str | Path, device: torch.device) -> Load
         local_files_only=True,
         trust_remote_code=True,
     )
-    return LoadedForegroundModel(model=model.eval().half().to(device), default_batch_size=FOREGROUND.batch_size)
+    return LoadedForegroundModel(_model=model.eval().half().to(device), default_batch_size=FOREGROUND.batch_size)
 
 
 @contextmanager
@@ -68,6 +79,7 @@ def open_foreground_model(model_path: str | Path, device: torch.device) -> Itera
     try:
         yield loaded
     finally:
+        loaded.close()
         del loaded
         gc.collect()
         if torch.cuda.is_available():

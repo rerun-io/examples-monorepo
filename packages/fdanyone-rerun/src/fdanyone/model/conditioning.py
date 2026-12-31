@@ -413,7 +413,7 @@ class InlinePoseEncoder:
         self._load_future = self._pool.submit(self._load_on_cpu)
         self._model = None
         self._single_buf: Tensor | None = None
-        self._null_feature: Tensor | None = None
+        self._null_features: dict[tuple[int, int, int], Tensor] = {}
 
     def _load_on_cpu(self):
         from fdanyone.model.loader import load_pose_encoder
@@ -445,12 +445,14 @@ class InlinePoseEncoder:
         return _encode_pose_batch(model, buf)[0]
 
     def encode_null(self, num_frames: int, output_height: int, output_width: int, packed_views: int) -> Tensor:
-        """Encode the constant ``-1`` null pose feature once and repeat it for ``packed_views``."""
+        """Encode the constant ``-1`` null pose feature once per shape and repeat it for ``packed_views``."""
 
         import torch
 
         model = self._ensure_model()
-        if self._null_feature is None:
+        key = (num_frames, output_height, output_width)
+        cached = self._null_features.get(key)
+        if cached is None:
             prefix = model.temporal_prefix
             null_video = torch.full(
                 (1, 3, num_frames + prefix, output_height, output_width),
@@ -458,9 +460,10 @@ class InlinePoseEncoder:
                 dtype=torch.bfloat16,
                 device=self._device,
             )
-            self._null_feature = _encode_pose_batch(model, null_video)[0]
+            cached = _encode_pose_batch(model, null_video)[0]
+            self._null_features[key] = cached
             del null_video
-        return self._null_feature.unsqueeze(0).expand(packed_views, -1, -1, -1, -1).contiguous()
+        return cached.unsqueeze(0).expand(packed_views, -1, -1, -1, -1).contiguous()
 
     def close(self) -> None:
         import torch
@@ -469,7 +472,7 @@ class InlinePoseEncoder:
             self._model.to("cpu")
             self._model = None
         self._single_buf = None
-        self._null_feature = None
+        self._null_features.clear()
         self._pool.shutdown(wait=True, cancel_futures=True)
         if torch.cuda.is_available():
             torch.cuda.empty_cache()

@@ -35,7 +35,10 @@ def _kthvalue_percentiles(values: torch.Tensor, quantiles: tuple[float, ...]) ->
         [values.kthvalue(rank).values for position in positions for rank in (int(position) + 1, min(int(position) + 2, count))]
     )
     bounds: list[float] = ranks.float().cpu().tolist()
-    return tuple(bounds[2 * i] + (bounds[2 * i + 1] - bounds[2 * i]) * (position - int(position)) for i, position in enumerate(positions))
+    return tuple(
+        bounds[2 * i] if (position - int(position)) == 0.0 else bounds[2 * i] + (bounds[2 * i + 1] - bounds[2 * i]) * (position - int(position))
+        for i, position in enumerate(positions)
+    )
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
@@ -70,3 +73,14 @@ def test_percentiles_float16_negative_nan_bit_pattern() -> None:
     got: tuple[float, ...] = percentiles(bits, quantiles)
     want: tuple[float, ...] = _kthvalue_percentiles(bits, quantiles)
     np.testing.assert_array_equal(np.array(got, dtype=np.float64), np.array(want, dtype=np.float64))
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_percentiles_exact_rank_with_infinities(dtype: torch.dtype) -> None:
+    assert percentiles(torch.tensor([1.0, float("inf")], dtype=dtype), (0.0, 100.0)) == (1.0, float("inf"))
+    assert percentiles(torch.tensor([float("-inf"), 1.0, float("inf")], dtype=dtype), (0.0, 50.0, 100.0)) == (float("-inf"), 1.0, float("inf"))
+    assert percentiles(torch.tensor([float("inf"), float("inf"), float("inf")], dtype=dtype), (0.0, 50.0, 100.0)) == (
+        float("inf"),
+        float("inf"),
+        float("inf"),
+    )
