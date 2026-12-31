@@ -207,3 +207,57 @@ def test_inputs_off_the_kernel_contract_run_the_eager_code(monkeypatch: pytest.M
         monkeypatch.setattr(fused, "ENABLED", False)
         expected = normalized_modulation(norm, fp32, shift, scale)
     assert out.dtype is torch.float32 and torch.equal(out, expected)
+
+
+@pytest.mark.parametrize("silu", [False, True])
+@pytest.mark.parametrize("c", [160, 320, 640])
+def test_vae_rms_norm_matches_eager_and_supports_sliced_out(c: int, silu: bool) -> None:
+    from fdanyone.model.fused import vae_rms_norm
+    from fdanyone.vendor.diffsynth.models.wan_video_vae import RMS_norm
+
+    torch.manual_seed(0)
+    norm = RMS_norm(c, images=False).to(DEVICE, torch.bfloat16)
+    norm.gamma.data.uniform_(0.5, 1.5)
+    x = (torch.randn(1, c, 4, 16, 12, device=DEVICE) * 2.0).to(torch.bfloat16)
+    with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+        eager = norm(x)
+        if silu:
+            eager = torch.nn.functional.silu(eager)
+        eager = eager.to(torch.bfloat16)
+        direct = vae_rms_norm(x, norm.gamma, norm.scale, silu=silu)
+        padded = torch.full((1, c, 6, 16, 12), -7.0, dtype=torch.bfloat16, device=DEVICE)
+        vae_rms_norm(x, norm.gamma, norm.scale, silu=silu, out=padded[:, :, 2:])
+    assert torch.equal(direct, padded[:, :, 2:])
+    assert torch.all(padded[:, :, :2] == -7.0)
+    assert _bf16_flip_fraction(direct, eager) < 2e-3
+    torch.testing.assert_close(direct.float(), eager.float(), rtol=1.6e-2, atol=1e-2)
+
+
+def test_vae_residual_block_cached_fused_matches_eager(monkeypatch: pytest.MonkeyPatch) -> None:
+    import fdanyone.model.fused as fused
+    from fdanyone.vendor.diffsynth.models.wan_video_vae import ResidualBlock
+
+    torch.manual_seed(0)
+    block = ResidualBlock(160, 160).to(DEVICE, torch.bfloat16).eval()
+    chunks = [
+        (torch.randn(1, 160, 1, 16, 12, device=DEVICE) * 0.5).to(torch.bfloat16),
+        (torch.randn(1, 160, 4, 16, 12, device=DEVICE) * 0.5).to(torch.bfloat16),
+        (torch.randn(1, 160, 4, 16, 12, device=DEVICE) * 0.5).to(torch.bfloat16),
+    ]
+    results = []
+    caches = []
+    for enabled in (False, True):
+        monkeypatch.setattr(fused, "ENABLED", enabled)
+        feat_cache: list[torch.Tensor | None] = [None, None]
+        outs = []
+        with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+            for chunk in chunks:
+                feat_idx = [0]
+                outs.append(block(chunk, feat_cache=feat_cache, feat_idx=feat_idx))
+        results.append(torch.cat(outs, dim=2).float())
+        caches.append([c.float() for c in feat_cache if c is not None])
+    eager, fast = results
+    assert float((fast - eager).norm() / eager.norm()) < 1e-2
+    for c_eager, c_fast in zip(caches[0], caches[1], strict=True):
+        assert c_eager.shape == c_fast.shape
+        assert float((c_fast - c_eager).norm() / c_eager.norm()) < 1e-2

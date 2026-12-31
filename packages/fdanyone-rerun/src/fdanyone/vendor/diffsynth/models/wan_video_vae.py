@@ -4,6 +4,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from fdanyone.model import fused
+
 CACHE_T = 2
 
 
@@ -29,16 +31,43 @@ class CausalConv3d(nn.Conv3d):
     def forward(self, x, cache_x=None):
         return self._forward_prepared(self.prepare_input(x), cache_x)
 
+    def _convolve_padded(self, x, pad_t_l, pad_t_r):
+        """Convolve ``x`` after temporal caching, delegating symmetric spatial padding to cuDNN."""
+        pad_w_l, pad_w_r, pad_h_l, pad_h_r = self._padding[:4]
+        if pad_w_l == pad_w_r and pad_h_l == pad_h_r:
+            if pad_t_l > 0 or pad_t_r > 0:
+                x = F.pad(x, (0, 0, 0, 0, pad_t_l, pad_t_r))
+            return F.conv3d(x, self.weight, self.bias, self.stride, (0, pad_h_l, pad_w_l), self.dilation, self.groups)
+        x = F.pad(x, (pad_w_l, pad_w_r, pad_h_l, pad_h_r, pad_t_l, pad_t_r))
+        return super().forward(x)
+
     def _forward_prepared(self, x, cache_x):
         """Convolve an input already converted to the consumer's precision."""
-        padding = list(self._padding)
-        if cache_x is not None and self._padding[4] > 0:
+        pad_t_l, pad_t_r = self._padding[4], self._padding[5]
+        if cache_x is not None and pad_t_l > 0:
             cache_x = cache_x.to(x.device)
             x = torch.cat([cache_x, x], dim=2)
-            padding[4] -= cache_x.shape[2]
-        x = F.pad(x, padding)
+            pad_t_l -= cache_x.shape[2]
+        return self._convolve_padded(x, pad_t_l, pad_t_r)
 
-        return super().forward(x)
+    def forward_after_rms_norm_silu(self, norm, x, feat_cache, feat_idx):
+        """Run fused ``RMS_norm`` + ``SiLU`` directly into the temporal cache buffer, then convolve."""
+        pad_t_l, pad_t_r = self._padding[4], self._padding[5]
+        if feat_cache is None or pad_t_l <= 0:
+            y = fused.vae_rms_norm(x, norm.gamma, norm.scale, silu=True)
+            return self._forward_prepared(y, None)
+        idx = feat_idx[0]
+        previous = feat_cache[idx]
+        prev_t = 0 if previous is None else int(previous.shape[2])
+        b, c, t, h, w = x.shape
+        buf = torch.empty((b, c, prev_t + t, h, w), dtype=torch.bfloat16, device=x.device)
+        if previous is not None:
+            buf[:, :, :prev_t].copy_(previous)
+        fused.vae_rms_norm(x, norm.gamma, norm.scale, silu=True, out=buf[:, :, prev_t:])
+        keep = min(CACHE_T, prev_t + t)
+        feat_cache[idx] = buf[:, :, -keep:].clone()
+        feat_idx[0] += 1
+        return self._convolve_padded(buf, pad_t_l - prev_t, pad_t_r)
 
     @staticmethod
     def prepare_input(x):
@@ -261,6 +290,17 @@ class Resample38(Resample):
         else:
             self.resample = nn.Identity()
 
+def _can_fuse_rms_norm(norm, x) -> bool:
+    """Whether ``norm`` can run through ``fused.vae_rms_norm`` on ``x``."""
+    return (
+        isinstance(norm, RMS_norm)
+        and norm.channel_first
+        and isinstance(norm.bias, float)
+        and norm.bias == 0.0
+        and fused.active(x)
+    )
+
+
 class ResidualBlock(nn.Module):
 
     def __init__(self, in_dim, out_dim, dropout=0.0):
@@ -279,6 +319,17 @@ class ResidualBlock(nn.Module):
 
     def forward(self, x, feat_cache=None, feat_idx=[0]):
         h = self.shortcut(x)
+        if _can_fuse_rms_norm(self.residual[0], x):
+            x = self.residual[2].forward_after_rms_norm_silu(self.residual[0], x, feat_cache, feat_idx)
+            if _can_fuse_rms_norm(self.residual[3], x) and self.residual[5].p == 0.0:
+                x = self.residual[6].forward_after_rms_norm_silu(self.residual[3], x, feat_cache, feat_idx)
+            else:
+                for layer in self.residual[3:]:
+                    if check_is_instance(layer, CausalConv3d) and feat_cache is not None:
+                        x = layer.forward_cached(x, feat_cache, feat_idx)
+                    else:
+                        x = layer(x)
+            return add_residual(x, h)
         for layer in self.residual:
             if check_is_instance(layer, CausalConv3d) and feat_cache is not None:
                 x = layer.forward_cached(x, feat_cache, feat_idx)
@@ -308,7 +359,10 @@ class AttentionBlock(nn.Module):
         identity = x
         b, c, t, h, w = x.size()
         x = rearrange(x, 'b c t h w -> (b t) c h w')
-        x = self.norm(x)
+        if _can_fuse_rms_norm(self.norm, x):
+            x = fused.vae_rms_norm(x, self.norm.gamma, self.norm.scale, silu=False)
+        else:
+            x = self.norm(x)
         # compute query, key, value
         q, k, v = self.to_qkv(x).reshape(b * t, 1, c * 3, -1).permute(
             0, 1, 3, 2).contiguous().chunk(3, dim=-1)
@@ -581,11 +635,14 @@ class Encoder3d_38(nn.Module):
                 x = layer(x)
 
         ## head
-        for layer in self.head:
-            if check_is_instance(layer, CausalConv3d) and feat_cache is not None:
-                x = layer.forward_cached(x, feat_cache, feat_idx)
-            else:
-                x = layer(x)
+        if _can_fuse_rms_norm(self.head[0], x):
+            x = self.head[2].forward_after_rms_norm_silu(self.head[0], x, feat_cache, feat_idx)
+        else:
+            for layer in self.head:
+                if check_is_instance(layer, CausalConv3d) and feat_cache is not None:
+                    x = layer.forward_cached(x, feat_cache, feat_idx)
+                else:
+                    x = layer(x)
 
         return x
 
@@ -657,11 +714,14 @@ class Decoder3d_38(nn.Module):
                 x = layer(x)
 
         ## head
-        for layer in self.head:
-            if check_is_instance(layer, CausalConv3d) and feat_cache is not None:
-                x = layer.forward_cached(x, feat_cache, feat_idx)
-            else:
-                x = layer(x)
+        if _can_fuse_rms_norm(self.head[0], x):
+            x = self.head[2].forward_after_rms_norm_silu(self.head[0], x, feat_cache, feat_idx)
+        else:
+            for layer in self.head:
+                if check_is_instance(layer, CausalConv3d) and feat_cache is not None:
+                    x = layer.forward_cached(x, feat_cache, feat_idx)
+                else:
+                    x = layer(x)
         return x
 
 

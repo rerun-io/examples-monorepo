@@ -225,3 +225,102 @@ def gated_residual_(
         x, branch, gate, n, v, max(frames, 1), N_COLS=c, FRAME_MAJOR=frames > 0, BLOCK=triton.next_power_of_2(c), num_warps=8
     )
     return x
+
+
+@triton.jit
+def _vae_rms_norm_kernel(
+    x_ptr,
+    gamma_ptr,
+    out_ptr,
+    out_stride_b,
+    out_stride_c,
+    C: tl.constexpr,
+    N,
+    scale,
+    SILU: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    pid_n = tl.program_id(0).to(tl.int64)
+    pid_b = tl.program_id(1).to(tl.int64)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_n = offs_n < N
+    in_base = pid_b * (C * N)
+    out_base = pid_b * out_stride_b
+
+    sum_sq = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for c0 in range(0, C, BLOCK_C):
+        offs_c = c0 + tl.arange(0, BLOCK_C)
+        mask = (offs_c[:, None] < C) & mask_n[None, :]
+        ptrs = x_ptr + in_base + offs_c[:, None].to(tl.int64) * N + offs_n[None, :]
+        vals = tl.load(ptrs, mask=mask, other=0.0).to(tl.float32)
+        sum_sq += tl.sum(vals * vals, axis=0)
+
+    inv_norm = scale / tl.maximum(tl.sqrt(sum_sq), 1e-12)
+
+    for c0 in range(0, C, BLOCK_C):
+        offs_c = c0 + tl.arange(0, BLOCK_C)
+        mask_c = offs_c < C
+        mask = mask_c[:, None] & mask_n[None, :]
+        ptrs = x_ptr + in_base + offs_c[:, None].to(tl.int64) * N + offs_n[None, :]
+        vals = tl.load(ptrs, mask=mask, other=0.0).to(tl.float32)
+        gamma = tl.load(gamma_ptr + offs_c, mask=mask_c, other=0.0).to(tl.float32)
+        y = vals * inv_norm[None, :] * gamma[:, None]
+        if SILU:
+            y = y * tl.sigmoid(y)
+        out_ptrs = out_ptr + out_base + offs_c[:, None].to(tl.int64) * out_stride_c + offs_n[None, :]
+        tl.store(out_ptrs, y.to(tl.bfloat16), mask=mask)
+
+
+def vae_rms_norm(
+    x: BFloat16[Tensor, "b c *spatial"],
+    gamma: Tensor,
+    scale: float,
+    *,
+    silu: bool = False,
+    out: BFloat16[Tensor, "b c *spatial"] | None = None,
+) -> BFloat16[Tensor, "b c *spatial"]:
+    """Channel-first VAE ``RMS_norm`` (optionally followed by ``SiLU``), rounding once to BF16.
+
+    ``out`` may be a temporal slice ``buf[:, :, offset:]`` of a contiguous ``[B, C, T_buf, H, W]`` buffer so the
+    result lands directly behind a cached temporal prefix without an intermediate allocation or ``torch.cat``.
+    """
+
+    if not x.is_contiguous():
+        raise ValueError("Fused VAE RMS_norm needs a contiguous channel-first input.")
+    b: int = int(x.shape[0])
+    c: int = int(x.shape[1])
+    n: int = x.numel() // (b * c)
+    if out is None:
+        out = torch.empty_like(x, dtype=torch.bfloat16)
+        out_stride_b: int = c * n
+        out_stride_c: int = n
+    else:
+        if out.shape != x.shape or out.dtype != torch.bfloat16 or out.device != x.device:
+            raise ValueError(
+                f"Output buffer mismatch: expected BF16 {tuple(x.shape)} on {x.device}, "
+                f"got {out.dtype} {tuple(out.shape)} on {out.device}."
+            )
+        if out.ndim >= 3 and out[0, 0].numel() != 0 and not out[0, 0].is_contiguous():
+            raise ValueError("Output buffer must be contiguous within each channel slice.")
+        out_stride_b = int(out.stride(0))
+        out_stride_c = int(out.stride(1))
+    gamma_1d: Tensor = gamma.reshape(c).contiguous()
+    block_n: int = 128
+    block_c: int = 64 if c >= 64 else triton.next_power_of_2(c)
+    grid: tuple[int, int] = (triton.cdiv(n, block_n), b)
+    _vae_rms_norm_kernel[grid](
+        x,
+        gamma_1d,
+        out,
+        out_stride_b,
+        out_stride_c,
+        C=c,
+        N=n,
+        scale=scale,
+        SILU=silu,
+        BLOCK_C=block_c,
+        BLOCK_N=block_n,
+        num_warps=4,
+    )
+    return out
