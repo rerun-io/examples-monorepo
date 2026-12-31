@@ -71,6 +71,15 @@ class CameraRig:
         if [camera.camera_id for camera in self.cameras] != list(range(len(self.cameras))):
             raise ValueError("cameras are not in view order")
 
+    def nearest_view(self, yaw_deg: float, pitch_deg: float = 15.0) -> int:
+        """The view that looks from closest to ``yaw_deg`` (0 faces the person), then closest to ``pitch_deg``. View 0 is
+        the front one only when the first ring starts there."""
+
+        def distance(camera: CameraRecord) -> tuple[float, float]:
+            return abs((camera.yaw - yaw_deg + 180.0) % 360.0 - 180.0), abs(camera.pitch - pitch_deg)
+
+        return min(self.cameras, key=distance).camera_id
+
 
 @serde
 @dataclass(frozen=True, slots=True)

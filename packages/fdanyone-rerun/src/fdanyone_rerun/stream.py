@@ -20,9 +20,11 @@ Every stage's layout is made active when the stage starts; only the last one als
 import dataclasses
 import os
 import shutil
+import sys
 import tempfile
 import threading
 import time
+import traceback
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from fractions import Fraction
@@ -36,12 +38,12 @@ from open4dgs.trigs_adapter import require_fused_ssim
 from simplecv.gpu_handoff import DeviceHandoff, side_stream
 from torch import Tensor
 
-from fdanyone.errors import raise_if_stopped
+from fdanyone.errors import RunCancelled, raise_if_stopped
 from fdanyone.inputs import normalize_reference_paths, validate_input_files
 from fdanyone.motion.result import MotionResult
 from fdanyone_rerun.assets import model_dir
 from fdanyone_rerun.catalog import FRAME_INDEX, VIDEO_TIME
-from fdanyone_rerun.core import RunConfig, StageRecord, ViewsRun, run_views
+from fdanyone_rerun.core import RunConfig, StageRecord, ViewsRun, free_gpu, run_views
 from fdanyone_rerun.layers import ASOG, BASE, BODY, DENOISE, DETECT, MATTES, PRIOR, SKELETONS, TRAIN, VIEWS, RunLayers, register_blueprints
 from fdanyone_rerun.outputs import CameraRig, RunMetadata, read_camera_rig, read_conditioning
 from fdanyone_rerun.person4d import PersonConfig, PersonObserver, PersonSummary, TrainedPerson, log_person, train_person
@@ -78,6 +80,9 @@ from fdanyone_rerun.rerun_log import (
     stage_layout,
     stage_layouts,
 )
+
+BeartypeException: tuple[type[Exception], ...] = (sys.modules["beartype.roar"].BeartypeException,) if "beartype.roar" in sys.modules else ()
+"""A type violation found under pytest, which no broad ``except`` may swallow; none when beartype is not loaded."""
 
 MOTION_STAGE: str = "Recovering human motion with GVHMR"
 """Upstream's progress label when GVHMR starts."""
@@ -136,6 +141,8 @@ class RunStreamer:
         """Every progress line so far (the app's status line and run log read it)."""
         self.person_summary: PersonSummary | None = None
         """The 4D person's training, once it has run."""
+        self.person_error: str | None = None
+        """Why the 4D person's training failed (its error's first line); the run then ends with its views."""
         self.stop: threading.Event = threading.Event()
         """Set from another thread to cancel: the run stops at its next stage boundary, batch or step."""
         self.output_dir: Path = Path()
@@ -211,7 +218,7 @@ class RunStreamer:
             self._current = None
         self.layers.close(layer)
 
-    def _close_after(self, layer: str, work: Callable[[rr.RecordingStream], None]) -> None:
+    def _close_after(self, layer: str, work: Callable[[rr.RecordingStream], None]) -> Future[None]:
         """Run ``work`` on the logging thread, then close (and register) ``layer``."""
 
         recording: rr.RecordingStream = self.layers.stream(layer)
@@ -222,7 +229,9 @@ class RunStreamer:
             work(recording)
             self.layers.close(layer)
 
-        self._logging.append(self._logger.submit(run))
+        job: Future[None] = self._logger.submit(run)
+        self._logging.append(job)
+        return job
 
     def on_stage(self, label: str, fraction: float, record: StageRecord) -> None:
         """Upstream's stage callback: log the canonical clip and the conditioning once each exists, and switch layer and
@@ -284,17 +293,9 @@ class RunStreamer:
         elif name == "prior":
             self._begin(PRIOR, PRIOR_LAYOUT, progress=False)
         elif name == "train":
-            if self._prior_open:
+            if self.layers.is_open(PRIOR):
                 self._close_after(PRIOR, lambda _recording: None)
             self._show(TRAINING_LAYOUT)
-
-    @property
-    def _prior_open(self) -> bool:
-        try:
-            self.layers.stream(PRIOR)
-        except KeyError:
-            return False
-        return True
 
     def _on_matte(self, view: int, mattes: UInt8[Tensor, "frames h w"]) -> None:
         # At most MATTES_IN_FLIGHT views' mattes wait for the logging thread (GPU memory); beyond that the training waits.
@@ -343,6 +344,23 @@ class RunStreamer:
         body: BodyTrack = load_body(self.output_dir, model_dir())
         self._body_track = body
         log_body(body, fps, recording)
+
+    def _keep_the_views(self, error: Exception, views_logged: Future[None]) -> None:
+        """The person's training failed: end its layers with what they have, show the views, and let the run finish. An
+        error of the views' own logging is raised here."""
+        print("".join(traceback.format_exception(error)))
+        traceback.clear_frames(error.__traceback__)  # the trace is printed; the frames' GPU tensors go
+        free_gpu()
+        self.person_error = str(error).partition("\n")[0] or type(error).__name__
+        views_logged.result()
+        pending, self._logging = self._logging, []
+        for job in pending:
+            job.exception()  # waits; what the training still had to show may have failed with it
+        for layer in (MATTES, PRIOR):
+            if self.layers.is_open(layer) and layer not in self._failed:
+                self.layers.close(layer)
+        self._show(VIEWS_LAYOUT)
+        self.message(f"the 4D person's training failed, the views are kept: {self.person_error}")
 
     def _next_stage(self, name: str) -> None:
         """The stage under way has ended: its seconds go to the live ``timing`` property; ``name`` starts now."""
@@ -399,7 +417,7 @@ class RunStreamer:
             last: str = VIEWS
             if self.person is not None:
                 # The views' B-frame mp4s are re-encoded for the recording (NVENC, seconds): that runs beside the person's mattes.
-                self._close_after(VIEWS, lambda recording: log_views(rig, self.output_dir, recording))
+                views_logged: Future[None] = self._close_after(VIEWS, lambda recording: log_views(rig, self.output_dir, recording))
                 self._next_stage("person")
                 self._fps = metadata.input.frame_rate
                 self._begin(TRAIN, None)  # each person stage shows its own layout (_person_stage)
@@ -413,25 +431,35 @@ class RunStreamer:
                 body_track: BodyTrack | None = self._body_track
                 self._body_track = None
                 # train_person pops each view as it reads it: no reference outlives its use.
-                person: TrainedPerson = train_person(
-                    self.output_dir,
-                    self.person,
-                    segment,
-                    report=self.message,
-                    cancel=self.stop,
-                    observer=observer,
-                    views=result.views,
-                    body=body_track,
-                )
+                person: TrainedPerson | None = None
+                try:
+                    person = train_person(
+                        self.output_dir,
+                        self.person,
+                        segment,
+                        report=self.message,
+                        cancel=self.stop,
+                        observer=observer,
+                        views=result.views,
+                        body=body_track,
+                    )
+                except (RunCancelled, *BeartypeException):
+                    raise
+                except Exception as error:  # above all too little GPU memory or RAM: the views took minutes and are good
+                    self._keep_the_views(error, views_logged)
                 del body_track
-                self._current = None
-                self._close_after(TRAIN, lambda _recording: None)  # after the queued training steps
-                self.person_summary = person.summary
-                self.seconds.update({f"person_{name}": value for name, value in person.summary.seconds.items()})
-                last = ASOG
-                asog: rr.RecordingStream = self._begin(ASOG, PERSON_LAYOUT, rig=rig)
-                log_person(person, asog)
-                send_person(asog, person.summary)
+                result.views.clear()
+                if person is None:
+                    last = TRAIN
+                else:
+                    self._current = None
+                    self._close_after(TRAIN, lambda _recording: None)  # after the queued training steps
+                    self.person_summary = person.summary
+                    self.seconds.update({f"person_{name}": value for name, value in person.summary.seconds.items()})
+                    last = ASOG
+                    asog: rr.RecordingStream = self._begin(ASOG, PERSON_LAYOUT, rig=rig)
+                    log_person(person, asog)
+                    send_person(asog, person.summary)
             else:
                 result.views.clear()  # no person: the views' GPU frames go now
                 log_views(rig, self.output_dir, views)
@@ -439,7 +467,7 @@ class RunStreamer:
             self._next_stage("done")
             send_timing(self.layers.stream(last), self.seconds)  # the run's final timing goes into its last layer, once
             layouts: list[tuple[str, rrb.Blueprint]] = stage_layouts(
-                self.config.layout.num_views, rig if self.person is not None else None, self._references, len(self.config.reference_video_paths)
+                self.config.layout.num_views, rig if self.person_summary is not None else None, self._references, len(self.config.reference_video_paths)
             )
             final_name, final = layouts[-1]
             self.final_layout = final

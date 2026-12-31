@@ -111,6 +111,11 @@ class RunLayers:
         with self._lock:
             return self._open[layer]
 
+    def is_open(self, layer: str) -> bool:
+        """Whether ``layer`` is open now."""
+        with self._lock:
+            return layer in self._open
+
     def close(self, layer: str) -> Path:
         """Finish ``layer``: its run record, its file, and (with a catalog) its registration. Returns the file."""
         stream: rr.RecordingStream = self.stream(layer)

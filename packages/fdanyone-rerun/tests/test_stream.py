@@ -1,5 +1,6 @@
 """The streamer's phase logic and its layouts (motion, body, diffusion, result, training, person), without a GPU."""
 
+import math
 from collections.abc import Callable
 from pathlib import Path
 
@@ -12,7 +13,16 @@ from fdanyone_rerun.core import RunConfig, StageRecord, ViewLayout, ViewsRun
 from fdanyone_rerun.outputs import CameraRecord, CameraRig
 from fdanyone_rerun.person4d import PersonSummary, TrainedPerson
 from fdanyone_rerun.previews import preview_latent_index
-from fdanyone_rerun.rerun_log import body_blueprint, diffusion_blueprint, motion_blueprint, person_blueprint, result_blueprint, training_blueprint
+from fdanyone_rerun.rerun_log import (
+    body_blueprint,
+    diffusion_blueprint,
+    grid_columns,
+    motion_blueprint,
+    person_blueprint,
+    person_eye,
+    result_blueprint,
+    training_blueprint,
+)
 from fdanyone_rerun.stream import GENERATION_STAGE, RunStreamer
 
 
@@ -41,28 +51,38 @@ def _layer_chunks(tmp_path: Path) -> dict[str, list]:
     return {path.stem: RrdReader(path).stream().to_chunks() for path in sorted((tmp_path / "layers").glob("*/*.rrd"))}
 
 
-def _rig(num_views: int) -> CameraRig:
+def _ring_poses(count: int, pitches: tuple[int, ...] = (15,), start_yaw: float = 0.0, span: float = 360.0) -> list[tuple[int, float, int]]:
+    """``(layer, yaw, pitch)`` of every view, in upstream's order: ring by ring."""
+    return [(layer, start_yaw + span * index / count, pitch) for layer, pitch in enumerate(pitches) for index in range(count)]
+
+
+def _rig(poses: list[tuple[int, float, int]]) -> CameraRig:
     cameras: list[CameraRecord] = [
         CameraRecord(
             camera_id=view,
-            layer_index=0,
-            pitch=15,
-            yaw=360.0 * view / num_views,
+            layer_index=layer,
+            pitch=pitch,
+            yaw=yaw,
             K=[[900.0, 0.0, 352.0], [0.0, 900.0, 640.0], [0.0, 0.0, 1.0]],
-            camera_to_world=[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 2.5], [0.0, 0.0, 0.0, 1.0]],
+            camera_to_world=[
+                [1.0, 0.0, 0.0, 2.5 * math.sin(math.radians(yaw))],
+                [0.0, 1.0, 0.0, 0.9 + 2.5 * math.tan(math.radians(pitch))],
+                [0.0, 0.0, 1.0, 2.5 * math.cos(math.radians(yaw))],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
             image_width=704,
             image_height=1280,
             video=f"videos/{view:02d}.mp4",
             skeleton_video=f"skeletons/{view:02d}.mp4",
         )
-        for view in range(num_views)
+        for view, (layer, yaw, pitch) in enumerate(poses)
     ]
     return CameraRig(camera_model="OPENCV", cameras=cameras, front_camera_ids=[0])
 
 
 @pytest.mark.parametrize("num_views", [6, 12, 24])
 def test_layouts_build_for_every_rig(num_views: int) -> None:
-    rig: CameraRig = _rig(num_views)
+    rig: CameraRig = _rig(_ring_poses(num_views))
     layouts = (
         motion_blueprint(),
         body_blueprint(),
@@ -73,6 +93,39 @@ def test_layouts_build_for_every_rig(num_views: int) -> None:
     )
     for blueprint in layouts:
         assert isinstance(blueprint, rr.blueprint.Blueprint)
+
+
+THREE_RINGS: list[tuple[int, float, int]] = _ring_poses(16, (-10, 15, 35))
+FRONT_HALF: list[tuple[int, float, int]] = _ring_poses(12, (0, 30), start_yaw=-90.0, span=180.0)
+
+
+@pytest.mark.parametrize(
+    ("poses", "front", "side"),
+    [
+        (_ring_poses(6), (0.0, 15), (60.0, 15)),
+        (_ring_poses(24), (0.0, 15), (90.0, 15)),
+        (THREE_RINGS, (0.0, 15), (90.0, 15)),
+        (FRONT_HALF, (0.0, 0), (75.0, 0)),
+    ],
+)
+def test_the_front_and_side_views_are_found_by_direction(poses: list[tuple[int, float, int]], front: tuple[float, int], side: tuple[float, int]) -> None:
+    """View 0 faces the person on a full circle only: on the front half it stands at the person's side."""
+    rig: CameraRig = _rig(poses)
+    for wanted, yaw in ((front, 0.0), (side, 90.0)):
+        view = rig.cameras[rig.nearest_view(yaw)]
+        assert (view.yaw, view.pitch) == wanted
+
+
+@pytest.mark.parametrize("poses", [_ring_poses(6), THREE_RINGS, FRONT_HALF])
+def test_the_person_is_seen_from_the_front(poses: list[tuple[int, float, int]]) -> None:
+    eye: tuple[float, float, float] = person_eye(_rig(poses))
+    assert eye[2] > 1.5 and abs(eye[0]) <= eye[2], "within 45 degrees of the front, which is +Z here"
+    assert eye[1] >= 0.9, "not below the person's middle"
+
+
+@pytest.mark.parametrize(("num_views", "columns"), [(6, 6), (12, 6), (24, 12), (48, 16)])
+def test_the_view_grid_has_a_ring_per_row(num_views: int, columns: int) -> None:
+    assert grid_columns(num_views) == columns
 
 
 def test_generation_stage_closes_the_base_layer_and_opens_denoise(tmp_path: Path) -> None:
@@ -133,7 +186,7 @@ def _fake_run(monkeypatch: pytest.MonkeyPatch, log_cameras: Callable[..., None],
         return ViewsRun(metadata=metadata, views=[])
 
     monkeypatch.setattr(stream, "run_views", run_views)
-    monkeypatch.setattr(stream, "read_camera_rig", lambda output_dir: _rig(12))
+    monkeypatch.setattr(stream, "read_camera_rig", lambda output_dir: _rig(_ring_poses(12)))
     monkeypatch.setattr(stream, "log_cameras", log_cameras)
     monkeypatch.setattr(stream, "train_person", train_person)
     monkeypatch.setattr(stream, "require_fused_ssim", lambda: None)
@@ -162,6 +215,49 @@ def test_cameras_log_while_the_person_trains(tmp_path: Path, monkeypatch: pytest
     streamer.person = PersonConfig()
     streamer.run()
     assert logged.is_set()  # run() returns only once the cameras are in the recording
+
+
+def test_a_failed_training_keeps_the_views(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Too little memory for the person: the run still ends well, with the views in the recording and on screen."""
+    from fdanyone_rerun import stream
+    from fdanyone_rerun.person4d import PersonConfig, PersonObserver
+    from fdanyone_rerun.rerun_log import VIEWS_LAYOUT
+
+    logged: list[str] = []
+    shown: list[str] = []
+
+    def train_person(*_: object, observer: PersonObserver, **__: object) -> TrainedPerson:
+        observer.on_stage("read_and_masks")
+        observer.on_stage("init")
+        observer.on_stage("prior")
+        raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 5.18 GiB.\nmore")
+
+    _fake_run(monkeypatch, lambda rig, output_dir, recording: logged.append("views"), train_person)
+    streamer = _streamer(tmp_path)
+    streamer.person = PersonConfig()
+    show = streamer._show
+    monkeypatch.setattr(streamer, "_show", lambda layout, rig=None: (shown.append(layout), show(layout, rig))[1])
+    streamer.run()
+    assert logged == ["views"]
+    assert streamer.person_error == "CUDA out of memory. Tried to allocate 5.18 GiB."
+    assert streamer.person_summary is None
+    assert any("the views are kept" in line for line in streamer.messages)
+    assert shown[-1] == VIEWS_LAYOUT
+    assert {"base", "views", "train"} <= {path.stem for path in (tmp_path / "layers").glob("*/*.rrd")}
+    assert streamer.final_layout is not None and stream.stage_layouts(12, None)[-1][0] == VIEWS_LAYOUT
+
+
+def test_a_stop_during_training_still_stops_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fdanyone_rerun.person4d import PersonConfig
+
+    def train_person(*_: object, **__: object) -> TrainedPerson:
+        raise RunCancelled("stopped")
+
+    _fake_run(monkeypatch, lambda *args: None, train_person)
+    streamer = _streamer(tmp_path)
+    streamer.person = PersonConfig()
+    with pytest.raises(RunCancelled):
+        streamer.run()
 
 
 def test_a_camera_logging_error_fails_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

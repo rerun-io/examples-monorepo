@@ -49,6 +49,7 @@ def main(config: Config) -> RunMetadata:
 
     Raises:
         ValueError: With ``--rr-config.save`` (the layer files are the saved run).
+        RuntimeError: When the 4D person's training failed; the views are registered.
     """
     if config.rr_config.save is not None:
         raise ValueError("fdanyone-run writes one file per stage under --layers-dir; --rr-config.save does not apply")
@@ -57,6 +58,9 @@ def main(config: Config) -> RunMetadata:
     target = LayerTarget(output_dir=config.layers_dir, dataset=config.dataset, catalog_url=config.catalog_url)
     layers = RunLayers(config.run.segment, target, lambda _stream: config.rr_config.viewer_sinks(), run)  # a new sink per stream
     print(f"[fdanyone-rerun] segment {config.run.segment} -> {layers.directory}")
-    metadata: RunMetadata = RunStreamer(config.run, layers, config.previews, config.person if config.train else None).run()
+    streamer: RunStreamer = RunStreamer(config.run, layers, config.previews, config.person if config.train else None)
+    metadata: RunMetadata = streamer.run()
     print(f"[fdanyone-rerun] {layers.segment_url()}")
+    if streamer.person_error is not None:
+        raise RuntimeError(f"the 4D person's training failed (the views are on the catalog): {streamer.person_error}")
     return metadata

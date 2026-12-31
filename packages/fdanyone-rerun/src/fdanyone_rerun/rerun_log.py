@@ -270,7 +270,7 @@ TRAIN_TIMELINE: str = "train_step"
 TRAIN_PREVIEW_FRONT: str = "/train/preview/front"
 """The front view rendered from the model as it trains."""
 TRAIN_PREVIEW_SIDE: str = "/train/preview/side"
-"""A view a quarter of the ring from the front, rendered as it trains."""
+"""The view nearest to 90° from the front, rendered as it trains."""
 TRAIN_SCALARS: str = "/train/scalars"
 """Every scalar the trainer records (``loss/rgb``, the prior and regularizer terms, ...), at ``<name>``."""
 TRAIN_SPLATS: str = "/train/splats"
@@ -355,11 +355,18 @@ def skeleton_blueprint(num_views: int, input_references: int = 0) -> rrb.Bluepri
     )
 
 
+def grid_columns(num_views: int) -> int:
+    """Columns of a grid of the views: up to six in one row, up to 24 in two rows, more in three. The app's layouts of
+    two and three rings get a ring per row."""
+    rows: int = 1 if num_views <= 6 else 2 if num_views <= 24 else 3
+    return -(-num_views // rows)
+
+
 def _grid(num_views: int, entity: Callable[[int], str], child: str = "**") -> rrb.Grid:
     """One 2D view per generated view, showing ``child`` of each view's entity."""
     return rrb.Grid(
         *(rrb.Spatial2DView(origin=entity(index), contents=[f"$origin/{child}"], name=f"View {index:02d}") for index in range(num_views)),
-        grid_columns=min(num_views, 6),
+        grid_columns=grid_columns(num_views),
     )
 
 
@@ -382,7 +389,7 @@ def result_blueprint(num_views: int, world_view: rrb.Spatial3DView | None = None
         rrb.Spatial2DView(origin=SOURCE_PINHOLE, contents=["$origin/**", f"{PERSON}/**", f"- {DETECTIONS}/**", f"- {SOURCE_PINHOLE}/crop"], name="Source"),
         column_shares=[3.0, 1.0],
     )
-    rows: float = float(-(-num_views // min(num_views, 6)))
+    rows: float = float(-(-num_views // grid_columns(num_views)))
     return rrb.Blueprint(
         rrb.Vertical(top, _grid(num_views, pinhole_entity, "video"), row_shares=[2.0, max(1.0, rows / 2.0)]),
         _time_panel(VIDEO_TIME, loop=True),
@@ -428,20 +435,26 @@ def prior_blueprint(num_views: int) -> rrb.Blueprint:
     )
 
 
-def person_blueprint(rig: CameraRig) -> rrb.Blueprint:
-    """``result_blueprint`` with the trained 4D person in 3D. The 3D view looks from between the first two cameras, just
-    inside the ring (:data:`PERSON_EYE_DISTANCE`; no frustum in front of the person), and leaves out the body and every
-    image plane, which would cover the person."""
+def person_eye(rig: CameraRig) -> tuple[float, float, float]:
+    """Where the 4D person view looks from: between the front view and the next one on its ring, just inside the ring
+    (:data:`PERSON_EYE_DISTANCE`; no frustum in front of the person)."""
     target: Float64[ndarray, " 3"] = np.array([0.0, PERSON_MIDDLE_HEIGHT, 0.0])
-    positions: list[Float64[ndarray, " 3"]] = [camera.world_T_cam[:3, 3] for camera in rig.cameras[:2]]
+    front: int = rig.nearest_view(0.0)
+    positions: list[Float64[ndarray, " 3"]] = [camera.world_T_cam[:3, 3] for camera in rig.cameras[front : front + 2]]
     between: Float64[ndarray, " 3"] = np.mean(positions, axis=0) - target
     distance: float = float(np.linalg.norm(positions[0] - target))
     eye: Float64[ndarray, " 3"] = target + PERSON_EYE_DISTANCE * distance * between / max(float(np.linalg.norm(between)), 1e-6)
+    return float(eye[0]), float(eye[1]), float(eye[2])
+
+
+def person_blueprint(rig: CameraRig) -> rrb.Blueprint:
+    """``result_blueprint`` with the trained 4D person in 3D, seen from :func:`person_eye`. The 3D view leaves out the body
+    and every image plane, which would cover the person."""
     person: rrb.Spatial3DView = rrb.Spatial3DView(
         origin="/world",
         contents=["+ $origin/**", *HIDDEN_IN_3D, f"- {PERSON}/**", f"- {SOURCE_PINHOLE}/video", *(f"- {pinhole_entity(camera.camera_id)}/video" for camera in rig.cameras)],
         name="4D person",
-        eye_controls=rrb.EyeControls3D(position=eye.tolist(), look_target=target.tolist(), eye_up=[0.0, 1.0, 0.0]),
+        eye_controls=rrb.EyeControls3D(position=person_eye(rig), look_target=(0.0, PERSON_MIDDLE_HEIGHT, 0.0), eye_up=[0.0, 1.0, 0.0]),
     )
     return result_blueprint(len(rig.cameras), person)
 
@@ -491,7 +504,7 @@ def stage_layout(name: str, num_views: int, rig: CameraRig | None = None, refere
 
 def stage_layouts(num_views: int, person_rig: CameraRig | None, references: int = 0, input_references: int = 0) -> list[tuple[str, rrb.Blueprint]]:
     """Every stage's layout by name, in stage order; the person's two only with ``person_rig`` (the 4D person view
-    looks from between its first two cameras). The last one is the run's final layout."""
+    looks from the front). The last one is the run's final layout."""
     names: tuple[str, ...] = (DETECT_LAYOUT, BODY_LAYOUT, SKELETONS_LAYOUT, DENOISING_LAYOUT, VIEWS_LAYOUT)
     if person_rig is not None:
         names += (MATTES_LAYOUT, PRIOR_LAYOUT, TRAINING_LAYOUT, PERSON_LAYOUT)
