@@ -165,7 +165,7 @@ def write_output(
             "references": conditioning_metadata["references"],
         },
         "motion": {
-            "method": "GVHMR",
+            "method": motion.method,
             "revision": motion.gvhmr_revision,
         },
         "preprocessing": {

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -34,7 +35,7 @@ from fdanyone.motion.gvhmr import preload_gvhmr, run_gvhmr, validate_gvhmr
 from fdanyone.motion.result import MotionResult
 from fdanyone.output_directory import OutputDirectory
 from fdanyone.run_request import save_run_request
-from fdanyone.video import decode_canonical_clip, validate_clip_options
+from fdanyone.video import CanonicalClip, decode_canonical_clip, validate_clip_options
 from fdanyone.views import resolve_view_plan
 
 if TYPE_CHECKING:
@@ -116,12 +117,15 @@ def run_pipeline(
     enable_tcr: bool,
     enable_turbo: bool,
     reference_video_paths: list[str] | None = None,
+    external_motion: Callable[[CanonicalClip, Path, Path, str], MotionResult] | None = None,
     cancel: Event | None = None,
 ) -> PipelineResult:
     """Execute inference for one clip, retaining reusable motion, in this process; a set ``cancel`` stops the run at the
-    next stage boundary (``RunCancelled``)."""
+    next stage boundary (``RunCancelled``). ``external_motion(clip, gvhmr_root, regressor, gvhmr_revision)`` gives the
+    body motion in place of GVHMR's estimate."""
 
     request_options = locals().copy()
+    request_options.pop("external_motion")
     request_options.pop("cancel")
     references = normalize_reference_paths(reference_video_paths)
     pipeline_started = time.monotonic()
@@ -181,7 +185,7 @@ def run_pipeline(
     # GVHMR's imports (torch, Hydra, Lightning, ultralytics; ~4 s) load beside the clip decode.
     gvhmr_imports = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gvhmr-imports")
     try:
-        imported = gvhmr_imports.submit(preload_gvhmr, gvhmr_root) if not output.motion_dir.exists() else None
+        imported = gvhmr_imports.submit(preload_gvhmr, gvhmr_root) if external_motion is None and not output.motion_dir.exists() else None
         # Decoded once, on NVDEC; every stage reads these GPU frames.
         clip = decode_canonical_clip(
             video_path,
@@ -199,6 +203,11 @@ def run_pipeline(
             if output.motion_dir.exists():
                 LOGGER.info("Reusing GVHMR motion from %s", output.motion_dir)
                 motion = MotionResult.load(output.motion_dir)
+            elif external_motion is not None:
+                save_run_request(destination, request_options)
+                motion = external_motion(clip, gvhmr_root, regressor, gvhmr_revision)
+                LOGGER.info("Using the external body motion (%s); GVHMR does not run", motion.method)
+                _free_cuda()
             else:
                 save_run_request(destination, request_options)
                 imported.result()

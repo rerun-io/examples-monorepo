@@ -119,11 +119,22 @@ class GenerationRecord:
 
 @serde
 @dataclass(frozen=True, slots=True)
+class MotionRecord:
+    """``metadata.json`` ``motion``: where the body motion came from."""
+
+    method: str
+    """``GVHMR``, or an external motion file's ``source``."""
+
+
+@serde
+@dataclass(frozen=True, slots=True)
 class RunMetadata:
     """``metadata.json``: the fields of upstream's run summary that we read."""
 
     input: InputRecord
     """The canonical clip."""
+    motion: MotionRecord
+    """The body motion."""
     generation: GenerationRecord
     """The generation stage."""
 

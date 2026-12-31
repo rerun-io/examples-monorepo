@@ -50,7 +50,7 @@ def send_views(recording: rr.RecordingStream, *, metadata: RunMetadata, rig: Cam
             video_source="4DAnyone-Turbo generated H.264 (packets as generated, no re-encode)",
         ),
     )
-    recording.send_property("episode", rr.AnyValues(num_people=1, body_source="gvhmr", collection=clip, sequence=metadata.input.filename))
+    recording.send_property("episode", rr.AnyValues(num_people=1, body_source=metadata.motion.method.lower(), collection=clip, sequence=metadata.input.filename))
     recording.send_property(
         "generation",
         rr.AnyValues(
