@@ -175,7 +175,7 @@ def run_pipeline(
     gvhmr_root, gvhmr_revision = validate_gvhmr(gvhmr_root)
 
     # GVHMR's imports (torch, Hydra, Lightning, ultralytics; ~3 s) start before asset resolution and clip decode,
-    # and continue beside YOLO tracking inside ``run_gvhmr``.
+    # and continue beside YOLO tracking and GPU cropping inside ``run_gvhmr``.
     gvhmr_imports = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gvhmr-imports")
     prefetch = None
     scratch = None
@@ -282,6 +282,7 @@ def run_pipeline(
                 view_plan=view_plan,
                 reference_video_paths=references,
                 cancel=cancel,
+                checkpoint_path=checkpoint if len(devices) == 1 else None,
             )
             _free_cuda()
             # Generation reads the conditioning's GPU source view; only provenance is needed from the clip now. Its
