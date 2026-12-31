@@ -18,11 +18,19 @@ from fdanyone_rerun.person4d import PersonSummary
 MODEL: str = "4DAnyone-Turbo (FP8 W8A8, 4 steps)"
 
 
-def send_input(recording: rr.RecordingStream, *, video: Path, clip: str, run_id: str, start_time: float) -> None:
-    """``input``: the source video (name and SHA-256), the clip name and the clip's start; at the start of the run."""
+def send_input(recording: rr.RecordingStream, *, video: Path, references: tuple[Path, ...], clip: str, run_id: str, start_time: float) -> None:
+    """``input``: the source video and the reference videos (name and SHA-256), the clip name and the clip's start; at the start of the run."""
     recording.send_property(
         "input",
-        rr.AnyValues(video=video.name, video_sha256=sha256_file(video), clip=clip, run_id=run_id, start_time_s=start_time),
+        rr.AnyValues(
+            video=video.name,
+            video_sha256=sha256_file(video),
+            reference_videos=[path.name for path in references],
+            reference_videos_sha256=[sha256_file(path) for path in references],
+            clip=clip,
+            run_id=run_id,
+            start_time_s=start_time,
+        ),
     )
 
 

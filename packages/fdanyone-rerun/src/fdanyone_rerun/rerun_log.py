@@ -196,6 +196,11 @@ COCO_LINKS: list[tuple[int, int]] = [(first, second) for first, second in COCO_1
 """ViTPose's 17 COCO keypoints, linked as a skeleton."""
 
 
+def reference_entity(index: int) -> str:
+    """Entity of one synchronized input video beside the source: outside ``/world``, its camera's pose is not known."""
+    return f"/input/reference_{index:02d}"
+
+
 def log_detections(motion: MotionResult, recording: rr.RecordingStream) -> None:
     """The person's box, the square crop ViTPose saw and its 17 keypoints over the source, per frame (GVHMR's own
     detection, kept in its motion file). Keypoints are coloured by their score: red low, green high."""
@@ -230,7 +235,7 @@ def log_detections(motion: MotionResult, recording: rr.RecordingStream) -> None:
 
 def log_conditioning(root: Path, recording: rr.RecordingStream) -> None:
     """The skeleton stage's output (``root``): the planned ring, each view's skeleton video (a half-size preview), the
-    source crop the model copies the look from (a box over the source) and BiRefNet's source mask."""
+    source crop the model copies the look from (a box over the source), BiRefNet's source mask and the reference videos."""
     from fdanyone.skeleton.pipeline import SOURCE_MASK_VIDEO
 
     rig, metadata = read_conditioning(root)
@@ -244,6 +249,8 @@ def log_conditioning(root: Path, recording: rr.RecordingStream) -> None:
             recording=recording,
             frame_index=FRAME_INDEX,
         )
+    for index, reference in enumerate(metadata.references):
+        log_video(root / reference.preview, Path(f"{reference_entity(index)}/video"), timeline=VIDEO_TIME, recording=recording, frame_index=FRAME_INDEX)
     crop = metadata.source_crop
     recording.log(f"{SOURCE_PINHOLE}/crop", rr.Boxes2D(array=[[crop.left, crop.top, crop.width, crop.height]], array_format=rr.Box2DFormat.XYWH, colors=[(255, 120, 200)], radii=8.0, labels=["model crop"]), static=True)
     # Written without B-frames: its packets go into the recording as they are.
@@ -320,9 +327,9 @@ def body_blueprint() -> rrb.Blueprint:
     )
 
 
-def skeleton_blueprint(num_views: int) -> rrb.Blueprint:
+def skeleton_blueprint(num_views: int, input_references: int = 0) -> rrb.Blueprint:
     """Phase 3 (conditioning done): the planned ring with the body in 3D, each view's skeleton video, and what the model
-    copies the look from (the source crop and its BiRefNet mask)."""
+    copies the look from (the source crop, its BiRefNet mask, the input reference videos)."""
     return rrb.Blueprint(
         rrb.Horizontal(
             rrb.Vertical(
@@ -337,6 +344,7 @@ def skeleton_blueprint(num_views: int) -> rrb.Blueprint:
             rrb.Vertical(
                 rrb.Spatial2DView(origin=SOURCE_PINHOLE, contents=["$origin/video", "$origin/crop"], name="Source and the model's crop"),
                 rrb.Spatial2DView(origin=SOURCE_MASK, name="BiRefNet mask"),
+                *([_grid(input_references, reference_entity)] if input_references else []),
             ),
             column_shares=[3.0, 1.0],
         ),
@@ -452,8 +460,9 @@ PERSON_LAYOUT: str = "9 4D person"
 """The stage layouts' names on the catalog: numbered in stage order, so the viewer's dropdown lists them in order."""
 
 
-def stage_layout(name: str, num_views: int, rig: CameraRig | None = None, references: int = 0) -> rrb.Blueprint:
-    """The layout a stage shows live and the dataset carries by ``name``: one source for both.
+def stage_layout(name: str, num_views: int, rig: CameraRig | None = None, references: int = 0, input_references: int = 0) -> rrb.Blueprint:
+    """The layout a stage shows live and the dataset carries by ``name``: one source for both. ``references``: generated
+    reference proposals; ``input_references``: input videos beside the source.
 
     Raises:
         ValueError: For an unknown name, or the person's layout without the rig it looks from.
@@ -464,7 +473,7 @@ def stage_layout(name: str, num_views: int, rig: CameraRig | None = None, refere
         case "2 Body":
             return body_blueprint()
         case "3 Skeletons":
-            return skeleton_blueprint(num_views)
+            return skeleton_blueprint(num_views, input_references)
         case "4 Denoising":
             return diffusion_blueprint(num_views, references)
         case "5 Views":
@@ -480,13 +489,13 @@ def stage_layout(name: str, num_views: int, rig: CameraRig | None = None, refere
     raise ValueError(f"no stage layout {name!r} (the person's needs its camera rig)")
 
 
-def stage_layouts(num_views: int, person_rig: CameraRig | None, references: int = 0) -> list[tuple[str, rrb.Blueprint]]:
+def stage_layouts(num_views: int, person_rig: CameraRig | None, references: int = 0, input_references: int = 0) -> list[tuple[str, rrb.Blueprint]]:
     """Every stage's layout by name, in stage order; the person's two only with ``person_rig`` (the 4D person view
     looks from between its first two cameras). The last one is the run's final layout."""
     names: tuple[str, ...] = (DETECT_LAYOUT, BODY_LAYOUT, SKELETONS_LAYOUT, DENOISING_LAYOUT, VIEWS_LAYOUT)
     if person_rig is not None:
         names += (MATTES_LAYOUT, PRIOR_LAYOUT, TRAINING_LAYOUT, PERSON_LAYOUT)
-    return [(name, stage_layout(name, num_views, person_rig, references)) for name in names]
+    return [(name, stage_layout(name, num_views, person_rig, references, input_references)) for name in names]
 
 
 def log_matte(view: int, mattes: UInt8[Tensor, "frames h w"], fps: Fraction, recording: rr.RecordingStream) -> None:

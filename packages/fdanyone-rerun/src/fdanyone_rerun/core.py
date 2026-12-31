@@ -18,6 +18,7 @@ from typing import Literal, TypeAlias
 import torch
 
 from fdanyone.errors import ConfigurationError
+from fdanyone.inputs import normalize_reference_paths
 from fdanyone.video import CanonicalClip, validate_clip_options
 from fdanyone.views import resolve_view_plan
 from fdanyone_rerun.assets import EXAMPLE_VIDEO, gvhmr_root, model_dir
@@ -85,6 +86,10 @@ class RunConfig:
 
     video: Path = EXAMPLE_VIDEO
     """Input video: one person, full or upper body, mild camera motion, at least 121 frames."""
+    reference_video_paths: tuple[Path, ...] = ()
+    """Up to four more videos of the same performance from other cameras (upstream's ``--reference_video_paths``): they
+    show the model how the person looks from there. They start at the same moment as ``video`` and last as long; frame
+    rate and size may differ, and no calibration is needed. Generated reference views fill the places up to four."""
     clip: str | None = None
     """Short name of the clip, the first part of the segment id (lower-case letters, digits, dashes); None: the video's
     file name."""
@@ -106,6 +111,7 @@ class RunConfig:
         if self.seed < 0:
             raise ConfigurationError(f"seed must be non-negative, got {self.seed}.")
         validate_clip_options(start_time=self.start_time, fps=None)
+        normalize_reference_paths(self.reference_video_paths)
         segment_id(self.clip_name, self.layout.num_views, self.seed, self.run_id)
 
     @property
@@ -209,6 +215,7 @@ def run_views(
             enable_rcp=True,
             enable_tcr=True,
             enable_turbo=True,
+            reference_video_paths=[str(path) for path in config.reference_video_paths],
             cancel=cancel,
         )
     return ViewsRun(metadata=read_run_metadata(output_dir), views=result.views)

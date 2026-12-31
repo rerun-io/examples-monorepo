@@ -37,6 +37,7 @@ from simplecv.gpu_handoff import DeviceHandoff, side_stream
 from torch import Tensor
 
 from fdanyone.errors import raise_if_stopped
+from fdanyone.inputs import normalize_reference_paths, validate_input_files
 from fdanyone.motion.result import MotionResult
 from fdanyone_rerun.assets import model_dir
 from fdanyone_rerun.catalog import FRAME_INDEX, VIDEO_TIME
@@ -198,7 +199,7 @@ class RunStreamer:
 
     def _show(self, layout: str, rig: CameraRig | None = None) -> None:
         """Make the stage layout ``layout`` the viewer's active one (not its default)."""
-        blueprint: rrb.Blueprint = stage_layout(layout, self.config.layout.num_views, rig, self._references)
+        blueprint: rrb.Blueprint = stage_layout(layout, self.config.layout.num_views, rig, self._references, len(self.config.reference_video_paths))
         self.layers.control.send_blueprint(blueprint, make_active=True, make_default=False)
 
     def _end(self, layer: str) -> None:
@@ -361,6 +362,8 @@ class RunStreamer:
         segment: str = self.config.segment
         if self.layers.segment != segment:
             raise ValueError(f"the layers are segment {self.layers.segment!r}, not the run's {segment!r}")
+        references: tuple[Path, ...] = normalize_reference_paths(self.config.reference_video_paths)
+        validate_input_files(self.config.video, references)
         scratch: Path = Path(tempfile.mkdtemp(prefix=f"fdanyone-{segment}-", dir=self.config.scratch_dir))
         self.output_dir = scratch / "run"  # upstream publishes the run directory there only on success
         try:
@@ -368,7 +371,10 @@ class RunStreamer:
                 require_fused_ssim()  # before the views: a missing kernel would otherwise fail the run minutes later, at training
             base: rr.RecordingStream = self._begin(BASE, DETECT_LAYOUT)
             base.log("/world", rr.ViewCoordinates.RIGHT_HAND_Y_UP, static=True)
-            send_input(base, video=self.config.video.expanduser().resolve(), clip=self.config.clip_name, run_id=self.config.run_id, start_time=self.config.start_time)
+            send_input(
+                base, video=self.config.video.expanduser().resolve(), references=references, clip=self.config.clip_name,
+                run_id=self.config.run_id, start_time=self.config.start_time,
+            )  # fmt: skip
             result: ViewsRun = run_views(self.config, self.output_dir, on_stage=self.on_stage, on_step=self.on_step, cancel=self.stop)
             metadata: RunMetadata = result.metadata
             self._end(DENOISE)
@@ -416,7 +422,9 @@ class RunStreamer:
             self._wait_for_logging()
             self._next_stage("done")
             send_timing(self.layers.stream(last), self.seconds)  # the run's final timing goes into its last layer, once
-            layouts: list[tuple[str, rrb.Blueprint]] = stage_layouts(self.config.layout.num_views, rig if self.person is not None else None, self._references)
+            layouts: list[tuple[str, rrb.Blueprint]] = stage_layouts(
+                self.config.layout.num_views, rig if self.person is not None else None, self._references, len(self.config.reference_video_paths)
+            )
             final_name, final = layouts[-1]
             self.final_layout = final
             self.layers.control.send_blueprint(final, make_active=True, make_default=True)
