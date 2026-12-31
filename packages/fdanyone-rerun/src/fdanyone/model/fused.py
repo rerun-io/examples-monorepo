@@ -19,6 +19,9 @@ from fdanyone.config import INFERENCE
 ENABLED: bool = INFERENCE.dit_fused_glue
 """Module-level so one process can time both paths (``fdanyone.config.InferenceConfig.dit_fused_glue``)."""
 
+VAE_ENABLED: bool = INFERENCE.vae_fused
+"""Opt-in fused WanVAE norm/cache/spatial-padding switch (``fdanyone.config.InferenceConfig.vae_fused``, default off)."""
+
 
 def active(x: Tensor) -> bool:
     """Whether inference on ``x`` takes the fused kernels: the one eligibility rule of every dispatch site.
@@ -28,6 +31,12 @@ def active(x: Tensor) -> bool:
     """
 
     return ENABLED and x.is_cuda and x.dtype == torch.bfloat16 and x.is_contiguous() and not torch.is_grad_enabled()
+
+
+def vae_active(x: Tensor) -> bool:
+    """Whether inference on ``x`` takes the opt-in fused WanVAE path (``FDANYONE_VAE_FUSED=1``)."""
+
+    return VAE_ENABLED and x.is_cuda and x.dtype == torch.bfloat16 and x.is_contiguous() and not torch.is_grad_enabled()
 
 
 @triton.jit

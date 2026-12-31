@@ -32,9 +32,9 @@ class CausalConv3d(nn.Conv3d):
         return self._forward_prepared(self.prepare_input(x), cache_x)
 
     def _convolve_padded(self, x, pad_t_l, pad_t_r):
-        """Convolve ``x`` after temporal caching, delegating symmetric spatial padding to cuDNN."""
+        """Convolve ``x`` after temporal caching; delegate symmetric spatial padding to cuDNN when ``fused.VAE_ENABLED``."""
         pad_w_l, pad_w_r, pad_h_l, pad_h_r = self._padding[:4]
-        if pad_w_l == pad_w_r and pad_h_l == pad_h_r:
+        if fused.VAE_ENABLED and pad_w_l == pad_w_r and pad_h_l == pad_h_r:
             if pad_t_l > 0 or pad_t_r > 0:
                 x = F.pad(x, (0, 0, 0, 0, pad_t_l, pad_t_r))
             return F.conv3d(x, self.weight, self.bias, self.stride, (0, pad_h_l, pad_w_l), self.dilation, self.groups)
@@ -297,7 +297,7 @@ def _can_fuse_rms_norm(norm, x) -> bool:
         and norm.channel_first
         and isinstance(norm.bias, float)
         and norm.bias == 0.0
-        and fused.active(x)
+        and fused.vae_active(x)
     )
 
 

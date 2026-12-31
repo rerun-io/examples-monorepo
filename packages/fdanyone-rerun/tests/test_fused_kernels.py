@@ -247,7 +247,7 @@ def test_vae_residual_block_cached_fused_matches_eager(monkeypatch: pytest.Monke
     results = []
     caches = []
     for enabled in (False, True):
-        monkeypatch.setattr(fused, "ENABLED", enabled)
+        monkeypatch.setattr(fused, "VAE_ENABLED", enabled)
         feat_cache: list[torch.Tensor | None] = [None, None]
         outs = []
         with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
@@ -261,3 +261,12 @@ def test_vae_residual_block_cached_fused_matches_eager(monkeypatch: pytest.Monke
     for c_eager, c_fast in zip(caches[0], caches[1], strict=True):
         assert c_eager.shape == c_fast.shape
         assert float((c_fast - c_eager).norm() / c_eager.norm()) < 1e-2
+
+
+def test_vae_fused_flag_defaults_off() -> None:
+    import os
+
+    from fdanyone.config import InferenceConfig
+
+    if "FDANYONE_VAE_FUSED" not in os.environ:
+        assert InferenceConfig().vae_fused is False
