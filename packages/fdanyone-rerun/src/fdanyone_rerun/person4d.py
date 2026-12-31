@@ -151,6 +151,7 @@ def read_run_clip(
     on_matte: Callable[[int, UInt8[Tensor, "frames h w"]], None] | None = None,
     views: list[UInt8[Tensor, "frames h w 3"]] | None = None,
     matte_backend: MatteBackend = "auto",
+    body: BodyTrack | None = None,
 ) -> tuple[MultiViewClip, tuple[Float32[Tensor, "frames h w"], ...]]:
     """Every generated view of the run as a training clip on ``device``, and each view's soft person matte on the clip's
     grid, on ``device`` too.
@@ -176,9 +177,9 @@ def read_run_clip(
                 raise ValueError(f"{output_dir / video} has {len(reader)} frames, expected {num_frames}")
             return reader.get_frames_in_range(0, num_frames).permute(0, 2, 3, 1).contiguous()
 
-    # The body is rebuilt on a thread while the matte model loads and the views' mattes run.
-    pool: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=1)
-    pending_body: Future[BodyTrack] = pool.submit(load_body, output_dir, models)
+    # The body is rebuilt on a thread while the matte model loads unless already built for the body layer.
+    pool: ThreadPoolExecutor | None = ThreadPoolExecutor(max_workers=1) if body is None else None
+    pending_body: Future[BodyTrack] | None = pool.submit(load_body, output_dir, models) if pool is not None else None
     frames: list[UInt8[Tensor, "frames h w 3"]] = []
     masks: list[Float32[Tensor, "frames h w"]] = []
     K: list[np.ndarray] = []
@@ -186,10 +187,10 @@ def read_run_clip(
     matte_model: MatteNet | None = None
     try:
         matte_model = load_matte_model(resolve_snapshot(model_store()), device, backend=matte_backend)
-        body: BodyTrack = pending_body.result()
-        if len(body.vertices) != num_frames:
-            raise ValueError(f"{output_dir}: the body has {len(body.vertices)} frames, the clip {num_frames}")
-        vertices: Float32[np.ndarray, "frames verts 3"] = body.vertices.astype(np.float32)
+        resolved_body: BodyTrack = body if body is not None else pending_body.result()  # type: ignore[union-attr]
+        if len(resolved_body.vertices) != num_frames:
+            raise ValueError(f"{output_dir}: the body has {len(resolved_body.vertices)} frames, the clip {num_frames}")
+        vertices: Float32[np.ndarray, "frames verts 3"] = resolved_body.vertices.astype(np.float32)
         for camera in rig.cameras:
             raise_if_stopped(cancel)
             stored_wh: tuple[int, int] = (camera.image_width, camera.image_height)
@@ -223,7 +224,8 @@ def read_run_clip(
             K.append(scale_intrinsics(camera.intrinsics, stored_wh, target_wh))
             sizes.append(stored_wh)
     finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
         del matte_model
         free_gpu()
     people: ClipPeople = ClipPeople(
@@ -231,7 +233,7 @@ def read_run_clip(
         names=("person_00",),
         vertices=torch.from_numpy(vertices)[:, None],
         present=torch.ones((num_frames, 1), dtype=torch.bool),
-        faces=torch.from_numpy(body.faces.astype(np.uint32)),
+        faces=torch.from_numpy(resolved_body.faces.astype(np.uint32)),
     )
     clip: MultiViewClip = MultiViewClip(
         camera_names=tuple(camera_entity(camera.camera_id).removeprefix("/world/") for camera in rig.cameras),
@@ -285,6 +287,7 @@ def train_person(
     cancel: threading.Event | None = None,
     observer: PersonObserver | None = None,
     views: list[UInt8[Tensor, "frames h w 3"]] | None = None,
+    body: BodyTrack | None = None,
 ) -> TrainedPerson:
     """Train the person of the run at ``output_dir`` (segment ``segment``) and return it encoded (:func:`log_person`
     logs it); ``observer`` gets what each stage and training step has to show. ``views``: the generated views' GPU
@@ -308,7 +311,16 @@ def train_person(
     allocated, reserved = free_gpu()
     report(f"training the 4D person: {allocated:.2f} GB allocated, {reserved:.2f} GB reserved before it starts")
     with stage("read_and_masks"):
-        clip, masks = read_run_clip(output_dir, config.max_side, device, cancel, None if observer is None else observer.on_matte, views, config.matte_backend)
+        clip, masks = read_run_clip(
+            output_dir,
+            config.max_side,
+            device,
+            cancel,
+            None if observer is None else observer.on_matte,
+            views,
+            config.matte_backend,
+            body=body,
+        )
     report(
         f"{len(clip.camera_names)} views x {len(clip.frame_indices)} frames at {clip.sizes[0][0]}x{clip.sizes[0][1]}, mattes in {seconds['read_and_masks']:.0f} s"
     )

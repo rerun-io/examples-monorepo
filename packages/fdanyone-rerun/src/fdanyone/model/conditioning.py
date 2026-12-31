@@ -395,3 +395,81 @@ def build_pose_feature_cache(
         rcp=None if rcp_builder is None else rcp_builder.build(),
         target=target_builder.build(),
     )
+
+
+class InlinePoseEncoder:
+    """Encode skeletons one view at a time as they are rendered during conditioning.
+
+    Loads ``PoseEncoder`` on a background thread during BiRefNet/framing, encodes each rendered skeleton immediately
+    without re-rendering it in a second pass, and computes the constant ``-1`` null pose feature once per shape.
+    Every ``PoseEncoder`` call sees the exact ``[1, 3, frames + prefix, H, W]`` BF16 tensor that ``_encode_pose_batch``
+    feeds it, so the resulting ``PoseFeatureCache`` is bit-identical.
+    """
+
+    def __init__(self, checkpoint_path: str | Path, device: str) -> None:
+        self._checkpoint_path: Path = Path(checkpoint_path)
+        self._device: str = device
+        self._pool: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pose-load")
+        self._load_future = self._pool.submit(self._load_on_cpu)
+        self._model = None
+        self._single_buf: Tensor | None = None
+        self._null_feature: Tensor | None = None
+
+    def _load_on_cpu(self):
+        from fdanyone.model.loader import load_pose_encoder
+
+        return load_pose_encoder(self._checkpoint_path, "cpu")
+
+    def _ensure_model(self):
+        if self._model is None:
+            model = self._load_future.result()
+            self._model = model.to(self._device)
+        return self._model
+
+    def encode_frames(self, frames: Tensor, crop) -> Tensor:
+        """Encode one rendered GPU skeleton ``[frames, h, w, 3]`` uint8 into CPU BF16 ``[3072, 31, 40, 22]``."""
+
+        import torch
+
+        from fdanyone.skeleton.pipeline import prepare_skeleton_frames
+
+        model = self._ensure_model()
+        prefix = model.temporal_prefix
+        num_frames = int(frames.shape[0])
+        shape = (1, 3, num_frames + prefix, crop.output_height, crop.output_width)
+        if self._single_buf is None or tuple(self._single_buf.shape) != shape:
+            self._single_buf = torch.empty(shape, dtype=torch.bfloat16, device=self._device)
+        buf = self._single_buf
+        prepare_skeleton_frames(frames, crop, buf[0, :, prefix:])
+        buf[0, :, :prefix].copy_(buf[0, :, prefix : prefix + 1])
+        return _encode_pose_batch(model, buf)[0]
+
+    def encode_null(self, num_frames: int, output_height: int, output_width: int, packed_views: int) -> Tensor:
+        """Encode the constant ``-1`` null pose feature once and repeat it for ``packed_views``."""
+
+        import torch
+
+        model = self._ensure_model()
+        if self._null_feature is None:
+            prefix = model.temporal_prefix
+            null_video = torch.full(
+                (1, 3, num_frames + prefix, output_height, output_width),
+                -1,
+                dtype=torch.bfloat16,
+                device=self._device,
+            )
+            self._null_feature = _encode_pose_batch(model, null_video)[0]
+            del null_video
+        return self._null_feature.unsqueeze(0).expand(packed_views, -1, -1, -1, -1).contiguous()
+
+    def close(self) -> None:
+        import torch
+
+        if self._model is not None:
+            self._model.to("cpu")
+            self._model = None
+        self._single_buf = None
+        self._null_feature = None
+        self._pool.shutdown(wait=True, cancel_futures=True)
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()

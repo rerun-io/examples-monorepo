@@ -282,6 +282,7 @@ def run_pipeline(
                 view_plan=view_plan,
                 reference_video_paths=references,
                 cancel=cancel,
+                checkpoint_path=checkpoint if len(devices) == 1 else None,
             )
             _free_cuda()
             # Generation reads the conditioning's GPU source view; only provenance is needed from the clip now. Its

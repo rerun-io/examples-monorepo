@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import logging
 import sys
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from threading import Event
+from threading import BoundedSemaphore, Event
 from typing import TYPE_CHECKING
 
 import numpy as np
+from simplecv.gpu_handoff import DeviceHandoff, side_stream
 from simplecv.ops.gpu_image import opencv_area_downscale_uint8
 from simplecv.video_encoder import encode_h264
 
@@ -42,6 +44,8 @@ from fdanyone.views import ViewPlan
 
 if TYPE_CHECKING:
     from torch import Tensor
+
+    from fdanyone.model.conditioning import PoseFeatureCache
 
 LOGGER = logging.getLogger("fdanyone")
 
@@ -87,6 +91,14 @@ class Conditioning:
     reference_videos: list[Tensor | None]
     """The synchronized input videos beside the source, in input order: each as ``source_video``, but on the CPU (up to
     four of ~0.7 GB wait for the VAE while the pose encoder runs); None once :meth:`take_reference_video` took it."""
+    pose_cache: PoseFeatureCache | None = None
+    """Precomputed pose features when encoded inline during skeleton rendering; None once taken or when not built inline."""
+
+    def take_pose_cache(self) -> PoseFeatureCache | None:
+        """Return and release the inline pose feature cache, if present."""
+
+        cache, self.pose_cache = self.pose_cache, None
+        return cache
 
     def take_source_video(self) -> Tensor:
         """The source view, released from the conditioning (it is ~0.7 GB of GPU memory that only the VAE encode reads)."""
@@ -109,13 +121,62 @@ class Conditioning:
         """Draw the skeleton on ``device`` and write it into ``out`` (``[3, frames, height, width]``, the pose batch's
         BF16 slice) in [-1, 1]: cropped and resized ``MEDIA_PREP_CHUNK_FRAMES`` at a time, as the source view."""
 
-        from fdanyone.skeleton.gpu_render import chroma_420
+        prepare_skeleton_frames(skeleton.render(device), skeleton.crop, out)
 
-        # The pose encoder was trained on codec-compressed skeleton videos: their 4:2:0 chroma loss, applied explicitly.
-        frames = chroma_420(skeleton.render(device)).permute(0, 3, 1, 2)
-        for start in range(0, frames.shape[0], MEDIA_PREP_CHUNK_FRAMES):
-            chunk = _crop_and_normalize(frames[start : start + MEDIA_PREP_CHUNK_FRAMES], skeleton.crop)
-            out[:, start : start + chunk.shape[0]] = chunk.permute(1, 0, 2, 3)
+
+def prepare_skeleton_frames(frames: Tensor, crop: Crop, out: Tensor) -> None:
+    """Apply 4:2:0 chroma loss, crop and normalize already-rendered GPU skeleton ``frames`` into ``out``."""
+
+    from fdanyone.skeleton.gpu_render import chroma_420
+
+    # The pose encoder was trained on codec-compressed skeleton videos: their 4:2:0 chroma loss, applied explicitly.
+    chw = chroma_420(frames).permute(0, 3, 1, 2)
+    for start in range(0, chw.shape[0], MEDIA_PREP_CHUNK_FRAMES):
+        chunk = _crop_and_normalize(chw[start : start + MEDIA_PREP_CHUNK_FRAMES], crop)
+        out[:, start : start + chunk.shape[0]] = chunk.permute(1, 0, 2, 3)
+
+
+class _NvencPool:
+    """Bounded thread pool for concurrent GPU NVENC encodes (up to 3 engines on RTX 5090)."""
+
+    def __init__(self, max_workers: int = 3, max_in_flight: int = 3) -> None:
+        self._pool: ThreadPoolExecutor = ThreadPoolExecutor(
+            max_workers=max_workers,
+            thread_name_prefix="skel-nvenc",
+            initializer=side_stream,
+        )
+        self._slots: BoundedSemaphore = BoundedSemaphore(max_in_flight)
+        self._futures: list[Future[Path]] = []
+
+    def submit(self, frames_nchw: Tensor, fps: float, path: Path, *, quality: int | None = None) -> None:
+        """Encode ``frames_nchw`` on a side stream, keeping it alive until encoding completes."""
+
+        self._slots.acquire()
+        handoff = DeviceHandoff.of(frames_nchw)
+
+        def run() -> Path:
+            try:
+                handoff.take()
+                if quality is None:
+                    return encode_h264(frames_nchw, fps, path)
+                return encode_h264(frames_nchw, fps, path, quality=quality)
+            finally:
+                self._slots.release()
+
+        self._futures.append(self._pool.submit(run))
+
+    def wait(self) -> None:
+        """Wait for every submitted encode to finish and re-raise the first error."""
+
+        pending, self._futures = self._futures, []
+        for future in pending:
+            future.result()
+
+    def close(self) -> None:
+        try:
+            self.wait()
+        finally:
+            self._pool.shutdown(wait=True, cancel_futures=True)
 
 
 @dataclass(frozen=True)
@@ -204,6 +265,7 @@ def _prepare_references(
     cancel: Event | None,
     *,
     foreground_model: LoadedForegroundModel | None = None,
+    nvenc: _NvencPool | None = None,
 ) -> tuple[list[Tensor | None], list[dict]]:
     """Sample each input video on the source's clock (same start time and rate) and fit one crop to its person; one
     video's frames are on the GPU at a time (~3 GB at 4K). Each crop's half-size copy is for the run's Rerun view."""
@@ -244,8 +306,12 @@ def _prepare_references(
                 for chunk in video[0].split(MEDIA_PREP_CHUNK_FRAMES, dim=1)
             ]
         )
-        encode_h264(half.permute(0, 3, 1, 2), float(clip.fps), root / records[-1]["preview"])
-        del video, half
+        preview_nchw = half.permute(0, 3, 1, 2)
+        if nvenc is not None:
+            nvenc.submit(preview_nchw, float(clip.fps), root / records[-1]["preview"])
+        else:
+            encode_h264(preview_nchw, float(clip.fps), root / records[-1]["preview"])
+        del video, half, preview_nchw
     return videos, records
 
 
@@ -469,150 +535,90 @@ def build_skeleton_conditioning(
     view_plan: ViewPlan,
     reference_video_paths: tuple[Path, ...] = (),
     cancel: Event | None = None,
+    checkpoint_path: str | Path | None = None,
 ) -> Conditioning:
     """Build source, RCP, and target conditioning on one camera grid; a set ``cancel`` stops between its steps."""
+
+    import torch
+
+    from fdanyone.model.conditioning import InlinePoseEncoder, PoseFeatureBank, PoseFeatureCache
 
     gvhmr_root, _ = validate_gvhmr(gvhmr_root)
     root = Path(output_dir).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
 
-    with open_foreground_model(foreground_model_path, clip.pixels.device) as fg_model:
-        reference_videos, reference_records = _prepare_references(
-            reference_video_paths, clip, foreground_model_path, root, cancel, foreground_model=fg_model
-        )
-        LOGGER.info("Estimating source foreground masks with BiRefNet")
-        masks = predict_foreground_masks(clip.pixels, foreground_model_path, model=fg_model)
-    raise_if_stopped(cancel)
-    geometry = _body_geometry(motion, Path(regressor_path), gvhmr_root, device)
-    raise_if_stopped(cancel)
-    input_framing = analyze_input_framing(
-        geometry.keypoints_incam,
-        KEYPOINT_NAMES,
-        motion.K_fullimg.detach().cpu().numpy(),
-        motion.observed_keypoints_2d.detach().cpu().numpy(),
-        masks,
-    )
-
-    targets = geometry.vertices_world.mean(axis=1)
-    targets[:, 1] = 0.0
-    center = targets.mean(axis=0)
-    front_direction = _front_direction(geometry.joints_world)
-    reference_K = reference_intrinsics(clip.height, clip.width)
-    framing_pitches = tuple(dict.fromkeys((*view_plan.layer_pitches, int(CAMERA.pitch_degrees))))
-
-    def camera_factory(radius: float, target_height: float) -> tuple[Camera, ...]:
-        # A full safety ring at every requested pitch keeps framing independent
-        # of view density while covering all target and canonical RCP cameras.
-        candidate_center = center.copy()
-        candidate_center[1] = target_height
-        return tuple(
-            camera
-            for layer_index, pitch in enumerate(framing_pitches)
-            for camera in camera_ring(
-                center=candidate_center,
-                front_direction=front_direction,
-                K=reference_K,
-                image_height=clip.height,
-                image_width=clip.width,
-                radius=radius,
-                target_height=target_height,
-                spec=CameraConfig(count=CAMERA.count, pitch_degrees=float(pitch)),
-                layer_index=layer_index,
-                camera_id_offset=layer_index * CAMERA.count,
+    inline_pose = InlinePoseEncoder(checkpoint_path, device) if checkpoint_path is not None else None
+    nvenc = _NvencPool(max_workers=3, max_in_flight=3)
+    try:
+        with open_foreground_model(foreground_model_path, clip.pixels.device) as fg_model:
+            reference_videos, reference_records = _prepare_references(
+                reference_video_paths, clip, foreground_model_path, root, cancel, foreground_model=fg_model, nvenc=nvenc
             )
-        )
-
-    projection_height, projection_width = _projection_shape(clip.height, clip.width)
-    framing = solve_clip_framing(
-        geometry.keypoints_world,
-        KEYPOINT_NAMES,
-        input_framing,
-        camera_factory,
-        projection_width / projection_height,
-    )
-    LOGGER.info(
-        "Adaptive framing: input=%s confidence=%.3f radius=%.3f target_height=%.3f f/H=%.3f",
-        input_framing.label,
-        input_framing.confidence,
-        framing.radius,
-        framing.target_height,
-        framing.focal_normalized,
-    )
-    center[1] = framing.target_height
-    raw_intrinsic = reference_intrinsics(
-        clip.height,
-        clip.width,
-        focal_normalized=framing.focal_normalized,
-    )
-    raw_target_cameras = camera_grid(
-        center=center,
-        front_direction=front_direction,
-        K=raw_intrinsic,
-        image_height=clip.height,
-        image_width=clip.width,
-        radius=framing.radius,
-        target_height=framing.target_height,
-        views_per_layer=view_plan.views_per_layer,
-        layer_pitches=view_plan.layer_pitches,
-        start_yaw=view_plan.start_yaw,
-        yaw_span=view_plan.yaw_span,
-    )
-
-    source_crop = _foreground_crop(masks)
-    target_crop = center_crop(clip.height, clip.width, INFERENCE.height, INFERENCE.width)
-    skeleton_root = root / "goliath40"
-    skeleton_root.mkdir()
-    skeleton_height, skeleton_width = _output_skeleton_shape(clip.height, clip.width)
-    body_height = estimate_body_height(geometry.keypoints_world, KEYPOINT_NAMES)
-    np.save(root / "keypoints_3d.npy", geometry.keypoints_world)
-
-    scores = np.ones(len(KEYPOINT_NAMES), dtype=np.float32)
-
-    def skeleton_video(camera: Camera, path: Path) -> SkeletonVideo:
-        """Draw one view's skeleton on the GPU and write its MP4 and its half-size preview (NVENC, from the frames)."""
-        projected, depths = [], []
-        for frame_points in geometry.keypoints_world:
-            xy, depth, _ = project_points(frame_points, camera)
-            projected.append(xy)
-            depths.append(depth)
-        keypoint_depths = np.stack(depths)
-        body_scales = projected_body_scales(
-            keypoint_depths,
+            LOGGER.info("Estimating source foreground masks with BiRefNet")
+            masks = predict_foreground_masks(clip.pixels, foreground_model_path, model=fg_model)
+        raise_if_stopped(cancel)
+        geometry = _body_geometry(motion, Path(regressor_path), gvhmr_root, device)
+        raise_if_stopped(cancel)
+        input_framing = analyze_input_framing(
+            geometry.keypoints_incam,
             KEYPOINT_NAMES,
-            body_height,
-            float(np.sqrt(raw_intrinsic[0, 0] * raw_intrinsic[1, 1])),
+            motion.K_fullimg.detach().cpu().numpy(),
+            motion.observed_keypoints_2d.detach().cpu().numpy(),
+            masks,
         )
-        primitives = tuple(
-            goliath40_primitives(
-                xy, depth, scores, canvas_height=clip.height, canvas_width=clip.width, output_height=skeleton_height,
-                output_width=skeleton_width, body_scale_px=float(scale),
+
+        targets = geometry.vertices_world.mean(axis=1)
+        targets[:, 1] = 0.0
+        center = targets.mean(axis=0)
+        front_direction = _front_direction(geometry.joints_world)
+        reference_K = reference_intrinsics(clip.height, clip.width)
+        framing_pitches = tuple(dict.fromkeys((*view_plan.layer_pitches, int(CAMERA.pitch_degrees))))
+
+        def camera_factory(radius: float, target_height: float) -> tuple[Camera, ...]:
+            # A full safety ring at every requested pitch keeps framing independent
+            # of view density while covering all target and canonical RCP cameras.
+            candidate_center = center.copy()
+            candidate_center[1] = target_height
+            return tuple(
+                camera
+                for layer_index, pitch in enumerate(framing_pitches)
+                for camera in camera_ring(
+                    center=candidate_center,
+                    front_direction=front_direction,
+                    K=reference_K,
+                    image_height=clip.height,
+                    image_width=clip.width,
+                    radius=radius,
+                    target_height=target_height,
+                    spec=CameraConfig(count=CAMERA.count, pitch_degrees=float(pitch)),
+                    layer_index=layer_index,
+                    camera_id_offset=layer_index * CAMERA.count,
+                )
             )
-            for xy, depth, scale in zip(projected, keypoint_depths, body_scales, strict=True)
-        )  # fmt: skip
-        skeleton = SkeletonVideo(path, target_crop, primitives, skeleton_height, skeleton_width)
-        frames = skeleton.render(device)
-        encode_h264(frames.permute(0, 3, 1, 2), float(clip.fps), path, quality=INFERENCE.skeleton_nvenc_cq)
-        preview = opencv_area_downscale_uint8(frames, (skeleton_height // 4 * 2, skeleton_width // 4 * 2))  # chunked
-        encode_h264(preview.permute(0, 3, 1, 2), float(clip.fps), _preview_path(path))
-        return skeleton
 
-    target_skeletons = tuple(skeleton_video(camera, skeleton_root / f"{camera.camera_id:02d}.mp4") for camera in raw_target_cameras)
-    target_paths = tuple(skeleton.path for skeleton in target_skeletons)
-    source_video = _source_video(clip.pixels, source_crop)
-    # The masks at quarter size for the run's Rerun view; generation does not read it.
-    encode_h264(viewer_masks(masks)[:, None].expand(-1, 3, -1, -1), float(clip.fps), root / SOURCE_MASK_VIDEO, quality=23)
-    cropped_target_cameras = tuple(_cropped_camera(camera, target_crop) for camera in raw_target_cameras)
-
-    if not view_plan.enable_rcp:
-        raw_rcp_cameras: tuple[Camera, ...] = ()
-        rcp_skeletons: tuple[SkeletonVideo, ...] = ()
-        cropped_rcp_cameras: tuple[Camera, ...] = ()
-    elif view_plan.is_canonical_target_ring:
-        raw_rcp_cameras = tuple(raw_target_cameras[camera_id] for camera_id in view_plan.rcp_camera_ids)
-        rcp_skeletons = tuple(target_skeletons[camera_id] for camera_id in view_plan.rcp_camera_ids)
-        cropped_rcp_cameras = tuple(cropped_target_cameras[camera_id] for camera_id in view_plan.rcp_camera_ids)
-    else:
-        canonical_cameras = camera_ring(
+        projection_height, projection_width = _projection_shape(clip.height, clip.width)
+        framing = solve_clip_framing(
+            geometry.keypoints_world,
+            KEYPOINT_NAMES,
+            input_framing,
+            camera_factory,
+            projection_width / projection_height,
+        )
+        LOGGER.info(
+            "Adaptive framing: input=%s confidence=%.3f radius=%.3f target_height=%.3f f/H=%.3f",
+            input_framing.label,
+            input_framing.confidence,
+            framing.radius,
+            framing.target_height,
+            framing.focal_normalized,
+        )
+        center[1] = framing.target_height
+        raw_intrinsic = reference_intrinsics(
+            clip.height,
+            clip.width,
+            focal_normalized=framing.focal_normalized,
+        )
+        raw_target_cameras = camera_grid(
             center=center,
             front_direction=front_direction,
             K=raw_intrinsic,
@@ -620,13 +626,105 @@ def build_skeleton_conditioning(
             image_width=clip.width,
             radius=framing.radius,
             target_height=framing.target_height,
-            layer_index=-1,
+            views_per_layer=view_plan.views_per_layer,
+            layer_pitches=view_plan.layer_pitches,
+            start_yaw=view_plan.start_yaw,
+            yaw_span=view_plan.yaw_span,
         )
-        raw_rcp_cameras = tuple(canonical_cameras[camera_id] for camera_id in view_plan.rcp_camera_ids)
-        rcp_root = root / "rcp_goliath40"
-        rcp_root.mkdir()
-        rcp_skeletons = tuple(skeleton_video(camera, rcp_root / f"{camera.camera_id:02d}.mp4") for camera in raw_rcp_cameras)
-        cropped_rcp_cameras = tuple(_cropped_camera(camera, target_crop) for camera in raw_rcp_cameras)
+
+        source_crop = _foreground_crop(masks)
+        target_crop = center_crop(clip.height, clip.width, INFERENCE.height, INFERENCE.width)
+        skeleton_root = root / "goliath40"
+        skeleton_root.mkdir()
+        skeleton_height, skeleton_width = _output_skeleton_shape(clip.height, clip.width)
+        body_height = estimate_body_height(geometry.keypoints_world, KEYPOINT_NAMES)
+        np.save(root / "keypoints_3d.npy", geometry.keypoints_world)
+
+        scores = np.ones(len(KEYPOINT_NAMES), dtype=np.float32)
+
+        def skeleton_video(camera: Camera, path: Path) -> tuple[SkeletonVideo, Tensor | None]:
+            """Draw one view's skeleton on the GPU, queue its MP4 + preview NVENC, and encode pose features inline."""
+            projected, depths = [], []
+            for frame_points in geometry.keypoints_world:
+                xy, depth, _ = project_points(frame_points, camera)
+                projected.append(xy)
+                depths.append(depth)
+            keypoint_depths = np.stack(depths)
+            body_scales = projected_body_scales(
+                keypoint_depths,
+                KEYPOINT_NAMES,
+                body_height,
+                float(np.sqrt(raw_intrinsic[0, 0] * raw_intrinsic[1, 1])),
+            )
+            primitives = tuple(
+                goliath40_primitives(
+                    xy, depth, scores, canvas_height=clip.height, canvas_width=clip.width, output_height=skeleton_height,
+                    output_width=skeleton_width, body_scale_px=float(scale),
+                )
+                for xy, depth, scale in zip(projected, keypoint_depths, body_scales, strict=True)
+            )  # fmt: skip
+            skeleton = SkeletonVideo(path, target_crop, primitives, skeleton_height, skeleton_width)
+            frames = skeleton.render(device)
+            preview = opencv_area_downscale_uint8(frames, (skeleton_height // 4 * 2, skeleton_width // 4 * 2))  # chunked
+            nvenc.submit(frames.permute(0, 3, 1, 2), float(clip.fps), path, quality=INFERENCE.skeleton_nvenc_cq)
+            nvenc.submit(preview.permute(0, 3, 1, 2), float(clip.fps), _preview_path(path))
+            pose_feat = inline_pose.encode_frames(frames, target_crop) if inline_pose is not None else None
+            del frames, preview
+            return skeleton, pose_feat
+
+        target_pairs = [skeleton_video(camera, skeleton_root / f"{camera.camera_id:02d}.mp4") for camera in raw_target_cameras]
+        target_skeletons = tuple(pair[0] for pair in target_pairs)
+        target_pose_list = [pair[1] for pair in target_pairs if pair[1] is not None]
+        target_paths = tuple(skeleton.path for skeleton in target_skeletons)
+        source_video = _source_video(clip.pixels, source_crop)
+        # The masks at quarter size for the run's Rerun view; generation does not read it.
+        nvenc.submit(viewer_masks(masks)[:, None].expand(-1, 3, -1, -1), float(clip.fps), root / SOURCE_MASK_VIDEO, quality=23)
+        cropped_target_cameras = tuple(_cropped_camera(camera, target_crop) for camera in raw_target_cameras)
+
+        rcp_pose_list: list[Tensor] = []
+        if not view_plan.enable_rcp:
+            raw_rcp_cameras: tuple[Camera, ...] = ()
+            rcp_skeletons: tuple[SkeletonVideo, ...] = ()
+            cropped_rcp_cameras: tuple[Camera, ...] = ()
+        elif view_plan.is_canonical_target_ring:
+            raw_rcp_cameras = tuple(raw_target_cameras[camera_id] for camera_id in view_plan.rcp_camera_ids)
+            rcp_skeletons = tuple(target_skeletons[camera_id] for camera_id in view_plan.rcp_camera_ids)
+            if inline_pose is not None:
+                rcp_pose_list = [target_pose_list[camera_id] for camera_id in view_plan.rcp_camera_ids]
+            cropped_rcp_cameras = tuple(cropped_target_cameras[camera_id] for camera_id in view_plan.rcp_camera_ids)
+        else:
+            canonical_cameras = camera_ring(
+                center=center,
+                front_direction=front_direction,
+                K=raw_intrinsic,
+                image_height=clip.height,
+                image_width=clip.width,
+                radius=framing.radius,
+                target_height=framing.target_height,
+                layer_index=-1,
+            )
+            raw_rcp_cameras = tuple(canonical_cameras[camera_id] for camera_id in view_plan.rcp_camera_ids)
+            rcp_root = root / "rcp_goliath40"
+            rcp_root.mkdir()
+            rcp_pairs = [skeleton_video(camera, rcp_root / f"{camera.camera_id:02d}.mp4") for camera in raw_rcp_cameras]
+            rcp_skeletons = tuple(pair[0] for pair in rcp_pairs)
+            rcp_pose_list = [pair[1] for pair in rcp_pairs if pair[1] is not None]
+            cropped_rcp_cameras = tuple(_cropped_camera(camera, target_crop) for camera in raw_rcp_cameras)
+
+        pose_cache: PoseFeatureCache | None = None
+        if inline_pose is not None:
+            target_null = inline_pose.encode_null(motion.num_frames, target_crop.output_height, target_crop.output_width, view_plan.target_packed_views)
+            target_bank = PoseFeatureBank(features=torch.stack(target_pose_list).contiguous(), null_features=target_null)
+            rcp_bank: PoseFeatureBank | None = None
+            if view_plan.enable_rcp:
+                rcp_null = inline_pose.encode_null(motion.num_frames, target_crop.output_height, target_crop.output_width, 1)
+                rcp_bank = PoseFeatureBank(features=torch.stack(rcp_pose_list).contiguous(), null_features=rcp_null)
+            pose_cache = PoseFeatureCache(rcp=rcp_bank, target=target_bank)
+        nvenc.wait()
+    finally:
+        nvenc.close()
+        if inline_pose is not None:
+            inline_pose.close()
 
     def camera_records(
         raw_cameras: tuple[Camera, ...],
@@ -696,6 +794,7 @@ def build_skeleton_conditioning(
         root=root,
         source_video=source_video,
         reference_videos=reference_videos,
+        pose_cache=pose_cache,
         source_crop=source_crop,
         target_skeletons=target_skeletons,
         rcp_skeletons=rcp_skeletons,

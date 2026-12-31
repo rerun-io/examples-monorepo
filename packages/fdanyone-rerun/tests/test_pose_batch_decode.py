@@ -73,3 +73,43 @@ def test_views_are_encoded_one_at_a_time_in_order(monkeypatch: pytest.MonkeyPatc
     assert seen == [1] * 6
     assert torch.equal(encoded, videos * 2)
     assert encoded.device.type == "cpu" and encoded.dtype == torch.bfloat16 and encoded.is_contiguous()
+
+
+def test_inline_pose_encoder_matches_batch_and_caches_null(monkeypatch: pytest.MonkeyPatch) -> None:
+    import fdanyone.skeleton.pipeline as skel_pipe
+
+    monkeypatch.setattr(pose_conditioning, "POSE_FEATURE_SHAPE", (3, 5, 2, 2))
+    calls: list[int] = []
+
+    class _FakeModel:
+        temporal_prefix = 1
+
+        def to(self, _device: str) -> "_FakeModel":
+            return self
+
+        def __call__(self, videos: torch.Tensor) -> torch.Tensor:
+            calls.append(int(videos.shape[0]))
+            return videos * 3
+
+    monkeypatch.setattr(pose_conditioning.InlinePoseEncoder, "_load_on_cpu", lambda _self: _FakeModel())
+    monkeypatch.setattr(
+        skel_pipe,
+        "prepare_skeleton_frames",
+        lambda frames, _crop, out: out.copy_(frames.permute(3, 0, 1, 2).to(torch.bfloat16)),
+    )
+    inline = pose_conditioning.InlinePoseEncoder("fake.safetensors", "cpu")
+    try:
+        frames = torch.arange(4 * 2 * 2 * 3, dtype=torch.uint8).reshape(4, 2, 2, 3)
+        feat = inline.encode_frames(frames, _Crop())
+        null_2 = inline.encode_null(4, 2, 2, packed_views=2)
+        null_1 = inline.encode_null(4, 2, 2, packed_views=1)
+    finally:
+        inline.close()
+    # One call for the view, one call for the cached null feature (reused for both packed_views=2 and 1).
+    assert calls == [1, 1]
+    assert feat.shape == (3, 5, 2, 2)
+    assert torch.equal(feat[:, 0], feat[:, 1])  # temporal prefix repeats first frame
+    assert null_2.shape == (2, 3, 5, 2, 2)
+    assert torch.equal(null_2[0], null_2[1])
+    assert torch.equal(null_2[0], null_1[0])
+    assert torch.all(null_2 == -3)
