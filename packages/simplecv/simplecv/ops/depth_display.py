@@ -35,6 +35,8 @@ def _percentiles_float16(values: torch.Tensor, quantiles: tuple[float, ...]) -> 
     count: int = values.numel()
     raw: torch.Tensor = values.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
     keys: torch.Tensor = torch.where(raw >= 0x8000, (~raw) & 0xFFFF, raw | 0x8000)
+    # Match torch.kthvalue ordering: all NaNs (+NaN and -NaN) sort after +inf.
+    keys = torch.where((raw & 0x7FFF) > 0x7C00, 0xFFFF, keys)
     cdf: torch.Tensor = torch.bincount(keys, minlength=65536).cumsum(0)
     positions: list[float] = [q / 100.0 * (count - 1) for q in quantiles]
     # 1-indexed order statistics (right=False finds the first key where cdf >= rank).
