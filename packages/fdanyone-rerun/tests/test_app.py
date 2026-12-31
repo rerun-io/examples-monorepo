@@ -15,6 +15,7 @@ from rerun.chunk import RrdReader
 
 from fdanyone_rerun.gradio_ui import app
 from fdanyone_rerun.gradio_ui.app import APP_STEPS, build, run_app
+from fdanyone_rerun.gradio_ui.camera_layouts import DEFAULT_LAYOUT
 from fdanyone_rerun.layers import RunLayers
 from fdanyone_rerun.person4d import PersonConfig
 
@@ -23,6 +24,7 @@ class QuickStreamer:
     """A run that logs three points; ``hold`` keeps it running until it is stopped."""
 
     hold: bool = False
+    person_error: str | None = None
 
     def __init__(self, _config: object, layers: RunLayers, **_kwargs: object) -> None:
         self.layers: RunLayers = layers
@@ -53,7 +55,7 @@ def runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
 
 
 def start(runs: Path) -> Generator[app.RunYield, None, None]:
-    return run_app(str(runs / "clip.mp4"), 6, 42, True, 100, False)
+    return run_app(str(runs / "clip.mp4"), DEFAULT_LAYOUT, 42, True, 100, False)
 
 
 def status(step: app.RunYield) -> str:
@@ -67,7 +69,7 @@ def test_app_builds() -> None:
 
 
 def test_run_without_a_video_asks_for_one() -> None:
-    (step,) = list(run_app(None, 6, 42, True, APP_STEPS, True))
+    (step,) = list(run_app(None, DEFAULT_LAYOUT, 42, True, APP_STEPS, True))
     assert step[:2] == (None, "Choose a video first.")
 
 
@@ -87,13 +89,21 @@ def test_a_run_saves_a_valid_recording_and_offers_it_by_name(runs: Path) -> None
     (saved,) = runs.glob("*.rrd")
     assert {"/world/p0", "/world/p1", "/world/p2"} <= {str(chunk.entity_path) for chunk in RrdReader(saved).stream().to_chunks()}
     assert sum(len(step[0] or b"") for step in pumped) > 0
-    _, done, summary, _ = pumped[-1]
+    _, done, summary, _, shows = pumped[-1]
+    assert shows is True
     assert isinstance(done, str) and done.startswith("Done in") and str(runs) not in done
     assert isinstance(summary, str) and f"`{saved.name}`" in summary and str(runs) not in summary
     logs: list[str] = [step[3] for step in pumped if isinstance(step[3], str)]  # a poll with no new line skips the box
     assert logs and logs[0].endswith(" s  starting")  # each line stamped with the seconds since Run
     offered = app.latest_recording()
     assert offered.visible and saved.name in str(offered.value)
+
+
+def test_a_run_whose_training_failed_offers_its_views(runs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(QuickStreamer, "person_error", "CUDA out of memory")
+    last: app.RunYield = list(start(runs))[-1]
+    assert status(last).startswith("The 6 views are done") and "CUDA out of memory" in status(last)
+    assert app.latest_recording().visible
 
 
 def test_a_stopped_run_says_so_and_offers_nothing(runs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -176,9 +186,25 @@ def test_the_settings_map_onto_the_shared_person_config(runs: Path, monkeypatch:
             seen.append(kwargs["person"])
 
     monkeypatch.setattr(app, "RunStreamer", Recording)
-    list(run_app(str(runs / "clip.mp4"), 6, 42, train, 1234, prior))
+    list(run_app(str(runs / "clip.mp4"), DEFAULT_LAYOUT, 42, train, 1234, prior))
     expected: PersonConfig | None = PersonConfig(prior=prior).with_steps(1234) if train else None
     assert seen == [expected]
+
+
+def test_a_layout_of_many_views_never_trains(runs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Whatever the request says: the checkbox is locked in the browser only. The run ends with its views, offered as a recording."""
+    seen: list[object] = []
+
+    class Recording(QuickStreamer):
+        def __init__(self, config: object, layers: RunLayers, **kwargs: object) -> None:
+            super().__init__(config, layers)
+            seen.append(kwargs["person"])
+
+    monkeypatch.setattr(app, "RunStreamer", Recording)
+    last: app.RunYield = list(run_app(str(runs / "clip.mp4"), "48 views, full circle at three heights", 42, True, 1234, True))[-1]
+    assert seen == [None]
+    assert status(last).startswith("Done in") and status(last).endswith(": 48 views.")
+    assert app.latest_recording().visible
 
 
 def test_a_person_config_needs_a_report_interval() -> None:
