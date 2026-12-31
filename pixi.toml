@@ -4793,6 +4793,12 @@ depends-on = ["_fdanyone-download", "_hexels-mojo-build"]
 cwd = "packages/fdanyone-rerun"
 description = "Generate novel views of the person in a video (default: the example clip) and train its 4D person (--no-train: views only); each stage streams into Rerun and registers its layer on $FDANYONE_CATALOG_URL (needs the GPU); see --help"
 
+[feature.fdanyone-rerun.tasks.fdanyone-soma-motion]
+cmd = "python tools/soma_motion.py"
+depends-on = ["_fdanyone-download"]
+cwd = "packages/fdanyone-rerun"
+description = "Convert a SOMA-X body animation (.npz) to the SMPL-X motion file fdanyone-run --run.motion reads, and print the errors (GPU, seconds)"
+
 [feature.fdanyone-rerun.tasks.fdanyone-app]
 cmd = "python tools/gradio_app.py"
 depends-on = ["_fdanyone-download", "_hexels-mojo-build"]
@@ -5549,6 +5555,8 @@ fdanyone-rerun = { features = [
     "rerun-prerelease",
     "cuda",
     "fdanyone-rerun",
+    # SOMA body motion -> SMPL-X (fdanyone_rerun.soma_motion).
+    "soma-runtime",
     # The 4D person (Open4DGS / TRiGS on the generated views, saved as Animated SOG in the run's recording).
     "open4dgs",
     "lietorch-mojo",
@@ -5562,6 +5570,8 @@ fdanyone-rerun-dev = { features = [
     "rerun-prerelease",
     "cuda",
     "fdanyone-rerun",
+    # SOMA body motion -> SMPL-X (fdanyone_rerun.soma_motion).
+    "soma-runtime",
     # The 4D person (Open4DGS / TRiGS on the generated views, saved as Animated SOG in the run's recording).
     "open4dgs",
     "lietorch-mojo",
