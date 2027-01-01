@@ -18,7 +18,7 @@ from simplecv.catalog_layers import atomic_recording, segment_properties
 from simplecv.rerun_eye_controls import eye_controls_from_pose
 
 from studiorecon.clip import serve_clip
-from studiorecon.contract import GENERATED_ROOM_LAYER, PRED_ROOT, splats_entity
+from studiorecon.contract import GENERATED_ROOM_LAYER, PRED_ROOT, REFINED_ROOM_LAYER, splats_entity
 
 
 def scene_blueprint(cameras: dict[str, Float64[ndarray, "4 4"]], fps: float, window: int, frames: tuple[int, int]) -> rrb.Blueprint:
@@ -61,7 +61,7 @@ def scene_blueprint(cameras: dict[str, Float64[ndarray, "4 4"]], fps: float, win
 
 def write_view(folder: Path, window: int, frames: tuple[int, int]) -> Path:
     """Merge the clip and the layers of a scene folder into ``<folder>/<segment>.rrd`` with the layout; returns the file. The
-    generated views stay out: the layout does not show them, and they are most of the bytes."""
+    generated and the cleaned views stay out: the layout does not show them, and they are most of the bytes."""
     with serve_clip(folder) as local:
         source: ClipSource = ClipSource.open(local.dataset, local.segment, pick_cameras(local.dataset, local.segment, ()))
         capture: dict[str, list[object]] = segment_properties(local.dataset, local.segment, "capture")
@@ -75,6 +75,6 @@ def write_view(folder: Path, window: int, frames: tuple[int, int]) -> Path:
         path, application_id="studiorecon", recording_id=local.segment, default_blueprint=layout, send_properties=False, optimize=True
     ) as recording:
         for part in sorted(folder.glob(f"*/{local.segment}.rrd")):
-            if part.parent.name != GENERATED_ROOM_LAYER:
+            if part.parent.name not in (GENERATED_ROOM_LAYER, REFINED_ROOM_LAYER):
                 recording.send_chunks(RrdReader(part).stream())
     return path

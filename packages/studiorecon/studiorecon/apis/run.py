@@ -21,6 +21,7 @@ from studiorecon.contract import (
     GENERATED_ROOM_LAYER,
     JOINTS_LAYER,
     PEOPLE_LAYER,
+    REFINED_ROOM_LAYER,
     ROOM_LAYER,
     SCENE_LAYER,
     WINDOW,
@@ -32,11 +33,11 @@ from studiorecon.generated_room import build_generated_room
 from studiorecon.joints import write_joints
 from studiorecon.masks import MASKS_LAYER, read_people, write_people_masks
 from studiorecon.people import PeopleConfig, build_people, read_people_layer
-from studiorecon.room import RoomConfig, ViewsConfig, build_room
+from studiorecon.room import RoomConfig, ViewsConfig, build_room, refine_room
 from studiorecon.scene import build_scene
 from studiorecon.view import write_view
 
-StageName: TypeAlias = Literal["clip", "masks", "joints", "views", "room", "people", "scene"]
+StageName: TypeAlias = Literal["clip", "masks", "joints", "views", "refine", "room", "people", "scene"]
 """The stages in the order in which they run."""
 
 
@@ -56,6 +57,11 @@ class Config:
     """Stages to run. A process per stage frees the GPU between them. To repeat a stage and those after it, delete its layer."""
     generated_room: bool = True
     """Train the room on views from ViewNeXt too (the stage ``views``, which needs about 110 GB of RAM)."""
+    refine_room: bool = True
+    """Train the second half of the room on views of its first half that ArtiFixer cleaned too (the stage ``refine``); only with ``generated_room``."""
+    room: Path | None = None
+    """A finished room to use as it is, ``<scene folder>/room/<segment>.pt``, built from any frames of the same cameras: the stages
+    ``views``, ``refine`` and ``room`` do not run. After a change to another room, delete the scene folder's ``scene_w000``."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,46 +72,60 @@ class Stage:
     outputs: tuple[Path, ...]
     """The files that say that the stage is done."""
     run: Callable[[], None]
+    given: tuple[Path, ...] = ()
+    """Files from outside the scene folder that only this stage reads; they make no other stage old."""
 
 
-def scene_stages(scene: Scene, seed: int, folder: Path, segment: str, generated_room: bool) -> tuple[Stage, ...]:
-    """The stages of a scene, without the views when ``generated_room`` is False."""
+def scene_stages(scene: Scene, seed: int, folder: Path, segment: str, generated_room: bool, given_room: Path | None = None, refine: bool = True) -> tuple[Stage, ...]:
+    """The stages of a scene, without the views when ``generated_room`` is False, and without those of the room when there is a ``given_room``;
+    ``refine`` cleans views of the half-trained room, which needs the generated ones."""
     people_layer: str = window_layer(PEOPLE_LAYER, WINDOW)
     clip_file: Path = layer_file(folder, CLIP_LAYER, segment)
+    views_config: ViewsConfig | None = None if not generated_room else ViewsConfig() if refine else ViewsConfig(refine=None)
     views = Stage(
         "views",
         (layer_file(folder, GENERATED_ROOM_LAYER, segment),),
         lambda: build_generated_room(folder, segment, camera_positions(scene.rrd), scene.caption, seed),
     )
-    room_config = RoomConfig(views=ViewsConfig() if generated_room else None)
+    refined = Stage(
+        "refine",
+        (layer_file(folder, REFINED_ROOM_LAYER, segment), checkpoint_file(folder, REFINED_ROOM_LAYER, segment)),
+        lambda: refine_room(folder, segment, RoomConfig(views=views_config), seed, scene.caption),
+    )
+    room = Stage(
+        "room",
+        (layer_file(folder, ROOM_LAYER, segment), checkpoint_file(folder, ROOM_LAYER, segment)),
+        lambda: build_room(folder, segment, RoomConfig(views=views_config), seed),
+    )
+    room_stages: tuple[Stage, ...] = (views, refined, room) if generated_room and refine else (views, room) if generated_room else (room,)
     return (
         Stage("clip", (clip_file,), lambda: write_clip(clip_file, read_cameras(scene.rrd, scene.cameras, scene.frames, scene.max_side))),
         Stage("masks", (layer_file(folder, MASKS_LAYER, segment),), lambda: write_people_masks(folder, segment, scene.people)),
         Stage("joints", (layer_file(folder, JOINTS_LAYER, segment),), lambda: write_joints(folder, segment)),
-        *((views,) if generated_room else ()),
-        Stage(
-            "room",
-            (layer_file(folder, ROOM_LAYER, segment), checkpoint_file(folder, ROOM_LAYER, segment)),
-            lambda: build_room(folder, segment, room_config, seed),
-        ),
+        *(room_stages if given_room is None else ()),
         Stage(
             "people",
             (layer_file(folder, people_layer, segment), checkpoint_file(folder, people_layer, segment)),
             lambda: build_people(folder, segment, WINDOW, scene.window, PeopleConfig(), seed),
         ),
-        Stage("scene", (layer_file(folder, window_layer(SCENE_LAYER, WINDOW), segment),), lambda: build_scene(folder, segment, WINDOW, scene.window)),
+        Stage(
+            "scene",
+            (layer_file(folder, window_layer(SCENE_LAYER, WINDOW), segment),),
+            lambda: build_scene(folder, segment, WINDOW, scene.window, given_room),
+            () if given_room is None else (given_room,),
+        ),
     )
 
 
 def run_stages(stages: Sequence[Stage], wanted: Sequence[StageName]) -> list[StageName]:
     """Run the wanted stages that are not done, in the order of ``stages``; returns those that ran.
 
-    A stage is done when all its outputs exist and none is older than an output of an earlier stage."""
+    A stage is done when all its outputs exist and none is older than an output of an earlier stage or one of its given files."""
     ran: list[StageName] = []
     newest: float = 0.0
     for stage in stages:
         written: list[float] = [path.stat().st_mtime for path in stage.outputs if path.exists()]
-        done: bool = len(written) == len(stage.outputs) and min(written) >= newest
+        done: bool = len(written) == len(stage.outputs) and min(written) >= max([newest, *(path.stat().st_mtime for path in stage.given)])
         if stage.name in wanted and done:
             print(f"{stage.name}: done before ({stage.outputs[0]})")
         elif stage.name in wanted:
@@ -142,24 +162,49 @@ def check_folder(folder: Path, segment: str, scene: Scene, seed: int) -> None:
         meta: CheckpointMeta = TrainedClip.load(checkpoint, torch.device("cpu")).meta
         if meta.train.seed != seed:
             raise ValueError(f"{checkpoint} was trained with seed {meta.train.seed}, not {seed}: delete the folder or use another one")
-        # The models hold the rasterizer's intrinsics (``room.raster_clip``).
-        if meta.sizes != cameras.sizes or not (
-            np.allclose(meta.world_T_cam, cameras.world_T_cam, atol=1e-3) and np.allclose(meta.K, cameras.K.numpy() + HALF_PIXEL, atol=1e-2)
-        ):
+        if not _trained_on(meta, cameras):
             raise ValueError(f"{checkpoint} was trained on other cameras than {sorted(scene.cameras)} at {cameras.sizes[0]}: delete the folder or use another one")
+
+
+def check_given_room(room: Path, folder: Path, segment: str, scene: Scene) -> None:
+    """Refuse a room from elsewhere that does not fit a scene; the frames and the seed it was made from are free.
+
+    Raises:
+        ValueError: If there is no such checkpoint, if it was trained on other cameras, lenses or image sizes than the scene's, or
+            if the scene folder has a room of its own.
+    """
+    if room.suffix != ".pt" or not room.is_file():
+        raise ValueError(f"{room} is not the checkpoint of a room: give <scene folder>/{ROOM_LAYER}/<segment>.pt, which the stage room writes")
+    own: Path = checkpoint_file(folder, ROOM_LAYER, segment)
+    if own.exists():
+        raise ValueError(f"{folder} has a room of its own: delete {own.parent} or leave out --room")
+    cameras: MultiViewClip = read_cameras(scene.rrd, tuple(sorted(scene.cameras)), (scene.frames[0], scene.frames[0] + 1), scene.max_side).clip
+    if not _trained_on(TrainedClip.load(room, torch.device("cpu")).meta, cameras):
+        raise ValueError(f"{room} was trained on other cameras than {sorted(scene.cameras)} at {cameras.sizes[0]}: a room serves only its own cameras")
+
+
+def _trained_on(meta: CheckpointMeta, cameras: MultiViewClip) -> bool:
+    """Whether a model saw exactly these cameras; it holds the rasterizer's intrinsics (``room.raster_clip``)."""
+    return (
+        meta.sizes == cameras.sizes
+        and np.allclose(meta.world_T_cam, cameras.world_T_cam, atol=1e-3)
+        and np.allclose(meta.K, cameras.K.numpy() + HALF_PIXEL, atol=1e-2)
+    )
 
 
 def main(config: Config) -> None:
     """Run the stages, say who is in the model and who is not, and write the recording to open.
 
     Raises:
-        ValueError: If the folder was made for another scene (``check_folder``).
+        ValueError: If the folder was made for another scene (``check_folder``), or the given room was (``check_given_room``).
     """
     scene, seed = read_scene(config.benchmark, config.data, config.scene)
     folder: Path = config.output_dir / scene.name
     segment: str = RrdReader(scene.rrd).recordings()[0].recording_id
     check_folder(folder, segment, scene, seed)
-    run_stages(scene_stages(scene, seed, folder, segment, config.generated_room), config.stages)
+    if config.room is not None:
+        check_given_room(config.room, folder, segment, scene)
+    run_stages(scene_stages(scene, seed, folder, segment, config.generated_room, config.room, config.refine_room), config.stages)
     if layer_file(folder, MASKS_LAYER, segment).exists():
         with serve_clip(folder, (MASKS_LAYER,)) as local:
             _, doubtful = read_people(local)

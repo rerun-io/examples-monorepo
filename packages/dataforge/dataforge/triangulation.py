@@ -13,6 +13,7 @@ from scipy.spatial.transform import Rotation
 from torch import Tensor
 
 from dataforge.interpolation import interpolate_poses
+from dataforge.projections import calibrated_radius
 
 INLIER_PX: float = 8.0
 """A view supports a point when it reprojects within this many pixels."""
@@ -127,9 +128,7 @@ def project_ego(camera: EgoCamera, times_s: Float64[ndarray, "n"], xyz: Float32[
     """
     transforms: Float64[ndarray, "n 4 4"] = camera_transforms(times_s, camera.times_s, camera.world_T_rig, camera.rig_T_cam)
     local = np.einsum("njk,nkl->njl", xyz.astype(np.float64) - transforms[:, None, :3, 3], transforms[:, :3, :3])
-    width, height = camera.size
-    corners = np.array([[0.0, 0.0], [width - 1.0, 0.0], [0.0, height - 1.0], [width - 1.0, height - 1.0]]).reshape(-1, 1, 2)
-    max_radius = 1.05 * float(np.linalg.norm(cv2.undistortPoints(corners, camera.K, camera.distortion).reshape(-1, 2), axis=1).max())
+    max_radius: float = calibrated_radius(camera.K, camera.distortion, camera.size)
     with np.errstate(divide="ignore", invalid="ignore"):
         normalized = local[..., :2] / local[..., 2:3]
     good = (local[..., 2] > 1e-3) & np.isfinite(normalized).all(-1) & (np.linalg.norm(normalized, axis=-1) <= max_radius)

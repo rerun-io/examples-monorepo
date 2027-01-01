@@ -70,6 +70,40 @@ def test_the_layer_plays_the_people_at_the_frames_of_the_window(tmp_path: Path) 
     np.testing.assert_allclose(middle[1] - middle[0], walked[7] - walked[0], atol=0.01)
 
 
+def test_the_room_and_the_people_lie_alone_beside_the_scene(tmp_path: Path) -> None:
+    from gsplat_rust_renderer.asog_decode import parse_asog
+    from rerun.chunk import RrdReader
+
+    from studiorecon.clip import layer_file
+    from studiorecon.contract import ROOM_SPLATS, checkpoint_file, people_splats_entity, splats_entity
+    from studiorecon.scene import build_scene
+
+    scene = synthetic_scene(frames=8)
+    room, people = room_model(scene), people_model(scene)
+    room.save(tmp_path / "elsewhere" / "room" / "take.pt")
+    people.save(checkpoint_file(tmp_path, "people_w000", "take"))
+    build_scene(tmp_path, "take", 0, (41, 49), tmp_path / "elsewhere" / "room" / "take.pt")
+
+    def cells(entity: str) -> dict[str, list]:
+        found: dict[str, list] = {}
+        for chunk in RrdReader(layer_file(tmp_path, "scene_w000", "take")).stream().filter(content=entity).to_chunks():
+            assert chunk.is_static
+            batch = chunk.to_record_batch()
+            found |= {name: batch.column(name)[0].as_py() for name in batch.schema.names}
+        return found
+
+    still = cells(ROOM_SPLATS)
+    centres = np.array(still["GaussianSplats3D:centers"])
+    means = room.params["means"].numpy()
+    np.testing.assert_allclose(centres, means, atol=1e-5)
+    counts: dict[str, int] = {}
+    for entity in (splats_entity(0), people_splats_entity(0)):
+        clip = cells(entity)
+        assert clip["AnimatedSogSplats3D:frame_origin"] == [41.0]
+        counts[entity] = parse_asog(bytes(clip["AnimatedSogSplats3D:asog"]), "take").manifest.count
+    assert counts[people_splats_entity(0)] == len(people.params["means"]) == counts[splats_entity(0)] - len(means)
+
+
 def test_people_of_another_number_of_frames_are_refused(tmp_path: Path) -> None:
     people_model(synthetic_scene(frames=8)).save(checkpoint_file(tmp_path, "people_w000", "take"))
     with pytest.raises(ValueError, match="8 frames"):

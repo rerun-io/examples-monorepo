@@ -248,7 +248,7 @@ class Assembly101Dataset(DataforgeDataset[Assembly101Config, Assembly101Source])
 
     def default_blueprint(self) -> rrb.Blueprint:
         return blueprints.exoego_blueprint(
-            rrb.Spatial3DView(name="Assembly101", origin="/world", contents=world_contents(), eye_controls=SCENE_EYE),
+            rrb.Spatial3DView(name="Assembly101", origin="/", contents=world_contents(), eye_controls=SCENE_EYE),
             ego_panes=[blueprints.camera_view(f"Ego {cam}", EGO_RIG, cam, contents=pane_contents(EGO_RIG, cam)) for cam in range(4)],
             exo_panes=[blueprints.camera_view(serial, rig, 0, contents=pane_contents(rig, 0)) for rig, serial in enumerate(EXO_SERIALS)],
             instruction=rrb.TextDocumentView(name="Fine actions", origin=schema.actions_path("fine")),
@@ -258,7 +258,7 @@ class Assembly101Dataset(DataforgeDataset[Assembly101Config, Assembly101Source])
         return blueprints.exoego_table_blueprint(
             rrb.Spatial3DView(
                 name="Scene",
-                origin="/world",
+                origin="/",
                 contents=[*world_contents(), *blueprints.video_exclusions(camera_slots())],
                 eye_controls=SCENE_EYE,
             ),

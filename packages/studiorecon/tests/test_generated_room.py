@@ -16,16 +16,24 @@ from viewnext_rerun.client import read_request
 from viewnext_rerun.records import JobStatus, RenderSummary
 
 from studiorecon import generated_room
+from studiorecon.canvas import fit_canvas
 from studiorecon.clip import serve_clip
 from studiorecon.contract import GENERATED_ROOM_LAYER, layer_file
-from studiorecon.generated_room import GeneratedRoom, build_generated_room, read_generated_room, view_request, write_generated_room
-from studiorecon.view_path import CANVAS_WH, VIEWS, CameraPath, camera_loop
+from studiorecon.generated_room import (
+    GeneratedRoom,
+    build_generated_room,
+    read_generated_room,
+    render_views,
+    view_request,
+    write_generated_room,
+)
+from studiorecon.view_path import VIEWS, CameraPath, camera_loop
 from studiorecon.view_poses import FittedCameras
 
 
-def uneven_clip():
+def uneven_clip(size: tuple[int, int] = (1280, 720)):
     """Four cameras at uneven angles, one nearer and higher than the others, one turned a little away from the middle."""
-    clip = synthetic_scene(cameras=1, frames=1, size=(1280, 720), extra=(1.1, 3.0, 3.6)).clip
+    clip = synthetic_scene(cameras=1, frames=1, size=size, extra=(1.1, 3.0, 3.6)).clip
     world_T_cam = clip.world_T_cam.clone()
     world_T_cam[1, :3, 3] += 0.8 * world_T_cam[1, :3, 2]
     yaw, _ = cv2.Rodrigues(np.array([0.0, 0.08, 0.0]))
@@ -51,7 +59,7 @@ def test_the_loop_passes_every_input_camera_closes_and_keeps_away_from_the_other
     distance = np.linalg.norm(path.world_T_cam[:, None, :3, 3] - eyes, axis=2)
     for camera, view in enumerate(distance.argmin(axis=0)):
         np.testing.assert_allclose(path.world_T_cam[view], clip.world_T_cam[camera], atol=1e-5)
-        scale = CANVAS_WH[0] / clip.sizes[camera][0]
+        scale = fit_canvas(clip.sizes[camera]).view_wh[0] / clip.sizes[camera][0]
         assert path.K[view, 0, 0] == pytest.approx(clip.K[camera, 0, 0].item() * scale, abs=1e-3)
     np.testing.assert_allclose(path.world_T_cam[0], path.world_T_cam[-1], atol=1e-9)
     # The cameras stand at 0, 1.1, 3.0 and 3.6 radians: the widest gap is the one from the last to the first.
@@ -87,43 +95,88 @@ def project(K: np.ndarray, world_T_cam: np.ndarray, point: np.ndarray) -> np.nda
     return np.array([u / z, v / z])
 
 
-def test_a_request_names_the_same_pixels_as_the_clip(tmp_path: Path) -> None:
-    clip = uneven_clip()
+@pytest.mark.parametrize(
+    ("size", "aspect", "canvas_wh", "bars"),
+    [
+        ((1280, 720), "16:9", (1376, 768), (0, 0)),
+        ((640, 480), "4:3", (1024, 768), (0, 0)),
+        ((480, 640), "3:4", (768, 1024), (0, 0)),
+        ((600, 600), "1:1", (768, 768), (0, 0)),
+        ((1200, 800), "4:3", (1024, 768), (0, 42)),
+        ((500, 400), "4:3", (1024, 768), (32, 0)),
+    ],
+)
+def test_a_request_names_the_same_pixels_as_the_clip(size: tuple[int, int], aspect: str, canvas_wh: tuple[int, int], bars: tuple[int, int]) -> None:
+    clip = uneven_clip(size)
     path = camera_loop(clip, clip.world_T_cam[:, :3, 3].double().numpy())
     request = view_request(clip, path)
-    assert request.aspect_ratio == "16:9" and [i.name for i in request.cameras.inputs] == list(clip.camera_names)
+    assert request.aspect_ratio == aspect and [i.name for i in request.cameras.inputs] == list(clip.camera_names)
 
-    # ViewNeXt counts pixels from the picture's corner: a point's place in units of the picture's width and height is the same.
+    # ViewNeXt counts pixels from the picture's corner: between the bars, a point's place in units of the sides is the same.
     point = np.array([0.2, -0.1, 1.0])
     first = clip.camera_names.index("rig_03/cam_00")  # where the loop starts
     ours = project(clip.K[first].double().numpy(), clip.world_T_cam[first].double().numpy(), point)
     target, lens = request.cameras.targets.path, request.cameras.inputs[first]
+    assert (target.width, target.height) == (lens.width, lens.height) == canvas_wh
     for K, c2w in ((target.K[0], target.c2w[0]), (lens.K, lens.c2w)):
-        np.testing.assert_allclose(project(np.array(K), np.array(c2w), point) / CANVAS_WH, (ours + 0.5) / clip.sizes[first], atol=1e-6)
+        theirs = (project(np.array(K), np.array(c2w), point) - bars) / fit_canvas(size).view_wh
+        np.testing.assert_allclose(theirs, (ours + 0.5) / size, atol=1e-6)
     photo = cv2.imdecode(np.frombuffer(request.images[1], np.uint8), cv2.IMREAD_COLOR_RGB)
-    assert photo.shape == (CANVAS_WH[1], CANVAS_WH[0], 3)
+    assert photo.shape == (canvas_wh[1], canvas_wh[0], 3)
+    assert not photo[: bars[1]].any() and not photo[:, : bars[0]].any() and photo[bars[1] :, bars[0] :][:50, :50].any()
 
 
-def test_pictures_of_another_shape_are_refused() -> None:
-    clip = synthetic_scene(frames=1, size=(160, 120)).clip
-    with pytest.raises(ValueError, match="16:9"):
-        view_request(clip, camera_loop(clip, clip.world_T_cam[:, :3, 3].double().numpy()))
+@pytest.fixture
+def pixi_calls(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """The commands that would have started ViewNeXt."""
+    calls: list[list[str]] = []
+    monkeypatch.setattr(generated_room.subprocess, "run", lambda command, **_: calls.append(command))
+    return calls
+
+
+def test_viewnext_starts_from_the_checkout_or_from_the_manifest_that_is_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pixi_calls: list[list[str]]
+) -> None:
+    monkeypatch.delenv("VIEWNEXT_MANIFEST", raising=False)
+    render_views(tmp_path / "a", "a hall", 7)
+    other = tmp_path / "pixi.toml"
+    other.touch()
+    monkeypatch.setenv("VIEWNEXT_MANIFEST", str(other))
+    render_views(tmp_path / "a", "a hall", 7)
+    assert [call[call.index("--manifest-path") + 1] for call in pixi_calls] == [str(Path(__file__).parents[3] / "pixi.toml"), str(other)]
+
+
+def test_an_installed_package_says_what_to_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pixi_calls: list[list[str]]) -> None:
+    monkeypatch.delenv("VIEWNEXT_MANIFEST", raising=False)
+    monkeypatch.setattr(generated_room, "CHECKOUT_MANIFEST", tmp_path / "lib" / "pixi.toml")  # what site-packages gives
+    with pytest.raises(FileNotFoundError, match="Set VIEWNEXT_MANIFEST to the path of the pixi.toml"):
+        render_views(tmp_path, "a hall", 7)
+    monkeypatch.setenv("VIEWNEXT_MANIFEST", str(tmp_path / "gone.toml"))
+    with pytest.raises(FileNotFoundError, match="gone.toml is not a file"):
+        render_views(tmp_path, "a hall", 7)
+    assert not pixi_calls
 
 
 @pytest.mark.integration
-def test_the_stage_asks_once_and_keeps_an_answer_only_for_its_own_cameras_and_caption(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    scene = synthetic_scene(size=(160, 90))
+@pytest.mark.parametrize("size", [(160, 90), (180, 120)], ids=["16:9", "3:2-with-bars"])
+def test_the_stage_asks_once_and_keeps_an_answer_only_for_its_own_cameras_and_caption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, size: tuple[int, int]
+) -> None:
+    scene = synthetic_scene(size=size)
     write_scene_folder(tmp_path, scene)
     stands = scene.clip.world_T_cam[:, :3, 3].double().numpy()
     asked: list[tuple[str, int]] = []
     status: list[JobStatus] = ["FAILED", "COMPLETED"]
+    canvas = fit_canvas(size)
 
     def viewnext(request: Path, caption: str, seed: int) -> None:
-        """Every view in its own grey; the first call fails."""
+        """Every view in its own grey between white bars; the first call fails."""
         asked.append((caption, seed))
         count = len(read_request(request).cameras.targets.path.c2w)
-        grey = torch.arange(40, 40 + count, dtype=torch.uint8)[:, None, None, None]
-        encode_h264(grey.expand(count, 3, CANVAS_WH[1], CANVAS_WH[0]).contiguous(), 24.0, request / "video.mp4")
+        frames = torch.full((count, 3, canvas.size_wh[1], canvas.size_wh[0]), 255, dtype=torch.uint8)
+        x0, y0, x1, y1 = canvas.window
+        frames[:, :, y0:y1, x0:x1] = torch.arange(40, 40 + count, dtype=torch.uint8)[:, None, None, None]
+        encode_h264(frames, 24.0, request / "video.mp4")
         summary = RenderSummary("request_0", "photos", "video", "768p", "r", status[len(asked) - 1], 1.0, caption, None, None)
         (request / "summary.json").write_text(to_json(summary))
         if summary.status == "FAILED":
@@ -138,16 +191,19 @@ def test_the_stage_asks_once_and_keeps_an_answer_only_for_its_own_cameras_and_ca
     assert asked == [("a hall", 7)] * 2
     with serve_clip(tmp_path, (GENERATED_ROOM_LAYER,)) as local:
         views = read_generated_room(local)
+    assert views.rgb.shape == (VIEWS, canvas.view_wh[1], canvas.view_wh[0], 3)
     np.testing.assert_allclose(views.rgb[:, 300, 700, 1], np.arange(40, 40 + VIEWS), atol=2)
+    assert views.rgb[0, 8:-8, 8:-8].max() < 50, "no bar in a view"
     np.testing.assert_array_equal(views.people[:, 300, 700], views.rgb[:, 300, 700, 0] > 128)
     np.testing.assert_allclose(views.asked.world_T_cam, camera_loop(scene.clip, stands).world_T_cam, atol=1e-6)
+    np.testing.assert_allclose(views.asked.K, camera_loop(scene.clip, stands).K, atol=1e-3)
     np.testing.assert_allclose(views.fitted.world_T_cam, views.asked.world_T_cam, atol=1e-6)
     assert (views.fitted.points == 0).all(), "a grey view shows nothing that could move its camera"
 
     with pytest.raises(ValueError, match="another caption"):
         build_generated_room(tmp_path, SEGMENT, stands, "a gym", 7)
     other = tmp_path / "other"
-    write_scene_folder(other, synthetic_scene(size=(160, 90), start=0.4))
+    write_scene_folder(other, synthetic_scene(size=size, start=0.4))
     (tmp_path / GENERATED_ROOM_LAYER).rename(other / GENERATED_ROOM_LAYER)
     with pytest.raises(ValueError, match="other input cameras"):
         build_generated_room(other, SEGMENT, stands, "a hall", 7)

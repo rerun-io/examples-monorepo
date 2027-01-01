@@ -59,6 +59,9 @@ class TrainConfig:
     keep the horizon of a ``schedule_steps`` run and training stops at ``steps``. None = ``steps``. Run C (Spark, prior
     on, stride 2, 2026-11-27): 20,000 steps of the 25,000 schedule lose 1.6 % LPIPS held out, a schedule compressed to
     18,000 steps 4.8 % (more than 18,000 steps of the 25,000 schedule, 3.4 %)."""
+    schedule_start: int = 0
+    """Steps of the schedule that an earlier run took, when this one goes on from its model (``train_clip(start=...)``): the learning
+    rate goes on from there. Adam's moments start anew."""
     cameras_per_step: int = 4
     """Cameras rendered per optimizer step (TRiGS ``batch_cameras``); cost per step scales with it."""
     sh_degree: int = 3
@@ -121,8 +124,8 @@ class TrainConfig:
     first, -1 = the last. Capture time of line s: t + sign * readout * (s / S - 0.5) (trigs.capture_timing)."""
 
     def __post_init__(self) -> None:
-        if self.schedule_steps is not None and self.schedule_steps < self.steps:
-            raise ValueError(f"schedule_steps ({self.schedule_steps}) must be at least steps ({self.steps})")
+        if self.horizon < self.schedule_start + self.steps:
+            raise ValueError(f"schedule_steps ({self.schedule_steps}) must be at least schedule_start + steps ({self.schedule_start} + {self.steps})")
         if any(r < 0.0 for r in self.rs_readout_ms):
             raise ValueError(f"rs_readout_ms must be >= 0, got {self.rs_readout_ms}")
         if any(s not in (-1.0, 1.0) for s in self.rs_sign):
@@ -151,6 +154,8 @@ class TrainConfig:
         return TrigsTrainingConfig(
             n_steps=self.steps,
             lr_decay_steps=self.schedule_steps if self.schedule_steps is not None else 0,
+            lr_schedule_total_steps=self.horizon if self.schedule_start else 0,
+            lr_schedule_offset_steps=self.schedule_start,
             fps=fps,
             keyframe_stride=keyframe_step,
             batch_cameras=self.cameras_per_step,
@@ -600,6 +605,7 @@ def train_clip(
     on_step: StepCallback | None = None,
     camera_weights: tuple[float, ...] | None = None,
     camera_shares: tuple[float, ...] | None = None,
+    start: Mapping[str, Tensor] | None = None,
 ) -> TrainedClip:
     """Train TRiGS on the clip's training cameras (every camera not in ``holdout_names``).
 
@@ -612,6 +618,8 @@ def train_clip(
     its pictures are trusted. ``None``: 1 each.
     ``camera_shares`` (optional): one number per clip camera, how often a step draws it relative to the others (they need not
     sum to 1; a held-out camera is never drawn). ``None``: all alike.
+    ``start`` (optional): the parameters of a model of the same ``init`` to go on from (``TrainConfig.schedule_start``); what a
+    camera learned (``cam_gain``, ``cam_bias``) has one row per camera of this ``clip``.
     """
     dev: torch.device = device if device is not None else torch.device("cuda")
     require_fused_ssim()
@@ -632,6 +640,8 @@ def train_clip(
             raise ValueError(f"the prior holds maps of held-out cameras {sorted(clip.camera_names[c] for c in leaked)}")
     torch.manual_seed(config.seed)
     params, sh_degree, scene_extent = init_params(init, config.sh_degree, dev)
+    for name, value in (start or {}).items():
+        params[name] = nn.Parameter(value.detach().to(dev, copy=True), requires_grad=params[name].requires_grad if name in params else True)
     gt_times: dict[int, list[float]] | None = None
     if capture_times is not None:
         if capture_times.shape != (len(clip.camera_names), num_frames):
@@ -654,7 +664,7 @@ def train_clip(
     live: TrainedClip = TrainedClip.from_params(params, meta, dev, trainer=trainer, scalars=writer.rows)
     torch.cuda.reset_peak_memory_stats(dev)
     torch.cuda.synchronize(dev)
-    start: float = time.perf_counter()
+    began: float = time.perf_counter()
     result = trainer.train_from_params(
         params=params,
         sh_degree=sh_degree,
@@ -669,7 +679,7 @@ def train_clip(
         progress_bar=_StepTicks(on_step, live) if on_step is not None else None,
     )
     torch.cuda.synchronize(dev)
-    train_seconds: float = time.perf_counter() - start
+    train_seconds: float = time.perf_counter() - began
     if prior is not None:
         prior.finish()
         writer.rows.update(prior.rows)

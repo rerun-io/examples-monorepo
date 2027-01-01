@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Protocol, TypeAlias, runtime_checkable
 
+import cv2
 import numpy as np
 import rerun as rr
 from jaxtyping import Bool, Float32, Float64, Int64
@@ -77,6 +78,13 @@ class Lens(Protocol):
         ...
 
 
+def calibrated_radius(K: Float64[ndarray, "3 3"], distortion: Float64[ndarray, "c"], size: tuple[int, int]) -> float:
+    """How far off axis (``hypot(x, y) / z``) a lens is calibrated: 5% past its image corners' rays. ``distortion`` is in OpenCV order."""
+    width, height = size
+    corners = np.array([[0.0, 0.0], [width - 1.0, 0.0], [0.0, height - 1.0], [width - 1.0, height - 1.0]]).reshape(-1, 1, 2)
+    return 1.05 * float(np.linalg.norm(cv2.undistortPoints(corners, K, distortion).reshape(-1, 2), axis=1).max())
+
+
 @dataclass(frozen=True, slots=True)
 class BrownConradyLens:
     """Extrinsics-free OpenCV pinhole / Brown-Conrady lens with image-size bounds."""
@@ -87,11 +95,17 @@ class BrownConradyLens:
     """Optional Brown-Conrady rational/tangential/prism/tilt distortion; None for ideal pinhole."""
     size: tuple[int, int]
     """Image ``(width, height)`` in pixels."""
+    max_radius: float | None = None
+    """Points farther off axis than this ``hypot(x, y) / z`` become NaN (``calibrated_radius``): beyond the image
+    corners' rays the polynomial can fold them back into the image. None applies the equations everywhere."""
 
     def project_cam(
         self, points_cam: Float64[ndarray, "n 3"], frame_indices: Int64[ndarray, "n"] | None = None
     ) -> Float32[ndarray, "n 2"]:
-        return _clip_pixels_f32(project_brown_conrady(points_cam, self.K, self.distortion), self.size)
+        pixels: Float32[ndarray, "n 2"] = _clip_pixels_f32(project_brown_conrady(points_cam, self.K, self.distortion), self.size)
+        if self.max_radius is not None:
+            pixels[np.hypot(points_cam[:, 0], points_cam[:, 1]) > self.max_radius * points_cam[:, 2]] = np.nan
+        return pixels
 
 
 @dataclass(frozen=True, slots=True)

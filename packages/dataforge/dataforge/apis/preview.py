@@ -74,7 +74,7 @@ def main(config: Config) -> None:
         )
     }
     registered: set[Path] = {Path(unquote(urlparse(url).path)).resolve() for urls in table["rerun_storage_urls"].to_pylist() for url in urls}
-    segments: list[str] = [path.name for path in select_recordings([Path(s) for s in sorted(spans)], dataset_config.name, dataset_config.sequences)]
+    segments: list[str] = [path.name for path in select_recordings([Path(s) for s in sorted(spans)], dataset_config.recording_prefix, dataset_config.sequences)]
     output: Path = paths.output_root() / preview.PREVIEW_LAYER
     camera: preview.PreviewCamera | None = preview.pane_camera(card)
 

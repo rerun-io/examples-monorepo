@@ -1,4 +1,4 @@
-"""The path of the generated views: one closed loop of cameras through the input cameras, for ViewNeXt's 16:9 picture."""
+"""The path of the generated views: one closed loop of cameras through the input cameras."""
 
 from dataclasses import dataclass
 
@@ -7,15 +7,14 @@ import torch
 from dataforge.interpolation import interpolate_positions, slerp
 from jaxtyping import Float64, Int64
 from numpy import ndarray
-from open4dgs.catalog_clip import MultiViewClip, scale_intrinsics
+from open4dgs.catalog_clip import MultiViewClip
 from open4dgs.evaluate import cameras_up, look_at
 from scipy.ndimage import gaussian_filter1d, minimum_filter1d
 from scipy.spatial.transform import Rotation
 
+from studiorecon.canvas import Canvas, fit_canvas
 from studiorecon.clip import rig_focus
 
-CANVAS_WH: tuple[int, int] = (1376, 768)
-"""ViewNeXt's 16:9 picture. Photos and cameras are scaled to it before they are sent, so it neither crops nor scales."""
 VIEWS: int = 145
 """Views on the loop, the closing one included: the longest video of ViewNeXt."""
 CLEARANCE_M: float = 1.0
@@ -35,7 +34,7 @@ class CameraPath:
     world_T_cam: Float64[ndarray, "n 4 4"]
     """OpenCV axes, metres."""
     K: Float64[ndarray, "n 3 3"]
-    """For pictures of ``CANVAS_WH``, pixel centres at integers."""
+    """For views (``canvas.Canvas.view_wh``), pixel centres at integers."""
 
 
 def camera_loop(clip: MultiViewClip, stands: Float64[ndarray, "m 3"]) -> CameraPath:
@@ -105,4 +104,5 @@ def camera_loop(clip: MultiViewClip, stands: Float64[ndarray, "m 3"]) -> CameraP
     own: Float64[ndarray, "k 3 3"] = np.swapaxes(world_T_cam[at, :3, :3], 1, 2) @ poses[ring, :3, :3]
     world_T_cam[:, :3, :3] = world_T_cam[:, :3, :3] @ slerp(stamps, Rotation.from_matrix(own), times)
     K: Float64[ndarray, "n 3 3"] = interpolate_positions(stamps, clip.K.numpy()[ring], times, np.inf)
-    return CameraPath(world_T_cam, np.stack([scale_intrinsics(k, clip.sizes[0], CANVAS_WH) for k in K]))
+    canvas: Canvas = fit_canvas(clip.sizes[0])
+    return CameraPath(world_T_cam, np.stack([canvas.view_from_photo(k) for k in K]))
