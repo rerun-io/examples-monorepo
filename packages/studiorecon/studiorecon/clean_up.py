@@ -25,7 +25,7 @@ from simplecv.camera_parameters import Extrinsics, Intrinsics, PinholeParameters
 from simplecv.gpu_memory import free_gpu
 from torch import Tensor
 
-from studiorecon.clip import HALF_PIXEL
+from studiorecon.clip import HALF_PIXEL, NEAR_M
 
 ARTIFIXER: tuple[str, str] = ("nvidia/ArtiFixer", "f96352ad72c84a628d5844b6543e94ae8c4479b3")
 """Hub repository and commit of the model's weights."""
@@ -222,7 +222,7 @@ def clean_view(
     path: tuple[Tensor, Tensor] = path_to_camera(torch.stack([references.K[nearest], K]), torch.stack([references.world_T_cam[nearest], world_T_cam]))
     lenses, poses = path
     cameras = camera_config(poses, lenses + torch.from_numpy(HALF_PIXEL).float(), references.sizes[:1] * PATH_VIEWS, room.params["means"].device)
-    renders: list[list[Tensor]] = [[part.cpu() for part in room.render(cameras, view, 0)] for view in range(PATH_VIEWS)]
+    renders: list[list[Tensor]] = [[part.cpu() for part in room.render(cameras, view, 0, near_m=NEAR_M)] for view in range(PATH_VIEWS)]
     pictures: UInt8[Tensor, "views h w 3"] = torch.stack([(rgb * 255.0).round().to(torch.uint8) for rgb, _ in renders])
     opacity: Float32[Tensor, "views h w"] = torch.stack([alpha[..., 0] for _, alpha in renders])
     return clean_pictures(pictures, opacity, lenses, poses, references, caption)[-1]

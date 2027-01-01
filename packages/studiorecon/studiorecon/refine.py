@@ -22,7 +22,7 @@ from simplecv.run_record import RunStart, write_run_record
 from torch import Tensor
 
 from studiorecon.clean_up import clean_pictures
-from studiorecon.clip import HALF_PIXEL
+from studiorecon.clip import HALF_PIXEL, NEAR_M
 from studiorecon.contract import PRED_ROOT, REFINED_ROOM_LAYER
 from studiorecon.generated_room import VIEW_TIMELINE, log_pictures, read_pictures
 from studiorecon.view_path import CameraPath
@@ -43,8 +43,9 @@ class RefineConfig:
     """How far the camera goes up and down, as a part of the loop's radius."""
     waves: int = 4
     """How often it does so on the way around. The paper does not say."""
-    weight: float = 0.14
-    """Weight of a cleaned view: 0.7 where a real picture weighs 5 and a generated view 3 to 1 (``room.ViewsConfig``)."""
+    weight: float = 0.7
+    """Weight of a cleaned view, the paper's number. Its real pictures weigh 3 to 5 and ours 1 (``room.ViewsConfig``), so the same share
+    would be 0.14; 0.7 scored better at three left-out input cameras."""
 
 
 def refine_path(loop: CameraPath, world_T_cam: Float64[ndarray, "c 4 4"], config: RefineConfig) -> CameraPath:
@@ -80,7 +81,7 @@ def clean_path(room: TrainedClip, path: CameraPath, references: MultiViewClip, c
     lenses, poses = torch.from_numpy(path.K).float(), torch.from_numpy(path.world_T_cam).float()
     cameras = camera_config(poses, lenses + torch.from_numpy(HALF_PIXEL).float(), references.sizes[:1] * len(lenses), room.params["means"].device)
     renders: list[tuple[Tensor, Tensor]] = [
-        ((rgb * 255.0).round().to(torch.uint8).cpu(), alpha[..., 0].cpu()) for rgb, alpha in (room.render(cameras, view, 0) for view in range(len(lenses)))
+        ((rgb * 255.0).round().to(torch.uint8).cpu(), alpha[..., 0].cpu()) for rgb, alpha in (room.render(cameras, view, 0, near_m=NEAR_M) for view in range(len(lenses)))
     ]
     return clean_pictures(torch.stack([rgb for rgb, _ in renders]), torch.stack([alpha for _, alpha in renders]), lenses, poses, references, caption).numpy()
 

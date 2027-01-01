@@ -35,7 +35,7 @@ from simplecv.catalog_layers import LocalSegment
 from torch import Tensor
 from torchvision.models.optical_flow import Raft_Large_Weights, raft_large
 
-from studiorecon.clip import CameraFrames, Scene, check_clip, raster_clip, read_cameras, rig_focus, serve_clip, write_clip
+from studiorecon.clip import NEAR_M, CameraFrames, Scene, check_clip, raster_clip, read_cameras, rig_focus, serve_clip, write_clip
 from studiorecon.contract import CLIP_LAYER, Method, Region, Report, Score, layer_file
 from studiorecon.masks import MASKS_LAYER, ClipPeople, read_people_masks, write_people_masks
 
@@ -276,11 +276,11 @@ def score_scene(
             room = clean_room(name, clip.K[camera], clip.world_T_cam[camera]).to(device).float() / 255.0
 
         # The people alone in every frame: they go over the clean room, and their opacity is the drawn mask.
-        figures: list[tuple[Tensor, Tensor]] = [] if models is None else [models[1].render(cameras, camera, frame) for frame in range(frames)]
+        figures: list[tuple[Tensor, Tensor]] = [] if models is None else [models[1].render(cameras, camera, frame, near_m=NEAR_M) for frame in range(frames)]
 
         def pictures(frame: int, camera: int = camera, nearest: int = nearest, room: Tensor | None = room, figures: list[tuple[Tensor, Tensor]] = figures) -> Float32[Tensor, "methods h w 3"]:
             near: Float32[Tensor, "h w 3"] = clip.frames[nearest][frame].to(device).float() / 255.0
-            drawn: list[Tensor] = [] if models is None else [models[0].render(cameras, camera, frame)[0]]
+            drawn: list[Tensor] = [] if models is None else [models[0].render(cameras, camera, frame, near_m=NEAR_M)[0]]
             if room is not None:
                 rgb, opacity = figures[frame]
                 drawn.append(rgb + (1.0 - opacity) * room)

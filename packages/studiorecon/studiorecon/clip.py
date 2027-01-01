@@ -41,6 +41,9 @@ from studiorecon.contract import CLIP_LAYER, layer_file
 
 DATASET: str = "studiorecon"
 """Dataset of the private catalog that serves a clip and its layers to a stage."""
+NEAR_M: float = 0.3
+"""Nothing nearer to a camera is drawn: its housing and the head of its stand. The other cameras see them, so they are in the
+model, and a picture from inside them is black."""
 DECODE_CHUNK: int = 16
 """Frames per camera and decoder call."""
 HALF_PIXEL: Float64[ndarray, "3 3"] = np.array([[0.0, 0.0, 0.5], [0.0, 0.0, 0.5], [0.0, 0.0, 0.0]])
