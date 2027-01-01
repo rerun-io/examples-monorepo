@@ -243,3 +243,25 @@ def test_sorted_codebook_matches_upstream(seed: int) -> None:
     got_cb, got_idx = sorted_codebook1d(x)
     np.testing.assert_array_equal(got_cb, want_cb)
     np.testing.assert_array_equal(got_idx, want_idx)
+
+
+def test_moving_rows_with_one_duration_keep_it() -> None:
+    """The encoder divides by the range of the moving rows' durations, which is zero here; the codes were undefined."""
+    from open4dgs.asog import AsogSettings, decode_asog, encode_asog
+
+    src = synthetic_params()
+    src["log_durations"][:] = float(np.log(0.3))
+    with np.errstate(all="raise"):
+        data, _ = encode_asog(src, FPS, NUM_FRAMES, AsogSettings())
+    decoded, _ = decode_asog(data, torch.device("cpu"))
+    moving = decoded["is_static"].reshape(-1) < 0.5
+    np.testing.assert_allclose(decoded["log_durations"].reshape(-1)[moving].exp().numpy(), 0.3, rtol=1e-4)
+
+
+def test_a_clip_in_which_nothing_moves_is_refused() -> None:
+    from open4dgs.asog import AsogSettings, encode_asog
+
+    src = synthetic_params()
+    src["is_static"][:] = 1.0
+    with pytest.raises(ValueError, match="moving"):
+        encode_asog(src, FPS, NUM_FRAMES, AsogSettings())

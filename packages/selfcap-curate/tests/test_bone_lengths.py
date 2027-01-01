@@ -1,8 +1,7 @@
 """Bone-length gate: a joint that stretches its bones far from the session's median length is dropped."""
 
 import numpy as np
-
-from selfcap_curate.keypoints import drop_bone_outliers
+from dataforge.temporal_keypoints import drop_bone_outliers
 
 REST = {5: (-0.2, 1.4, 0.0), 6: (0.2, 1.4, 0.0), 7: (-0.25, 1.1, 0.0), 8: (0.25, 1.1, 0.0), 9: (-0.25, 0.85, 0.05), 10: (0.25, 0.85, 0.05),
         11: (-0.12, 0.9, 0.0), 12: (0.12, 0.9, 0.0), 13: (-0.12, 0.5, 0.0), 14: (0.12, 0.5, 0.0), 15: (-0.12, 0.1, 0.0), 16: (0.12, 0.1, 0.0),

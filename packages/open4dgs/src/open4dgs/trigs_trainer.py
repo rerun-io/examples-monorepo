@@ -39,6 +39,7 @@ Two exact fixes found by profiling ride along: the batched cameras' render is un
 backpropagates into a zero tensor of the whole batch) and the row gather is ``index_select`` (``_slice_rowwise_params``).
 """
 
+import random
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, NamedTuple
@@ -254,6 +255,9 @@ class SharedTimeGroup:
 
         ssim: Tensor = fused_ssim_per_image(pred_l, gt_l, padding="valid")
         rgb: Tensor = l1 * (1.0 - config.ssim_lambda) + (1.0 - ssim) * config.ssim_lambda
+        if trainer.camera_weights is not None:
+            picture_weight: Tensor = trainer._const_tensor(tuple(trainer.camera_weights[c] for c in cams), colors.device, colors.dtype)
+            rgb, alpha_out, alpha_mask = rgb * picture_weight, alpha_out * picture_weight, alpha_mask * picture_weight
         cam_loss: Tensor = config.lambda_render * rgb + config.lambda_alpha_outside_mask * alpha_out + config.lambda_alpha_mask * alpha_mask
         if hook_loss is not None:
             cam_loss = cam_loss + hook_loss
@@ -378,8 +382,11 @@ class Open4dgsTrainer(TrigsTrainer):
         fused_loss: bool = False,
         fused_deform: bool = False,
         fused_regularisers: bool = False,
+        camera_weights: tuple[float, ...] | None = None,
+        camera_shares: tuple[float, ...] | None = None,
         **kwargs: object,
     ) -> None:
+        """``camera_weights`` and ``camera_shares``: see ``train_clip``."""
         super().__init__(*args, **kwargs)  # pyrefly: ignore[bad-argument-type]
         if pixel_stride not in (1, STRIDE):
             raise ValueError(f"pixel_stride must be 1 or {STRIDE}, got {pixel_stride}")
@@ -400,6 +407,8 @@ class Open4dgsTrainer(TrigsTrainer):
         # (the step's distinct cameras, 1-8) a dynamic dimension at its first change instead of one graph per count.
         self._compiled_batch_terms = torch.compile(masked_composite_terms, dynamic=None) if fused_loss else None
         self.stride_state: StrideState = StrideState()
+        self.camera_weights: tuple[float, ...] | None = camera_weights
+        self.camera_shares: tuple[float, ...] | None = camera_shares
         self._strided_of: CameraConfig | None = None
         self._strided: dict[tuple[int, int], CameraConfig] = {}
         self._const_cache: dict[tuple[object, str, torch.dtype], Tensor] = {}
@@ -575,6 +584,26 @@ class Open4dgsTrainer(TrigsTrainer):
         cam_idx: int,
         config: TrigsTrainingConfig,
     ) -> tuple[Tensor, Tensor, Tensor]:
+        """The camera's loss terms times its weight."""
+        rgb, alpha_out, alpha_mask = self._unweighted_losses(
+            params, render_colors, render_alphas, gt_rgb, gt_alphas_per_frame, frame_idx, cam_idx, config
+        )
+        if self.camera_weights is None:
+            return rgb, alpha_out, alpha_mask
+        weight: float = self.camera_weights[cam_idx]
+        return rgb * weight, alpha_out * weight, alpha_mask * weight
+
+    def _unweighted_losses(
+        self,
+        params: nn.ParameterDict,
+        render_colors: Tensor,
+        render_alphas: Tensor,
+        gt_rgb: Tensor,
+        gt_alphas_per_frame: dict[int, list[Tensor]] | None,
+        frame_idx: int,
+        cam_idx: int,
+        config: TrigsTrainingConfig,
+    ) -> tuple[Tensor, Tensor, Tensor]:
         """Lever 6: the fused masked-composite loss when the configuration is the one it reproduces, else TRiGS's."""
         compiled_terms = self._compiled_terms
         if compiled_terms is None or gt_alphas_per_frame is None or not self.fused_loss_reproduces(params, config):
@@ -626,7 +655,13 @@ class Open4dgsTrainer(TrigsTrainer):
         config: TrigsTrainingConfig,
         step: int,
     ) -> SharedTimeGroup | None:
-        """Levers 2 + 3: a ``SharedTimeGroup`` when the step's cameras share one time, else None (per-camera path)."""
+        """Levers 2 + 3: a ``SharedTimeGroup`` when the step's cameras share one time, else None (per-camera path).
+
+        TRiGS draws the step's cameras evenly and has no other place to choose them: with ``camera_shares`` they are drawn
+        again here, into the list that the train loop goes on with."""
+        if self.camera_shares is not None:
+            assert isinstance(cam_group, list)
+            cam_group[:] = random.choices(range(len(self.camera_shares)), weights=self.camera_shares, k=len(cam_group))
         if len(cam_group) < 2 or offset_active or config.rs_enabled():
             return None
         default_t = float(frame_idx) / max(config.fps, 1e-6)

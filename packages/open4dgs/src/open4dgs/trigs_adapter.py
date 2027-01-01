@@ -68,8 +68,15 @@ class TrainConfig:
     """Alpha outside the person mask pushed to 0."""
     lambda_alpha_mask: float = 0.5
     """Alpha-to-mask BCE."""
+    outside_mask: Literal["black", "ignore"] = "black"
+    """What pixels outside the mask must show: ``black`` (a person matted onto black) or nothing in particular
+    (``ignore``: they add no colour loss, as for the holes of a room's picture, but an SSIM window across the mask's edge
+    still reads them up to 10 rendered pixels away, 20 of the image with ``pixel_stride=2``; set both alpha weights to 0
+    with it)."""
     relocate_start_step: int = 1000
     """First step of MCMC relocation (TRiGS default 1000)."""
+    lr_means: float = 1.6e-4
+    """Start learning rate of the centres, times the scene extent (TRiGS default); lower it when the init lies on the surface."""
     seed: int = 0
     """Trainer seed (camera/frame sampling)."""
     log_every: int = 25
@@ -148,11 +155,12 @@ class TrainConfig:
             batch_cameras=self.cameras_per_step,
             ssim_lambda=self.ssim_lambda,
             masked_rgb_loss=True,
-            masked_rgb_composite=True,
+            masked_rgb_composite=self.outside_mask == "black",
             masked_rgb_bg_color=(0.0, 0.0, 0.0),
             lambda_alpha_outside_mask=self.lambda_alpha_outside_mask,
             lambda_alpha_mask=self.lambda_alpha_mask,
             relocate_start_iter=self.relocate_start_step,
+            lr_means=self.lr_means,
             holdout_views=holdout_positions,
             train_seed=self.seed,
             tb_log_every=self.log_every,
@@ -483,9 +491,12 @@ def capture_times_per_frame(times_s: Float64[ndarray, "cams frames"]) -> dict[in
 
 def init_params(init: InitCloud, sh_degree: int, device: torch.device) -> tuple[nn.ParameterDict, int, float]:
     """TRiGS canonical parameters from the init cloud: (params, sh_degree, scene_extent)."""
-    return build_canonical_from_npz(
+    params, degree, scene_extent = build_canonical_from_npz(
         init.to_trigs_mapping(), fps=init.fps, keyframe_stride=init.keyframe_step, max_sh_degree=sh_degree, device=str(device)
     )
+    if init.scales is not None:  # the builder keeps the rows' order and count
+        params["scales"].data[:] = torch.from_numpy(init.scales).to(device).log()
+    return params, degree, scene_extent
 
 
 RESIDENT_FREE_FRACTION: float = 0.5
@@ -586,6 +597,8 @@ def train_clip(
     prior: MonoPriorLoss | None = None,
     capture_times: Float64[ndarray, "cams frames"] | None = None,
     on_step: StepCallback | None = None,
+    camera_weights: tuple[float, ...] | None = None,
+    camera_shares: tuple[float, ...] | None = None,
 ) -> TrainedClip:
     """Train TRiGS on the clip's training cameras (every camera not in ``holdout_names``).
 
@@ -594,15 +607,24 @@ def train_clip(
     ``capture_times`` (optional): each clip camera's own frame times (seconds, clip order), given to the trainer as
     ``gt_times_per_frame`` instead of frame / fps.
     ``on_step`` (optional): progress, previews and Stop (``StepCallback``).
+    ``camera_weights`` (optional): one factor per clip camera on its picture losses (colour and alpha, not ``prior``): how far
+    its pictures are trusted. ``None``: 1 each.
+    ``camera_shares`` (optional): one number per clip camera, how often a step draws it relative to the others (they need not
+    sum to 1; a held-out camera is never drawn). ``None``: all alike.
     """
     dev: torch.device = device if device is not None else torch.device("cuda")
     require_fused_ssim()
     num_frames: int = int(clip.frame_indices.shape[0])
     if len(masks) != len(clip.camera_names) or any(m.shape[0] != num_frames for m in masks):
         raise ValueError("masks must be one (frames, h, w) tensor per clip camera")
+    for name, values in (("camera_weights", camera_weights), ("camera_shares", camera_shares)):
+        if values is not None and len(values) != len(clip.camera_names):
+            raise ValueError(f"{name} has {len(values)} values for {len(clip.camera_names)} cameras")
     gt_images, gt_alphas, holdout_positions = trainer_frames(
         clip, masks, holdout_names, resident_device(clip, masks, holdout_names, dev) if config.resident_frames else None
     )
+    if camera_shares is not None:
+        camera_shares = tuple(0.0 if c in holdout_positions else share for c, share in enumerate(camera_shares))
     if prior is not None:
         leaked: set[int] = set(prior.positions) & set(holdout_positions)
         if leaked:
@@ -623,6 +645,8 @@ def train_clip(
         fused_loss=config.fused_loss,
         fused_deform=config.fused_deform,
         fused_regularisers=config.fused_regularisers,
+        camera_weights=camera_weights,
+        camera_shares=camera_shares,
     )
     trainer.camera_loss_hook = prior
     # The model as it trains: TRiGS updates ``params`` in place; the returned clip replaces them with the result's.

@@ -9,7 +9,6 @@ from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 from unittest.mock import patch
 
@@ -279,20 +278,16 @@ def adapt_fast(app: Any, models: Path, memory: MemoryManager, route: Route, *, p
     install_fast_postprocess(app)
 
 
-def main() -> None:
-    import torch
-    import uvicorn
+def data_dir() -> Path:
+    return Path(os.environ.get("VIEWNEXT_DATA") or "data/outputs").resolve()
 
+
+def load_renderer(config: ServeConfig) -> tuple[Any, MemoryManager]:
+    """The Space's app with the render model on `config.route`. The caption models load on the first prompt that is not in its cache."""
     disable_huge_pages()
     models: Path = models_dir().resolve()
-    data: Path = Path(os.environ.get("VIEWNEXT_DATA") or "data/outputs").resolve()
-    port: int = int(os.environ.get("VIEWNEXT_PORT", DEFAULT_PORT))
     os.environ.setdefault("H3_ROOT", str(models / "MiniMax-H3"))
-    os.environ.setdefault("DEMO_DATA", str(data))
-    started: float = time.time()
-    config: ServeConfig = ServeConfig.from_env(os.environ, torch.cuda.get_device_properties(0).total_memory, torch.cuda.get_device_capability(0))
-    # Before the models load, so that a mistake in the folder shows at once.
-    local_examples: list[BaseRoute] = example_routes(config.examples, space_dir() / "studio" / "templates") if config.examples else []
+    os.environ.setdefault("DEMO_DATA", str(data_dir()))
     without_safety_checker(sys.modules)
     # The fast route is measured pixel-exact with the SDPA kernel only; the other routes keep upstream's.
     attention: str = install_sdpa() if config.route in FAST_ROUTES else UPSTREAM_ATTENTION
@@ -301,7 +296,7 @@ def main() -> None:
         load_h3_on("cuda")
     else:
         install_placement(config.route, config.offload_budget_bytes)
-    app: ModuleType = load_space_app(space_dir(), models)
+    app: Any = load_space_app(space_dir(), models)
     memory: MemoryManager = MemoryManager(gpu_available_bytes=discrete_gpu_probe())
     if config.route == "bf16-resident":
         adapt_resident(app, models, memory)
@@ -309,6 +304,19 @@ def main() -> None:
         adapt_offload(app, models, memory)
     else:
         adapt_fast(app, models, memory, config.route, preload_caption=config.preload_caption)
+    return app, memory
+
+
+def main() -> None:
+    import torch
+    import uvicorn
+
+    port: int = int(os.environ.get("VIEWNEXT_PORT", DEFAULT_PORT))
+    started: float = time.time()
+    config: ServeConfig = ServeConfig.from_env(os.environ, torch.cuda.get_device_properties(0).total_memory, torch.cuda.get_device_capability(0))
+    # Before the models load, so that a mistake in the folder shows at once.
+    local_examples: list[BaseRoute] = example_routes(config.examples, space_dir() / "studio" / "templates") if config.examples else []
+    app, memory = load_renderer(config)
     install_geometry(app, memory, config.geometry, parked=config.route != "bf16-resident")
     localize(app.app, device=local_device(torch.cuda.get_device_name(0), config.route))
     app.app.router.routes[:0] = [*local_examples, smooth_seam_route()]

@@ -33,7 +33,7 @@ from typing import Any, cast
 import numpy as np
 import torch
 import torch.nn.functional as F
-from jaxtyping import Bool, Float32, UInt8
+from jaxtyping import Bool, Float32, Float64, UInt8
 from torch import Tensor
 from torchmetrics.functional.image import structural_similarity_index_measure
 from torchmetrics.image.lpip import LearnedPerceptualImagePatchSimilarity
@@ -209,6 +209,27 @@ class Metrics:
         return score_frame(camera, frame_index, render, alpha, gt, mask, self.lpips)
 
 
+@dataclass(frozen=True, slots=True)
+class PairScores:
+    """Scores of a batch of image pairs, on the images' device."""
+
+    psnr: Float64[Tensor, " n"]
+    """dB; inf where the pictures are equal."""
+    ssim: Float64[Tensor, " n"]
+    lpips: Float64[Tensor, " n"]
+
+
+@ieee_fp32()
+def score_pairs(metrics: Metrics, pred: Float32[Tensor, "n h w 3"], target: Float32[Tensor, "n h w 3"]) -> PairScores:
+    """``psnr``, ``ssim`` and ``Metrics.lpips`` of each image pair of a batch, images in [0, 1] (full float32)."""
+    with torch.no_grad():
+        return PairScores(
+            psnr=_psnr_from_mse(((pred - target) ** 2).mean(dim=(1, 2, 3))),
+            ssim=_batch_ssim(pred, target).double(),
+            lpips=_batch_lpips(metrics, pred, target).double(),
+        )
+
+
 def mean_metrics(rows: list[FrameMetrics]) -> dict[str, float]:
     """Mean of each metric over finite values."""
     out: dict[str, float] = {}
@@ -297,11 +318,12 @@ def _score_batch(
     for kind, (render, alpha) in renders.items():
         drawn: Tensor = alpha > MASK_THRESHOLD
         fg_mse: Tensor = (((render - gt) ** 2) * person[..., None]).sum(dim=(1, 2, 3)) / (count * 3)
+        full: PairScores = score_pairs(metrics, render, gt_c)
         values: dict[str, Tensor] = {
             "fg_psnr": _psnr_from_mse(fg_mse),
-            "full_psnr": _psnr_from_mse(((render - gt_c) ** 2).mean(dim=(1, 2, 3))),
-            "full_ssim": _batch_ssim(render, gt_c).double(),
-            "full_lpips": _batch_lpips(metrics, render, gt_c).double(),
+            "full_psnr": full.psnr,
+            "full_ssim": full.ssim,
+            "full_lpips": full.lpips,
             "alpha_iou": (drawn & person).sum(dim=(1, 2)).double() / (drawn | person).sum(dim=(1, 2)).double(),
         }
         out[kind] = {name: torch.where(present, value, torch.full_like(value, math.nan)) for name, value in values.items()}
@@ -322,17 +344,13 @@ def _score_batch(
             preds += [raw, raw * crop_mask]
         pred_all: Tensor = torch.cat(preds)
         target_all: Tensor = target.repeat(len(preds), 1, 1, 1)
-        scores: dict[str, Tensor] = {
-            "psnr": _psnr_from_mse(((pred_all - target_all) ** 2).mean(dim=(1, 2, 3))),
-            "ssim": _batch_ssim(pred_all, target_all).double(),
-            "lpips": _batch_lpips(metrics, pred_all, target_all).double(),
-        }
+        crops: PairScores = score_pairs(metrics, pred_all, target_all)
         index: Tensor = torch.tensor(frames, device=device)
         k: int = len(frames)
         for s, kind in enumerate(kinds):
             for v, variant in enumerate(("crop_raw", "crop_masked")):
                 start: int = (2 * s + v) * k
-                for metric, value in scores.items():
+                for metric, value in (("psnr", crops.psnr), ("ssim", crops.ssim), ("lpips", crops.lpips)):
                     out[kind][f"{variant}_{metric}"][index] = value[start : start + k]
     return out
 
@@ -438,17 +456,19 @@ def look_at(eye: Float32[Tensor, "3"], target: Float32[Tensor, "3"], up: Float32
     return pose
 
 
-def orbit_poses(world_T_cam: Float32[Tensor, "c 4 4"], centre: Float32[Tensor, "3"], num_views: int) -> Float32[Tensor, "n 4 4"]:
-    """One turn of cameras around ``centre`` at the cameras' mean distance (in the ground plane) and mean height.
+def cameras_up(world_T_cam: Float32[Tensor, "c 4 4"]) -> Float32[Tensor, "3"]:
+    """Unit world up of a camera rig: the direction orthogonal to the camera x axes (level cameras), signed like the mean camera up.
 
-    Up is the direction orthogonal to the camera x axes (level cameras), signed like the mean camera up.
+    Exact for cameras without roll, robust to an asymmetric rig. The x axes must not all be parallel.
     """
-    # Camera x axes are horizontal when the cameras have no roll: up is the direction most orthogonal to all of them,
-    # signed to agree with the mean camera up (-y). Exact for level cameras, robust to an asymmetric rig.
     rights: Tensor = world_T_cam[:, :3, 0].double()
     up: Tensor = torch.linalg.svd(rights.T @ rights).U[:, -1].float()
-    if float(up @ -world_T_cam[:, :3, 1].mean(dim=0)) < 0.0:
-        up = -up
+    return -up if float(up @ -world_T_cam[:, :3, 1].mean(dim=0)) < 0.0 else up
+
+
+def orbit_poses(world_T_cam: Float32[Tensor, "c 4 4"], centre: Float32[Tensor, "3"], num_views: int) -> Float32[Tensor, "n 4 4"]:
+    """One turn of cameras around ``centre`` at the cameras' mean distance (in the ground plane) and mean height."""
+    up: Tensor = cameras_up(world_T_cam)
     offsets: Tensor = world_T_cam[:, :3, 3] - centre
     height: float = float((offsets @ up).mean())
     planar: Tensor = offsets - (offsets @ up)[:, None] * up

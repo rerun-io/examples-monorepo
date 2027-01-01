@@ -89,6 +89,7 @@ def moge_lift_init(
     carve_below: float = 0.3,
     occlusion_margin_m: float = 0.15,
     fit_scope: Literal["camera", "keyframe"] = "camera",
+    min_pairs: int = 0,
     seed: int = 0,
     device: torch.device | None = None,
 ) -> tuple[InitCloud, dict[str, list[tuple[float, float, int]]]]:
@@ -97,6 +98,9 @@ def moge_lift_init(
     single keyframe's slope is ill-conditioned), ``keyframe`` the per-keyframe one. A point is carved when it lands on
     background in another training camera, unless that camera's aligned depth there is nearer by ``occlusion_margin_m``
     (an occluder such as the table: the visual hull alone removes legs hidden in one view).
+
+    A camera with fewer than ``min_pairs`` joints on valid depth over all keyframes has no trustworthy fit: it gives no
+    points and carves none. When no camera has them, the cloud has no rows.
 
     ``depths[name]`` is the camera's (frames, h, w) MoGe-2 z-depth on the clip grid (0 = invalid);
     ``joints_per_camera[c, f]`` are the joints at camera ``c``'s own time of frame ``f``.
@@ -132,6 +136,7 @@ def moge_lift_init(
             fits[clip.camera_names[cam]].append((local[0], local[1], len(pairs[(cam, frame)][0])))
             affine[(cam, frame)] = pooled if fit_scope == "camera" else local
         fits[clip.camera_names[cam]].append((pooled[0], pooled[1], -1))
+    cams = [cam for cam in cams if sum(len(pairs[(cam, f)][0]) for f in keyframes) >= min_pairs]
     # Pass 2: unproject, carve (occlusion-aware), colour, velocity.
     for frame in keyframes:
         before, after = max(frame - 1, 0), min(frame + 1, num_frames - 1)
@@ -175,14 +180,15 @@ def moge_lift_init(
             rows_v.append(velocity_j[nearest])
             rows_c.append(colors)
             rows_f.append(torch.full((len(world),), frame, dtype=torch.int64))
-    positions: Tensor = torch.cat(rows_p)
-    frames_all: Tensor = torch.cat(rows_f)
+    empty: Tensor = torch.zeros((0, 3), device=dev)
+    positions: Tensor = torch.cat([empty, *rows_p])
+    frames_all: Tensor = torch.cat([torch.zeros(0, dtype=torch.int64), *rows_f])
     n: int = len(frames_all)
     frame_end: int = num_frames - 1
     cloud = InitCloud(
         positions=positions.cpu().numpy().astype(np.float32),
-        velocities=torch.cat(rows_v).cpu().numpy().astype(np.float32),
-        colors=torch.cat(rows_c).clamp(0, 1).cpu().numpy().astype(np.float32),
+        velocities=torch.cat([empty, *rows_v]).cpu().numpy().astype(np.float32),
+        colors=torch.cat([empty, *rows_c]).clamp(0, 1).cpu().numpy().astype(np.float32),
         times=(frames_all.numpy().astype(np.float32) / np.float32(max(frame_end, 1)))[:, None],
         frames=frames_all.numpy().astype(np.int32),
         frame_start=0,
