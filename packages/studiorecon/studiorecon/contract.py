@@ -14,12 +14,16 @@ ROOM_LAYER: str = "room"
 """Plates, their depth and normals; the trained room beside it as a checkpoint."""
 GENERATED_ROOM_LAYER: str = "generated_room"
 """Generated pictures of the room between the input cameras, their asked and fitted cameras, and the people in them."""
+REFINED_ROOM_LAYER: str = "refined_room"
+"""Pictures of the half-trained room along a path, cleaned, that the second half of its training looks at; that room beside them as a checkpoint."""
 PEOPLE_LAYER: str = "people"
 """Trained people, one layer per window (``window_layer``), each with a checkpoint."""
 SCENE_LAYER: str = "scene"
 """Room and people as one animated splat clip, one layer per window."""
 PRED_ROOT: str = "/world/pred/studiorecon"
 """Root of the package's 3D entities."""
+ROOM_SPLATS: str = f"{PRED_ROOT}/room/splats"
+"""The room alone, one static ``GaussianSplats3D``: for a view without people. All windows of a room hold the same one."""
 
 Method: TypeAlias = Literal["ours", "ours_clean_room", "nearest_camera", "mean_colour"]
 """Who made the scored picture: this pipeline, the same with its people drawn over the cleaned picture of the room
@@ -36,6 +40,11 @@ def window_layer(layer: str, window: int) -> str:
 def splats_entity(window: int) -> str:
     """The one entity that holds room and people of a window: a viewer sorts only the splats of one entity."""
     return f"{PRED_ROOT}/window_{window:03d}/splats"
+
+
+def people_splats_entity(window: int) -> str:
+    """The people of a window alone, one ``AnimatedSogSplats3D``: for a view without the room. Do not show it together with ``splats_entity``."""
+    return f"{PRED_ROOT}/window_{window:03d}/people_splats"
 
 
 def checkpoint_file(folder: Path, layer: str, segment: str) -> Path:

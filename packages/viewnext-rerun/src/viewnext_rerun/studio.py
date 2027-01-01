@@ -28,8 +28,8 @@ MIN_VIEWS: int = 6
 MAX_VIEWS: int = 16
 MAX_REFS: int = 8
 FPS: int = 24
-WATERMARK_BOX: tuple[int, int, int, int] = (23, 708, 249, 745)
-"""``x0, y0, x1, y1`` of the white mark that the Space draws on every 1376x768 view: no use of a view may read these pixels."""
+CANVASES: dict[str, tuple[int, int]] = {"16:9": (1376, 768), "9:16": (768, 1376), "4:3": (1024, 768), "3:4": (768, 1024), "1:1": (768, 768)}
+"""``width, height`` of the model's own pictures at 768p (``viewnext.cameras.CANVASES``): a photo of this size is neither cropped nor scaled."""
 ARC_LENGTH_DIVISIONS: int = 200
 CONVENTION: str = "OpenCV c2w (x right, y down, z forward); world = the first input view's camera frame; metres (MoGe metric scale)"
 
@@ -37,6 +37,11 @@ CONVENTION: str = "OpenCV c2w (x right, y down, z forward); world = the first in
 def photo_bytes(view: dict[str, Any]) -> bytes:
     """The encoded photo of a project view."""
     return base64.b64decode(view["dataURL"].split(",", 1)[1])
+
+
+def watermark_box(canvas_wh: tuple[int, int]) -> tuple[int, int, int, int]:
+    """``x0, y0, x1, y1`` of the white mark that the Space draws on every view of a 768p canvas: no use of a view may read these pixels."""
+    return 23, canvas_wh[1] - 60, 249, canvas_wh[1] - 23
 
 
 def js_round(x: float) -> int:

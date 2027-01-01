@@ -14,11 +14,24 @@ from simplecv.run_record import read_run_record, start_run
 from synthetic_scene import ROOM, SyntheticScene, synthetic_scene
 
 from studiorecon import room
+from studiorecon.canvas import fit_canvas
 from studiorecon.clip import CLIP_LAYER, CameraFrames, layer_file, serve_clip, write_clip
 from studiorecon.contract import ROOM_LAYER
 from studiorecon.generated_room import GeneratedRoom
-from studiorecon.room import Plates, RoomConfig, ViewsConfig, add_views, lift_plates, make_plates, pick_cameras, raster_clip, train_room, write_room
-from studiorecon.view_path import CANVAS_WH, CameraPath
+from studiorecon.room import (
+    Plates,
+    RoomConfig,
+    ViewsConfig,
+    add_views,
+    keep_inputs,
+    lift_plates,
+    make_plates,
+    pick_cameras,
+    raster_clip,
+    train_room,
+    write_room,
+)
+from studiorecon.view_path import CameraPath
 from studiorecon.view_poses import FittedCameras
 
 
@@ -100,7 +113,8 @@ def test_views_join_the_plates_as_cameras_of_the_same_room_without_what_is_not_t
     # 33 views on the ring; the input cameras stand at views 0, 8, 16 and 24, the closing view at the first again.
     around = synthetic_scene(cameras=32, size=(16, 9), frames=1).clip.world_T_cam.double().numpy()
     asked = np.concatenate([around, around[:1]])
-    shown = synthetic_scene(size=CANVAS_WH, frames=1)
+    canvas = fit_canvas((320, 180))
+    shown = synthetic_scene(size=canvas.view_wh, frames=1)
     rgb = np.repeat(shown.empty_rgb, 8, axis=0)
     rgb = np.concatenate([rgb, rgb[:1]])
     people = np.zeros(rgb.shape[:3], dtype=bool)
@@ -112,7 +126,7 @@ def test_views_join_the_plates_as_cameras_of_the_same_room_without_what_is_not_t
     near[8, :10, :10] = 0.0  # no depth is not near
     monkeypatch.setattr(room, "find", lambda rgb, options: sticks[:len(rgb)])
     monkeypatch.setattr(room, "view_depth", lambda clip: near[[int(name[-3:]) for name in clip.camera_names]])
-    K = np.tile(scale_intrinsics(scene.clip.K[0].double().numpy(), scene.clip.sizes[0], CANVAS_WH), (33, 1, 1))
+    K = np.tile(scale_intrinsics(scene.clip.K[0].double().numpy(), scene.clip.sizes[0], canvas.view_wh), (33, 1, 1))
     made = asked.copy()
     made[:, :3, 3] += 0.05  # the generator did not quite follow
     points, error_px = np.full(33, 99), np.ones(33)
@@ -146,6 +160,23 @@ def test_views_join_the_plates_as_cameras_of_the_same_room_without_what_is_not_t
     lost = dataclasses.replace(views, fitted=dataclasses.replace(views.fitted, points=np.zeros(33, dtype=np.int64)))
     with pytest.raises(ValueError, match="no generated view"):
         add_views(scene.clip, plates, lost, ViewsConfig())
+
+
+def test_no_pixel_beside_a_bar_teaches_the_room(monkeypatch: pytest.MonkeyPatch) -> None:
+    """3:2 photos lie between bars above and below on a 4:3 canvas; the lens of a view is the photo's again."""
+    scene = synthetic_scene(size=(300, 200), frames=1)
+    canvas = fit_canvas((300, 200))
+    K = np.stack([canvas.view_from_photo(k) for k in scene.clip.K.double().numpy()])
+    poses = scene.clip.world_T_cam.double().numpy()
+    rgb = synthetic_scene(size=canvas.view_wh, frames=1).empty_rgb
+    views = GeneratedRoom(rgb, CameraPath(poses, K), FittedCameras(poses, np.ones(4), np.full(4, 99)), np.zeros(rgb.shape[:3], dtype=bool))
+    monkeypatch.setattr(room, "find", lambda rgb, options: np.zeros(rgb.shape[:3], dtype=bool))
+    monkeypatch.setattr(room, "view_depth", lambda clip: torch.full((4, 200, 300), 3.0, dtype=torch.float16))
+    clip, pictures, _ = add_views(scene.clip, Plates(rgb=tuple(torch.from_numpy(scene.empty_rgb)), seen=scene.clip.valid), views, ViewsConfig(grow_px=4))
+    np.testing.assert_allclose(clip.K[4:], scene.clip.K, atol=1e-3)
+    for seen in pictures.seen[4:]:
+        assert not seen[:5].any() and not seen[-5:].any(), "the rims beside the bars"
+        assert seen[10:170].all(), "the sides have no bar"
 
 
 @pytest.mark.integration
@@ -188,9 +219,37 @@ def test_views_from_between_the_cameras_teach_the_room_and_the_model_keeps_the_i
         clip, plates = pick_cameras(scene.clip, truth_plates(scene), part)
         settings = dataclasses.replace(config, views=ViewsConfig() if views else None)
         model, _ = train_room(clip, plates, lift_plates(clip, plates, depth[part], settings, seed=0), settings, (0.5,) * views)
+        assert len(model.cameras) == len(part)
+        model = keep_inputs(model, 2, settings.train)
         assert model.meta.sizes == ((320, 240),) * 2 and len(model.cameras) == len(model.params["cam_gain"]) == 2
         raster = raster_clip(scene.clip)
         cameras = camera_config(raster.world_T_cam, raster.K, raster.sizes, torch.device("cuda"))
         scores.append(psnr(model.render(cameras, 6, 0)[0].cpu(), truth))
         assert psnr(model.render(model.cameras, 1, 0, appearance=True)[0].cpu(), torch.from_numpy(scene.empty_rgb[1]) / 255.0) > 20.0
     assert scores[1] > scores[0] + 5.0, scores
+
+
+@pytest.mark.integration
+def test_a_training_in_two_parts_goes_on_from_the_first_and_takes_more_views() -> None:
+    """The second part gets a view of a place that the first part never saw; a stop in between costs nothing elsewhere."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA GPU (gsplat rasterization)")
+    from open4dgs.evaluate import psnr
+
+    scene: SyntheticScene = synthetic_scene(cameras=1, size=(320, 240), extra=(0.5, 2.6, 3.1, 3.4))
+    config = RoomConfig(points_per_camera=20_000, train=dataclasses.replace(RoomConfig().train, steps=600), views=ViewsConfig())
+    clip, plates = pick_cameras(scene.clip, truth_plates(scene), range(4))
+    cloud = lift_plates(clip, plates, torch.from_numpy(scene.empty_depth_m[:4]), config, seed=0)
+    parts = [dataclasses.replace(config.train, steps=300, schedule_steps=600, schedule_start=start) for start in (0, 300)]
+    draft, _ = train_room(clip, plates, cloud, dataclasses.replace(config, train=parts[0]), (0.5, 0.5))
+    model, _ = train_room(scene.clip, truth_plates(scene), cloud, dataclasses.replace(config, train=parts[1]), (0.5, 0.5, 0.5), draft)
+    whole, _ = train_room(clip, plates, cloud, config, (0.5, 0.5))
+    assert len(model.cameras) == 5 and len(draft.cameras) == 4
+
+    def score(room, camera: int) -> float:  # noqa: ANN001
+        return psnr(room.render(model.cameras, camera, 0)[0].cpu(), torch.from_numpy(scene.empty_rgb[camera]) / 255.0)
+
+    found = {name: (score(room, 1), score(room, 4)) for name, room in (("draft", draft), ("whole", whole), ("model", model))}
+    assert found["model"][0] > max(found["draft"][0], found["whole"][0] - 1.5), found
+    # 1.3 dB when this was written: the training adds no Gaussians, so a place without start points gains little.
+    assert found["model"][1] > max(found["draft"][1], found["whole"][1]) + 0.5, found
