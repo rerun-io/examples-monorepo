@@ -540,3 +540,31 @@ def test_clip_priors_hand_over_each_view_as_it_is_done() -> None:
     )  # fmt: skip
     assert seen == [(0, 2, 2.0), (1, 4, 2.0)], "each view is handed over before the next one is predicted"
     assert len(priors.depth) == 2
+
+
+def test_sparse_cropped_priors_match_dense_on_active_frames_and_zero_on_skipped() -> None:
+    from open4dgs.cropped import CroppedPriors, CroppedStack, matte_tiles
+    from open4dgs.prior import MonoPriorLoss, PriorConfig, encode_normals
+
+    depth, normals, hit = _sphere(torch.tensor([0.0, 0.0, 3.0]), 0.8)
+    mattes_u8 = torch.stack([(hit.byte() * 255)] * 4)
+    tiles = matte_tiles(mattes_u8)
+    matte_crop = CroppedStack.crop(mattes_u8, tiles, torch.device("cpu"), unit=True)
+    sub_depth = torch.stack([depth.half(), (depth * 1.1).half()])
+    sub_norm = torch.stack([encode_normals(normals, hit)] * 2)
+    priors = CroppedPriors(
+        (CroppedStack.crop_frames(sub_depth, (0, 2), tiles, torch.device("cpu")),),
+        (CroppedStack.crop_frames(sub_norm, (0, 2), tiles, torch.device("cpu")),),
+    )
+    assert priors.depth[0].shape == (4, H, W)
+    assert priors.depth[0].tiles.starts[1] == priors.depth[0].tiles.starts[2]
+    assert priors.depth[0].tiles.starts[3] == priors.depth[0].tiles.starts[4]
+    config = PriorConfig(start_step=0, ramp_end_step=0, log_every=1, depth_edge_max=1.0)
+    loss = MonoPriorLoss(config, priors, (matte_crop,), (0,), _K()[None])
+    rendered = (depth + 0.1 * _rays()[..., 0])[None].requires_grad_(True)
+    alphas = hit.float()[None]
+    active = loss.batch(step=0, frame_idx=0, cams=(0,), draws=(1,), depth=rendered, alphas=alphas, offset=None)
+    skipped = loss.batch(step=1, frame_idx=1, cams=(0,), draws=(1,), depth=rendered, alphas=alphas, offset=None)
+    assert active is not None and float(active[0]) > 0.0
+    assert skipped is not None and float(skipped[0]) == 0.0
+    skipped.sum().backward()
