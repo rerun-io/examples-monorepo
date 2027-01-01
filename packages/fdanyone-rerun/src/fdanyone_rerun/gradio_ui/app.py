@@ -10,14 +10,10 @@ on the left, the viewer filling the rest of the window. When the browser has no 
 """
 
 import dataclasses
-import fcntl
 import json
-import os
 import shutil
-import subprocess
 import threading
 import time
-import traceback
 from collections import deque
 from collections.abc import Generator, Iterator
 from dataclasses import dataclass
@@ -28,10 +24,12 @@ import gradio as gr
 import rerun as rr
 from gradio_rerun import Rerun
 from simplecv.app_theme import APP_CSS, DARK_HEAD, EXAMPLES_PER_PAGE, app_title, run_table
+from simplecv.gpu_queue import gpu_turn, waiting_line
 from simplecv.rerun_web_assets import rerun_web_assets_kwargs
 from simplecv.run_record import start_run
+from trtkit.on_demand import clear_error_frames
 
-from fdanyone.errors import RunCancelled
+from fdanyone.errors import RunCancelled, raise_if_stopped
 from fdanyone_rerun.assets import EXAMPLE_VIDEO, PACKAGE_ROOT
 from fdanyone_rerun.core import RunConfig, ViewLayout, free_gpu
 from fdanyone_rerun.layers import LayerTarget, RunLayers, merge_layers
@@ -142,31 +140,6 @@ def summary_table(views: int, wall_s: float, person: PersonSummary | None, saved
     return run_table(rows)
 
 
-def _release(gpu_lock: int | None) -> None:
-    """Free the GPU flock (when held) and the run slot."""
-    if gpu_lock is not None:
-        os.close(gpu_lock)
-    SLOT.lock.release()
-
-
-def _wait_in_line(gpu_lock: int, stop: threading.Event) -> bool:
-    """Take the flock on the open file ``gpu_lock`` in turn; False when ``stop`` was set first.
-
-    A ``LOCK_NB`` poll never gets the lock while other jobs stand in the kernel's line for it, and a blocking
-    :func:`fcntl.flock` cannot be cancelled. So a child process stands in line: the lock belongs to the open file, which
-    it shares with us, so we hold the lock when the child exits, and killing the child gives up the place.
-    """
-    waiter: subprocess.Popen[bytes] = subprocess.Popen(["flock", "--exclusive", str(gpu_lock)], pass_fds=(gpu_lock,))
-    while waiter.poll() is None:
-        if stop.wait(PUMP_SECONDS):
-            waiter.kill()
-            waiter.wait()
-            return False
-    if waiter.returncode != 0:
-        raise subprocess.CalledProcessError(waiter.returncode, waiter.args)
-    return True
-
-
 def run_app(
     video: str | None, views_per_layer: int | float, seed: int | float, train: bool, steps: int | float, prior: bool
 ) -> Generator[RunYield, None, None]:
@@ -192,43 +165,45 @@ def run_app(
         return [streams[-1]]
 
     stop: threading.Event = threading.Event()
-    queued: threading.Event = threading.Event()
-    """Set while another job holds the GPU."""
+    waiting: str = "" if SLOT.gpu_lock is None else waiting_line(None)
+    """Where the run stands while other jobs have the GPU."""
     streamer: RunStreamer | None = None
     layers: RunLayers | None = None
     """The run and its layer files, once it has the GPU."""
     started: float = time.perf_counter()
     errors: list[BaseException] = []
 
+    def say(line: str) -> None:
+        """Where the run stands in the line for the GPU; a Stop leaves the line."""
+        nonlocal waiting
+        raise_if_stopped(stop)
+        waiting = line
+
     def work() -> None:
-        nonlocal streamer, layers, started
-        gpu_lock: int | None = None
+        nonlocal streamer, layers, started, waiting
         try:
-            if SLOT.gpu_lock is not None:
-                gpu_lock = os.open(SLOT.gpu_lock, os.O_RDWR | os.O_CREAT, 0o664)
+            with gpu_turn(SLOT.gpu_lock, say):
+                waiting = ""
                 try:
-                    fcntl.flock(gpu_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    queued.set()
-                    if not _wait_in_line(gpu_lock, stop):
-                        return
-                    queued.clear()
-            started = time.perf_counter()  # the wait is not the run's time
-            RUNS_DIR.mkdir(parents=True, exist_ok=True)
-            target: LayerTarget = LayerTarget(output_dir=RUNS_DIR, dataset=APPLICATION_ID, catalog_url=None)
-            layers = RunLayers(config.segment, target, live, start_run(config, source=Path(__file__)))
-            run: RunStreamer = RunStreamer(config, layers, previews=True, person=person)
-            run.stop = stop
-            streamer = run
-            run.run()
+                    started = time.perf_counter()  # the wait is not the run's time
+                    RUNS_DIR.mkdir(parents=True, exist_ok=True)
+                    target: LayerTarget = LayerTarget(output_dir=RUNS_DIR, dataset=APPLICATION_ID, catalog_url=None)
+                    layers = RunLayers(config.segment, target, live, start_run(config, source=Path(__file__)))
+                    run: RunStreamer = RunStreamer(config, layers, previews=True, person=person)
+                    run.stop = stop
+                    streamer = run
+                    run.run()
+                except BaseException as error:
+                    clear_error_frames(error)  # the trace stays; the frames' tensors go
+                    raise
+                finally:
+                    free_gpu()  # a stopped or failed run leaves no cached GPU memory to the next job
         except RunCancelled:
-            pass  # a Stop; keeping it would keep its frames, the trainer's GPU memory among them, alive
+            pass
         except BaseException as error:  # re-raised by the generator below, beartype violations included
-            traceback.clear_frames(error.__traceback__)  # the trace stays; the frames' tensors go
             errors.append(error)
         finally:
-            free_gpu()  # a stopped or failed run leaves no cached GPU memory to the next job
-            _release(gpu_lock)
+            SLOT.lock.release()
 
     worker: threading.Thread = threading.Thread(target=work, name=f"fdanyone-{config.run_id}", daemon=True)
     try:
@@ -259,8 +234,8 @@ def run_app(
     try:
         while worker.is_alive():
             worker.join(PUMP_SECONDS)
-            if queued.is_set():
-                yield b"", "Waiting for the GPU (another job holds it)…", skip, skip
+            if waiting:
+                yield b"", waiting, skip, skip
                 continue
             latest: str = streamer.messages[-1] if streamer is not None and streamer.messages else "starting"
             yield pending(), f"{latest} ({time.perf_counter() - started:.0f} s)", skip, log_text()

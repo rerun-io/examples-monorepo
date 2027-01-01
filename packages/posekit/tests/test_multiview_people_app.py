@@ -16,7 +16,7 @@ from gradio_rerun import Rerun
 from rerun.chunk import RrdReader
 from simplecv.segmentation_media import decode_segmentation_png, encode_segmentation_png
 
-from posekit.multiview_people import app, gpu_queue, layer
+from posekit.multiview_people import app, layer
 from posekit.multiview_people.clip import ClipSource, PeopleClip
 from posekit.multiview_people.second_look import Doubt
 
@@ -132,18 +132,6 @@ def test_a_run_waits_for_the_gpu_and_frees_it_at_its_end(monkeypatch: pytest.Mon
     mine: int = os.open(lock, os.O_RDWR)
     fcntl.flock(mine, fcntl.LOCK_EX | fcntl.LOCK_NB)
     os.close(mine)
-
-
-def test_the_page_counts_the_jobs_ahead_of_it(tmp_path: Path) -> None:
-    file = os.stat(tmp_path)
-    name = f"{os.major(file.st_dev):02x}:{os.minor(file.st_dev):02x}:{file.st_ino}"
-    locks = f"""60: FLOCK  ADVISORY  WRITE 7 00:99:1 0 EOF
-61: FLOCK  ADVISORY  WRITE 100 {name} 0 EOF
-61: -> FLOCK  ADVISORY  WRITE 200 {name} 0 EOF
-61:  -> FLOCK  ADVISORY  WRITE 300 {name} 0 EOF
-"""
-    assert gpu_queue.jobs_ahead(locks, file, 300) == 2
-    assert gpu_queue.jobs_ahead(locks, file, 7) is None
 
 
 def test_stop_leaves_the_queue_for_the_gpu(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, clip: PeopleClip) -> None:
