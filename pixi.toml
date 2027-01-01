@@ -3439,6 +3439,12 @@ cwd = "packages/mamma"
 outputs = ["packages/mamma/data/body_models/smplx"]
 description = "Download SMPL-X body models + downsampled verts (private HF repo)"
 
+[feature.mamma.tasks.mamma-fit-clip]
+cmd = "python tools/fit_clip.py"
+depends-on = ["_download-mamma-weights", "_download-mamma-body-models"]
+cwd = "packages/mamma"
+description = "Fit the bodies of a saved request (posekit.body_fit); studiorecon's bodies stage calls it"
+
 [feature.mamma.tasks.mamma-demo-hocap]
 cmd = "python tools/demo_hocap.py"
 depends-on = [
