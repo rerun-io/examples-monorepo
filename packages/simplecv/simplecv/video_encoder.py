@@ -539,8 +539,14 @@ def encode_h264(frames: Any, fps: float, path: Path, *, quality: int = H264_QUAL
     path.parent.mkdir(parents=True, exist_ok=True)
     if even.is_cuda:
         try:
+            # torchcodec converts each frame on the calling thread's stream and hands it to NVENC without waiting. FFmpeg has
+            # NVENC wait for the default stream only, so from another one it can read a surface that still holds an earlier frame.
+            default: torch.cuda.Stream = torch.cuda.default_stream(even.device)
+            default.wait_stream(torch.cuda.current_stream(even.device))
+            even.record_stream(default)
             # NVENC takes nv12 only (torchcodec converts on the GPU); rc 1 = VBR with a constant-quality target, no B-frames.
-            VideoEncoder(even, frame_rate=float(fps)).to_file(str(path), codec="h264_nvenc", extra_options={"bf": 0, "rc": 1, "cq": quality, "b": 0})
+            with torch.cuda.stream(default):
+                VideoEncoder(even, frame_rate=float(fps)).to_file(str(path), codec="h264_nvenc", extra_options={"bf": 0, "rc": 1, "cq": quality, "b": 0})
             return path
         except RuntimeError as error:  # no libnvidia-encode (ZeroGPU), or a size NVENC rejects (sides under 145 x 49)
             logger.warning("NVENC cannot encode %s frames, the CPU encodes them (slower): %s", tuple(even.shape), error)
