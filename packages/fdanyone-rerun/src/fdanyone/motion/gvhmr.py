@@ -409,7 +409,6 @@ def _load_demo_pl(output_root: Path):
     import torch
     from hydra import compose, initialize_config_module
 
-    _register_inference_store()
     with initialize_config_module(version_base="1.3", config_module="hmr4d.configs"):
         cfg = compose(
             config_name="demo",
@@ -540,15 +539,14 @@ def run_gvhmr(
     output_root = Path(output_dir).expanduser().resolve()
 
     # Run YOLO while preload_gvhmr finishes importing hmr4d/Lightning, then join preload BEFORE changing cwd/sys.path/warnings.
-    with _legacy_checkpoint_loading():
-        yolo_history = _detect_yolo_tracks(clip.pixels, device, root)
+    yolo_history = _detect_yolo_tracks(clip.pixels, device, root)
     if imported is not None:
         imported.result()
     raise_if_stopped(cancel)
 
     with gvhmr_imports(root), _legacy_checkpoint_loading():
         install_pytorch3d_compat()
-        _install_optional_import_stubs()
+        _register_inference_store()
         import torch
 
         preprocessed, model = _run_preprocess(

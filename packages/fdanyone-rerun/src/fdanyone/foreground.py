@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import gc
-import os
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -42,27 +41,10 @@ class LoadedForegroundModel:
 
 
 def _load_foreground_model(model_path: str | Path, device: torch.device) -> LoadedForegroundModel:
-    resolved = Path(model_path).expanduser().resolve()
-    use_trt = os.environ.get("FDANYONE_FOREGROUND_TRT", "1") != "0" and device.type == "cuda"
-    if use_trt:
-        try:
-            from open4dgs.birefnet_trt import MAX_BATCH, BiRefNetTrt, load_matte_model
-            from open4dgs.masks import MODEL_SIZE
-        except ImportError:
-            pass
-        else:
-            if FOREGROUND.image_size == (MODEL_SIZE, MODEL_SIZE):
-                loaded = load_matte_model(resolved, device, backend="auto")
-                batch_size = MAX_BATCH if isinstance(loaded, BiRefNetTrt) else FOREGROUND.batch_size
-                return LoadedForegroundModel(_model=loaded, default_batch_size=batch_size)
-    from transformers import AutoModelForImageSegmentation
+    from open4dgs.birefnet_trt import MAX_BATCH, BiRefNetTrt, load_matte_model
 
-    model = AutoModelForImageSegmentation.from_pretrained(
-        str(resolved),
-        local_files_only=True,
-        trust_remote_code=True,
-    )
-    return LoadedForegroundModel(_model=model.eval().half().to(device), default_batch_size=FOREGROUND.batch_size)
+    model = load_matte_model(Path(model_path).expanduser().resolve(), device)
+    return LoadedForegroundModel(_model=model, default_batch_size=MAX_BATCH if isinstance(model, BiRefNetTrt) else FOREGROUND.batch_size)
 
 
 @contextmanager

@@ -278,6 +278,17 @@ def build_pose_feature_cache(
     )
 
 
+def _joined(features: list[Tensor]) -> Tensor:
+    """The views' features as one tensor. The list is emptied on the way: 48 views hold 8 GB, which would else be there twice."""
+
+    import torch
+
+    joined = torch.empty((len(features), *features[0].shape), dtype=features[0].dtype)
+    for view in joined:
+        view.copy_(features.pop(0))
+    return joined
+
+
 class InlinePoseEncoder:
     """Encode skeletons one view at a time as they are rendered during conditioning.
 
@@ -357,22 +368,14 @@ class InlinePoseEncoder:
         buf = self._buffer((1, 3, model.temporal_prefix + num_frames, output_height, output_width))
         buf.fill_(-1)
         null = _encode_pose_view(model, buf).unsqueeze(0).contiguous()
-        target_bank = PoseFeatureBank(
-            features=torch.stack(self._target_features, dim=0),
-            null_features=null.repeat(view_plan.target_packed_views, 1, 1, 1, 1),
+        target = _joined(self._target_features)
+        rcp_bank = None
+        if view_plan.enable_rcp:
+            rcp = target[list(view_plan.rcp_camera_ids)] if view_plan.is_canonical_target_ring else _joined(self._rcp_features)
+            rcp_bank = PoseFeatureBank(features=rcp, null_features=null)
+        return PoseFeatureCache(
+            rcp=rcp_bank, target=PoseFeatureBank(features=target, null_features=null.repeat(view_plan.target_packed_views, 1, 1, 1, 1))
         )
-        if not view_plan.enable_rcp:
-            rcp_bank = None
-        else:
-            rcp_features = (
-                [self._target_features[camera_id] for camera_id in view_plan.rcp_camera_ids]
-                if view_plan.is_canonical_target_ring
-                else self._rcp_features
-            )
-            rcp_bank = PoseFeatureBank(features=torch.stack(rcp_features, dim=0), null_features=null)
-        self._target_features.clear()
-        self._rcp_features.clear()
-        return PoseFeatureCache(rcp=rcp_bank, target=target_bank)
 
     def close(self) -> None:
         import torch

@@ -642,6 +642,9 @@ def build_skeleton_conditioning(
         )
 
         source_crop = _foreground_crop(masks)
+        # The masks at quarter size for the run's Rerun view; generation does not read it. The full-size ones go now (1 GB at 4K).
+        nvenc.submit(viewer_masks(masks)[:, None].expand(-1, 3, -1, -1).contiguous(), float(clip.fps), root / SOURCE_MASK_VIDEO, quality=23)
+        del masks
         target_crop = center_crop(clip.height, clip.width, INFERENCE.height, INFERENCE.width)
         skeleton_root = root / "goliath40"
         skeleton_root.mkdir()
@@ -689,8 +692,6 @@ def build_skeleton_conditioning(
         )
         target_paths = tuple(skeleton.path for skeleton in target_skeletons)
         source_video = _source_video(clip.pixels, source_crop)
-        # The masks at quarter size for the run's Rerun view; generation does not read it.
-        nvenc.submit(viewer_masks(masks)[:, None].expand(-1, 3, -1, -1), float(clip.fps), root / SOURCE_MASK_VIDEO, quality=23)
         cropped_target_cameras = tuple(_cropped_camera(camera, target_crop) for camera in raw_target_cameras)
 
         if not view_plan.enable_rcp:

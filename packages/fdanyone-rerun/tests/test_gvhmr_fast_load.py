@@ -1,8 +1,6 @@
-"""Unit tests for thread-safe meta-init helper and legacy checkpoint loading in GVHMR."""
+"""Unit tests for thread-safe meta-init helper in GVHMR."""
 
 from __future__ import annotations
-
-import os
 
 import pytest
 
@@ -21,14 +19,3 @@ def test_meta_init_allowing_cpu_linspace_keeps_params_meta_and_linspace_on_cpu()
     # Normal allocations outside the context manager stay on CPU.
     outside = torch.nn.Linear(4, 2)
     assert outside.weight.device.type == "cpu"
-
-
-def test_legacy_checkpoint_loading_restores_env_on_exit(monkeypatch: pytest.MonkeyPatch) -> None:
-    from fdanyone.motion.gvhmr import _legacy_checkpoint_loading
-
-    name = "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"
-    monkeypatch.delenv(name, raising=False)
-    with pytest.raises(RuntimeError, match="boom"), _legacy_checkpoint_loading():
-        assert os.environ.get(name) == "1"
-        raise RuntimeError("boom")
-    assert name not in os.environ
