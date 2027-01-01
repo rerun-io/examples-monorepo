@@ -80,18 +80,8 @@ def report_without_base(count: int, parent_tree: Path) -> None:
         print(f"{count} labelled sequence{'s have' if count > 1 else ' has'} no assembly101 base in {parent_tree}")
 
 
-@dataclass(frozen=True, slots=True)
-class AssemblyhandsXSource:
-    """What discovery found for one labelled sequence."""
-
-    sequence: str
-    """Assembly101 sequence name."""
-    labels: Path
-    """Its label file."""
-
-
-class AssemblyhandsXDataset(DataforgeDataset[AssemblyhandsXConfig, AssemblyhandsXSource]):
-    """The label layers beside the parent's own; ``soma`` comes from a GPU step that reads the labels."""
+class AssemblyhandsXDataset(DataforgeDataset[AssemblyhandsXConfig, Path]):
+    """The label layers beside the parent's own, from one label file a sequence; ``soma`` comes from a GPU step that reads it too."""
 
     layers: tuple[str, ...] = (*PARENT_LAYERS, paths.BODY_POSE_LAYER, paths.BODY_MESH_LAYER, paths.PROJECTIONS_LAYER, ahx.SOMA_LAYER)
     parent_layers: ClassVar[tuple[str, ...]] = PARENT_LAYERS
@@ -144,27 +134,27 @@ class AssemblyhandsXDataset(DataforgeDataset[AssemblyhandsXConfig, Assemblyhands
         models: int = fetch_model_files(self.config.model_root, [V1_1_NEUTRAL])
         print(f"{self.config.command}: {len(keys)} sequence(s); {report.summary()}; {models} SMPL-X file(s) fetched")
 
-    def discover(self) -> list[tuple[SequenceIdentity, AssemblyhandsXSource]]:
+    def discover(self) -> list[tuple[SequenceIdentity, Path]]:
         """The labelled sequences whose Assembly101 base is in the parent's tree; the others are named in one line.
 
         Raises:
             FileNotFoundError: ``--sequences`` names one the parent has no base for.
             ValueError: ``--sequences`` names one without a label file.
         """
-        labelled: list[tuple[SequenceIdentity, AssemblyhandsXSource]] = [
-            (SequenceIdentity(self.config.parent, (path.stem,)), AssemblyhandsXSource(path.stem, path)) for path in sorted((self.config.root / LABEL_DIR).glob("*.npz"))
+        labelled: list[tuple[SequenceIdentity, Path]] = [
+            (SequenceIdentity(self.config.parent, (path.stem,)), path) for path in sorted((self.config.root / LABEL_DIR).glob("*.npz"))
         ]
-        chosen: list[tuple[SequenceIdentity, AssemblyhandsXSource]] = select_sequences(labelled, self.config.sequences)
-        found: list[tuple[SequenceIdentity, AssemblyhandsXSource]] = [pair for pair in chosen if has_base(self.config, pair[1].sequence)]
+        chosen: list[tuple[SequenceIdentity, Path]] = select_sequences(labelled, self.config.sequences)
+        found: list[tuple[SequenceIdentity, Path]] = [pair for pair in chosen if has_base(self.config, pair[1].stem)]
         if self.config.sequences is None:
             report_without_base(len(chosen) - len(found), self.config.parent_tree)
-        elif missing := sorted({source.sequence for _, source in chosen} - {source.sequence for _, source in found}):
+        elif missing := sorted({path.stem for _, path in chosen} - {path.stem for _, path in found}):
             raise FileNotFoundError(f"no assembly101 base in {self.config.parent_tree} for {missing}: convert them with dataforge-convert assembly101 first")
         return found
 
     # raw_files stays empty: the labels are 0.14 GB, the GPU step reads them, and every tier shares them.
 
-    def convert(self, identity: SequenceIdentity, source: AssemblyhandsXSource, *, force: bool) -> Path:
+    def convert(self, identity: SequenceIdentity, source: Path, *, force: bool) -> Path:
         """Write the pending label layers; returns the parent's base."""
         targets, pending = self.pending_layers(identity, force=force, roots=[self.config.root, *paths.NAS_RAW_ROOTS])
         base: Path = targets[paths.BASE_LAYER]
@@ -172,7 +162,7 @@ class AssemblyhandsXDataset(DataforgeDataset[AssemblyhandsXConfig, Assemblyhands
         if not pending:
             return base
         with self.timer.stage("fetch"):
-            labels: SmplxLabels = read_labels(source.labels)
+            labels: SmplxLabels = read_labels(source)
         self.timer.capture_s = float(labels.frames[-1] - labels.frames[0]) / FRAME_RATE
         with self.timer.stage("pose"):
             posed: PosedBody = pose_body(labels, self.config.model_root)
@@ -211,21 +201,15 @@ def label_files() -> dict[str, HfFileInfo]:
     return {Path(file.path).stem: file for file in transports.hf_list_files(LABEL_REPO, LABEL_REVISION, LABEL_DIR)}
 
 
-def camera_slots() -> list[tuple[int, int]]:
-    """``(rig, cam)`` of the parent's 8 exo and 4 ego cameras."""
-    return [(rig, 0) for rig in range(len(ahx.EXO_SERIALS))] + [(EGO_RIG, cam) for cam in range(4)]
-
-
 def scene_view(name: str, *, without: tuple[str, ...], videos: bool = True) -> rrb.Spatial3DView:
     """The scene without 2D keypoints (they belong to their panes) and without the subtrees ``without``: the SMPL-X mesh and
     the SOMA-X body would lie on each other. The parent's own hands keep their place, as ``PARENT_HANDS``."""
-    flat: list[str] = [
-        rule for rig, cam in camera_slots() for rule in (f"- {schema.coco133_uv_path(rig, cam)}", f"- {schema.coco133_uv_projected_path(rig, cam)}/**")
-    ]
+    slots: list[tuple[int, int]] = [(rig, 0) for rig in range(len(ahx.EXO_SERIALS))] + [(EGO_RIG, cam) for cam in range(4)]
+    flat: list[str] = [rule for slot in slots for rule in (f"- {schema.coco133_uv_path(*slot)}", f"- {schema.coco133_uv_projected_path(*slot)}/**")]
     return rrb.Spatial3DView(
         name=name,
         origin="/",
-        contents=["+ /world/**", *flat, *(f"- {path}/**" for path in without), *([] if videos else blueprints.video_exclusions(camera_slots()))],
+        contents=["+ /world/**", *flat, *(f"- {path}/**" for path in without), *([] if videos else blueprints.video_exclusions(slots))],
         overrides={schema.coco133_xyz_path(): PARENT_HANDS},
         eye_controls=SCENE_EYE,
     )

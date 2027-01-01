@@ -192,4 +192,7 @@ def pick(config: DataforgeDatasetConfig, tier: str, *, confirm: bool = False) ->
     print(f"{config.command} --tier {tier}: {len(picked)} of {len(rows)} listed segments, {raw / 1e9:.1f} GB raw, ~{final / 1e9:.1f} GB final (x{dataset.final_per_raw:g})")
     if final > CONFIRM_GB * 1e9 and not confirm:
         raise SystemExit(f"{config.command} --tier {tier} would write ~{final / 1e12:.1f} TB: pass --confirm-over-1tb to start it")
-    return (config if tier == "full" else config.with_sequences(tuple(row.key for row in picked))), picked
+    if tier == "full":
+        return config, picked
+    selected: DataforgeDatasetConfig = config.with_sequences(tuple(row.key for row in picked))
+    return selected, [row for row in picked if row.key in (selected.sequences or ())]  # a sub-dataset drops those its parent lacks

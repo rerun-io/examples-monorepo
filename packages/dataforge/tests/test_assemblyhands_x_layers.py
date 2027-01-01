@@ -9,7 +9,7 @@ import pyarrow as pa
 import pytest
 import rerun as rr
 import rerun.blueprint as rrb
-from conftest import column_rows, content_rules, read_back, read_chunks, recording_properties, static_values
+from conftest import column_rows, content_rules, read_back, read_chunks, static_values
 from numpy import ndarray
 from simplecv.camera_parameters import BrownConradyDistortion, Extrinsics, Intrinsics, PinholeParameters
 from test_assemblyhands_x import label_arrays, write_labels
@@ -141,19 +141,6 @@ def test_the_shipped_parameters_come_back_bit_for_bit_at_the_frame_ids(dataset: 
     assert not [name for name in table.column_names if "jaw" in name or "eye" in name or "expression" in name]
 
 
-def test_the_person_names_its_source_and_the_joints_the_views_seldom_see(dataset: "AssemblyhandsXDataset") -> None:
-    _, targets = converted(dataset)
-    store = read_back(targets[paths.BODY_POSE_LAYER])
-    person = store.reader(index=None, contents=PERSON).to_arrow_table().to_pylist()[0]
-    assert person[f"{PERSON}:seldom_observed_joints"] == [
-        "left_hip", "right_hip", "left_knee", "right_knee", "left_ankle", "right_ankle", "left_foot", "right_foot"
-    ]  # fmt: skip
-    assert "regularised" in person[f"{PERSON}:lower_body"][0]
-    properties = recording_properties(store, paths.BODY_POSE_LAYER)
-    assert (properties["num_rows"], properties["first_frame"], properties["last_frame"]) == (ROWS, 263, 277)
-    assert "exo" in str(properties["clock"])
-
-
 def test_the_mesh_keeps_every_third_row_at_its_own_frame(dataset: "AssemblyhandsXDataset") -> None:
     _, targets = converted(dataset)
     path: str = f"{PERSON}/body/mesh"
@@ -202,40 +189,21 @@ def scene(layout: rrb.Blueprint) -> rrb.Spatial3DView:
     return view
 
 
-def test_the_default_layout_draws_the_smplx_body_and_no_soma_body() -> None:
-    layout: rrb.Blueprint = AssemblyhandsXConfig().setup().default_blueprint()
-    rules: list[str] = content_rules(scene(layout))
-    assert "+ /world/**" in rules and f"- {SOMA_PATH}/**" in rules
-    assert f"- {PERSON}/body/mesh/**" not in rules
-    assert [view.name for view in blueprint_views(layout)][-8:] == list(ahx.EXO_SERIALS)
-
-
-def test_the_soma_x_layout_shows_the_soma_body_in_place_of_the_smplx_mesh() -> None:
+def test_each_layout_draws_one_body_and_keeps_the_parents_hands_apart() -> None:
     dataset = AssemblyhandsXConfig().setup()
-    ((name, layout),) = dataset.extra_blueprints()
+    default: rrb.Blueprint = dataset.default_blueprint()
+    ((name, soma_x),) = dataset.extra_blueprints()
     assert name == "SOMA-X"
-    rules: list[str] = content_rules(scene(layout))
-    assert f"- {SOMA_PATH}/**" not in rules
-    assert f"- {PERSON}/body/mesh/**" in rules
-
-
-def test_the_parents_hands_have_their_own_colour_in_3d_and_start_hidden_in_the_exo_panes() -> None:
-    layout: rrb.Blueprint = AssemblyhandsXConfig().setup().default_blueprint()
-    colours = (scene(layout).visualizer_overrides or {})[schema.coco133_xyz_path()]
-    assert isinstance(colours, rr.Points3D)
-    exo: list[rrb.View] = blueprint_views(layout)[-8:]
-    for rig, view in enumerate(exo):
-        assert list(view.visualizer_overrides or {}) == [schema.coco133_uv_path(rig, 0)]
+    smplx_mesh, soma_body = f"- {PERSON}/body/mesh/**", f"- {SOMA_PATH}/**"
+    assert {smplx_mesh, soma_body} & set(content_rules(scene(default))) == {soma_body}
+    assert {smplx_mesh, soma_body} & set(content_rules(scene(soma_x))) == {smplx_mesh}
+    assert isinstance((scene(default).visualizer_overrides or {})[schema.coco133_xyz_path()], rr.Points3D)
+    exo: list[rrb.View] = blueprint_views(default)[-8:]
+    assert [view.name for view in exo] == list(ahx.EXO_SERIALS)
+    assert [list(view.visualizer_overrides or {}) for view in exo] == [[schema.coco133_uv_path(rig, 0)] for rig in range(8)]
 
 
 def test_the_card_draws_the_skeleton_and_one_exo_video_and_no_mesh() -> None:
     layout: rrb.Blueprint = AssemblyhandsXConfig().setup().table_blueprint()
-    rules: list[str] = content_rules(scene(layout))
-    assert {f"- {PERSON}/body/mesh/**", f"- {SOMA_PATH}/**", *blueprints.video_exclusions([(rig, 0) for rig in range(8)])} <= set(rules)
-    (pane,) = [view for view in blueprint_views(layout) if isinstance(view, rrb.Spatial2DView)]
-    assert pane.name == "C10118"  # the frontal camera
-
-
-def test_the_table_shows_the_labels_own_fields() -> None:
-    fields = AssemblyhandsXConfig().setup().table_fields()
-    assert {field.column for field in fields.table} >= {"property:capture:num_frames", "property:body_pose:num_rows"}
+    assert {f"- {PERSON}/body/mesh/**", f"- {SOMA_PATH}/**", *blueprints.video_exclusions([(rig, 0) for rig in range(8)])} <= set(content_rules(scene(layout)))
+    assert [view.name for view in blueprint_views(layout) if isinstance(view, rrb.Spatial2DView)] == ["C10118"]  # the frontal camera

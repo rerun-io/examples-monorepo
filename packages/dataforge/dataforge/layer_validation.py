@@ -61,8 +61,8 @@ def _sorted_clock(parts: list[tuple[np.ndarray, np.ndarray]]) -> tuple[np.ndarra
     return idx[order], times[order]
 
 
-def scan_rrd(path: Path) -> RrdScan:
-    """Read recording metadata, properties, static components, and temporal clocks from one RRD."""
+def scan_rrd(path: Path, *, properties_only: bool = False) -> RrdScan:
+    """Read recording metadata, properties, static components, and temporal clocks from one RRD; ``properties_only`` reads none of its data."""
     reader = rrc.RrdReader(path)
     recs = reader.recordings()
     recording_id: str | None = recs[0].recording_id if recs else None
@@ -71,7 +71,8 @@ def scan_rrd(path: Path) -> RrdScan:
     rows: dict[str, int] = {}
     clocks: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {}
     comps: dict[tuple[str, str], list[tuple[np.ndarray, np.ndarray]]] = {}
-    for ch in reader.store().stream().to_chunks():
+    stream = reader.store().stream()
+    for ch in (stream.filter(content="/__properties/**") if properties_only else stream).to_chunks():
         ent, batch = ch.entity_path, ch.to_record_batch()
         if ent.startswith("/__properties"):
             pchunks.append(ch)
@@ -113,7 +114,7 @@ def _base_clock(base: Path, recording_id: str, *, need_times: bool) -> tuple[str
     """Read frame count and (optionally) validated monotonic ``video_time`` from a base layer."""
     if not base.is_file() or not base.stat().st_size:
         return "missing base layer", None, None
-    scan: RrdScan = scan_rrd(base)
+    scan: RrdScan = scan_rrd(base, properties_only=not need_times)
     if scan.recording_id != recording_id:
         return f"base wrong recording_id {scan.recording_id!r}, expected {recording_id!r}", None, None
     num_frames: object = scan.properties.get("capture:num_frames")
@@ -175,32 +176,27 @@ def layer_problem(
             missing: list[str] = [c for c in required if c not in scan.static_components.get(ent, set())]
             if missing:
                 return f"missing static {ent} components {missing}"
-        if spec.temporal_components and spec.label_fps is not None:
+        if spec.temporal_components:
+            fps: int | None = spec.label_fps
             frames: np.ndarray | None = expected_frames
+            if fps is None:
+                if not n_frames or times_ns is None or len(times_ns) != n_frames:
+                    return "missing expected frame count or video_time clock"
+                frames = np.arange(n_frames, dtype=np.int64)
             for ent, required in spec.temporal_components.items():
                 for comp in required:
                     parts = scan.temporal_components.get((ent, comp))
                     if not parts:
                         return f"missing temporal component {ent}:{comp}"
                     si, st = _sorted_clock(parts)
-                    frames = si if frames is None else frames
+                    if frames is None:
+                        if si[0] < 0 or not (np.diff(si) > 0).all():
+                            return f"negative or repeated frames for {ent}:{comp}"
+                        frames = si
                     if not np.array_equal(si, frames):
-                        return f"{ent}:{comp} has {len(si)} rows, not the {len(frames)} label frames"
-                    if not np.array_equal(st, frame_times(si, spec.label_fps)):
-                        return f"mismatched video_time for {ent}:{comp}"
-        elif spec.temporal_components:
-            if not n_frames or n_frames <= 0 or times_ns is None or len(times_ns) != n_frames:
-                return "missing expected frame count or video_time clock"
-            wanted: np.ndarray = np.arange(n_frames, dtype=np.int64)
-            for ent, required in spec.temporal_components.items():
-                for comp in required:
-                    parts = scan.temporal_components.get((ent, comp))
-                    if not parts:
-                        return f"missing temporal component {ent}:{comp}"
-                    si, st = _sorted_clock(parts)
-                    if not np.array_equal(si, wanted):
-                        return f"incomplete frames for {ent}:{comp}"
-                    if not np.array_equal(st, times_ns):
+                        return f"{ent}:{comp} has {len(si)} rows, not the {len(frames)} label frames" if fps else f"incomplete frames for {ent}:{comp}"
+                    wanted_ns: np.ndarray | None = times_ns if fps is None else frame_times(si, fps)
+                    if wanted_ns is None or not np.array_equal(st, wanted_ns):
                         return f"mismatched video_time for {ent}:{comp}"
         elif n_frames is not None and n_frames > 0 and all(c != n_frames for c in scan.temporal_rows.values()):
             return f"incomplete frames ({min(scan.temporal_rows.values())}, expected {n_frames})"

@@ -5,6 +5,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+from conftest import MemoryNpz, register_synthetic_numpy
 
 from dataforge import paths, tiers, transports
 from dataforge.datasets.assemblyhands_x import AssemblyhandsXConfig
@@ -33,9 +34,7 @@ def label_arrays(rows: int = 4, first: int = 263) -> dict[str, Any]:
 
 
 def write_labels(path: Path, arrays: dict[str, Any]) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(path, **arrays)  # the third party's own format, for its reader
-    return path
+    return register_synthetic_numpy(path, MemoryNpz(arrays))
 
 
 def test_labels_keep_the_shipped_values_and_take_their_time_from_the_frame_id(tmp_path: Path) -> None:
@@ -110,7 +109,8 @@ def test_naming_a_sequence_the_parent_lacks_is_an_error(config: AssemblyhandsXCo
 def test_a_tier_takes_the_labelled_sequences_its_parent_has(config: AssemblyhandsXConfig, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     listing: list[HfFileInfo] = [HfFileInfo(f"{LABEL_DIR}/{sequence}.npz", 7_000_000, "0" * 64, "0" * 40) for sequence in SEQUENCES]
     monkeypatch.setattr(transports, "hf_list_files", lambda repo, revision, folder: listing)
-    assert set(tiers.narrow(config, "small").sequences or ()) == set(SEQUENCES[:2])
+    selected, rows = tiers.pick(config, "small")
+    assert set(selected.sequences or ()) == {row.key for row in rows} == set(SEQUENCES[:2])
     assert "1 labelled sequence has no assembly101 base" in capsys.readouterr().out
     assert tiers.narrow(config, "smoke").sequences == SEQUENCES[:2]
 

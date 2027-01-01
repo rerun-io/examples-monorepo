@@ -14,7 +14,7 @@ pytest.importorskip("rerun.catalog", reason="catalog dependencies are optional o
 
 from rerun.catalog import DatasetEntry  # noqa: E402
 
-from dataforge import blueprints, paths, schema  # noqa: E402
+from dataforge import blueprints, paths, schema, writing  # noqa: E402
 from dataforge.apis import register  # noqa: E402
 from dataforge.datasets.base import DataforgeDataset, SubDatasetConfig  # noqa: E402
 from dataforge.identity import SequenceIdentity  # noqa: E402
@@ -57,13 +57,9 @@ class ChildDataset(DataforgeDataset[ChildConfig, None]):
 
 def write_rrd(path: Path, entity: str) -> Path:
     """One recording, its id the file stem, with one timed row."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    recording: rr.RecordingStream = rr.RecordingStream("test", recording_id=path.stem)
-    recording.save(path)
-    recording.set_time(schema.TIMELINE, duration=1.0)
-    recording.log(entity, rr.Points3D([[0.0, 0.0, 1.0]]))
-    recording.flush()
-    recording.disconnect()
+    with writing.atomic_recording(path, recording_id=path.stem) as recording:
+        recording.set_time(schema.TIMELINE, duration=1.0)
+        recording.log(entity, rr.Points3D([[0.0, 0.0, 1.0]]))
     return path
 
 

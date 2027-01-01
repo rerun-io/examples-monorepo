@@ -23,13 +23,16 @@ from dataforge.datasets.assemblyhands_x_source import SmplxLabels, read_labels
 from dataforge.datasets.base import RUN_ENVIRONMENT
 from dataforge.layer_validation import layer_problem
 from dataforge.smplx_body import V1_1_NEUTRAL
-from dataforge.soma_body import REGIONS, SomaBodyFit, log_soma_body
+from dataforge.soma_body import SomaBodyFit, log_soma_body
 from dataforge.soma_body_fit import FIT_LOD, SmplxToSoma
 from dataforge.soma_x import LOD, segment_record
 from dataforge.timing import SequenceTimer, append_record
 
 # Beartype runs only under pytest (pytest-beartype imports it); its violations must escape broad handlers then.
 BeartypeException: tuple[type[Exception], ...] = (sys.modules["beartype.roar"].BeartypeException,) if "beartype.roar" in sys.modules else ()
+
+FIT_BATCH: int = 64
+"""Rows inverted at once; sets the memory the fit takes."""
 
 
 @dataclass
@@ -47,17 +50,6 @@ class Config:
     force: bool = False
     """Write a new version of a layer that is already there."""
     device: Literal["cuda", "cpu"] = "cuda"
-    batch_rows: int = 64
-    """Rows inverted at once; sets the memory the fit takes."""
-
-
-def summary(fit: SomaBodyFit) -> str:
-    """The errors of one sequence, mean/p95/max mm per region."""
-    kinds = {"vertices (low, correspondence)": fit.vertex_stats, "surface (to the XLO mesh)": fit.xlo_surface_stats, "joints (offset removed)": fit.joint_stats}
-    return "\n".join(
-        f"    {name}: " + ", ".join(f"{region} {stats[region].mean:.1f}/{stats[region].p95:.1f}/{stats[region].max:.1f}" for region in REGIONS)
-        for name, stats in kinds.items()
-    )
 
 
 def main(config: Config) -> None:
@@ -81,7 +73,7 @@ def main(config: Config) -> None:
         error: str | None = None
         try:
             with timer.stage("read"):
-                labels: SmplxLabels = read_labels(source.labels)
+                labels: SmplxLabels = read_labels(source)
             check = partial(layer_problem, recording_id=identity.recording_id, spec=dataset.gpu_layer_specs[SOMA_LAYER], expected_frames=labels.frames)
             if SOMA_LAYER not in pending:
                 if (problem := check(target)) is None:
@@ -95,7 +87,7 @@ def main(config: Config) -> None:
             if config.device == "cuda":
                 torch.cuda.reset_peak_memory_stats()
             with timer.stage("fit"):
-                fit: SomaBodyFit = fitter.fit(labels.betas, posed_batches(labels, config.model_root, batch_rows=config.batch_rows, device=config.device))
+                fit: SomaBodyFit = fitter.fit(labels.betas, posed_batches(labels, config.model_root, batch_rows=FIT_BATCH, device=config.device))
             peak_gb: float = torch.cuda.max_memory_reserved() / 1e9 if config.device == "cuda" else 0.0
             with timer.stage(f"write:{SOMA_LAYER}"), dataset.layer_recording(identity, SOMA_LAYER, target) as recording:
                 log_soma_body(
@@ -106,7 +98,7 @@ def main(config: Config) -> None:
             rows: int = len(labels.frames)
             print(
                 f"  {identity.recording_id}: {rows} rows, pose + fit {timer.stage_s['fit']:.1f} s ({rows / timer.stage_s['fit']:.0f} rows/s), "
-                f"peak {peak_gb:.1f} GB (torch), {target.stat().st_size / 1e6:.0f} MB, total {timer.total_s:.1f} s\n{summary(fit)}"
+                f"peak {peak_gb:.1f} GB (torch), {target.stat().st_size / 1e6:.0f} MB, total {timer.total_s:.1f} s"
             )
         except BeartypeException:
             raise

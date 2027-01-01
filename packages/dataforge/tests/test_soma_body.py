@@ -68,11 +68,11 @@ def tetra_fit(rows: int = 3) -> tuple[SomaBodyFit, SomaSkeleton]:
     return fit, SomaSkeleton(faces=faces, joint_names=tuple(f"J{joint}" for joint in range(77)), links=((0, 1), (1, 2)))
 
 
-def write_layer(target: Path, *, times_ns: np.ndarray) -> SomaBodyFit:
+def write_layer(target: Path, *, times_ns: np.ndarray, frames: np.ndarray = FRAMES) -> SomaBodyFit:
     fit, skeleton = tetra_fit()
     with rr.RecordingStream("test", recording_id="r", send_properties=False) as recording:
         recording.save(target, write_footer=True)
-        log_soma_body(recording, SOMA_PATH, fit=fit, skeleton=skeleton, times_ns=times_ns, frame_indices=FRAMES, lod="xlo", fit_lod="low")
+        log_soma_body(recording, SOMA_PATH, fit=fit, skeleton=skeleton, times_ns=times_ns, frame_indices=frames, lod="xlo", fit_lod="low")
     return fit
 
 
@@ -103,11 +103,14 @@ def test_the_layer_holds_mesh_joints_parameters_and_errors_at_the_label_frames(t
 
 def test_validation_takes_the_label_frames_and_refuses_other_rows_or_the_row_number_as_time(tmp_path: Path) -> None:
     spec = AssemblyhandsXDataset.gpu_layer_specs["soma"]
-    good, wrong_clock = tmp_path / "good.rrd", tmp_path / "clock.rrd"
+    good, wrong_clock, repeated = tmp_path / "good.rrd", tmp_path / "clock.rrd", tmp_path / "repeated.rrd"
+    twice: np.ndarray = np.array([263, 263, 265], dtype=np.int64)
+    write_layer(repeated, times_ns=frame_times(twice, 60), frames=twice)
     write_layer(good, times_ns=frame_times(FRAMES, 60))
     write_layer(wrong_clock, times_ns=frame_times(np.arange(3, dtype=np.int64), 30))
     assert layer_problem(good, recording_id="r", spec=spec, expected_frames=FRAMES) is None
     assert layer_problem(good, recording_id="r", spec=spec) is None  # as dataforge-tier checks it, without the labels
+    assert "repeated frames" in str(layer_problem(repeated, recording_id="r", spec=spec))
     assert "3 rows, not the 4 label frames" in str(layer_problem(good, recording_id="r", spec=spec, expected_frames=np.array([263, 265, 267, 269])))
     assert "mismatched video_time" in str(layer_problem(wrong_clock, recording_id="r", spec=spec, expected_frames=FRAMES))
 

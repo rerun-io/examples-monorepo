@@ -163,16 +163,15 @@ class FittedPose:
 class SmplxToSoma:
     """SMPL-X bodies to SOMA-X, one identity per call: fit at low, posed again at XLO."""
 
-    def __init__(self, model_file: Path, *, num_betas: int, device: str, assets: Path | None = None) -> None:
+    def __init__(self, model_file: Path, *, num_betas: int, device: str) -> None:
         """Build both layers.
 
         Args:
             model_file: The SMPL-X file the source poses its bodies with; SOMA-X's identity model reads the same shape space.
             num_betas: Shape coefficients of the source.
             device: ``cuda`` or ``cpu``.
-            assets: SOMA-X model directory; None takes the pinned snapshot.
         """
-        root: Path = soma_x_snapshot(list(SOMA_X_FILES)) if assets is None else assets
+        root: Path = soma_x_snapshot(list(SOMA_X_FILES))
         self.device: torch.device = torch.device(device)
         self.low, self.xlo = (
             SOMALayer(
@@ -183,6 +182,7 @@ class SmplxToSoma:
             for lod in (FIT_LOD, LOD)
         )  # fmt: skip
         self.inversion: pose_inversion.PoseInversion = pose_inversion.PoseInversion(self.low, low_lod=True)
+        self.distance: SurfaceDistance = SurfaceDistance(self.xlo.faces)
         with np.load(model_file, allow_pickle=False) as model:
             regions: Int64[ndarray, "10475"] = smplx_vertex_regions(model["weights"])
         self.source_regions: Int64[Tensor, "10475"] = torch.from_numpy(regions).to(self.device)
@@ -240,8 +240,8 @@ class SmplxToSoma:
         self.prepare(betas)
         counted: Tensor = self.low_regions >= 0
         vertex, surface = RegionErrors(self.low_regions), RegionErrors(self.source_regions)
-        distance: SurfaceDistance = SurfaceDistance(self.xlo.faces)
-        poses: list[FittedPose] = []
+        rotations: list[Float32[ndarray, "b 77 3"]] = []
+        translations: list[Float32[ndarray, "b 3"]] = []
         medians: list[Float32[ndarray, "b"]] = []
         xlo: list[Float32[ndarray, "b v 3"]] = []
         joints: list[Float32[ndarray, "b 77 3"]] = []
@@ -253,9 +253,10 @@ class SmplxToSoma:
             pose: FittedPose = self.invert(source)
             posed: SOMAPoseOutput = self.pose(self.xlo, pose.rotations, pose.root_translation)
             vertex.add(pose.errors_mm)
-            surface.add(distance(source, posed.vertices) * 1000)
+            surface.add(self.distance(source, posed.vertices) * 1000)
             medians.append(pose.errors_mm[:, counted].median(dim=1).values.cpu().numpy())
-            poses.append(FittedPose(pose.rotations, pose.root_translation, pose.errors_mm[:0]))
+            rotations.append(pose.rotations)
+            translations.append(pose.root_translation)
             xlo.append(posed.vertices.cpu().numpy())
             joints.append(posed.joints.cpu().numpy())
             source_joints.append(batch.joints[:, list(JOINT_PAIRS)])
@@ -269,8 +270,8 @@ class SmplxToSoma:
         of_region: dict[Region, Float32[ndarray, "t k"]] = {region: constant_removed[:, pair_region == index] for index, region in enumerate(REGIONS)}
         return SomaBodyFit(
             identity=betas,
-            rotations=np.concatenate([pose.rotations for pose in poses]),
-            root_translation=np.concatenate([pose.root_translation for pose in poses]),
+            rotations=np.concatenate(rotations),
+            root_translation=np.concatenate(translations),
             vertices=np.concatenate(xlo),
             joints=fitted_joints,
             fit_error_mm=np.concatenate(medians),
