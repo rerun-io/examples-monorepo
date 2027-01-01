@@ -7,14 +7,12 @@ from pathlib import Path
 import torch
 from gsplat_rust_renderer.asog_decode import parse_asog
 from gsplat_rust_renderer.sog3d import log_asog
-from jaxtyping import Float32
 from open4dgs.asog import AsogSettings, encode_asog
 from open4dgs.fused_deform import DEFORM_KEYS
 from open4dgs.trigs_adapter import TrainedClip
 from simplecv.catalog_layers import atomic_recording
 from simplecv.run_record import RunStart, start_run, write_run_record
 from torch import Tensor
-from trigs.core.camera import CameraConfig
 
 from studiorecon.clip import layer_file
 from studiorecon.contract import PEOPLE_LAYER, ROOM_LAYER, SCENE_LAYER, checkpoint_file, splats_entity, window_layer
@@ -41,25 +39,6 @@ def join_models(room: TrainedClip, people: TrainedClip) -> TrainedClip:
             if "shN" in model.params:
                 params["shN"][part, : model.params["shN"].shape[1]] = model.params["shN"].to(device)
     return TrainedClip.from_params(params, dataclasses.replace(people.meta, sh_degree=sh_degree), device)
-
-
-def draw_frame(
-    models: tuple[TrainedClip, TrainedClip], cameras: CameraConfig, camera: int, frame: int, clean_room: Float32[Tensor, "h w 3"] | None
-) -> Float32[Tensor, "kinds h w 3"]:
-    """One frame of a window as the models draw it and, with a cleaned picture of the room at that camera, the people over it.
-
-    Args:
-        models: Room and people joined (``join_models``), and the people alone.
-        cameras: The rasterizer's cameras (``camera_config``).
-        camera: Which one of them.
-        frame: Frame of the window, from 0.
-        clean_room: The room alone at this camera, colours in [0, 1]; None leaves the second picture out.
-    """
-    drawn: list[Tensor] = [models[0].render(cameras, camera, frame)[0]]
-    if clean_room is not None:
-        rgb, opacity = models[1].render(cameras, camera, frame)
-        drawn.append(rgb + (1.0 - opacity) * clean_room)
-    return torch.stack(drawn)
 
 
 def build_scene(folder: Path, segment: str, window: int, frames: tuple[int, int], room: Path | None = None) -> None:

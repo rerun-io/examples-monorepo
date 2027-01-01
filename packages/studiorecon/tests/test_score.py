@@ -300,7 +300,7 @@ def test_a_model_at_the_true_surface_beats_the_baselines(tmp_path: Path) -> None
     # The clean-up may know the room, but not who stands in it.
     empty = {f"rig_{4 + c:02d}/cam_00": torch.from_numpy(synthetic_scene(frames=1, size=SIZE, start=0.3).empty_rgb[c]) for c in range(2)}
     scene = dataclasses.replace(scene_at(tmp_path), frames=(0, 2), window=(0, 2))  # the splats stand still; the people walk 3 cm in between
-    report = score_scene(scene, HELD_OUT, tmp_path / "scorer", seed=0, models=(splats(torch.ones_like(people)), splats(people)), clean_rooms=empty)
+    report = score_scene(scene, HELD_OUT, tmp_path / "scorer", seed=0, models=(splats(torch.ones_like(people)), splats(people)), clean_room=lambda name, *_: empty[name])
     by = {(s.camera, s.region, s.method): s for s in report.scores}
     for camera in HELD_OUT:
         ours = by[camera, "people", "ours"]

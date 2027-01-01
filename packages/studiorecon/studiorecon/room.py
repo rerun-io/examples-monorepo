@@ -248,7 +248,7 @@ def train_room(
 
 
 def plate_entity(camera: str, kind: str) -> str:
-    """Where a camera (``rig_01/cam_00``) holds its ``plate``, ``seen`` mask, ``depth`` or ``normals`` of the room, or the ``clean`` picture of it."""
+    """Where a camera (``rig_01/cam_00``) holds its ``plate``, ``seen`` mask, ``depth`` or ``normals`` of the room."""
     return f"/world/{camera}/pinhole/pred/studiorecon/room/{kind}"
 
 
