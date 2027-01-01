@@ -1,7 +1,7 @@
 """AssemblyHands-X (ut-vision/AssemblyHands-X): SMPL-X body and hand labels for 20 Assembly101 sequences, a sub-dataset of
 ``assembly101``.
 
-The videos, the shipped hands and the actions are Assembly101's own files (``SubDatasetConfig``), and the segments keep its
+The videos, the shipped hands and the actions are Assembly101's own files (``SubDataset``), and the segments keep its
 recording ids; only the label layers are written here.
 """
 
@@ -18,7 +18,7 @@ from dataforge import blueprints, paths, schema, transports, writing
 from dataforge.datasets import assemblyhands_x_layers as ahx
 from dataforge.datasets.assemblyhands_x_body import PosedBody, pose_body
 from dataforge.datasets.assemblyhands_x_source import FRAME_RATE, LABEL_DIR, LABEL_REPO, LABEL_REVISION, SmplxLabels, read_labels
-from dataforge.datasets.base import DataforgeDataset, RemoteSequence, SubDatasetConfig, select_sequences
+from dataforge.datasets.base import RemoteSequence, SubDataset, SubDatasetConfig, select_sequences
 from dataforge.identity import SequenceIdentity
 from dataforge.layer_validation import LayerSpec
 from dataforge.smplx_body import V1_1_NEUTRAL, fetch_model_files
@@ -56,31 +56,8 @@ class AssemblyhandsXConfig(SubDatasetConfig):
         """The two labelled sequences the parent's smoke tree has; the second starts on an odd frame id."""
         return ("nusar-2021_action_both_9021-c10a_9021_user_id_2021-02-23_100458", "nusar-2021_action_both_9062-a21_9062_user_id_2021-02-09_151231")
 
-    def with_sequences(self, sequences: tuple[str, ...]) -> "AssemblyhandsXConfig":
-        """A tier takes the listed sequences its Assembly101 has: the others are named in one line and left out.
 
-        Raises:
-            FileNotFoundError: The parent has none of them.
-        """
-        present: tuple[str, ...] = tuple(sequence for sequence in sequences if has_base(self, sequence.removeprefix(f"{self.parent}__")))
-        if not present:
-            raise FileNotFoundError(f"none of {len(sequences)} labelled sequences has an assembly101 base in {self.parent_tree}")
-        report_without_base(len(sequences) - len(present), self.parent_tree)
-        return super().with_sequences(present)
-
-
-def has_base(config: AssemblyhandsXConfig, sequence: str) -> bool:
-    """Whether the parent's tree holds the sequence's base layer."""
-    base: Path = paths.current_version(paths.rrd_path(config.parent_tree, layer=paths.BASE_LAYER, identity=SequenceIdentity(config.parent, (sequence,))))
-    return base.suffix == ".rrd" and base.is_file()
-
-
-def report_without_base(count: int, parent_tree: Path) -> None:
-    if count:
-        print(f"{count} labelled sequence{'s have' if count > 1 else ' has'} no assembly101 base in {parent_tree}")
-
-
-class AssemblyhandsXDataset(DataforgeDataset[AssemblyhandsXConfig, Path]):
+class AssemblyhandsXDataset(SubDataset[AssemblyhandsXConfig, Path]):
     """The label layers beside the parent's own, from one label file a sequence; ``soma`` comes from a GPU step that reads it too."""
 
     layers: tuple[str, ...] = (*PARENT_LAYERS, paths.BODY_POSE_LAYER, paths.BODY_MESH_LAYER, paths.PROJECTIONS_LAYER, ahx.SOMA_LAYER)
@@ -135,22 +112,13 @@ class AssemblyhandsXDataset(DataforgeDataset[AssemblyhandsXConfig, Path]):
         print(f"{self.config.command}: {len(keys)} sequence(s); {report.summary()}; {models} SMPL-X file(s) fetched")
 
     def discover(self) -> list[tuple[SequenceIdentity, Path]]:
-        """The labelled sequences whose Assembly101 base is in the parent's tree; the others are named in one line.
+        """The labelled sequences whose Assembly101 base is in the parent's tree (``with_parent_base``).
 
         Raises:
-            FileNotFoundError: ``--sequences`` names one the parent has no base for.
             ValueError: ``--sequences`` names one without a label file.
         """
-        labelled: list[tuple[SequenceIdentity, Path]] = [
-            (SequenceIdentity(self.config.parent, (path.stem,)), path) for path in sorted((self.config.root / LABEL_DIR).glob("*.npz"))
-        ]
-        chosen: list[tuple[SequenceIdentity, Path]] = select_sequences(labelled, self.config.sequences)
-        found: list[tuple[SequenceIdentity, Path]] = [pair for pair in chosen if has_base(self.config, pair[1].stem)]
-        if self.config.sequences is None:
-            report_without_base(len(chosen) - len(found), self.config.parent_tree)
-        elif missing := sorted({path.stem for _, path in chosen} - {path.stem for _, path in found}):
-            raise FileNotFoundError(f"no assembly101 base in {self.config.parent_tree} for {missing}: convert them with dataforge-convert assembly101 first")
-        return found
+        labels: list[Path] = sorted((self.config.root / LABEL_DIR).glob("*.npz"))
+        return self.with_parent_base(select_sequences([(SequenceIdentity(self.config.parent, (path.stem,)), path) for path in labels], self.config.sequences))
 
     # raw_files stays empty: the labels are 0.14 GB, the GPU step reads them, and every tier shares them.
 

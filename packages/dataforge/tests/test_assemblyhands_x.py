@@ -1,16 +1,20 @@
 """AssemblyHands-X: the label reader's door, the clock, discovery against the parent's tree, and the tier selection."""
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
 import pytest
+import torch
 from conftest import MemoryNpz, register_synthetic_numpy
 
 from dataforge import paths, tiers, transports
+from dataforge.datasets import assemblyhands_x_body
 from dataforge.datasets.assemblyhands_x import AssemblyhandsXConfig
 from dataforge.datasets.assemblyhands_x_body import full_pose
 from dataforge.datasets.assemblyhands_x_source import LABEL_DIR, SmplxLabels, read_labels
+from dataforge.smplx_body import FORWARD_BATCH
 from dataforge.transports import HfFileInfo
 
 SEQUENCES: tuple[str, str, str] = (
@@ -94,7 +98,7 @@ def config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AssemblyhandsXCon
 def test_discover_takes_the_sequences_the_parent_has_and_counts_the_others(config: AssemblyhandsXConfig, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     pairs = config.setup().selected()
     assert [identity.recording_id for identity, _ in pairs] == [f"assembly101__{sequence}" for sequence in SEQUENCES[:2]]
-    assert capsys.readouterr().out == f"1 labelled sequence has no assembly101 base in {tmp_path / 'tier/assembly101'}\n"
+    assert capsys.readouterr().out == f"assemblyhands-x: 1 of 3 sequences have no assembly101 base in {tmp_path / 'tier/assembly101'}\n"
 
 
 def test_naming_a_sequence_the_parent_lacks_is_an_error(config: AssemblyhandsXConfig) -> None:
@@ -111,8 +115,35 @@ def test_a_tier_takes_the_labelled_sequences_its_parent_has(config: Assemblyhand
     monkeypatch.setattr(transports, "hf_list_files", lambda repo, revision, folder: listing)
     selected, rows = tiers.pick(config, "small")
     assert set(selected.sequences or ()) == {row.key for row in rows} == set(SEQUENCES[:2])
-    assert "1 labelled sequence has no assembly101 base" in capsys.readouterr().out
+    assert "1 of 3 sequences have no assembly101 base" in capsys.readouterr().out
     assert tiers.narrow(config, "smoke").sequences == SEQUENCES[:2]
+    full, rows = tiers.pick(config, "full")
+    assert full.sequences is None and {row.key for row in rows} == set(SEQUENCES[:2])
+
+
+def test_an_output_root_without_the_parent_beside_it_names_the_rule(config: AssemblyhandsXConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "rrd"))
+    with pytest.raises(FileNotFoundError, match=r"folder assembly101 beside .*DATAFORGE_OUTPUT_ROOT.*--parent-root"):
+        config.setup().selected()
+
+
+def test_the_mesh_rows_are_every_third_label_row_across_forward_batches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class Model(torch.nn.Module):
+        """Every vertex and joint at the row's ``transl``."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("faces_tensor", torch.zeros((20908, 3), dtype=torch.int64))
+
+        def forward(self, *, transl: torch.Tensor, **_: torch.Tensor) -> SimpleNamespace:
+            return SimpleNamespace(joints=transl[:, None].expand(-1, 144, -1), vertices=transl[:, None].expand(-1, 10475, -1))
+
+    monkeypatch.setattr(assemblyhands_x_body, "neutral_layer", lambda *_args: Model())
+    rows: int = FORWARD_BATCH + 5  # the batch is no multiple of 3, so the second one starts between two mesh rows
+    labels: SmplxLabels = read_labels(write_labels(tmp_path / "a.npz", label_arrays(rows)))
+    posed = assemblyhands_x_body.pose_body(labels, tmp_path)
+    assert posed.mesh_rows.tolist() == list(range(0, rows, 3))
+    np.testing.assert_array_equal(posed.vertices[:, 0], labels.transl[posed.mesh_rows])
 
 
 def test_convert_refuses_nothing_of_the_parents_and_leaves_soma_to_the_gpu_step(config: AssemblyhandsXConfig, tmp_path: Path) -> None:

@@ -32,7 +32,7 @@ from dataforge.datasets.assembly101_source import (
     read_record,
     read_transforms,
 )
-from dataforge.datasets.assembly101_world import TurnedWorld, log_turned_world, turned_world
+from dataforge.datasets.assembly101_world import log_world_turn
 from dataforge.identity import SequenceIdentity
 from dataforge.logging_toolkit import (
     annotation_context,
@@ -196,10 +196,7 @@ def write_base(
         poses: Poses = scene.poses
         calibration = poses.calibration
         timestamp_t0 = poses.timestamp_t0
-        centres: Float64[ndarray, "8 3"] = np.array([poses.fixed[camera.key][:3, 3] for camera in scene.cameras if camera.rig != EGO_RIG]) * 0.001
-        turned: TurnedWorld | None = turned_world(centres)
-        if turned is not None:
-            log_turned_world(recording, turned)
+        log_world_turn(recording, np.array([poses.fixed[camera.key][:3, 3] for camera in scene.cameras if camera.rig != EGO_RIG]) * 0.001)
         log_pose_track(
             recording,
             schema.rig_path(EGO_RIG),

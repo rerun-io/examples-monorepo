@@ -1,4 +1,4 @@
-"""A sub-dataset (``SubDatasetConfig``): the parent's layer files registered by URI beside the dataset's own layers, on a real
+"""A sub-dataset (``SubDataset``): the parent's layer files registered by URI beside the dataset's own layers, on a real
 in-process catalog server with synthetic recordings."""
 
 from collections.abc import Callable, Iterator
@@ -16,7 +16,7 @@ from rerun.catalog import DatasetEntry  # noqa: E402
 
 from dataforge import blueprints, paths, schema, writing  # noqa: E402
 from dataforge.apis import register  # noqa: E402
-from dataforge.datasets.base import DataforgeDataset, SubDatasetConfig  # noqa: E402
+from dataforge.datasets.base import DataforgeDataset, SubDataset, SubDatasetConfig  # noqa: E402
 from dataforge.identity import SequenceIdentity  # noqa: E402
 
 PARENT_LAYERS: tuple[str, ...] = (paths.BASE_LAYER, paths.HAND_POSE_LAYER)
@@ -30,7 +30,7 @@ class ChildConfig(SubDatasetConfig):
     root: Path = Path("raw/child")
 
 
-class ChildDataset(DataforgeDataset[ChildConfig, None]):
+class ChildDataset(SubDataset[ChildConfig, None]):
     layers = (*PARENT_LAYERS, paths.BODY_POSE_LAYER)
     parent_layers: ClassVar[tuple[str, ...]] = PARENT_LAYERS
 
@@ -145,6 +145,8 @@ def test_convert_writes_only_our_layer_and_returns_the_parents_base(tier_root: P
     assert len(list(own.parent.glob("v*/mother__a.rrd"))) == 1
     assert file_state(tier_root / "mother") == before
     assert not (tier_root / "child/base").exists()
+    _, pending = dataset.pending_layers(identity, force=True, roots=[tier_root / "mother"])  # reading below a protected root is fine
+    assert pending == [paths.BODY_POSE_LAYER]
 
 
 def test_parent_root_overrides_the_sibling_folder(tier_root: Path) -> None:

@@ -5,8 +5,6 @@ poses, and a static ``Transform3D`` on ``/world`` carries it into the common rig
 below, and it is not part of ``world_T_cam`` (exoego_schema.md, section 2). No signed axis could state such a world's up.
 """
 
-from dataclasses import dataclass
-
 import numpy as np
 import rerun as rr
 from jaxtyping import Float64
@@ -28,43 +26,29 @@ MAX_RESIDUAL_M: float = 0.1
 The recordings reach 0.05."""
 
 
-@dataclass(frozen=True, slots=True)
-class TurnedWorld:
-    """How a recording's world lies in the common rig frame."""
+def log_world_turn(recording: rr.RecordingStream, centres: Float64[ndarray, "8 3"]) -> None:
+    """Log how a recording's world lies in the common rig frame, read from its exo cameras: nothing for one that lies as usual.
 
-    rig_T_world: SimilarityTransform
-    """Rigid (scale 1): recording's world to the common rig frame, metres."""
-    angle_deg: float
-    """Rotation angle."""
-    residual_m: float
-    """Largest distance of a camera centre from its place after the fit."""
-
-
-def turned_world(centres: Float64[ndarray, "8 3"]) -> TurnedWorld | None:
-    """The turn of a recording's world, from its exo camera centres; None for a world that lies as usual.
+    A turned world gets the static transform on ``/world`` and ``property:world:*``, for a reader of the poses below it. Cameras
+    that do not form the known rig leave the world as shipped, and the property says so.
 
     Args:
         centres: Float64[ndarray, "8 3"] camera centres in ``EXO_SERIALS`` order, world metres.
-
-    Raises:
-        ValueError: The cameras do not form the known rig.
     """
-    fit: SimilarityTransform = umeyama_alignment(centres, RIG_CENTRES)
-    residual_m: float = float(np.linalg.norm(centres @ fit.dst_R_src.T + fit.dst_t_src - RIG_CENTRES, axis=1).max())
+    rig_T_world: SimilarityTransform = umeyama_alignment(centres, RIG_CENTRES)
+    residual_m: float = float(np.linalg.norm(centres @ rig_T_world.dst_R_src.T + rig_T_world.dst_t_src - RIG_CENTRES, axis=1).max())
+    angle_deg: float = float(np.degrees(np.arccos(np.clip((np.trace(rig_T_world.dst_R_src) - 1.0) / 2.0, -1.0, 1.0))))
     if residual_m > MAX_RESIDUAL_M:
-        raise ValueError(f"the exo cameras do not form the known rig: one is {residual_m:.2f} m from its place")
-    angle_deg: float = float(np.degrees(np.arccos(np.clip((np.trace(fit.dst_R_src) - 1.0) / 2.0, -1.0, 1.0))))
-    return TurnedWorld(fit, angle_deg, residual_m) if angle_deg > TURNED_DEG else None
-
-
-def log_turned_world(recording: rr.RecordingStream, turned: TurnedWorld) -> None:
-    """The static transform on ``/world``, and ``property:world:*`` for a reader of the poses below it."""
-    rr.log("/world", rr.Transform3D(translation=turned.rig_T_world.dst_t_src, mat3x3=turned.rig_T_world.dst_R_src), static=True, recording=recording)
-    recording.send_property(
-        "world",
-        rr.AnyValues(
-            note="poses below /world are as shipped, in a world turned against the common rig frame (+Y up); the Transform3D on /world carries them into it",
-            turned_deg=turned.angle_deg,
-            fit_residual_mm=turned.residual_m * 1000.0,
-        ),
-    )
+        note: str = "the exo cameras do not form the known rig: the world is as shipped, and its up is not verified"
+        print(f"{note} (one is {residual_m:.2f} m from its place)")
+        recording.send_property("world", rr.AnyValues(note=note, fit_residual_mm=residual_m * 1000.0))
+    elif angle_deg > TURNED_DEG:
+        rr.log("/world", rr.Transform3D(translation=rig_T_world.dst_t_src, mat3x3=rig_T_world.dst_R_src), static=True, recording=recording)
+        recording.send_property(
+            "world",
+            rr.AnyValues(
+                note="poses below /world are as shipped, in a world turned against the common rig frame (+Y up); the Transform3D on /world carries them into it",
+                turned_deg=angle_deg,
+                fit_residual_mm=residual_m * 1000.0,
+            ),
+        )

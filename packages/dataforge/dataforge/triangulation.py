@@ -13,6 +13,7 @@ from scipy.spatial.transform import Rotation
 from torch import Tensor
 
 from dataforge.interpolation import interpolate_poses
+from dataforge.projections import calibrated_radius
 
 INLIER_PX: float = 8.0
 """A view supports a point when it reprojects within this many pixels."""
@@ -117,13 +118,6 @@ def camera_transforms(
 ) -> Float64[ndarray, "n 4 4"]:
     """Interpolate rig translation/rotation, then apply the camera lever arm; gaps over 100 ms stay missing."""
     return interpolate_poses(stamps, world_T_rig[:, :3, 3], Rotation.from_matrix(world_T_rig[:, :3, :3]), times_s, EGO_POSE_MAX_GAP_S).transforms @ rig_T_cam
-
-
-def calibrated_radius(K: Float64[ndarray, "3 3"], distortion: Float64[ndarray, "c"], size: tuple[int, int]) -> float:
-    """How far off axis (``hypot(x, y) / z``) a lens is calibrated: 5% past its image corners' rays. ``distortion`` is in OpenCV order."""
-    width, height = size
-    corners = np.array([[0.0, 0.0], [width - 1.0, 0.0], [0.0, height - 1.0], [width - 1.0, height - 1.0]]).reshape(-1, 1, 2)
-    return 1.05 * float(np.linalg.norm(cv2.undistortPoints(corners, K, distortion).reshape(-1, 2), axis=1).max())
 
 
 def project_ego(camera: EgoCamera, times_s: Float64[ndarray, "n"], xyz: Float32[ndarray, "n j 3"]) -> Float32[ndarray, "n j 2"]:

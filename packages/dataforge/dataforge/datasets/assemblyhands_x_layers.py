@@ -22,7 +22,6 @@ from dataforge.datasets.assemblyhands_x_body import PosedBody
 from dataforge.datasets.assemblyhands_x_source import FRAME_RATE, FRAME_STEP, LABEL_REPO, LABEL_REVISION, SmplxLabels
 from dataforge.logging_toolkit import frame_index_column, time_column
 from dataforge.smplx_body import V1_1_NEUTRAL
-from dataforge.triangulation import calibrated_radius
 
 PERSON: int = 0
 """The one labelled person: ``person_00``."""
@@ -151,7 +150,7 @@ def exo_cameras(base: Path) -> list[projections.ProjectionCamera]:
                     K=K,
                     distortion=BrownConradyDistortion(*model.distortion.coefficients.tolist()),
                     size=size,
-                    max_radius=calibrated_radius(K, model.distortion.coefficients, size),
+                    max_radius=projections.calibrated_radius(K, model.distortion.coefficients, size),
                 ),
             )
         )
