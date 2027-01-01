@@ -46,6 +46,9 @@ MODEL_NAME: str = "birefnet"
 """Recorded in the layer's properties."""
 MODEL_SIZE: int = 1024
 """BiRefNet's input side (fdanyone ``FOREGROUND.image_size``)."""
+COARSE_SHARPNESS: float = 1.25
+"""Factor on the logits of a smaller input side. Enlarging probabilities from 512 made the soft edge 24 % wider; enlarging
+logits, with this factor, gives the edge of the full side back (chosen on three public clips)."""
 IMAGENET_MEAN: tuple[float, float, float] = (0.485, 0.456, 0.406)
 IMAGENET_STD: tuple[float, float, float] = (0.229, 0.224, 0.225)
 MatteNet = Callable[[Tensor], Sequence[Tensor]]
@@ -144,7 +147,7 @@ def predict_mattes(
     model_size: int = MODEL_SIZE,
 ) -> UInt8[Tensor, "n h w"]:
     """BiRefNet mattes (255 = person) of each frame inside its box; zero outside it, the whole frame for a NaN box; on
-    ``output_device`` (None: the CPU).
+    ``output_device`` (None: the CPU). ``model_size``: the input side; a TensorRT engine takes only the one it was built for.
 
     The frames go to ``device`` in one copy (none when they are there already) and the mattes stay there until one copy
     back (none when ``output_device`` is ``device``), so no batch waits on the host.
@@ -170,18 +173,14 @@ def predict_mattes(
             inputs.append(F.interpolate(crop, size=(model_size, model_size), mode="bilinear", antialias=True, align_corners=False))
         with torch.inference_mode():
             logits: Tensor = model(((torch.cat(inputs) - mean) / std).half())[-1]
-        if model_size < MODEL_SIZE:
-            logits_f32: Tensor = logits.float()
-            for slot, i in enumerate(batch):
-                x0, y0, x1, y1 = crops[i]
-                matte: Tensor = (F.interpolate(logits_f32[slot : slot + 1], size=(y1 - y0, x1 - x0), mode="bilinear", align_corners=False)[0, 0] * 1.25).sigmoid()
-                out[i, y0:y1, x0:x1] = (matte * 255.0).round().clamp(0, 255).to(torch.uint8)
-        else:
-            probs: Tensor = logits.float().sigmoid()
-            for slot, i in enumerate(batch):
-                x0, y0, x1, y1 = crops[i]
-                matte = F.interpolate(probs[slot : slot + 1], size=(y1 - y0, x1 - x0), mode="bilinear", align_corners=False)[0, 0]
-                out[i, y0:y1, x0:x1] = (matte * 255.0).round().clamp(0, 255).to(torch.uint8)
+        coarse: bool = model_size < MODEL_SIZE
+        maps: Tensor = logits.float() if coarse else logits.float().sigmoid()
+        for slot, i in enumerate(batch):
+            x0, y0, x1, y1 = crops[i]
+            matte: Tensor = F.interpolate(maps[slot : slot + 1], size=(y1 - y0, x1 - x0), mode="bilinear", align_corners=False)[0, 0]
+            if coarse:
+                matte = (matte * COARSE_SHARPNESS).sigmoid()
+            out[i, y0:y1, x0:x1] = (matte * 255.0).round().clamp(0, 255).to(torch.uint8)
     return out.to(output_device if output_device is not None else torch.device("cpu"))
 
 

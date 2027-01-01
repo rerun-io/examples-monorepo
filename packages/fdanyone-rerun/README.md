@@ -31,7 +31,7 @@ video: one person, full or upper body, mild camera motion, at least 121 frames; 
 
 `--run.layout` sets the rig: `views-per-layer`, `layer-pitches` (degrees, -15..45), `start-yaw`, `yaw-span`. The total
 view count must be a multiple of six (upstream denoises groups of six; more than six views first generate six reference
-proposals).
+proposals, which a dense full circle keeps as views: "Speed").
 
 ## Several input cameras
 
@@ -158,12 +158,13 @@ After the views, `fdanyone-run` (and the app's second step) trains a 4D Gaussian
 as the person, BiRefNet mattes in a crop around the projected body, a body-surface init, optionally the MoGe-2 prior,
 then TRiGS. It trains on the generated views only; the input videos are not training views. The model is encoded as
 Animated SOG and logged as the run's `asog` layer; there is no other output file.
-CLI defaults: 20,000 steps of the 25,000-step schedule (`--person.train.schedule-steps`), prior on (`--person.no-prior`); the app starts at 5,000 steps with the prior on (about 3 to 3.5 min on an
+CLI defaults: 20,000 steps of the 25,000-step schedule (`--person.train.schedule-steps`), prior on (`--person.no-prior`); the app starts at 5,000 steps with the prior on (six views: about 2 min on an
 RTX 5090; held-out normal error 30° -> 16°). "Depth + normal prior (MoGe-2)" under Advanced settings turns it off for a faster run.
 MoGe-2 runs through TensorRT when monopriors' engine cache already holds an engine for the frames' size on this machine
 (built by an earlier `MoGeV2TrtPredictor` run), else through torch. BiRefNet's engine (`open4dgs.birefnet_trt`) is
-built on the first run, once per machine (ONNX export ~40-50 s on the CPU, engine build 81 s on an RTX 5090); the
-mattes then take 16 ms per frame instead of 42 ms. If the engine cannot be built or loaded, the mattes run in torch and
+built on the first run, once per machine (ONNX export ~40-50 s on the CPU, engine build 81 s on an RTX 5090), and once
+more on the first run with 16 or more views, whose mattes have their own engine; the mattes then take 16 ms per frame
+instead of 42 ms (6 ms with 16 or more views). If the engine cannot be built or loaded, the mattes run in torch and
 the run says why; `--person.matte-backend torch` skips TensorRT.
 
 ### How the 4D Gaussians are logged
@@ -197,7 +198,7 @@ with the banked reference recording (below).
 
 "Camera layout" offers upstream's four example layouts (6, 24 or 48 views on a full circle, 24 on the front half), and the
 viewer shows each one's cameras as soon as it is picked. The example clip on an RTX 5090: 24 views take
-about 8 min (5 min without training the 4D person), 48 views about 15 min (9 min without).
+about 8 min (5 min without training the 4D person), 48 views about 8.5 min (7 min without).
 
 `pixi run -e fdanyone-rerun fdanyone-app` serves a Gradio app on the same core as `fdanyone-run`
 (`fdanyone_rerun.stream.RunStreamer`). Pick the example or upload a clip, press Run, and the embedded viewer follows
@@ -224,16 +225,28 @@ idles most of its life, and that would block every other job for as long as it i
 
 ## Speed
 
-The recipe builds upstream plus speed levers (fork branch `upstream-fast`, one commit each; see `recipes/README.md`).
-RTX 5090, prod env (no beartype), busy host (load ~10 unless noted), whole CLI run including Rerun logging:
+RTX 5090, quiet host, warm caches, PyTorch capped at 65 % of the card; whole runs with live previews and 5,000 training
+steps with the prior (2027-01-01):
 
-| build | wall | own CPU | denoise | peak reserved |
-| --- | ---: | ---: | ---: | ---: |
-| default (FP8 W8A8 row-wise) | 199 s | 1,342 CPU-s | 86 s | 24.5 GB |
-| default + fused DiT glue (`dit_fused_glue`, 2026-11-27, load 4-11; `FDANYONE_DIT_FUSED=0` turns it off) | 195 s | - | 47 s | - |
-| `FDANYONE_DIT_FP8=0` (BF16) | 230 s | 1,389 CPU-s | 112 s | 29.2 GB |
-| `FDANYONE_TURBO_KEPT_STEPS=0,2,3` (3 steps, BF16) | 184 s | 1,324 CPU-s | 72 s | 29.2 GB |
-| default, 24-view orbit (RCP + 4 TCR groups, 8-view groups), busy host (load 16-38) | 767 s | 4,444 CPU-s | 85 s RCP + 389 s | 25.8 GB |
+| clip and layout | whole run | views | person |
+| --- | ---: | ---: | ---: |
+| example, 6 views | 122 s | 60 s | 61 s |
+| example, 48 views (median of 3; 534 s with empty compile caches) | 505 s | 405 s | 98 s |
+| public dance clip, 6 views from five input cameras | 150 s | | |
+| public dance clip, 24 views on a full circle | 286 s | | |
+
+What a run leaves out, and when:
+
+- **Every run on a Blackwell GPU**: the DiT's projections run in MXFP8, in all 30 blocks. Other GPUs run row-wise FP8 in
+  blocks 3-26. `FDANYONE_DIT_FP8=0` runs BF16.
+- **12 or more views on a full circle at 15 degrees, one input video**: the six proposals stay as six of the views.
+- **16 or more views**: BiRefNet reads the person at 512 x 512 instead of 1024 x 1024.
+- **16 or more views that do not fit the GPU at full size**: MoGe-2 runs on every 2nd to 6th frame of a view. The views take
+  turns, so each frame keeps about 8 views with maps, and the prior's weight grows as much.
+
+With 24 and 48 views, real cameras that the model never saw lost at most 0.8 % on the clips used for tuning. On one clip
+kept aside for the end (48 views) the worst losses were surface normals 2.4 %, flicker 2.2 % and face 2.0 %; the limits
+were 3 %, and 5 % for the face.
 
 The fused glue (`fdanyone/model/fused.py`, Triton) replaces the eager FP32 RMSNorm + RoPE, LayerNorm + modulation,
 gated residuals and FP8 activation quantisation of every block with one pass each; one six-view forward drops from

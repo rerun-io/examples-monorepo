@@ -23,7 +23,7 @@ from fdanyone.errors import ConfigurationError
 from fdanyone.inputs import normalize_reference_paths
 from fdanyone.motion.result import MotionResult
 from fdanyone.video import CanonicalClip, validate_clip_options
-from fdanyone.views import VIEWS_PER_GROUP, resolve_view_plan
+from fdanyone.views import VIEWS_PER_GROUP, ViewPlan, resolve_view_plan
 from fdanyone_rerun.assets import EXAMPLE_VIDEO, gvhmr_root, model_dir
 from fdanyone_rerun.body_motion import BodyMotionFile, motion_for_clip, read_body_motion, refuse_overwriting, write_body_motion
 from fdanyone_rerun.catalog import clip_name, segment_id
@@ -71,14 +71,18 @@ class ViewLayout:
     """Yaw range of each ring, degrees, 1..360 (the end is excluded)."""
 
     def __post_init__(self) -> None:
-        # Upstream's checks, when the layout is made: before any output is deleted or work starts.
-        resolve_view_plan(
+        self.plan()  # upstream's checks, when the layout is made: before any output is deleted or work starts
+
+    def plan(self, references: int = 0) -> ViewPlan:
+        """Upstream's view plan of this layout beside ``references`` input videos."""
+        return resolve_view_plan(
             views_per_layer=self.views_per_layer,
             layer_pitches=self.layer_pitches,
             start_yaw=self.start_yaw,
             yaw_span=self.yaw_span,
             enable_rcp=True,
             enable_tcr=True,
+            external_reference_count=references,
         )
 
     @property

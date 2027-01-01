@@ -94,3 +94,14 @@ def test_cropping_holds_one_whole_view_on_the_gpu_at_a_time(num_views: int, room
     assert kept < 1.5 * room, "what does not fit has left the GPU, its mattes too"
     # One view's frames (3 bytes a pixel), its maps (5) and the batches they are joined from (5 more).
     assert peak - kept < 5 * whole_view
+
+
+@pytest.mark.parametrize(("num_views", "stride"), [(6, 1), (15, 1), (24, 3), (48, 6)])
+def test_the_views_take_turns_with_the_prior(num_views: int, stride: int) -> None:
+    from fdanyone_rerun.person4d import _prior_stride
+
+    assert _prior_stride(num_views) == stride
+    with_maps = [[view for view in range(num_views) if frame in range(view % stride, 121, stride)] for frame in range(121)]
+    assert {len(views) for views in with_maps} == {num_views // stride}
+    yaws = sorted(view * 360 / 24 for view in with_maps[0]) if num_views == 24 else [0, 45]
+    assert yaws[1] - yaws[0] == 45, "24 views: one every 45 degrees"

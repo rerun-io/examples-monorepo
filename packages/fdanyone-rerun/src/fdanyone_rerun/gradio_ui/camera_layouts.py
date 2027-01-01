@@ -47,7 +47,7 @@ CAMERA_LAYOUTS: dict[str, CameraLayout] = {
     "24 views, full circle": CameraLayout(ViewLayout(views_per_layer=24), time=TIME_OF_24),
     "48 views, full circle at three heights": CameraLayout(
         ViewLayout(views_per_layer=16, layer_pitches=(-10, 15, 35)),
-        time="about 15 min with training, about 9 min views only, for the example clip on an RTX 5090",  # 867 s; the views alone 546 s
+        time="about 8.5 min with training, about 7 min views only, for the example clip on an RTX 5090",  # 505 s; the views alone 405 s
     ),
     "24 views, front half at two heights": CameraLayout(
         ViewLayout(views_per_layer=12, layer_pitches=(0, 30), start_yaw=-90, yaw_span=180), time=TIME_OF_24

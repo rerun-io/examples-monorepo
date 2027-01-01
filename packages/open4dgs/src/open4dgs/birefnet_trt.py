@@ -115,7 +115,7 @@ def export_onnx(model_dir: Path, cache_dir: Path = DEFAULT_CACHE_DIR, model_size
     from trtkit import export_onnx as export
     from trtkit.artifacts import build_once
 
-    path: Path = onnx_path(model_dir, cache_dir, model_size=model_size)
+    path: Path = onnx_path(model_dir, cache_dir, model_size)
 
     def build() -> None:
         export(
@@ -150,7 +150,7 @@ def build_engine(model_dir: Path, cache_dir: Path = DEFAULT_CACHE_DIR, model_siz
     from trtkit import ensure_engine
 
     register_plugins()
-    return ensure_engine(export_onnx(model_dir, cache_dir, model_size=model_size), engine_config(), cache_dir=cache_dir / "trt")
+    return ensure_engine(export_onnx(model_dir, cache_dir, model_size), engine_config(), cache_dir=cache_dir / "trt")
 
 
 class BiRefNetTrt:
@@ -184,8 +184,7 @@ def load_matte_model(
     if backend == "torch" or device.type != "cuda" or not tensorrt_available() or device.index not in (None, torch.cuda.current_device()):
         return load_birefnet(model_dir, device)
     try:
-        engine: Path = build_engine(model_dir, cache_dir) if model_size == MODEL_SIZE else build_engine(model_dir, cache_dir, model_size=model_size)
-        return BiRefNetTrt(engine)
+        return BiRefNetTrt(build_engine(model_dir, cache_dir, model_size))
     except BeartypeException:
         raise
     except (RuntimeError, ValueError, OSError) as error:

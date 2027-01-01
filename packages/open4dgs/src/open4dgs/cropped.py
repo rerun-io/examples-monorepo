@@ -6,8 +6,8 @@ soon covers the picture when the person stretches an arm). :class:`CroppedStack`
 with zeros in the other tiles, on the GPU when a step reads it. The stack itself can lie on the GPU or in host memory.
 """
 
-from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import accumulate, pairwise
 from typing import NamedTuple
 
 import torch
@@ -34,6 +34,12 @@ class Tiles:
     def grid_hw(self) -> tuple[int, int]:
         """Rows and columns of tiles; the last ones may reach past the frame."""
         return -(-self.full_hw[0] // TILE), -(-self.full_hw[1] // TILE)
+
+    def only(self, frames: range) -> "Tiles":
+        """The tiles of ``frames``; every other frame keeps none."""
+        spans: list[tuple[int, int]] = list(pairwise(self.starts))
+        counts: list[int] = [end - start if frame in frames else 0 for frame, (start, end) in enumerate(spans)]
+        return Tiles(torch.cat([self.ids[slice(*spans[frame])] for frame in frames]), tuple(accumulate(counts, initial=0)), self.full_hw)
 
 
 def matte_tiles(mattes: UInt8[Tensor, "frames h w"]) -> Tiles:
@@ -65,37 +71,6 @@ class CroppedStack:
         ids: Tensor = tiles.ids.to(full.device)
         kept: list[Tensor] = [_split(frame, tiles)[ids[start:end]] for frame, start, end in zip(full, tiles.starts[:-1], tiles.starts[1:], strict=True)]
         return cls(torch.cat(kept).to(device), tiles, unit)
-
-    @classmethod
-    def crop_frames(
-        cls,
-        full: Shaped[Tensor, "sub h w *channels"],
-        frame_indices: Sequence[int],
-        tiles: Tiles,
-        device: torch.device,
-        unit: bool = False,
-    ) -> "CroppedStack":
-        """Crop ``full`` (only the frames at ``frame_indices``) into a full-length stack where other frames hold zero tiles."""
-        num_frames: int = len(tiles.starts) - 1
-        by_frame: dict[int, int] = {int(f): i for i, f in enumerate(frame_indices)}
-        ids: Tensor = tiles.ids.to(full.device)
-        kept: list[Tensor] = []
-        kept_ids: list[Tensor] = []
-        starts: list[int] = [0]
-        for f in range(num_frames):
-            slot: int | None = by_frame.get(f)
-            if slot is not None:
-                start, end = tiles.starts[f], tiles.starts[f + 1]
-                frame_ids: Tensor = ids[start:end]
-                kept.append(_split(full[slot], tiles)[frame_ids])
-                kept_ids.append(frame_ids)
-                starts.append(starts[-1] + (end - start))
-            else:
-                starts.append(starts[-1])
-        tail_shape: tuple[int, ...] = tuple(full.shape[3:])
-        data: Tensor = torch.cat(kept).to(device) if kept else torch.empty((0, TILE, TILE, *tail_shape), dtype=full.dtype, device=device)
-        out_ids: Tensor = torch.cat(kept_ids).to(tiles.ids.device) if kept_ids else torch.empty((0,), dtype=tiles.ids.dtype, device=tiles.ids.device)
-        return cls(data, Tiles(out_ids, tuple(starts), tiles.full_hw), unit)
 
     @property
     def shape(self) -> tuple[int, ...]:

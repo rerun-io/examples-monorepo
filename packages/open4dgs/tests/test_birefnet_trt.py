@@ -103,7 +103,7 @@ def test_a_failed_engine_build_falls_back_to_torch(tmp_path: Path, monkeypatch: 
     sentinel = torch.nn.Identity()
     _cuda_host(monkeypatch, sentinel)
 
-    def failing_build(model_dir: Path, cache_dir: Path) -> Path:
+    def failing_build(model_dir: Path, cache_dir: Path, model_size: int) -> Path:
         raise RuntimeError("tactic selection failed")
 
     monkeypatch.setattr(birefnet_trt, "build_engine", failing_build)
@@ -116,7 +116,7 @@ def test_an_engine_that_does_not_load_falls_back_to_torch(tmp_path: Path, monkey
 
     sentinel = torch.nn.Identity()
     _cuda_host(monkeypatch, sentinel)
-    monkeypatch.setattr(birefnet_trt, "build_engine", lambda model_dir, cache_dir: tmp_path / "damaged.engine")
+    monkeypatch.setattr(birefnet_trt, "build_engine", lambda model_dir, cache_dir, model_size: tmp_path / "damaged.engine")
 
     def failing_load(engine: Path) -> None:
         raise RuntimeError(f"could not deserialize {engine.name}")
@@ -132,7 +132,7 @@ def test_the_torch_backend_never_builds(tmp_path: Path, monkeypatch: pytest.Monk
     sentinel = torch.nn.Identity()
     _cuda_host(monkeypatch, sentinel)
 
-    def unexpected_build(model_dir: Path, cache_dir: Path) -> Path:
+    def unexpected_build(model_dir: Path, cache_dir: Path, model_size: int) -> Path:
         raise AssertionError("backend='torch' must not build an engine")
 
     monkeypatch.setattr(birefnet_trt, "build_engine", unexpected_build)
@@ -193,7 +193,7 @@ def test_a_failed_setup_is_released_before_torch_loads(tmp_path: Path, monkeypat
     held: list[weakref.ref[EngineBuffers]] = []
     released_at_fallback: list[bool] = []
 
-    def failing_build(model_dir: Path, cache_dir: Path) -> Path:
+    def failing_build(model_dir: Path, cache_dir: Path, model_size: int) -> Path:
         buffers = EngineBuffers()
         held.append(weakref.ref(buffers))
         raise RuntimeError("out of memory while building")

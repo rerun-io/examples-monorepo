@@ -69,7 +69,7 @@ def test_the_preview_holds_every_layout_whole_at_its_own_step(tmp_path: Path) ->
 
 def test_a_pick_says_how_long_the_layout_takes() -> None:
     picks = _in_the_browser(f"const pick = {hint_js()}; {json.dumps([ORBIT, FRONT_HALF, THREE_RINGS])}.map(pick)")
-    for pick, time in zip(picks, ("about 8 min with training", "about 8 min with training", "about 15 min with training"), strict=True):
+    for pick, time in zip(picks, ("about 8 min with training", "about 8 min with training", "about 8.5 min with training"), strict=True):
         assert time in pick["info"]
 
 

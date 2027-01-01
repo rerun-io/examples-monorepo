@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 STEP_HOOKS: list[Callable[[int, tuple[int, ...] | None, Tensor], None]] = []
 """Observers of every group step: hook(step_index, view_indices, clean_estimate).
 
-view_indices names the target views of the group (None for RCP proposals);
+view_indices names the target views of the group (None for RCP proposals that do not stay as views);
 clean_estimate is the step's x_0 estimate on the denoising device. Hooks must not
 modify it.
 """

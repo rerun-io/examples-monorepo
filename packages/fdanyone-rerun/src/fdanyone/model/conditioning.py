@@ -371,8 +371,8 @@ class InlinePoseEncoder:
         target = _joined(self._target_features)
         rcp_bank = None
         if view_plan.enable_rcp:
-            reused_rcp = view_plan.rcp_target_camera_ids
-            rcp = target[list(reused_rcp)] if reused_rcp is not None else _joined(self._rcp_features)
+            shared = view_plan.proposal_target_ids
+            rcp = _joined(self._rcp_features) if shared is None else target[list(shared)]
             rcp_bank = PoseFeatureBank(features=rcp, null_features=null)
         return PoseFeatureCache(
             rcp=rcp_bank, target=PoseFeatureBank(features=target, null_features=null.repeat(view_plan.target_packed_views, 1, 1, 1, 1))

@@ -30,6 +30,15 @@ def test_each_frame_keeps_only_the_tiles_its_matte_touches() -> None:
     assert [int((kept.frame(f, torch.device("cpu")) == 7).sum()) for f in range(3)] == [512, 0, 8 * 2], "whole tiles, cut at the frame"
 
 
+def test_a_stack_of_some_frames_keeps_nothing_of_the_others() -> None:
+    frames, mattes = _view()
+    tiles = matte_tiles(mattes)
+    some = CroppedStack.crop(frames, tiles.only(range(1, 3)), torch.device("cpu"))
+    every = CroppedStack.crop(frames, tiles, torch.device("cpu"))
+    assert some.shape == every.shape and not some.frame(0, torch.device("cpu")).any()
+    assert all(torch.equal(some.frame(f, torch.device("cpu")), every.frame(f, torch.device("cpu"))) for f in (1, 2))
+
+
 def test_what_the_loss_sees_is_unchanged() -> None:
     frames, mattes = _view()
     tiles = matte_tiles(mattes)

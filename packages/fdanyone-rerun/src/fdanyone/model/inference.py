@@ -171,7 +171,9 @@ def _denoise_rcp(
     pose_features: PoseFeatureBank,
     seed: int,
     device: str,
+    view_indices: tuple[int, ...] | None,
 ) -> Tensor:
+    """Denoise the proposals. ``view_indices``: the target views they stay (for the step hooks), None when they do not."""
     import torch
     from tqdm.auto import tqdm
 
@@ -203,6 +205,7 @@ def _denoise_rcp(
                 pose_feature_batch,
                 null_pose_feature,
                 step_index,
+                view_indices=view_indices,
             )
     return latents.detach().to("cpu")
 
@@ -455,8 +458,8 @@ def generate_views(
             denoiser = prefetch.take_denoiser()
             metrics.elapsed_seconds["model_load"] += time.monotonic() - wait_started
 
-        reused_rcp_ids: tuple[int, ...] = ()
-        reused_rcp_latents: Tensor | None = None
+        # Several GPUs split the target groups among them and denoise every view.
+        reused = () if plan.distributed else plan.view_plan.reused_proposals
         if plan.view_plan.enable_rcp:
             if denoiser is None or rcp_pose_features is None:
                 raise RuntimeError("RCP requires a primary denoiser and proposal pose features.")
@@ -472,6 +475,7 @@ def generate_views(
                     pose_features=rcp_pose_features,
                     seed=seed,
                     device=plan.primary_device,
+                    view_indices=reused or None,
                 )
                 # Target references use null pose features, not the RCP bank.
                 del rcp_pose_features
@@ -481,10 +485,6 @@ def generate_views(
                 _empty_cuda_cache()
             with metrics.stage("rcp_latent_handoff"):
                 references.append(rcp_latents[list(plan.view_plan.rcp_reference_indices)])
-            if not plan.distributed and plan.view_plan.rcp_target_camera_ids is not None:
-                reused_rcp_ids = plan.view_plan.rcp_target_camera_ids
-                reused_rcp_latents = rcp_latents
-            del rcp_latents
         target_sources = torch.cat([source_latents, *references], dim=0) if references else source_latents
         del source_latents, references
         # Parallel VAE replicas are stage-local. Retaining only the prototype
@@ -493,7 +493,7 @@ def generate_views(
 
         parallelism = None
         with metrics.stage("target_denoise"):
-            routes = _target_routes(view_plan=plan.view_plan, profile=denoising_profile, exclude=reused_rcp_ids)
+            routes = _target_routes(view_plan=plan.view_plan, profile=denoising_profile, exclude=reused)
             initial_latents = _noise(
                 vae=vae,
                 num_views=plan.view_plan.num_target_views,
@@ -529,11 +529,11 @@ def generate_views(
                     initial_latents=initial_latents,
                     routes=routes,
                     device=plan.primary_device,
-                    exclude=reused_rcp_ids,
+                    exclude=reused,
                 )
-                if reused_rcp_latents is not None:
-                    target_latents[list(reused_rcp_ids)] = reused_rcp_latents
-                    del reused_rcp_latents
+                if reused:
+                    target_latents[list(reused)] = rcp_latents
+                    del rcp_latents
                 denoiser = None
                 _empty_cuda_cache()
             del initial_latents

@@ -28,7 +28,7 @@ import rerun as rr
 import torch
 from gsplat_rust_renderer.asog_decode import parse_asog
 from gsplat_rust_renderer.sog3d import PREVIEW_ROWS, log_asog
-from jaxtyping import Float16, Float32, UInt8
+from jaxtyping import Float16, Float32, Int64, UInt8
 from open4dgs.asog import AsogSettings, encode_asog
 from open4dgs.birefnet_snapshot import resolve_snapshot
 from open4dgs.birefnet_trt import MatteBackend, load_matte_model
@@ -36,7 +36,7 @@ from open4dgs.body_init import body_surface_init
 from open4dgs.catalog_clip import RESAMPLE_CHUNK, ClipPeople, MultiViewClip, fit_max_side, resample_frames, scale_intrinsics
 from open4dgs.cropped import CroppedPriors, CroppedStack, matte_tiles
 from open4dgs.init_cloud import InitCloud
-from open4dgs.masks import MESH_PAD_FRACTION, MESH_PAD_PX, MatteNet, camera_matte, resample_masks
+from open4dgs.masks import MESH_PAD_FRACTION, MESH_PAD_PX, MODEL_SIZE, MatteNet, camera_matte, resample_masks
 from open4dgs.prior import ClipPriors, MonoPriorLoss, PriorConfig
 from open4dgs.splat_export import ASOG_CUT_FORMAT, DeviceSplats, device_splats_at
 from open4dgs.trigs_adapter import TrainConfig, TrainedClip, train_clip
@@ -69,6 +69,13 @@ TRAINING_ROOM_BYTES: int = 8_000_000_000
 """GPU memory the training stages need beside the views' own data: BiRefNet or MoGe-2, then the Gaussians, their optimizer
 and a step's renders."""
 
+DENSE_VIEWS: int = 16
+"""Fewest views that get coarse mattes: their errors average out over many views. Measured with 24 and 48 views; 6 keep the
+full size."""
+COARSE_MATTE_SIZE: int = 512
+"""BiRefNet's input side with :data:`DENSE_VIEWS` views or more: a quarter of the pixels (the mattes of 48
+views: 104 s -> 32 s on an RTX 5090)."""
+
 
 def _view_room() -> int:
     """GPU bytes the training may still give to the views' data: what this process can allocate (what is free on the GPU
@@ -100,7 +107,8 @@ class PersonConfig:
     max_side: int | None = None
     """Longer side of the training frames; None keeps the generated 704x1280 (as the measured runs)."""
     prior: bool = True
-    """MoGe-2 depth + normal prior on every view (MoGe-2 runs first, 16-22 images/s; open4dgs' default); off = no extra estimator model."""
+    """MoGe-2 depth + normal prior (MoGe-2 runs first, about 40 images/s through TensorRT; open4dgs' default), on every frame of a
+    view, or on a share of them with many views (:func:`_prior_stride`); off = no extra estimator model."""
     prior_config: PriorConfig = field(default_factory=PriorConfig)
     """Prior weights and schedule (fractions of ``train.steps``)."""
     asog: AsogSettings = field(default_factory=AsogSettings)
@@ -241,7 +249,7 @@ def read_run_clip(
             stack.callback(pool.shutdown, wait=False, cancel_futures=True)
             pending_body = pool.submit(load_body, output_dir, models)
         try:
-            matte_size: int = 512 if len(rig.cameras) >= 16 else 1024
+            matte_size: int = COARSE_MATTE_SIZE if len(rig.cameras) >= DENSE_VIEWS else MODEL_SIZE
             matte_model = load_matte_model(resolve_snapshot(model_store()), device, backend=matte_backend, model_size=matte_size)
             resolved_body: BodyTrack = pending_body.result()
             if len(resolved_body.vertices) != num_frames:
@@ -333,22 +341,19 @@ def _prior_loss(
     priors: ClipPriors | CroppedPriors,
     masks: tuple[Float32[Tensor, "frames h w"], ...] | tuple[CroppedStack, ...],
     config: PersonConfig,
-    weight_scale: float = 1.0,
+    stride: int = 1,
 ) -> MonoPriorLoss:
-    """The prior loss on every view's maps (all of them train); ``weight_scale`` restores expected gradient when priors are staggered."""
-    positions: tuple[int, ...] = tuple(range(len(clip.camera_names)))
-    prior_cfg: PriorConfig = config.prior_config.at_steps(config.train.horizon)
-    if weight_scale != 1.0:
-        prior_cfg = dataclasses.replace(
-            prior_cfg,
-            lambda_depth=prior_cfg.lambda_depth * weight_scale,
-            lambda_normal=prior_cfg.lambda_normal * weight_scale,
-        )
-    return MonoPriorLoss(prior_cfg, priors, masks, positions, clip.K)
+    """The prior loss on every view (all of them train). With maps on every ``stride``-th frame of a view its weights grow as
+    much, so the prior pulls as hard over the whole training."""
+    prior: PriorConfig = config.prior_config.at_steps(config.train.horizon)
+    prior = dataclasses.replace(prior, lambda_depth=prior.lambda_depth * stride, lambda_normal=prior.lambda_normal * stride)
+    return MonoPriorLoss(prior, priors, masks, tuple(range(len(clip.camera_names))), clip.K)
 
 
 def _prior_stride(num_views: int) -> int:
-    """Stagger MoGe-2 frames across dense camera rigs so every frame keeps ~8 full 360-deg views (~6x fewer MoGe-2 passes on 48 views)."""
+    """MoGe-2 runs on every how-many-th frame of a cropped view. The views take turns, so each frame keeps about 8 views with
+    maps, spread around the person: every frame up to 15 views, every 3rd with 24, every 6th with 48 (the most measured).
+    No maps at all made the surface normals of 48 views 70 % worse; these cost them about 1 %."""
     return max(1, min(6, num_views // 8))
 
 
@@ -361,7 +366,7 @@ def _crop_views(
     report: Report,
     on_view: OnPriorView | None,
     cancel: threading.Event | None,
-) -> tuple[tuple[tuple[CroppedStack, ...], tuple[CroppedStack, ...]], CroppedPriors | None, int]:
+) -> tuple[tuple[tuple[CroppedStack, ...], tuple[CroppedStack, ...]], CroppedPriors | None]:
     """Each view's frames and mattes cropped to the person, and its MoGe-2 maps cropped alike (with ``config.prior``). The
     first views go to host memory when not all fit the GPU.
 
@@ -371,11 +376,9 @@ def _crop_views(
     from open4dgs.prior_layer import compute_view_priors
 
     num_views: int = len(clip.camera_names)
-    num_frames: int = len(clip.frame_indices)
-    stride: int = _prior_stride(num_views) if config.prior else 1
-    # Frames 3 bytes a pixel, mattes 1; the prior's depth 2, normals 3 and gate 1 (divided by stride when staggered).
-    prior_bytes: float = 6.0 / stride if config.prior else 0.0
-    view_bytes: list[int] = [int(matte.data.numel() * (4.0 + prior_bytes)) for matte in mattes]
+    stride: int = _prior_stride(num_views)
+    # Frames 3 bytes a pixel, mattes 1; the prior's depth 2, normals 3 and gate 1, on the frames that have maps.
+    view_bytes: list[int] = [matte.data.numel() * 4 + (matte.data.numel() * 6 // stride if config.prior else 0) for matte in mattes]
     held: int = sum(matte.data.nbytes for matte in mattes)
     in_host: int = num_views if config.view_storage == "host" else host_views(view_bytes, _view_room() + held)
     require_host_memory(sum(view_bytes[:in_host]) - sum(frames.nbytes for frames in whole[:in_host]), f"training on {num_views} views")
@@ -392,29 +395,24 @@ def _crop_views(
         frames: UInt8[Tensor, "frames h w 3"] = whole.pop(0).to(device)
         matte: CroppedStack = mattes.pop(0)
         if predictor is not None:
-            if stride == 1:
-                depth, normal = compute_view_priors(frames, float(clip.K[view, 0, 0]), predictor, output_device=device)
-                if on_view is not None:
-                    on_view(view, depth, normal)
-                depths.append(CroppedStack.crop(depth, matte.tiles, keep))
-                normals.append(CroppedStack.crop(normal, matte.tiles, keep))
-            else:
-                prior_frames: list[int] = list(range(view % stride, num_frames, stride))
-                depth, normal = compute_view_priors(frames[prior_frames], float(clip.K[view, 0, 0]), predictor, output_device=device)
-                if on_view is not None:
-                    nearest: list[int] = [min(len(prior_frames) - 1, max(0, (f - (view % stride) + stride // 2) // stride)) for f in range(num_frames)]
-                    idx: Tensor = torch.tensor(nearest, dtype=torch.long, device=device)
-                    on_view(view, depth[idx], normal[idx])
-                depths.append(CroppedStack.crop_frames(depth, prior_frames, matte.tiles, keep))
-                normals.append(CroppedStack.crop_frames(normal, prior_frames, matte.tiles, keep))
-            del depth, normal
+            turn: range = range(view % stride, len(frames), stride)
+            depth, normal = compute_view_priors(frames[turn.start :: stride], float(clip.K[view, 0, 0]), predictor, output_device=device)
+            if on_view is not None:  # a frame without maps shows the nearest ones
+                nearest: Int64[Tensor, " frames"] = ((torch.arange(len(frames), device=device) - turn.start + stride // 2) // stride).clamp(0, len(turn) - 1)
+                on_view(view, depth[nearest], normal[nearest])
+            for maps, cropped in ((depth, depths), (normal, normals)):
+                clip_maps: Tensor = maps.new_zeros((len(frames), *maps.shape[1:]))
+                clip_maps[turn.start :: stride] = maps
+                cropped.append(CroppedStack.crop(clip_maps, matte.tiles.only(turn), keep))
+                del clip_maps
+            del depth, normal, maps
         pictures.append(CroppedStack.crop(frames, matte.tiles, keep))
         kept_mattes.append(dataclasses.replace(matte, data=matte.data.to(keep)))
         del frames, matte
     del predictor
     free_gpu()
     priors: CroppedPriors | None = CroppedPriors(tuple(depths), tuple(normals)) if config.prior else None
-    return (tuple(pictures), tuple(kept_mattes)), priors, stride
+    return (tuple(pictures), tuple(kept_mattes)), priors
 
 
 def train_person(
@@ -484,19 +482,18 @@ def train_person(
     on_prior_view: OnPriorView | None = None if observer is None else observer.on_prior_view
     with stage("prior") if config.prior else nullcontext():
         priors: ClipPriors | CroppedPriors | None = None
-        prior_stride: int = 1
         if mattes:
             whole: list[UInt8[Tensor, "frames h w 3"]] = list(clip.frames)
             # From here on the clip only gives the frames' sizes (one zero, expanded).
             clip = dataclasses.replace(clip, frames=tuple(torch.zeros(1, dtype=torch.uint8).expand(frames.shape) for frames in whole))
-            cropped, priors, prior_stride = _crop_views(clip, whole, mattes, config, device, report, on_prior_view, cancel)
+            cropped, priors = _crop_views(clip, whole, mattes, config, device, report, on_prior_view, cancel)
         elif config.prior:
             predictor = _moge(clip, report)
             priors = compute_clip_priors(clip, clip.camera_names, predictor, on_view=on_prior_view, output_device=device)
             del predictor
             free_gpu()
         if priors is not None:
-            prior = _prior_loss(clip, priors, masks if cropped is None else cropped[1], config, weight_scale=float(prior_stride))
+            prior = _prior_loss(clip, priors, masks if cropped is None else cropped[1], config, 1 if cropped is None else _prior_stride(len(clip.camera_names)))
         del priors
 
     steps: int = config.train.steps

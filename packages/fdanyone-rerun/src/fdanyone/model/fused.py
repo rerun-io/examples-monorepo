@@ -10,10 +10,10 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
-from jaxtyping import BFloat16, Float, Float32, Shaped
+from jaxtyping import BFloat16, Float32, Shaped
 from torch import Tensor
 from triton.language.extra import libdevice
-from trtkit.mxfp8 import launch_mxfp8, quantize_on_gpu as mxfp8_quantize_on_gpu, store_mxfp8_tile
+from trtkit.mxfp8 import launch_mxfp8, store_mxfp8_tile
 
 from fdanyone.config import INFERENCE
 
@@ -42,14 +42,20 @@ def _bf16(x):
 
 
 @triton.jit
+def _gelu(x):
+    """tanh-GELU, rounded to BF16 as the eager activation is."""
+    inner = 0.7978845608028654 * (x + 0.044715 * (x * x * x))
+    return _bf16(0.5 * x * (1.0 + libdevice.tanh(inner)))
+
+
+@triton.jit
 def _quantize_rows_kernel(x_ptr, q_ptr, scale_ptr, n_cols, x_stride, q_stride, GELU: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
     mask = cols < n_cols
     x = tl.load(x_ptr + row * x_stride + cols, mask=mask, other=0.0).to(tl.float32)
     if GELU:
-        inner = 0.7978845608028654 * (x + 0.044715 * (x * x * x))
-        x = _bf16(0.5 * x * (1.0 + libdevice.tanh(inner)))
+        x = _gelu(x)
     amax = tl.maximum(tl.max(tl.abs(x), axis=0), 7.888609052210118e-31)  # 2**-100
     inverse_scale = _bf16(tl.math.div_rn(448.0, amax))
     quantized = _bf16(x * inverse_scale).to(tl.float8e4nv)
@@ -83,18 +89,12 @@ def _gelu_mxfp8_kernel(in_ptr, q_ptr, s_ptr, M, K, in_stride, q_stride, n_column
     tile = tl.program_id(1).to(tl.int64)
     rows = pid_m * 32 + tl.arange(0, 32).to(tl.int64)
     columns = tile * 128 + tl.arange(0, 128).to(tl.int64)
-    x = tl.load(in_ptr + rows[:, None] * in_stride + columns[None, :], mask=(rows < M)[:, None] & (columns < K)[None, :], other=0.0).to(tl.float32)
-    inner = 0.7978845608028654 * (x + 0.044715 * (x * x * x))
-    x = _bf16(0.5 * x * (1.0 + libdevice.tanh(inner)))
-    store_mxfp8_tile(x, q_ptr, s_ptr, pid_m, tile, M, K, q_stride, n_column_tiles)
+    x = tl.load(in_ptr + rows[:, None] * in_stride + columns[None, :], mask=(rows < M)[:, None] & (columns < K)[None, :], other=0.0)
+    store_mxfp8_tile(_gelu(x.to(tl.float32)), q_ptr, s_ptr, pid_m, tile, M, K, q_stride, n_column_tiles)
 
 
-def quantize_rows_mxfp8(
-    rows: Float[Tensor, "m k"], *, gelu: bool = False
-) -> tuple[Shaped[Tensor, "m k"], Shaped[Tensor, " blocks"]]:
-    """MXFP8 (BlockWise1x32) quantization of ``rows`` on CUDA, optionally folding tanh-GELU."""
-    if not gelu:
-        return mxfp8_quantize_on_gpu(rows)
+def quantize_gelu_mxfp8(rows: BFloat16[Tensor, "m k"]) -> tuple[Shaped[Tensor, "m k"], Shaped[Tensor, " blocks"]]:
+    """``trtkit.mxfp8.quantize_on_gpu`` of tanh-GELU(rows), in one kernel."""
     return launch_mxfp8(_gelu_mxfp8_kernel, rows, rows.shape[1])
 
 

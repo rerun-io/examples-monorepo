@@ -58,7 +58,7 @@ DESCRIPTION: str = (
     "One casual video of a person becomes synchronized videos from new cameras around them "
     "([4DAnyone](https://github.com/ant-research/4DAnyone)-Turbo), then a 4D Gaussian model of the person trains on those views "
     "([Open4DGS](https://github.com/ASU-NEM-Labs/open4dgs-trigs) TRiGS) and plays in 3D. **Pick an example or upload a clip, then "
-    "press Run:** motion recovery, the views as they denoise, the camera rig, then the person training (the example takes about 3.5 min on "
+    "press Run:** motion recovery, the views as they denoise, the camera rig, then the person training (the example takes about 2 min on "
     "an RTX 5090)."
 )
 """Markdown above the app: Rerun's wordmark, then two short lines."""

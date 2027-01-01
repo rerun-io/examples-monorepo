@@ -297,17 +297,10 @@ class MonoPriorLoss:
         self._normals = tuple(n if isinstance(n, CroppedStack) else n.to(device) for n in self.priors.normals)
 
         def gate(mask: Tensor | CroppedStack, depth: Tensor | CroppedStack) -> Tensor | CroppedStack:
-            if isinstance(depth, CroppedStack):
-                active: list[int] = [f for f in range(depth.shape[0]) if depth.tiles.starts[f] < depth.tiles.starts[f + 1]]
-                if not active:
-                    return CroppedStack.crop_frames(torch.empty((0, *depth.tiles.full_hw), dtype=torch.bool, device=device), (), depth.tiles, depth.data.device)
-                sub: Bool[Tensor, "sub h w"] = torch.stack(
-                    [static_valid(frame_on(mask, f, device).float(), frame_on(depth, f, device).float(), self.config) for f in active]
-                )
-                return CroppedStack.crop_frames(sub, active, depth.tiles, depth.data.device)
-            return torch.stack(
+            full: Bool[Tensor, "frames h w"] = torch.stack(
                 [static_valid(frame_on(mask, f, device).float(), frame_on(depth, f, device).float(), self.config) for f in range(depth.shape[0])]
             )
+            return CroppedStack.crop(full, depth.tiles, depth.data.device) if isinstance(depth, CroppedStack) else full
 
         self._static = tuple(gate(m, d) for m, d in zip(self.masks, self._depth, strict=True))
         self._K = self.K.to(device)
@@ -367,39 +360,22 @@ class MonoPriorLoss:
             self._to_device(depth.device)
         assert self._K is not None
         slots: list[int] = [self.positions.index(c) for c in cams]
-        active: list[int] = [
-            i
-            for i, s in enumerate(slots)
-            if not (isinstance(ds := self._depth[s], CroppedStack) and ds.tiles.starts[frame_idx] == ds.tiles.starts[frame_idx + 1])
-        ]
-        if not active:
-            return depth.sum(dim=(-2, -1)) * 0.0
-        sub: bool = len(active) < len(slots)
-        a_slots: list[int] = [slots[i] for i in active] if sub else slots
-        a_cams: Sequence[int] = [cams[i] for i in active] if sub else cams
-        a_draws: Sequence[int] = [draws[i] for i in active] if sub else draws
-        a_depth: Tensor = depth[active] if sub else depth
-        a_alphas: Tensor = alphas[active] if sub else alphas
         Ks: Tensor = self._K if offset is None else self._K_strided[offset]
         maps: list[tuple[Tensor, ...]] = [
-            tuple(frame_on(maps[s], frame_idx, depth.device) for maps in (self._normals, self._static, self._depth)) for s in a_slots
+            tuple(frame_on(maps[s], frame_idx, depth.device) for maps in (self._normals, self._static, self._depth)) for s in slots
         ]
         if offset is not None:
             maps = [(strided_pixels(n, offset), strided_pixels(v, offset), strided_pixels(d, offset)) for n, v, d in maps]
         normals, static, prior_depth = (torch.stack(parts) for parts in zip(*maps, strict=True))
         prior_normals, _ = decode_normals(normals)
-        K: Tensor = torch.stack([Ks[c] for c in a_cams])
-        terms: PriorTerms = _batch_terms(a_depth)(
-            a_depth, a_alphas, static, prior_depth.float(), prior_normals, K, step >= self.config.contradiction_start_step, self.config
+        K: Tensor = torch.stack([Ks[c] for c in cams])
+        terms: PriorTerms = _batch_terms(depth)(
+            depth, alphas, static, prior_depth.float(), prior_normals, K, step >= self.config.contradiction_start_step, self.config
         )
         if logged:
             kept: Tensor = (terms.valid_fraction > 0).float()
             per_cam: Tensor = torch.stack([terms.depth.detach(), terms.normal.detach(), terms.valid_fraction, kept])
             # Python-int weights: a host tensor of the draws would be a blocking copy.
-            row: Tensor = sum((k * per_cam[:, j] for j, k in enumerate(a_draws)), torch.zeros_like(per_cam[:, 0]))
+            row: Tensor = sum((k * per_cam[:, j] for j, k in enumerate(draws)), torch.zeros_like(per_cam[:, 0]))
             self._sums = row if self._sums is None else self._sums + row
-        loss: Tensor = weight * (self.config.lambda_depth * terms.depth + self.config.lambda_normal * terms.normal)
-        if sub:
-            out: Tensor = depth.sum(dim=(-2, -1)) * 0.0
-            return out.index_put((torch.tensor(active, device=depth.device),), loss)
-        return loss
+        return weight * (self.config.lambda_depth * terms.depth + self.config.lambda_normal * terms.normal)
