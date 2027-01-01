@@ -61,17 +61,6 @@ installs the environment beforehand, else the first render does. Any manifest wi
 python -c "import tyro; from studiorecon.apis.run import Config, main; main(tyro.cli(Config))" --benchmark scenes.toml --data <datasets> --scene <name> --output-dir <runs>
 ```
 
-**Many windows of one recording:** most of a render is loading, so let one process answer them all. Write the clip of every window into a
-scene folder of its own, then
-
-```python
-render_generated_rooms(folders, stands, caption, seed)       # one ViewNeXt process for all folders without an answer
-for folder in folders:
-    build_generated_room(folder, segment, stands, caption, seed)  # finds the answer; needs the people masks too
-```
-
-A call that is stopped keeps its finished answers, and the same call goes on with the rest.
-
 On an earlier loop of 145 views on Sword, median shift against the input picture of the same camera, 1280x720 pixels:
 
 | View, input camera | asked | fitted without that picture | fitted | best pose for this view |
@@ -100,6 +89,26 @@ cameras. For a recording of your own, write such a file with `held_out = []`.
 pixi run -e studiorecon --frozen studiorecon --benchmark benchmarks/public.toml --data <datasets> --scene sword --output-dir <runs>
 rerun-canonical <runs>/sword/<segment>.rrd
 ```
+
+### Many windows, one room
+
+The cameras stand still, so the room of a recording is the same for every window of it. Build it once, from the frames of one scene of
+the file, then give it to the others with `--room`:
+
+```bash
+studiorecon="pixi run -e studiorecon --frozen studiorecon --benchmark scenes.toml --data <datasets> --output-dir <runs>"
+$studiorecon --scene take-000 --stages clip masks
+$studiorecon --scene take-000 --stages views      # ViewNeXt; each stage is a process of its own and can have its own hold of a shared GPU
+$studiorecon --scene take-000 --stages room
+$studiorecon --scene take-001 --room <runs>/take-000/room/<segment>.pt   # clip, masks, joints, people, scene
+```
+
+- The value is the room's checkpoint. It is read and never written, `views` and `room` do not run, and its age makes no stage old
+  but `scene`, which is built again when the room is newer.
+- The room may come from any frames and any seed. A room from other cameras, lenses or another image size is refused, and so is `--room`
+  for a folder that has a room of its own.
+- After a change to another room, delete the folder's `scene_w000`. `studiorecon-benchmark` scores only folders with their own room.
+- From Python: `scene.build_scene(folder, segment, window, frames, room=<checkpoint>)`.
 
 Relative paths start at `packages/studiorecon`. Both tasks refuse a folder whose clip, room or people were made from other
 cameras, frames, another image size or another seed than the scene's: a camera that is held out now may have been an input then.

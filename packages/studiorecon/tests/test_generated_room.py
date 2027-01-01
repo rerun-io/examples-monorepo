@@ -1,7 +1,6 @@
 """The generated room against the synthetic ring of cameras: the loop, the request and its answer, the layer. No ViewNeXt runs here."""
 
 import dataclasses
-from collections.abc import Sequence
 from pathlib import Path
 
 import cv2
@@ -24,7 +23,6 @@ from studiorecon.generated_room import (
     GeneratedRoom,
     build_generated_room,
     read_generated_room,
-    render_generated_rooms,
     render_views,
     view_request,
     write_generated_room,
@@ -140,24 +138,22 @@ def test_viewnext_starts_from_the_checkout_or_from_the_manifest_that_is_named(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pixi_calls: list[list[str]]
 ) -> None:
     monkeypatch.delenv("VIEWNEXT_MANIFEST", raising=False)
-    render_views([tmp_path / "a", tmp_path / "b"], "a hall", 7)
+    render_views(tmp_path / "a", "a hall", 7)
     other = tmp_path / "pixi.toml"
     other.touch()
     monkeypatch.setenv("VIEWNEXT_MANIFEST", str(other))
-    render_views([tmp_path / "a"], "a hall", 7)
+    render_views(tmp_path / "a", "a hall", 7)
     assert [call[call.index("--manifest-path") + 1] for call in pixi_calls] == [str(Path(__file__).parents[3] / "pixi.toml"), str(other)]
-    first = pixi_calls[0]
-    assert first[first.index("viewnext-oneshot") + 1 :][:3] == [str(tmp_path / "a"), str(tmp_path / "b"), "--prompt"], "one process for all requests"
 
 
 def test_an_installed_package_says_what_to_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pixi_calls: list[list[str]]) -> None:
     monkeypatch.delenv("VIEWNEXT_MANIFEST", raising=False)
     monkeypatch.setattr(generated_room, "CHECKOUT_MANIFEST", tmp_path / "lib" / "pixi.toml")  # what site-packages gives
     with pytest.raises(FileNotFoundError, match="Set VIEWNEXT_MANIFEST to the path of the pixi.toml"):
-        render_views([tmp_path], "a hall", 7)
+        render_views(tmp_path, "a hall", 7)
     monkeypatch.setenv("VIEWNEXT_MANIFEST", str(tmp_path / "gone.toml"))
     with pytest.raises(FileNotFoundError, match="gone.toml is not a file"):
-        render_views([tmp_path], "a hall", 7)
+        render_views(tmp_path, "a hall", 7)
     assert not pixi_calls
 
 
@@ -173,9 +169,8 @@ def test_the_stage_asks_once_and_keeps_an_answer_only_for_its_own_cameras_and_ca
     status: list[JobStatus] = ["FAILED", "COMPLETED"]
     canvas = fit_canvas(size)
 
-    def viewnext(requests: Sequence[Path], caption: str, seed: int) -> None:
+    def viewnext(request: Path, caption: str, seed: int) -> None:
         """Every view in its own grey between white bars; the first call fails."""
-        (request,) = requests
         asked.append((caption, seed))
         count = len(read_request(request).cameras.targets.path.c2w)
         frames = torch.full((count, 3, canvas.size_wh[1], canvas.size_wh[0]), 255, dtype=torch.uint8)
@@ -212,29 +207,6 @@ def test_the_stage_asks_once_and_keeps_an_answer_only_for_its_own_cameras_and_ca
     (tmp_path / GENERATED_ROOM_LAYER).rename(other / GENERATED_ROOM_LAYER)
     with pytest.raises(ValueError, match="other input cameras"):
         build_generated_room(other, SEGMENT, stands, "a hall", 7)
-
-
-@pytest.mark.integration
-def test_one_process_answers_the_windows_that_have_no_answer_yet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    scene = synthetic_scene(size=(160, 120), frames=2)
-    stands = scene.clip.world_T_cam[:, :3, 3].double().numpy()
-    windows = [tmp_path / f"window_{window}" for window in range(3)]
-    for folder in windows:
-        write_scene_folder(folder, scene)
-    calls: list[list[Path]] = []
-
-    def viewnext(requests: Sequence[Path], caption: str, seed: int) -> None:
-        """Answers the first request of a call, then the GPU is gone."""
-        calls.append(list(requests))
-        summary = RenderSummary("request_0", "photos", "video", "768p", "r", "COMPLETED", 1.0, caption, None, None)
-        (requests[0] / "summary.json").write_text(to_json(summary))
-
-    monkeypatch.setattr(generated_room, "render_views", viewnext)
-    for _ in range(4):
-        render_generated_rooms(windows, stands, "a hall", 7)
-    requests = [folder / GENERATED_ROOM_LAYER / "request_0" for folder in windows]
-    assert calls == [requests, requests[1:], requests[2:]]
-    assert read_request(requests[2]).aspect_ratio == "4:3"
 
 
 @pytest.mark.integration

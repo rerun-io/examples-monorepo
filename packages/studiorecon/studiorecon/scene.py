@@ -41,7 +41,7 @@ def join_models(room: TrainedClip, people: TrainedClip) -> TrainedClip:
     return TrainedClip.from_params(params, dataclasses.replace(people.meta, sh_degree=sh_degree), device)
 
 
-def build_scene(folder: Path, segment: str, window: int, frames: tuple[int, int]) -> None:
+def build_scene(folder: Path, segment: str, window: int, frames: tuple[int, int], room: Path | None = None) -> None:
     """Write the scene layer of a window from the checkpoints of its room and people; a full scene needs a GPU for the SH palette.
 
     Args:
@@ -49,18 +49,20 @@ def build_scene(folder: Path, segment: str, window: int, frames: tuple[int, int]
         segment: Its segment.
         window: Index of the window.
         frames: ``frame_index`` range of the window, the end excluded: the checkpoints count from 0.
+        room: Checkpoint of a room that was built from other frames of the same cameras; None takes the folder's own.
 
     Raises:
         ValueError: If the people were trained on another number of frames.
     """
     settings = AsogSettings()
-    run: RunStart = start_run({"window": window, "frames": frames, "asog": settings}, source=Path(__file__))
+    room = checkpoint_file(folder, ROOM_LAYER, segment) if room is None else room
+    run: RunStart = start_run({"window": window, "frames": frames, "room": room, "asog": settings}, source=Path(__file__))
     layer: str = window_layer(SCENE_LAYER, window)
     cpu: torch.device = torch.device("cpu")
     people: TrainedClip = TrainedClip.load(checkpoint_file(folder, window_layer(PEOPLE_LAYER, window), segment), cpu)
     if people.num_frames != frames[1] - frames[0]:
         raise ValueError(f"{segment}: the people of window {window} have {people.num_frames} frames, the window {frames} has {frames[1] - frames[0]}")
-    scene: TrainedClip = join_models(TrainedClip.load(checkpoint_file(folder, ROOM_LAYER, segment), cpu), people)
+    scene: TrainedClip = join_models(TrainedClip.load(room, cpu), people)
     data, stats = encode_asog(dict(scene.params), scene.fps, scene.num_frames, settings)
     path: Path = layer_file(folder, layer, segment)
     with atomic_recording(path, application_id="studiorecon", recording_id=segment, send_properties=False) as recording:

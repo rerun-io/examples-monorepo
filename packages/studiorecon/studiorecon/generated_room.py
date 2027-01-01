@@ -5,14 +5,12 @@ camera with the people in it, a caption, and the cameras of the loop (``view_pat
 ``view_poses`` finds the cameras that the views were really made with; the layer keeps both.
 
 ViewNeXt runs as one process in its own environment (``viewnext_manifest``) and leaves its answer in the scene folder. An answer
-that exists is used again, whatever loop it was asked for, when it was made from the same input cameras and caption. One process
-can answer the requests of many scene folders (``render_generated_rooms``). Photos of any shape go in and views of that shape come out
-(``canvas``).
+that exists is used again, whatever loop it was asked for, when it was made from the same input cameras and caption. Photos of any
+shape go in and views of that shape come out (``canvas``).
 """
 
 import os
 import subprocess
-from collections.abc import Sequence
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -114,49 +112,16 @@ def viewnext_manifest() -> Path:
     return manifest
 
 
-def render_views(requests: Sequence[Path], caption: str, seed: int) -> None:
-    """Have one ViewNeXt process answer saved requests in turn; each video and ``summary.json`` go into the request's folder.
+def render_views(request: Path, caption: str, seed: int) -> None:
+    """Have ViewNeXt answer a saved request; the video and ``summary.json`` go into the same folder.
 
     Raises:
         FileNotFoundError: If ViewNeXt's environment is not known (``viewnext_manifest``).
-        CalledProcessError: If a render fails; the answers before it stay.
+        CalledProcessError: If the render fails.
     """
     pixi: list[str] = ["pixi", "run", "--manifest-path", str(viewnext_manifest()), "-e", "viewnext-rerun", "--frozen"]
-    folders: list[str] = [str(request.resolve()) for request in requests]
-    subprocess.run([*pixi, "viewnext-oneshot", *folders, "--prompt", caption, "--mode", "video", "--resolution", "768p", "--seed", str(seed)], check=True)
-
-
-def render_generated_rooms(folders: Sequence[Path], stands: Float64[ndarray, "m 3"], caption: str, seed: int) -> None:
-    """Ask ViewNeXt for the views of several scene folders that have no answer yet, in one process: its models load once.
-
-    The folders are windows of one recording or other scenes with the same stands and caption. ``build_generated_room`` then finds
-    the answers. A call that is stopped or fails keeps the finished answers, and the next one goes on with the rest. Needs the
-    clips and the GPU, and about 110 GB of RAM.
-
-    Args:
-        folders: Scene folders, each with its clip.
-        stands: Positions of all cameras in the room (``view_path.camera_loop``).
-        caption: What the room looks like.
-        seed: Seed of the generator.
-    """
-    requests: list[Path] = []
-    for folder in folders:
-        answer: Path = _answer(folder)
-        summary: Path = answer / "summary.json"
-        if summary.exists() and from_json(RenderSummary, summary.read_text()).status == "COMPLETED":
-            continue
-        with serve_clip(folder, ()) as local:
-            first: int = clip_frames(local)[0]
-            clip: MultiViewClip = read_clip(local, (first, first + 1))
-        save_request(answer, view_request(clip, camera_loop(clip, stands)))
-        requests.append(answer)
-    if requests:
-        render_views(requests, caption, seed)
-
-
-def _answer(folder: Path) -> Path:
-    """Where a scene folder holds its request and ViewNeXt's answer."""
-    return folder / GENERATED_ROOM_LAYER / "request_0"
+    task: list[str] = ["viewnext-oneshot", str(request.resolve()), "--prompt", caption, "--mode", "video", "--resolution", "768p", "--seed", str(seed)]
+    subprocess.run([*pixi, *task], check=True)
 
 
 def read_views(answer: Path, clip: MultiViewClip, caption: str) -> tuple[UInt8[ndarray, "n h w 3"], CameraPath]:
@@ -203,12 +168,16 @@ def build_generated_room(folder: Path, segment: str, stands: Float64[ndarray, "m
         seed: Seed of the generator.
     """
     run: RunStart = start_run({"caption": caption, "seed": seed}, source=Path(__file__))
-    render_generated_rooms([folder], stands, caption, seed)
     with serve_clip(folder, (PEOPLE_MASKS_LAYER,)) as local:
         first: int = clip_frames(local)[0]
         clip: MultiViewClip = read_clip(local, (first, first + 1))
         people_in_clip: Bool[ndarray, "c clip_h clip_w"] = np.concatenate([ids.numpy() > 0 for ids in read_people_masks(local, clip).ids])
-    rgb, asked = read_views(_answer(folder), clip, caption)
+    answer: Path = folder / GENERATED_ROOM_LAYER / "request_0"
+    summary: Path = answer / "summary.json"
+    if not summary.exists() or from_json(RenderSummary, summary.read_text()).status != "COMPLETED":
+        save_request(answer, view_request(clip, camera_loop(clip, stands)))
+        render_views(answer, caption, seed)
+    rgb, asked = read_views(answer, clip, caption)
     people: Bool[ndarray, "n h w"] = find(rgb, MaskOptions())
     ignored: Bool[ndarray, "n h w"] = people | fit_canvas(clip.sizes[0]).spoiled()
     fitted: FittedCameras = fit_cameras(rgb, ignored, asked.world_T_cam, asked.K, clip, people_in_clip)

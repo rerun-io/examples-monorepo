@@ -1,11 +1,13 @@
 """The command: order, skipping, and the recording that it leaves for a person to open."""
 
 import dataclasses
+import os
 import shutil
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+import torch
 from scene_files import SEGMENT, write_benchmark, write_scene_folder
 from synthetic_models import write_models
 from synthetic_scene import SyntheticScene, synthetic_scene
@@ -174,3 +176,67 @@ def test_layers_without_their_clip_are_refused(tmp_path: Path) -> None:
     write_models(folder, SEGMENT, cut(scene, cameras=slice(2)))
     with pytest.raises(ValueError, match="must hold one clip"):
         main(Config("take", write_benchmark(tmp_path), tmp_path, tmp_path / "runs", stages=("clip",)))
+
+
+@pytest.fixture
+def second_window(tmp_path: Path) -> tuple[Path, Path]:
+    """The folder of a window that has all but a room and a scene, and the older room that the first window of the recording left."""
+    scene = synthetic_scene(cameras=2, extra=(0.3,), size=SIZE)
+    write_take(tmp_path, scene)
+    inputs = cut(scene, cameras=slice(2))
+    first, folder = tmp_path / "runs" / "first", tmp_path / "runs" / "take"
+    write_models(first, SEGMENT, cut(inputs, frames=slice(0, 4)))
+    room = first / "room" / f"{SEGMENT}.pt"
+    os.utime(room, (1.0, 1.0))
+    write_scene_folder(folder, inputs)
+    write_models(folder, SEGMENT, inputs)
+    shutil.rmtree(folder / "room")
+    for layer in ("clip", "people_masks", "people_w000"):  # in the order of the stages
+        (folder / layer / f"{SEGMENT}.rrd").touch()
+    (folder / "people_w000" / f"{SEGMENT}.pt").touch()
+    return folder, room
+
+
+@pytest.mark.integration
+def test_a_second_window_takes_the_room_of_the_first(tmp_path: Path, second_window: tuple[Path, Path], capsys: pytest.CaptureFixture[str]) -> None:
+    from open4dgs.trigs_adapter import TrainedClip
+
+    from studiorecon.apis.run import Config, main
+    from studiorecon.scene import join_models
+
+    folder, room = second_window
+    before = room.read_bytes()
+    config = Config("take", write_benchmark(tmp_path), tmp_path, tmp_path / "runs", stages=("views", "room", "people", "scene"), room=room)
+    main(config)
+    out = capsys.readouterr().out
+    assert "people: done before" in out and "scene: done before" not in out, "the old room makes no stage old"
+    assert (folder / "scene_w000" / f"{SEGMENT}.rrd").exists() and not (folder / "room").exists() and not (folder / "generated_room").exists()
+    assert room.read_bytes() == before and room.stat().st_mtime == 1.0, "a given room is only read"
+    people = TrainedClip.load(folder / "people_w000" / f"{SEGMENT}.pt", torch.device("cpu"))
+    given = TrainedClip.load(room, torch.device("cpu"))
+    assert f"{len(join_models(given, people).params['means']):,} Gaussians" in out
+
+    main(config)
+    assert "scene: done before" in capsys.readouterr().out
+    os.utime(room)  # the room was built again
+    main(config)
+    assert "people: done before" in (out := capsys.readouterr().out) and "scene: done before" not in out
+
+
+@pytest.mark.integration
+def test_a_given_room_of_other_cameras_or_beside_an_own_room_is_refused(tmp_path: Path, second_window: tuple[Path, Path]) -> None:
+    from studiorecon.apis.run import Config, main
+
+    folder, room = second_window
+    config = Config("take", write_benchmark(tmp_path), tmp_path, tmp_path / "runs", stages=("scene",), room=room)
+    write_models(tmp_path / "other", SEGMENT, cut(synthetic_scene(cameras=2, extra=(0.3,), size=SIZE), cameras=slice(1, 3)))
+    write_models(tmp_path / "small", SEGMENT, cut(synthetic_scene(cameras=2, size=(96, 72))))
+    for name in ("other", "small"):
+        with pytest.raises(ValueError, match="other cameras"):
+            main(dataclasses.replace(config, room=tmp_path / name / "room" / f"{SEGMENT}.pt"))
+    with pytest.raises(ValueError, match="give <scene folder>/room/<segment>.pt"):
+        main(dataclasses.replace(config, room=room.parent))
+    write_models(folder, SEGMENT, cut(synthetic_scene(cameras=2, extra=(0.3,), size=SIZE), cameras=slice(2)))
+    with pytest.raises(ValueError, match="room of its own"):
+        main(config)
+    assert not (folder / "scene_w000").exists()
