@@ -10,9 +10,10 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
-from jaxtyping import BFloat16, Float32, Shaped
+from jaxtyping import BFloat16, Float, Float32, Shaped
 from torch import Tensor
 from triton.language.extra import libdevice
+from trtkit.mxfp8 import launch_mxfp8, quantize_on_gpu as mxfp8_quantize_on_gpu, store_mxfp8_tile
 
 from fdanyone.config import INFERENCE
 
@@ -74,6 +75,27 @@ def quantize_rows_fp8(
         rows, quantized, scale, k, rows.stride(0), quantized.stride(0), GELU=gelu, BLOCK=block, num_warps=8 if block <= 4096 else 16
     )
     return quantized, scale
+
+
+@triton.jit
+def _gelu_mxfp8_kernel(in_ptr, q_ptr, s_ptr, M, K, in_stride, q_stride, n_column_tiles):
+    pid_m = tl.program_id(0).to(tl.int64)
+    tile = tl.program_id(1).to(tl.int64)
+    rows = pid_m * 32 + tl.arange(0, 32).to(tl.int64)
+    columns = tile * 128 + tl.arange(0, 128).to(tl.int64)
+    x = tl.load(in_ptr + rows[:, None] * in_stride + columns[None, :], mask=(rows < M)[:, None] & (columns < K)[None, :], other=0.0).to(tl.float32)
+    inner = 0.7978845608028654 * (x + 0.044715 * (x * x * x))
+    x = _bf16(0.5 * x * (1.0 + libdevice.tanh(inner)))
+    store_mxfp8_tile(x, q_ptr, s_ptr, pid_m, tile, M, K, q_stride, n_column_tiles)
+
+
+def quantize_rows_mxfp8(
+    rows: Float[Tensor, "m k"], *, gelu: bool = False
+) -> tuple[Shaped[Tensor, "m k"], Shaped[Tensor, " blocks"]]:
+    """MXFP8 (BlockWise1x32) quantization of ``rows`` on CUDA, optionally folding tanh-GELU."""
+    if not gelu:
+        return mxfp8_quantize_on_gpu(rows)
+    return launch_mxfp8(_gelu_mxfp8_kernel, rows, rows.shape[1])
 
 
 @triton.jit

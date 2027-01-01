@@ -18,7 +18,7 @@ from einops import rearrange, repeat
 
 from fdanyone.attention import resolve_attention_backend
 from fdanyone.model import fused
-from fdanyone.model.quantization import Fp8RowwiseLinear, project_fp8_shared
+from fdanyone.model.quantization import Fp8RowwiseLinear, Mxfp8ChunkedLinear, project_fp8_shared
 
 try:
     import flash_attn_interface
@@ -270,7 +270,7 @@ class SelfAttention(nn.Module):
     def forward(self, x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
         if fused.active(x):
             projections = (self.q, self.k, self.v)
-            if all(isinstance(p, Fp8RowwiseLinear) for p in projections):
+            if all(isinstance(p, (Fp8RowwiseLinear, Mxfp8ChunkedLinear)) for p in projections):
                 q, k, v = project_fp8_shared(projections, x)
             else:
                 q, k, v = (projection(x) for projection in projections)
@@ -335,7 +335,7 @@ class DiTBlock(nn.Module):
         # token slab for the equally shaped second-projection output.
         if not torch.is_grad_enabled():
             del x
-            if isinstance(self.ffn[2], Fp8RowwiseLinear) and fused.active(hidden):
+            if isinstance(self.ffn[2], (Fp8RowwiseLinear, Mxfp8ChunkedLinear)) and fused.active(hidden):
                 return project_fp8_shared((self.ffn[2],), hidden, gelu=True)[0]
         hidden = gelu_tanh(hidden)
         return self.ffn[2](hidden)

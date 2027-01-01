@@ -9,7 +9,9 @@ import torch.nn.functional as F
 from fdanyone.model.quantization import (
     FP8_DTYPE,
     FP8_MAX,
+    QUANTIZED_BLOCK_RANGE_MXFP8,
     Fp8RowwiseLinear,
+    is_quantizable_dit_projection,
     quantize_dit_fp8_w8a8,
 )
 
@@ -109,17 +111,19 @@ def test_temporaries_stay_inside_the_chunk_budget() -> None:
     assert x.numel() * x.element_size() > 10 * budget  # the bound is meaningful
 
 
-def test_dit_swap_covers_exactly_the_interior_projections() -> None:
+def test_dit_swap_keeps_fallback_boundary_blocks_in_bf16() -> None:
     from fdanyone.vendor.diffsynth.models.wan_video_dit import FourDAnyoneDiT
 
     with torch.device("meta"):
         dit = FourDAnyoneDiT(attention_backend="sdpa").to(torch.bfloat16)
     report = quantize_dit_fp8_w8a8(dit)
-    assert report.module_count == 24 * 14  # blocks 3-26: 12 attention projections + 2 FFN projections
+    assert report.module_count == 24 * 14  # row-wise FP8 fallback keeps blocks 0-2 and 27-29 in BF16
+    assert isinstance(dit.get_submodule("blocks.0.ffn.0"), torch.nn.Linear)
     assert isinstance(dit.get_submodule("blocks.3.ffn.2"), Fp8RowwiseLinear)
-    assert isinstance(dit.get_submodule("blocks.26.self_attn_mvs.q"), Fp8RowwiseLinear)
-    assert isinstance(dit.get_submodule("blocks.2.ffn.0"), torch.nn.Linear)
-    assert isinstance(dit.get_submodule("blocks.27.cross_attn.o"), torch.nn.Linear)
+    assert isinstance(dit.get_submodule("blocks.29.ffn.0"), torch.nn.Linear)
+    assert is_quantizable_dit_projection("blocks.0.ffn.0", QUANTIZED_BLOCK_RANGE_MXFP8)
+    assert is_quantizable_dit_projection("blocks.29.ffn.2", QUANTIZED_BLOCK_RANGE_MXFP8)
+    assert isinstance(dit.get_submodule("blocks.29.cross_attn.o"), torch.nn.Linear)
     assert dit.get_buffer("blocks.3.ffn.2.weight").dtype is FP8_DTYPE
 
 
