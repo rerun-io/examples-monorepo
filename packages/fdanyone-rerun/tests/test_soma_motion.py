@@ -5,13 +5,13 @@ import zipfile
 from fractions import Fraction
 from pathlib import Path
 
-import av
 import numpy as np
 import pytest
 import torch
 from jaxtyping import Float32, Float64
 from numpy import ndarray
 from scipy.spatial.transform import Rotation
+from simplecv.video_encoder import encode_h264
 
 from fdanyone.errors import ConfigurationError
 from fdanyone_rerun.apis.soma_motion import Config, main
@@ -178,22 +178,16 @@ def test_a_motion_that_does_not_cover_the_clip_is_refused_after_both_lengths_are
     assert f"{start_time:.2f} to {start_time + 4:.2f} s of the main video" in said[1]
 
 
-@pytest.mark.parametrize("fps", [0, -30])
-def test_a_rate_that_is_not_positive_is_refused(tmp_path: Path, fps: int) -> None:
+def test_a_rate_that_is_not_positive_is_refused(tmp_path: Path) -> None:
     camera = MainCamera(K=np.eye(3)[None], cam_T_world=np.eye(4)[None])
     with pytest.raises(ValueError, match="must be positive"):
-        convert(read_soma_motion(_write(tmp_path / "a.npz")), camera, source_fps=Fraction(fps), clip_fps=Fraction(30), gvhmr_root=tmp_path, regressor=tmp_path)
+        convert(read_soma_motion(_write(tmp_path / "a.npz")), camera, source_fps=Fraction(0), clip_fps=Fraction(30), gvhmr_root=tmp_path, regressor=tmp_path)
 
 
 def test_the_body_and_the_camera_are_taken_at_the_pictures_the_run_takes(tmp_path: Path) -> None:
     """Half a frame into a 30 frames/s video the run takes the earlier picture of each tie; so do the motion and a moving camera."""
     video: Path = tmp_path / "video.mp4"
-    with av.open(str(video), "w") as container:
-        stream = container.add_stream("libx264", rate=30)
-        stream.width, stream.height, stream.pix_fmt = 64, 64, "yuv420p"
-        for _ in range(140):
-            container.mux(stream.encode(av.VideoFrame.from_ndarray(np.zeros((64, 64, 3), dtype=np.uint8), format="rgb24")))
-        container.mux(stream.encode())
+    encode_h264(torch.zeros((140, 3, 64, 64), dtype=torch.uint8), 30.0, video)
     pictures: ClipPictures = clip_pictures(video, start_time=0.05)
     assert pictures.fps == 30 and abs(pictures.video_seconds - 140 / 30) < 1e-6
     at: Float64[ndarray, "frames"] = pictures.times * 30

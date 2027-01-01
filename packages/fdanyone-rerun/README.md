@@ -117,16 +117,9 @@ OpenCV axes, metres, pixels of the upright full frame. `up` points against gravi
 How it works: SOMA-X poses its mesh and carries it to SMPL-X's vertices with its published correspondence; a Gauss-Newton
 fit then finds every frame's SMPL-X pose and one neutral shape for the clip, on the SMPL-X model the pipeline poses.
 
-Measured on five public FORM-HOI clips (121 frames each, real SOMA fits), millimetres, mean / 95th percentile / worst. "Skin" and
-"keypoints" compare with the SOMA body on SMPL-X's vertices; "MHR" is the mean distance to FORM-HOI's own MHR70 body keypoints, which the converter never sees:
-
-| Clip | keypoints | skin without fingers | thighs (worst region) | MHR |
-| --- | ---: | ---: | ---: | ---: |
-| squat | 4.6 / 11 / 16 | 7.9 / 22 / 66 | 16 / 35 / 66 | 13.8 |
-| kneeling, back to the camera | 5.2 / 13 / 19 | 9.8 / 30 / 93 | 31 / 59 / 93 | 14.8 |
-| sitting on the floor, leg up | 5.7 / 16 / 24 | 10.3 / 30 / 100 | 39 / 81 / 100 | 16.5 |
-| ball lifted overhead | 4.1 / 9 / 19 | 7.4 / 19 / 62 | 10 / 24 / 44 | 9.8 |
-| turning with a ball | 3.6 / 7 / 14 | 6.5 / 16 / 31 | 9 / 16 / 31 | 9.8 |
+Measured on five public FORM-HOI clips (121 frames each, real SOMA fits): the drawn body keypoints are 3.6-5.7 mm off on average (worst
+24 mm), the skin without fingers 6.5-10.3 mm; the thighs of strongly bent legs are worst (up to 100 mm). The body is 9.8-16.5 mm from
+FORM-HOI's own MHR70 keypoints, which the converter never sees.
 
 The motion is as steady as the source (frame-to-frame jitter equal within 1 %). Round trip SMPL-X -> SOMA -> SMPL-X on a MAMMA clip: the 30
 drawn body keypoints come back 10.6 mm off (p95 27, worst 34). The rest is the difference between the two models' skins (14-28 mm at torso,
