@@ -16,7 +16,7 @@ from synthetic_scene import SyntheticScene, synthetic_scene
 pytest.importorskip("trigs", reason="TRiGS comes from recipes/open4dgs-trigs-src (open4dgs envs)")
 
 from studiorecon.apis import benchmark, run  # noqa: E402
-from studiorecon.apis.run import Config, Stage, check_people, main, run_stages, scene_stages  # noqa: E402
+from studiorecon.apis.run import Config, Stage, check_people, check_stages, main, run_stages, scene_stages  # noqa: E402
 from studiorecon.body import Body  # noqa: E402
 from studiorecon.clip import Scene  # noqa: E402
 from studiorecon.contract import checkpoint_file  # noqa: E402
@@ -63,10 +63,22 @@ def test_people_on_bodies_need_the_bodies_which_make_no_room_old(tmp_path: Path)
     scene = Scene("take", tmp_path / "source.rrd", ("a", "b"), (0, 8), (0, 8))
     free, body = ([stage.name for stage in scene_stages(scene, 0, tmp_path, SEGMENT, generated_room=True, people=way)] for way in ("free", "body"))
     assert "bodies" not in free and free[-1] == "scene"
+    assert "joints" in free and "joints" not in body  # only the free people start from them
     assert body.index("room") < body.index("bodies") < body.index("people")
     assert "scene" not in body  # no viewer shows splats on a skeleton yet
     armed = [stage.name for stage in scene_stages(scene, 0, tmp_path, SEGMENT, generated_room=True, people="body", held=True)]
     assert armed.index("bodies") < armed.index("held") < armed.index("people") and [name for name in armed if name != "held"] == body
+
+
+def test_a_stage_that_the_people_do_not_have_is_refused_when_asked_for() -> None:
+    every = Config.__dataclass_fields__["stages"].default
+    check_stages(every, "body")  # nobody asked for the scene
+    check_stages(("bodies", "people"), "body")
+    check_stages(("joints", "people", "scene"), "free")
+    with pytest.raises(ValueError, match="scene.*--people body.*no viewer"):
+        check_stages(("people", "scene"), "body")
+    with pytest.raises(ValueError, match="bodies.*--people free"):
+        check_stages(("bodies",), "free")
 
 
 def test_people_made_the_other_way_are_refused(tmp_path: Path) -> None:

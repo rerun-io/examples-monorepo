@@ -102,7 +102,7 @@ def scene_stages(
 ) -> tuple[Stage, ...]:
     """The stages of a scene, without the views when ``generated_room`` is False, and without those of the room when there is a ``given_room``;
     ``refine`` cleans views of the half-trained room, which needs the generated ones; ``people`` on a body need the stage
-    ``bodies`` and have no ``scene`` yet, and ``held`` adds what they hold."""
+    ``bodies``, not ``joints``, and have no ``scene`` yet, and ``held`` adds what they hold."""
     people_layer: str = window_layer(PEOPLE_LAYER, WINDOW)
     clip_file: Path = layer_file(folder, CLIP_LAYER, segment)
     views_config: ViewsConfig | None = None if not generated_room else ViewsConfig() if refine else ViewsConfig(refine=None)
@@ -140,7 +140,7 @@ def scene_stages(
     return (
         Stage("clip", (clip_file,), lambda: write_clip(clip_file, read_cameras(scene.rrd, scene.cameras, scene.frames, scene.max_side))),
         Stage("masks", (layer_file(folder, MASKS_LAYER, segment),), lambda: write_people_masks(folder, segment, scene.people)),
-        Stage("joints", (layer_file(folder, JOINTS_LAYER, segment),), lambda: write_joints(folder, segment)),
+        *((Stage("joints", (layer_file(folder, JOINTS_LAYER, segment),), lambda: write_joints(folder, segment)),) if people == "free" else ()),
         *(room_stages if given_room is None else ()),
         *(people_stages if people == "free" else body_stages),
     )
@@ -192,9 +192,19 @@ def check_folder(folder: Path, segment: str, scene: Scene, seed: int) -> None:
         if meta.train.seed != seed:
             raise ValueError(f"{checkpoint} was trained with seed {meta.train.seed}, not {seed}: delete the folder or use another one")
         if not _trained_on(meta, cameras):
-            raise ValueError(
-                f"{checkpoint} was trained on other cameras than {sorted(scene.cameras)} at {cameras.sizes[0]}: delete the folder or use another one"
-            )
+            raise ValueError(f"{checkpoint} was trained on other cameras than {sorted(scene.cameras)} at {cameras.sizes[0]}: delete the folder or use another one")
+
+
+def check_stages(stages: tuple[StageName, ...], people: PeopleWay) -> None:
+    """Refuse a stage that somebody asked for and that this way to make the people does not have; the default, all stages, is fine.
+
+    Raises:
+        ValueError: If there is one.
+    """
+    others: tuple[StageName, ...] = ("bodies", "held") if people == "free" else ("joints", "scene")
+    if stages != get_args(StageName) and (lost := [stage for stage in stages if stage in others]):
+        why: str = "; no viewer shows splats on a body, so there is no scene to build" if "scene" in lost else ""
+        raise ValueError(f"--stages {' '.join(lost)}: no such stage with --people {people}{why}")
 
 
 def check_people(folder: Path, segment: str, way: PeopleWay, held: bool = False) -> None:
@@ -228,9 +238,7 @@ def check_given_room(room: Path, folder: Path, segment: str, scene: Scene) -> No
         raise ValueError(f"{folder} has a room of its own: delete {own.parent} or leave out --room")
     cameras: MultiViewClip = read_cameras(scene.rrd, tuple(sorted(scene.cameras)), (scene.frames[0], scene.frames[0] + 1), scene.max_side).clip
     if not _trained_on(TrainedClip.load(room, torch.device("cpu")).meta, cameras):
-        raise ValueError(
-            f"{room} was trained on other cameras than {sorted(scene.cameras)} at {cameras.sizes[0]}: a room serves only its own cameras"
-        )
+        raise ValueError(f"{room} was trained on other cameras than {sorted(scene.cameras)} at {cameras.sizes[0]}: a room serves only its own cameras")
 
 
 def _trained_on(meta: CheckpointMeta | SkinnedMeta, cameras: MultiViewClip) -> bool:
@@ -246,8 +254,10 @@ def main(config: Config) -> None:
     """Run the stages, say who is in the model and who is not, and write the recording to open.
 
     Raises:
-        ValueError: If the folder was made for another scene (``check_folder``), or the given room was (``check_given_room``).
+        ValueError: If the folder was made for another scene (``check_folder``), or the given room was (``check_given_room``), or a stage
+            does not exist for these people (``check_stages``).
     """
+    check_stages(config.stages, config.people)
     scene, seed = read_scene(config.benchmark, config.data, config.scene)
     folder: Path = config.output_dir / scene.name
     segment: str = RrdReader(scene.rrd).recordings()[0].recording_id
