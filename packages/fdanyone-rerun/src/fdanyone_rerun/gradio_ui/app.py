@@ -33,7 +33,7 @@ from trtkit.on_demand import clear_error_frames
 from fdanyone.errors import RunCancelled, raise_if_stopped
 from fdanyone_rerun.assets import EXAMPLE_VIDEO, PACKAGE_ROOT
 from fdanyone_rerun.core import RunConfig, free_gpu
-from fdanyone_rerun.gradio_ui.camera_layouts import CAMERA_LAYOUTS, DEFAULT_LAYOUT, CameraLayout, preview_js, settings_js, write_preview
+from fdanyone_rerun.gradio_ui.camera_layouts import CAMERA_LAYOUTS, DEFAULT_LAYOUT, hint_js, preview_js, write_preview
 from fdanyone_rerun.layers import LayerTarget, RunLayers, merge_layers
 from fdanyone_rerun.person4d import PersonConfig, PersonSummary
 from fdanyone_rerun.stream import RunStreamer
@@ -152,9 +152,8 @@ def run_app(
     if video is None:
         yield None, "Choose a video first.", skip, skip, skip
         return
-    choice: CameraLayout = CAMERA_LAYOUTS[layout]
-    config: RunConfig = RunConfig(video=Path(video), layout=choice.layout, seed=int(seed))
-    person: PersonConfig | None = dataclasses.replace(PersonConfig().with_steps(int(steps)), prior=prior) if train and choice.trains else None
+    config: RunConfig = RunConfig(video=Path(video), layout=CAMERA_LAYOUTS[layout].layout, seed=int(seed))
+    person: PersonConfig | None = dataclasses.replace(PersonConfig().with_steps(int(steps)), prior=prior) if train else None
     while not SLOT.lock.acquire(timeout=PUMP_SECONDS):
         yield b"", "Waiting for the previous run to stop…", skip, skip, skip
     # The slot is ours, and the worker's as soon as it starts: it waits for the GPU too, because a Stop leaves this
@@ -347,7 +346,7 @@ def build(examples: list[Path] | None = None) -> gr.Blocks:
         )
         # In the browser alone (no fn): the cameras of a pick show at once, however far away the server is.
         gr.on([demo.load, layout.change], fn=None, js=preview_js(), inputs=[layout, run_shows], outputs=[viewer])
-        layout.change(fn=None, js=settings_js(), inputs=[layout], outputs=[layout, train])
+        layout.change(fn=None, js=hint_js(), inputs=[layout], outputs=[layout])
         run_event.success(latest_recording, outputs=[recording])
         stop_button.click(stop_status, outputs=[status], cancels=[run_event])
     return demo

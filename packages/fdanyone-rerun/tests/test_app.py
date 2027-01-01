@@ -205,8 +205,7 @@ def test_the_settings_map_onto_the_shared_person_config(runs: Path, monkeypatch:
     assert seen == [expected]
 
 
-def test_a_layout_of_many_views_never_trains(runs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Whatever the request says: the checkbox is locked in the browser only. The run ends with its views, offered as a recording."""
+def test_many_views_without_training_end_as_a_recording(runs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[object] = []
 
     class Recording(QuickStreamer):
@@ -215,7 +214,7 @@ def test_a_layout_of_many_views_never_trains(runs: Path, monkeypatch: pytest.Mon
             seen.append(kwargs["person"])
 
     monkeypatch.setattr(app, "RunStreamer", Recording)
-    last: app.RunYield = list(run_app(str(runs / "clip.mp4"), "48 views, full circle at three heights", 42, True, 1234, True))[-1]
+    last: app.RunYield = list(run_app(str(runs / "clip.mp4"), "48 views, full circle at three heights", 42, False, 1234, True))[-1]
     assert seen == [None]
     assert status(last).startswith("Done in") and status(last).endswith(": 48 views.")
     assert app.latest_recording().visible

@@ -14,10 +14,9 @@ from fdanyone_rerun.gradio_ui.camera_layouts import (
     CAMERA_LAYOUTS,
     LAYOUT_TIMELINE,
     PREVIEW_CAMERAS,
-    VIEWS_ONLY,
+    hint_js,
     layout_cameras,
     preview_js,
-    settings_js,
     write_preview,
 )
 
@@ -68,13 +67,10 @@ def test_the_preview_holds_every_layout_whole_at_its_own_step(tmp_path: Path) ->
     assert frustums == {0: 6, 1: 24, 2: 48, 3: 24}
 
 
-def test_only_six_views_train_and_a_pick_locks_the_checkbox_for_the_others() -> None:
-    assert [name for name, choice in CAMERA_LAYOUTS.items() if choice.trains] == [SIX]
-    six, orbit = _in_the_browser(f"const pick = {settings_js()}; [pick({json.dumps(SIX)}), pick({json.dumps(ORBIT)})]")
-    assert (six[1]["value"], six[1]["interactive"], six[1]["info"]) == (True, True, None)
-    assert (orbit[1]["value"], orbit[1]["interactive"], orbit[1]["info"]) == (False, False, VIEWS_ONLY)
-    assert VIEWS_ONLY not in six[0]["info"]
-    assert "5.5 to 6 min" in orbit[0]["info"] and VIEWS_ONLY in orbit[0]["info"], "the note is in sight without opening the settings"
+def test_a_pick_says_how_long_the_layout_takes() -> None:
+    picks = _in_the_browser(f"const pick = {hint_js()}; {json.dumps([ORBIT, FRONT_HALF, THREE_RINGS])}.map(pick)")
+    for pick, time in zip(picks, ("about 8 min with training", "about 8 min with training", "about 15 min with training"), strict=True):
+        assert time in pick["info"]
 
 
 def test_a_pick_moves_the_preview_and_leaves_a_run_alone() -> None:

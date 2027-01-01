@@ -196,8 +196,8 @@ with the banked reference recording (below).
 ## App
 
 "Camera layout" offers upstream's four example layouts (6, 24 or 48 views on a full circle, 24 on the front half), and the
-viewer shows each one's cameras as soon as it is picked. The app trains the 4D person on the 6-view layout only: the training
-data of 24 views does not fit a 32 GB GPU (1.4 GB per view with the prior); the others end with their views.
+viewer shows each one's cameras as soon as it is picked. The example clip on an RTX 5090: 24 views take
+about 8 min (5 min without training the 4D person), 48 views about 15 min (9 min without).
 
 `pixi run -e fdanyone-rerun fdanyone-app` serves a Gradio app on the same core as `fdanyone-run`
 (`fdanyone_rerun.stream.RunStreamer`). Pick the example or upload a clip, press Run, and the embedded viewer follows
