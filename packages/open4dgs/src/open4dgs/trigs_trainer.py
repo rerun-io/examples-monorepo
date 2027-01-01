@@ -46,8 +46,10 @@ from typing import Any, Literal, NamedTuple
 
 import torch
 import torch._inductor.config
+from einops import rearrange
 from jaxtyping import Float32, Float64, Int64
 from torch import Tensor, nn
+from torchmetrics.image.lpip import LearnedPerceptualImagePatchSimilarity
 from trigs.core.camera import CameraConfig
 from trigs.core.trainer import TrigsTrainer, TrigsTrainingConfig, TrigsTrainingResult
 from trigs.strategy.motion_guided_relocation import MotionGuidedRelocationStrategy
@@ -255,6 +257,8 @@ class SharedTimeGroup:
 
         ssim: Tensor = fused_ssim_per_image(pred_l, gt_l, padding="valid")
         rgb: Tensor = l1 * (1.0 - config.ssim_lambda) + (1.0 - ssim) * config.ssim_lambda
+        if trainer.lambda_lpips:
+            rgb = rgb + trainer.lambda_lpips * trainer.lpips(pred_l, gt_l)
         if trainer.camera_weights is not None:
             picture_weight: Tensor = trainer._const_tensor(tuple(trainer.camera_weights[c] for c in cams), colors.device, colors.dtype)
             rgb, alpha_out, alpha_mask = rgb * picture_weight, alpha_out * picture_weight, alpha_mask * picture_weight
@@ -384,9 +388,10 @@ class Open4dgsTrainer(TrigsTrainer):
         fused_regularisers: bool = False,
         camera_weights: tuple[float, ...] | None = None,
         camera_shares: tuple[float, ...] | None = None,
+        lambda_lpips: float = 0.0,
         **kwargs: object,
     ) -> None:
-        """``camera_weights`` and ``camera_shares``: see ``train_clip``."""
+        """``camera_weights`` and ``camera_shares``: see ``train_clip``; ``lambda_lpips``: see ``TrainConfig``."""
         super().__init__(*args, **kwargs)  # pyrefly: ignore[bad-argument-type]
         if pixel_stride not in (1, STRIDE):
             raise ValueError(f"pixel_stride must be 1 or {STRIDE}, got {pixel_stride}")
@@ -409,6 +414,8 @@ class Open4dgsTrainer(TrigsTrainer):
         self.stride_state: StrideState = StrideState()
         self.camera_weights: tuple[float, ...] | None = camera_weights
         self.camera_shares: tuple[float, ...] | None = camera_shares
+        self.lambda_lpips: float = lambda_lpips
+        self._lpips_net = LearnedPerceptualImagePatchSimilarity(net_type="vgg").net.to(self.device) if lambda_lpips else None
         self._strided_of: CameraConfig | None = None
         self._strided: dict[tuple[int, int], CameraConfig] = {}
         self._const_cache: dict[tuple[object, str, torch.dtype], Tensor] = {}
@@ -588,10 +595,25 @@ class Open4dgsTrainer(TrigsTrainer):
         rgb, alpha_out, alpha_mask = self._unweighted_losses(
             params, render_colors, render_alphas, gt_rgb, gt_alphas_per_frame, frame_idx, cam_idx, config
         )
+        if self.lambda_lpips:
+            drawn: Tensor = render_colors[0]
+            if "cam_gain" in params:
+                drawn = drawn * params["cam_gain"][cam_idx] + params["cam_bias"][cam_idx]
+            pair: Tensor = torch.stack([drawn.clamp(0.0, 1.0), gt_rgb])
+            if gt_alphas_per_frame is not None:  # black outside the mask; a matted render keeps what it draws there
+                mask: Tensor = gt_alphas_per_frame[frame_idx][cam_idx].to(self.device).float()[..., None]
+                pair = torch.stack([pair[0] if config.masked_rgb_composite else pair[0] * mask, pair[1] * mask])
+            pred, target = rearrange(pair, "two h w c -> two 1 c h w")
+            rgb = rgb + self.lambda_lpips * self.lpips(pred, target)[0]
         if self.camera_weights is None:
             return rgb, alpha_out, alpha_mask
         weight: float = self.camera_weights[cam_idx]
         return rgb * weight, alpha_out * weight, alpha_mask * weight
+
+    def lpips(self, pred: Float32[Tensor, "b 3 h w"], target: Float32[Tensor, "b 3 h w"]) -> Float32[Tensor, " b"]:
+        """LPIPS (VGG) of each picture, colours in [0, 1]."""
+        assert self._lpips_net is not None
+        return self._lpips_net(pred, target, normalize=True).reshape(-1)
 
     def _unweighted_losses(
         self,
