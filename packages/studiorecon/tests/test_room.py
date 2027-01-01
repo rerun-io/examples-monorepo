@@ -247,7 +247,9 @@ def test_a_training_in_two_parts_goes_on_from_the_first_and_takes_more_views() -
     assert len(model.cameras) == 5 and len(draft.cameras) == 4
 
     def score(room, camera: int) -> float:  # noqa: ANN001
-        return psnr(room.render(room.cameras, camera, 0, appearance=True)[0].cpu(), torch.from_numpy(scene.empty_rgb[camera]) / 255.0)
+        return psnr(room.render(model.cameras, camera, 0)[0].cpu(), torch.from_numpy(scene.empty_rgb[camera]) / 255.0)
 
-    assert score(model, 1) > max(score(draft, 1), score(whole, 1) - 1.5)
-    assert score(model, 4) > 20.0
+    found = {name: (score(room, 1), score(room, 4)) for name, room in (("draft", draft), ("whole", whole), ("model", model))}
+    assert found["model"][0] > max(found["draft"][0], found["whole"][0] - 1.5), found
+    # 1.3 dB when this was written: the training adds no Gaussians, so a place without start points gains little.
+    assert found["model"][1] > max(found["draft"][1], found["whole"][1]) + 0.5, found
