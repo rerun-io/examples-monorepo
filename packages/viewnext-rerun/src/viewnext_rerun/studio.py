@@ -28,6 +28,8 @@ MIN_VIEWS: int = 6
 MAX_VIEWS: int = 16
 MAX_REFS: int = 8
 FPS: int = 24
+WATERMARK_BOX: tuple[int, int, int, int] = (23, 708, 249, 745)
+"""``x0, y0, x1, y1`` of the white mark that the Space draws on every 1376x768 view: no use of a view may read these pixels."""
 ARC_LENGTH_DIVISIONS: int = 200
 CONVENTION: str = "OpenCV c2w (x right, y down, z forward); world = the first input view's camera frame; metres (MoGe metric scale)"
 

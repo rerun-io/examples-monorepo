@@ -1,0 +1,120 @@
+# FORM-HOI: one person and one object, four fixed cameras around them (packages/dataforge/docs/form-hoi.md).
+# Rule, fixed before the first score: walk the base files in name order; take the first clip of each capture date that has
+# at least 121 frames and no failure interval in frames 0 to 120 (/world/gt/quality/failure); keep the first three.
+# (2026-02-27: both of its clips have a failure interval in frames 0 to 120.)
+# Four cameras: three go in and one is held out, once for each camera; a recording's score is the mean of the four.
+# rig_00 front, rig_01 back, rig_02 left, rig_03 right. The end of a range is excluded.
+#
+# What the dataset ships must not go in: most of it saw the held-out camera. Sources: the paper (arXiv 2612.15683), the
+# dataset card, and the files of the snack box clip.
+# - Depth (layer depth): each camera's own stereo pair, not all cameras together. The paper annotates "from multiview stereo
+#   RGB alone" and names FoundationStereo for depth (section 4), a network that takes one stereo pair, and its trackers use
+#   "each left-camera stereo stream" (4.3). The depth sidecar has schema "cari4d.sensor_depth_ffv1_sidecar.v1", so the network
+#   is not certain; the card says only "depth videos from four calibrated views". A held-out camera's depth must not go
+#   in; an input camera's depth saw a right image that is not released and that our setting does not have. We use none.
+# - Bodies (layers soma, mhr; soma_params.npz, mhr_params_mv.pt): one fit to the keypoints of all four cameras (4.1). Never.
+# - Object poses (layer object_pose; poses.npy): tracked "jointly in all four views" (4.3). Never.
+# - Object mesh (layer object_mesh): a scan or another recording (4.2), but its place comes from those poses. Never.
+# - Human masks (layer masks): per view, SAM from a detection in the same view (4.1). Object masks: Grounding DINO and SAM
+#   (section 4), per view as far as the paper says. We use neither: pipeline and scorer make their own.
+# - Floor (layer floor; ground_plane.json): fitted to 2.7 million points, more than one depth picture has (0.44 million); the
+#   views are not named, and its statistics use the fitted feet. Never.
+# - Failure intervals: checks in every view (4.4). They choose the clips here and are no input.
+# The calibration comes from a chessboard and all cameras together (3); every method gets it, as in Harmony4D.
+seed = 0
+
+[[scene]]
+name = "trash_can_drag-front"
+rrd = "form-hoi/base/form-hoi__2026-02-20_17-04-41_blue_trash_can_drag_003.rrd"
+cameras = ["rig_01/cam_00", "rig_02/cam_00", "rig_03/cam_00"]
+held_out = ["rig_00/cam_00"]
+frames = [0, 121]
+window = [0, 121]
+
+[[scene]]
+name = "trash_can_drag-back"
+rrd = "form-hoi/base/form-hoi__2026-02-20_17-04-41_blue_trash_can_drag_003.rrd"
+cameras = ["rig_00/cam_00", "rig_02/cam_00", "rig_03/cam_00"]
+held_out = ["rig_01/cam_00"]
+frames = [0, 121]
+window = [0, 121]
+
+[[scene]]
+name = "trash_can_drag-left"
+rrd = "form-hoi/base/form-hoi__2026-02-20_17-04-41_blue_trash_can_drag_003.rrd"
+cameras = ["rig_00/cam_00", "rig_01/cam_00", "rig_03/cam_00"]
+held_out = ["rig_02/cam_00"]
+frames = [0, 121]
+window = [0, 121]
+
+[[scene]]
+name = "trash_can_drag-right"
+rrd = "form-hoi/base/form-hoi__2026-02-20_17-04-41_blue_trash_can_drag_003.rrd"
+cameras = ["rig_00/cam_00", "rig_01/cam_00", "rig_02/cam_00"]
+held_out = ["rig_03/cam_00"]
+frames = [0, 121]
+window = [0, 121]
+
+[[scene]]
+name = "snack_box_throw-front"
+rrd = "form-hoi/base/form-hoi__2026-03-10_13-43-06_snack_box_place_throw_place_05.rrd"
+cameras = ["rig_01/cam_00", "rig_02/cam_00", "rig_03/cam_00"]
+held_out = ["rig_00/cam_00"]
+frames = [0, 121]
+window = [0, 121]
+
+[[scene]]
+name = "snack_box_throw-back"
+rrd = "form-hoi/base/form-hoi__2026-03-10_13-43-06_snack_box_place_throw_place_05.rrd"
+cameras = ["rig_00/cam_00", "rig_02/cam_00", "rig_03/cam_00"]
+held_out = ["rig_01/cam_00"]
+frames = [0, 121]
+window = [0, 121]
+
+[[scene]]
+name = "snack_box_throw-left"
+rrd = "form-hoi/base/form-hoi__2026-03-10_13-43-06_snack_box_place_throw_place_05.rrd"
+cameras = ["rig_00/cam_00", "rig_01/cam_00", "rig_03/cam_00"]
+held_out = ["rig_02/cam_00"]
+frames = [0, 121]
+window = [0, 121]
+
+[[scene]]
+name = "snack_box_throw-right"
+rrd = "form-hoi/base/form-hoi__2026-03-10_13-43-06_snack_box_place_throw_place_05.rrd"
+cameras = ["rig_00/cam_00", "rig_01/cam_00", "rig_02/cam_00"]
+held_out = ["rig_03/cam_00"]
+frames = [0, 121]
+window = [0, 121]
+
+[[scene]]
+name = "basketball_pass-front"
+rrd = "form-hoi/base/form-hoi__2026-03-11_10-33-45_basketball_ball_pass_ankles_04.rrd"
+cameras = ["rig_01/cam_00", "rig_02/cam_00", "rig_03/cam_00"]
+held_out = ["rig_00/cam_00"]
+frames = [0, 121]
+window = [0, 121]
+
+[[scene]]
+name = "basketball_pass-back"
+rrd = "form-hoi/base/form-hoi__2026-03-11_10-33-45_basketball_ball_pass_ankles_04.rrd"
+cameras = ["rig_00/cam_00", "rig_02/cam_00", "rig_03/cam_00"]
+held_out = ["rig_01/cam_00"]
+frames = [0, 121]
+window = [0, 121]
+
+[[scene]]
+name = "basketball_pass-left"
+rrd = "form-hoi/base/form-hoi__2026-03-11_10-33-45_basketball_ball_pass_ankles_04.rrd"
+cameras = ["rig_00/cam_00", "rig_01/cam_00", "rig_03/cam_00"]
+held_out = ["rig_02/cam_00"]
+frames = [0, 121]
+window = [0, 121]
+
+[[scene]]
+name = "basketball_pass-right"
+rrd = "form-hoi/base/form-hoi__2026-03-11_10-33-45_basketball_ball_pass_ankles_04.rrd"
+cameras = ["rig_00/cam_00", "rig_01/cam_00", "rig_02/cam_00"]
+held_out = ["rig_03/cam_00"]
+frames = [0, 121]
+window = [0, 121]

@@ -34,7 +34,8 @@ pixi run -e viewnext-rerun --frozen viewnext-stop           # stop the app, watc
 ```
 
 `viewnext-serve` runs the server in the foreground, `viewnext-status` lists the units and URLs, and `viewnext-compare`
-scores a run's views against a reference run (PSNR, SSIM, LPIPS and a contact sheet).
+scores a run's views against a reference run (PSNR, SSIM, LPIPS and a contact sheet). `viewnext-oneshot <folders> --prompt ...`
+renders saved requests (`client.save_request`) in one process without the Studio, one model in memory after the other.
 
 The app and the tailnet share use the same port number, so stop the share before you start the app again
 (`viewnext-stop` stops both).

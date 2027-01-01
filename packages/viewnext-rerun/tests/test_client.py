@@ -16,7 +16,8 @@ from simplecv.rerun_log_utils import RerunTyroConfig
 from viewnext_rerun import client
 from viewnext_rerun.apis.run import Config as RunConfig
 from viewnext_rerun.apis.run import main as run_main
-from viewnext_rerun.records import CamerasPayload, RenderSummary
+from viewnext_rerun.records import CameraInput, CamerasPayload, CameraTargets, RenderSummary, TargetPath
+from viewnext_rerun.studio import StudioRequest
 
 
 def _response(*, json_data: Any = None, content: bytes = b"", status: int = 200) -> requests.Response:
@@ -121,6 +122,25 @@ def test_views_of_an_earlier_longer_run_are_removed(tmp_path: Path, monkeypatch:
     (out_dir / "view-07.jpg").write_bytes(b"stale")
     client.render("http://test", client.Example("tiny", "tiny", "image", 6), out_dir, seed=0, prompt=None, timeout_s=5.0)
     assert sorted(p.name for p in out_dir.glob("view-*.jpg")) == [f"view-{i:02d}.jpg" for i in range(6)]
+
+
+def test_photos_with_known_cameras_render_without_a_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _serve_tiny_template(tmp_path, monkeypatch)
+    pose: list[list[float]] = np.eye(4).tolist()
+    lens: list[list[float]] = [[500.0, 0.0, 688.0], [0.0, 505.0, 384.0], [0.0, 0.0, 1.0]]
+    cameras = CamerasPayload(
+        convention="metres",
+        fps=24,
+        inputs=[CameraInput(image="inputs/00.png", name="rig_01", c2w=pose, K=lens, width=1376, height=768)],
+        targets=CameraTargets(path=TargetPath(kind="views", width=1376, height=768, c2w=[pose] * 6, K=[lens] * 6)),
+    )
+    request = StudioRequest(images=[b"photo"], cameras=cameras, aspect_ratio="16:9")
+    out_dir = tmp_path / "out"
+    job = client.render_request("http://test", client.Example("ring", "cameras", "image", None, "768p"), request, out_dir, seed=3, prompt="a hall", timeout_s=5.0)
+    assert job.status == "COMPLETED"
+    assert len(list(out_dir.glob("view-*.jpg"))) == 6 and (out_dir / "input-00.jpg").read_bytes() == b"photo"
+    assert from_json(CamerasPayload, (out_dir / "cameras.json").read_text()) == cameras
+    assert from_json(RenderSummary, (out_dir / "summary.json").read_text()).resolution == "768p"
 
 
 def test_a_refused_generate_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

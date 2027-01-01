@@ -1,0 +1,17 @@
+diff --git a/model_training/net/transformer.py b/model_training/net/transformer.py
+index 5789180..e745f2d 100644
+--- a/model_training/net/transformer.py
++++ b/model_training/net/transformer.py
+@@ -185,9 +185,9 @@ def _select_attention_config() -> str | None:
+     return None
+ 
+ 
+-# Resolved once at import time; used as the default when --attention_backend is
+-# not supplied (see train_utils.py).
+-_DEFAULT_ATTENTION_BACKEND = _select_attention_config()
++# No GPU query at import: diffusers picks the attention backend, as upstream does on every GPU
++# without flash-attn except Hopper. Only train_utils.py reads this default.
++_DEFAULT_ATTENTION_BACKEND = None
+ 
+ # FA4's CUTE tile sizes require flex_attention BlockMask BLOCK_SIZE to align
+ # with kernel tile dimensions.  On Blackwell: tile_m (Q) = 256, tile_n (KV) = 128.

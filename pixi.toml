@@ -4933,6 +4933,57 @@ cwd = "packages/open4dgs"
 description = "What Animated SOG costs a trained run (--run <run dir>, --settings): the held-out cameras rendered from the checkpoint as trained and from the decoded ASOG (and at the .asog cut 0.05), scored and compared; needs the GPU and the catalog; writes nothing but --png-dir"
 
 # ═══════════════════════════════════════════════════════════════════════════
+# studiorecon: a few calibrated, synchronized cameras -> a room and its people as splats (packages/studiorecon)
+# ═══════════════════════════════════════════════════════════════════════════
+[feature.studiorecon]
+platforms = ["linux-64", "linux-aarch64"]
+
+[feature.studiorecon.dependencies]
+# DMap on fixed cameras (monopriors.models.rig_depth.dmap_rig): the room's metric depth.
+dmap-src = { path = "recipes/dmap-src" }
+# ArtiFixer's inference modules (import name model_training); its recipe declares python only, and these are what it
+# imports beside torch and diffusers.
+artifixer-src = { path = "recipes/artifixer-src" }
+transformers = ">=5.0.0"
+einops = ">=0.8.0,<0.9"
+tqdm = "*"
+python = "3.12.*"
+tyro = ">=0.9.1,<0.10"
+# dataforge imports both at load.
+pyyaml = ">=6.0"
+requests = "*"
+# posekit holds hydra-core below 1.4, which needs OmegaConf 2.3.
+omegaconf = "<2.4"
+
+[feature.studiorecon.pypi-dependencies]
+studiorecon = { path = "packages/studiorecon", editable = true }
+dataforge = { path = "packages/dataforge", editable = true }
+viewnext-rerun = { path = "packages/viewnext-rerun", editable = true }
+# Keep both in step with [feature.monoprior.pypi-dependencies]; dmap-src accepts only this loopmap commit, and monopriors'
+# multi-view module, which DMap's front end loads, imports vggt.
+loopmap = { git = "https://github.com/facebookresearch/loopmap.git", rev = "7f1723b2d8b5a0f3895d989c10513406e456e738" }
+vggt = { git = "https://github.com/pablovela5620/vggt.git", rev = "5ed6ec88a951f27959f73bc72eb4b6dc7a028b0c" }
+# The Wan VAE and transformer that ArtiFixer builds on; artifixer-src imports private names of this version.
+diffusers = ">=0.44,<0.45"
+
+[feature.studiorecon.activation.env]
+PACKAGE_DIR = "packages/studiorecon"
+PYREFLY_TARGET = "studiorecon tests tools"
+PYREFLY_EXTRA_ARGS = ""  # posekit's lane excludes name posekit files
+
+[feature.studiorecon.tasks.studiorecon]
+cmd = "python tools/apps/run.py"
+depends-on = ["_hexels-mojo-build"]
+cwd = "packages/studiorecon"
+description = "Cameras of a recording to a 4D scene: runs the stages that are not done"
+
+[feature.studiorecon.tasks.studiorecon-benchmark]
+cmd = "python tools/apps/benchmark.py"
+depends-on = ["_hexels-mojo-build"]
+cwd = "packages/studiorecon"
+description = "Score a run folder on the held-out cameras of a benchmark file"
+
+# ═══════════════════════════════════════════════════════════════════════════
 # viewnext-src: the ViewNeXt upstream sources (recipes/*-src) and what they import
 # ═══════════════════════════════════════════════════════════════════════════
 # The recipes declare python only; this feature supplies the libraries the upstream code imports.
@@ -5053,6 +5104,7 @@ viewnext-tailnet = { cmd = "python tools/apps/launch.py tailnet", cwd = "package
 viewnext-status = { cmd = "python tools/apps/launch.py status", cwd = "packages/viewnext-rerun" }
 viewnext-stop = { cmd = "python tools/apps/launch.py stop", cwd = "packages/viewnext-rerun" }
 viewnext-run = { cmd = "python tools/demos/run.py", cwd = "packages/viewnext-rerun" }
+viewnext-oneshot = { cmd = "python tools/apps/oneshot.py", cwd = "packages/viewnext-rerun", env = { HF_HUB_OFFLINE = "1" }, depends-on = ["_viewnext-download"], description = "Render saved requests that share one prompt, without the studio (studiorecon's views stage calls it)" }
 viewnext-compare = { cmd = "python tools/demos/compare.py", cwd = "packages/viewnext-rerun" }
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -5781,6 +5833,36 @@ open4dgs-dev = { features = [
     "torchcodec",
     "ffmpeg",
 ], solve-group = "open4dgs", no-default-feature = true }
+studiorecon = { features = [
+    "catalog-common",
+    "rerun-prerelease",
+    "cuda",
+    "studiorecon",
+    "open4dgs",
+    "posekit",
+    "posekit-yolo",
+    "soma-runtime",
+    "lietorch-mojo",
+    "hexels-mojo-kernels",
+    "torchcodec",
+    "ffmpeg",
+], solve-group = "studiorecon", no-default-feature = true }
+studiorecon-dev = { features = [
+    "catalog-common",
+    "rerun-prerelease",
+    "cuda",
+    "studiorecon",
+    "open4dgs",
+    "posekit",
+    "posekit-yolo",
+    "soma-runtime",
+    "lietorch-mojo",
+    "hexels-mojo-kernels",
+    "hexels-mojo-kernels-tests",
+    "dev",
+    "torchcodec",
+    "ffmpeg",
+], solve-group = "studiorecon", no-default-feature = true }
 gauss-surf = { features = [
     "catalog-common",
     "rerun-prerelease",

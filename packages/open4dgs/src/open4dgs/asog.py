@@ -208,9 +208,18 @@ def sorted_codebook1d(x: ndarray, k: int = 256, iters: int = 25) -> tuple[Float6
 
 
 def encode_asog(params: Mapping[str, Tensor], fps: float, num_frames: int, settings: AsogSettings) -> tuple[bytes, EncodeStats]:
-    """The clip as ``.asog`` bytes and the encoder's statistics."""
+    """The clip as ``.asog`` bytes and the encoder's statistics.
+
+    Raises:
+        ValueError: With fewer than two moving rows: the format stores the motion relative to their range of durations.
+    """
     options: AsogOptions = settings.options()
     runtime: TrigsRuntime = trigs_runtime(params, fps, num_frames)
+    moving: ndarray = np.flatnonzero(~runtime.static)
+    if len(moving) < 2:
+        raise ValueError(f"an .asog clip needs two moving Gaussians or more, got {len(moving)} of {len(runtime.static)}")
+    if np.ptp(runtime.log_durations[moving]) == 0.0:  # the encoder divides by this range
+        runtime.log_durations[moving] += np.linspace(0.0, 1e-6, len(moving))
     runtime.anchors = axis_anchors(runtime, options.qp)
     # zlib and most NumPy kernels release the GIL: the streams compress while the encoder builds the next ones
     with tempfile.TemporaryDirectory(prefix="open4dgs-asog-") as scratch, ThreadPoolExecutor(min(ENCODE_THREADS, os.cpu_count() or 1)) as pool:
