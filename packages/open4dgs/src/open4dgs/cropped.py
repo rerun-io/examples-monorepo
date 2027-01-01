@@ -23,7 +23,7 @@ class Tiles:
     """The tiles of a camera's frames that are kept."""
 
     ids: Int64[Tensor, " kept"]
-    """Row-major index of each kept tile in its frame's tile grid, frame by frame; on the CPU."""
+    """Row-major index of each kept tile in its frame's tile grid, frame by frame; on the mattes' device."""
     starts: tuple[int, ...]
     """Frame f keeps ``ids[starts[f] : starts[f + 1]]``."""
     full_hw: tuple[int, int]
@@ -33,11 +33,6 @@ class Tiles:
     def grid_hw(self) -> tuple[int, int]:
         """Rows and columns of tiles; the last ones may reach past the frame."""
         return -(-self.full_hw[0] // TILE), -(-self.full_hw[1] // TILE)
-
-    @property
-    def pixels(self) -> int:
-        """Pixels kept, all frames together."""
-        return len(self.ids) * TILE * TILE
 
 
 def matte_tiles(mattes: UInt8[Tensor, "frames h w"]) -> Tiles:
@@ -51,7 +46,7 @@ def matte_tiles(mattes: UInt8[Tensor, "frames h w"]) -> Tiles:
     starts: list[int] = [0]
     for count in per_frame:
         starts.append(starts[-1] + count)
-    return Tiles(torch.nonzero(touched.flatten(1))[:, 1].cpu(), tuple(starts), (mattes.shape[1], mattes.shape[2]))
+    return Tiles(torch.nonzero(touched.flatten(1))[:, 1], tuple(starts), (mattes.shape[1], mattes.shape[2]))
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,9 +61,8 @@ class CroppedStack:
     @classmethod
     def crop(cls, full: Shaped[Tensor, "frames h w *channels"], tiles: Tiles, device: torch.device, unit: bool = False) -> "CroppedStack":
         """``full`` in ``tiles``, copied to ``device``."""
-        kept: list[Tensor] = [
-            _split(frame, tiles)[tiles.ids[start:end].to(full.device)] for frame, start, end in zip(full, tiles.starts[:-1], tiles.starts[1:], strict=True)
-        ]
+        ids: Tensor = tiles.ids.to(full.device)
+        kept: list[Tensor] = [_split(frame, tiles)[ids[start:end]] for frame, start, end in zip(full, tiles.starts[:-1], tiles.starts[1:], strict=True)]
         return cls(torch.cat(kept).to(device), tiles, unit)
 
     @property

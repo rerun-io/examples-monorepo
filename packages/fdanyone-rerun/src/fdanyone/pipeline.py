@@ -93,7 +93,7 @@ class PipelineResult:
     summary: dict
     views: list[Tensor] | None
     """Each view's uint8 ``[frames, H, W, 3]`` frames as the decoder made them (the published MP4s are NVENC copies),
-    in camera order, where ``keep_frames`` put them; None when it did not keep every view. A consumer takes them out of
+    in camera order, where ``finish_view`` put them; None when it did not keep every view. A consumer takes them out of
     the list (``pop``) so no reference outlives its use."""
 
 
@@ -120,17 +120,17 @@ def run_pipeline(
     reference_video_paths: list[str] | None = None,
     external_motion: Callable[[CanonicalClip, Path, Path, str], MotionResult] | None = None,
     cancel: Event | None = None,
-    keep_frames: Callable[[Tensor], Tensor | None] = lambda frames: frames,
+    finish_view: Callable[[int, Path, Tensor], Tensor | None] = lambda _view, _video, frames: frames,
 ) -> PipelineResult:
     """Execute inference for one clip, retaining reusable motion, in this process; a set ``cancel`` stops the run at the
     next stage boundary (``RunCancelled``). ``external_motion(clip, gvhmr_root, regressor, gvhmr_revision)`` gives the
-    body motion in place of GVHMR's estimate. ``keep_frames`` takes each finished view's GPU frames and returns what the
-    result keeps of them (other memory, or None)."""
+    body motion in place of GVHMR's estimate. ``finish_view(view, video, frames)`` takes each finished view, on the thread that wrote its
+    video, and returns what the result keeps of its GPU frames (other memory, or None). The video goes with the scratch directory."""
 
     request_options = locals().copy()
     request_options.pop("external_motion")
     request_options.pop("cancel")
-    request_options.pop("keep_frames")
+    request_options.pop("finish_view")
     references = normalize_reference_paths(reference_video_paths)
     pipeline_started = time.monotonic()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
@@ -308,7 +308,7 @@ def run_pipeline(
                 devices=devices,
                 seed=seed,
                 prefetch=prefetch,
-                keep_frames=keep_frames,
+                finish_view=finish_view,
             )
             PROGRESS.info("Saving and validating generated videos", extra={"fraction": 0.92})
             summary = write_output(

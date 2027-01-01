@@ -160,7 +160,7 @@ def _summary() -> TrainedPerson:
     return TrainedPerson(summary=summary, asog=b"", fps=25.0)
 
 
-def _fake_run(monkeypatch: pytest.MonkeyPatch, log_cameras: Callable[..., None], train_person: Callable[..., TrainedPerson | None]) -> list[Path]:
+def _fake_run(monkeypatch: pytest.MonkeyPatch, log_rig: Callable[..., None], train_person: Callable[..., TrainedPerson | None]) -> list[Path]:
     """``RunStreamer.run`` with the views, the camera logging and the training replaced."""
     from fdanyone_rerun import stream
     from fdanyone_rerun.outputs import GenerationRecord, InputRecord, MotionRecord, RunMetadata
@@ -189,7 +189,7 @@ def _fake_run(monkeypatch: pytest.MonkeyPatch, log_cameras: Callable[..., None],
 
     monkeypatch.setattr(stream, "run_views", run_views)
     monkeypatch.setattr(stream, "read_camera_rig", lambda output_dir: _rig(_ring_poses(12)))
-    monkeypatch.setattr(stream, "log_cameras", log_cameras)
+    monkeypatch.setattr(stream, "log_rig", log_rig)
     monkeypatch.setattr(stream, "train_person", train_person)
     monkeypatch.setattr(stream, "require_fused_ssim", lambda: None)
     monkeypatch.setattr(stream, "log_person", lambda person, recording: None)
@@ -204,7 +204,7 @@ def test_cameras_log_while_the_person_trains(tmp_path: Path, monkeypatch: pytest
     training = threading.Event()
     logged = threading.Event()
 
-    def log_cameras(rig: object, output_dir: Path, recording: rr.RecordingStream) -> None:
+    def log_rig(cameras: object, recording: rr.RecordingStream) -> None:
         assert training.wait(timeout=10), "the cameras were logged before training started, not beside it"
         logged.set()
 
@@ -212,7 +212,7 @@ def test_cameras_log_while_the_person_trains(tmp_path: Path, monkeypatch: pytest
         training.set()
         return _summary()
 
-    _fake_run(monkeypatch, log_cameras, train_person)
+    _fake_run(monkeypatch, log_rig, train_person)
     streamer = _streamer(tmp_path)
     streamer.person = PersonConfig()
     streamer.run()
@@ -234,7 +234,7 @@ def test_a_failed_training_keeps_the_views(tmp_path: Path, monkeypatch: pytest.M
         observer.on_stage("prior")
         raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 5.18 GiB.\nmore")
 
-    _fake_run(monkeypatch, lambda rig, output_dir, recording: logged.append("views"), train_person)
+    _fake_run(monkeypatch, lambda _cameras, _recording: logged.append("views"), train_person)
     streamer = _streamer(tmp_path)
     streamer.person = PersonConfig()
     show = streamer._show
@@ -303,10 +303,10 @@ def test_a_stop_during_training_still_stops_the_run(tmp_path: Path, monkeypatch:
 
 
 def test_a_camera_logging_error_fails_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def log_cameras(rig: object, output_dir: Path, recording: rr.RecordingStream) -> None:
+    def log_rig(cameras: object, recording: rr.RecordingStream) -> None:
         raise RuntimeError("Mp4Reader failed")
 
-    _fake_run(monkeypatch, log_cameras, lambda *args, **kwargs: None)
+    _fake_run(monkeypatch, log_rig, lambda *args, **kwargs: None)
     streamer = _streamer(tmp_path)
     with pytest.raises(RuntimeError, match="Mp4Reader failed"):
         streamer.run()

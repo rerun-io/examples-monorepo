@@ -16,8 +16,8 @@ def available_bytes(meminfo: Path = Path("/proc/meminfo"), cgroup_root: Path = P
     kib: int = next(int(line.split()[1]) for line in meminfo.read_text().splitlines() if line.startswith("MemAvailable:"))
     available: int = kib * 1024
     group: Path = cgroup_root / own_cgroup.read_text().strip().rpartition("::/")[2]
-    while group != cgroup_root and (group / "memory.max").is_file():
-        limit: str = (group / "memory.max").read_text().strip()
+    while group != cgroup_root:
+        limit: str = (group / "memory.max").read_text().strip() if (group / "memory.max").is_file() else "max"
         if limit != "max":
             stat: dict[str, int] = {name: int(value) for name, value in (line.split() for line in (group / "memory.stat").read_text().splitlines())}
             used: int = int((group / "memory.current").read_text()) - stat["inactive_file"] - stat["active_file"]
@@ -33,5 +33,5 @@ def require_host_memory(needed: int, what: str) -> None:
         HostMemoryError: With both numbers.
     """
     available: int = available_bytes()
-    if available < needed + SPARE_BYTES:
+    if needed > 0 and available < needed + SPARE_BYTES:
         raise HostMemoryError(f"{what} needs {needed / 1e9:.0f} GB of RAM and {SPARE_BYTES / 1e9:.0f} GB to spare, but only {available / 1e9:.0f} GB are free")

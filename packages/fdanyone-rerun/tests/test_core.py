@@ -90,26 +90,27 @@ def test_step_hook_sees_the_clean_estimate_and_views() -> None:
 
 
 def test_observers_detach_after_an_error() -> None:
-    from fdanyone.model.denoise import STEP_HOOKS, VIEW_HOOKS
+    from fdanyone.model.denoise import STEP_HOOKS
 
     stages: list[tuple[str, float, object]] = []
     progress: logging.Logger = logging.getLogger("fdanyone.progress")
-    with pytest.raises(RuntimeError), observers(lambda label, fraction, record: stages.append((label, fraction, record)), lambda *_: None, lambda *_: None):
+    with pytest.raises(RuntimeError), observers(lambda label, fraction, record: stages.append((label, fraction, record)), lambda *_: None):
         progress.info("Recovering human motion with GVHMR", extra={"fraction": 0.15})
         raise RuntimeError("stop")
     progress.info("after", extra={"fraction": 1.0})
     assert stages == [("Recovering human motion with GVHMR", 0.15, StageRecord())]
-    assert STEP_HOOKS == [] and VIEW_HOOKS == []
+    assert STEP_HOOKS == []
 
 
-def test_the_frames_of_many_views_wait_in_host_memory_while_it_is_free(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_frames_of_many_views_wait_in_host_memory_when_all_of_them_fit(monkeypatch: pytest.MonkeyPatch) -> None:
     """A finished view's frames: one group stays where the decoder made them; more would fill the GPU before the run ends."""
     from fdanyone_rerun import core
 
     frames = torch.zeros((2, 4, 4, 3), dtype=torch.uint8)
-    assert core._keep_frames(6, frames) is frames
-    monkeypatch.setattr(core, "available_bytes", lambda: core.SPARE_BYTES + frames.nbytes)
-    kept = core._keep_frames(48, frames)
-    assert kept is not None and kept.device.type == "cpu" and torch.equal(kept, frames)
+    assert core._frame_keeper(6)(frames) is frames
+    monkeypatch.setattr(core, "available_bytes", lambda: core.SPARE_BYTES + 48 * frames.nbytes)
+    keep = core._frame_keeper(48)
+    kept = keep(frames)
     monkeypatch.setattr(core, "available_bytes", lambda: core.SPARE_BYTES)
-    assert core._keep_frames(48, frames) is None, "too little RAM: the view's MP4 is what is left"
+    assert kept is not None and torch.equal(kept, frames) and keep(frames) is not None, "the first view decides for all"
+    assert core._frame_keeper(48)(frames) is None, "too little RAM: the views' MP4s are what is left"

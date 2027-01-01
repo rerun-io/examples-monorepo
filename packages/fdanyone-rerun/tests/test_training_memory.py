@@ -54,8 +54,8 @@ class FakeMoge:
         return SimpleNamespace(mask_bhw=ones, depth_bhw=ones, normals_bhw3=torch.ones((*shape, 3), device=batch.device))
 
 
-def _crop_peak(num_views: int, monkeypatch: pytest.MonkeyPatch) -> tuple[int, int]:
-    """Peak GPU bytes while ``num_views`` full-size views are cropped, and the bytes the training keeps of them."""
+def _crop_peak(num_views: int, room: int, monkeypatch: pytest.MonkeyPatch) -> tuple[int, int]:
+    """Peak GPU bytes while ``num_views`` full-size views are cropped, and the bytes the training keeps of them there."""
     from open4dgs.catalog_clip import MultiViewClip
     from open4dgs.cropped import CroppedStack, matte_tiles
 
@@ -65,7 +65,7 @@ def _crop_peak(num_views: int, monkeypatch: pytest.MonkeyPatch) -> tuple[int, in
     matte[:, 200:1100, 250:470] = 255  # a standing person, as large as in the example clip
     tiles = matte_tiles(matte.expand(FRAMES, -1, -1))
     monkeypatch.setattr(person4d, "_moge", lambda clip, report: FakeMoge())
-    monkeypatch.setattr(person4d, "_view_room", lambda: 13_500_000_000)
+    monkeypatch.setattr(person4d, "_view_room", lambda: room)
     monkeypatch.setattr(person4d, "free_gpu", lambda: (0.0, 0.0))
     clip = MultiViewClip(
         camera_names=tuple(f"{view:02d}" for view in range(num_views)),
@@ -80,20 +80,17 @@ def _crop_peak(num_views: int, monkeypatch: pytest.MonkeyPatch) -> tuple[int, in
         lenses=(None,) * num_views,
     )
     with FakeTensorMode(allow_non_fake_inputs=True), GpuMeter() as meter:
-        whole = [person4d.waiting_frames(torch.empty((FRAMES, HEIGHT, WIDTH, 3), dtype=torch.uint8, device=GPU)) for _ in range(num_views)]
-        mattes: tuple[CroppedStack, ...] = tuple(
-            CroppedStack(torch.empty((len(tiles.ids), 16, 16), dtype=torch.uint8, device=GPU), tiles, unit=True) for _ in range(num_views)
-        )
+        whole = [torch.zeros(1, dtype=torch.uint8).expand(FRAMES, HEIGHT, WIDTH, 3) for _ in range(num_views)]
+        mattes = [CroppedStack(torch.empty((len(tiles.ids), 16, 16), dtype=torch.uint8, device=GPU), tiles, unit=True) for _ in range(num_views)]
         meter.peak = 0
         kept = person4d._crop_views(clip, whole, mattes, person4d.PersonConfig(), GPU, lambda _line: None, None, None)
-        del mattes
         return meter.peak, meter.now() if kept else 0
 
 
-def test_cropping_holds_one_whole_view_on_the_gpu_at_a_time(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(("num_views", "room"), [(48, 13_500_000_000), (12, 1_000_000_000)], ids=["48 views fit", "12 views do not"])
+def test_cropping_holds_one_whole_view_on_the_gpu_at_a_time(num_views: int, room: int, monkeypatch: pytest.MonkeyPatch) -> None:
     whole_view: int = FRAMES * HEIGHT * WIDTH * 3
-    for num_views in (48, 6):
-        peak, kept = _crop_peak(num_views, monkeypatch)
-        print(f"{num_views} views: peak {peak / 1e9:.2f} GB, kept {kept / 1e9:.2f} GB")
-        # One view's frames (3 bytes a pixel), its maps (5) and the batches they are joined from (5 more).
-        assert peak - kept < 5 * whole_view, f"{num_views} views"
+    peak, kept = _crop_peak(num_views, room, monkeypatch)
+    assert kept < 1.5 * room, "what does not fit has left the GPU, its mattes too"
+    # One view's frames (3 bytes a pixel), its maps (5) and the batches they are joined from (5 more).
+    assert peak - kept < 5 * whole_view

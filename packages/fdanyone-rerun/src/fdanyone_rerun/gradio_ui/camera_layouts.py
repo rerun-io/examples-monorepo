@@ -36,10 +36,7 @@ class CameraLayout:
     @property
     def hint(self) -> str:
         """What the app says under the dropdown when this layout is picked."""
-        said: list[str] = ["The viewer shows where the new cameras stand."]
-        if self.time:
-            said.append(f"Time: {self.time}.")
-        return " ".join(said)
+        return "The viewer shows where the new cameras stand." + (f" Time: {self.time}." if self.time else "")
 
 
 TIME_OF_24: str = "about 8 min with training, about 5 min views only, for the example clip on an RTX 5090"

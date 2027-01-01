@@ -40,13 +40,13 @@ from open4dgs.masks import MESH_PAD_FRACTION, MESH_PAD_PX, MatteNet, camera_matt
 from open4dgs.prior import ClipPriors, MonoPriorLoss, PriorConfig
 from open4dgs.splat_export import ASOG_CUT_FORMAT, DeviceSplats, device_splats_at
 from open4dgs.trigs_adapter import TrainConfig, TrainedClip, train_clip
+from simplecv.host_memory import require_host_memory
 from torch import Tensor
 
 from fdanyone.errors import raise_if_stopped
 from fdanyone_rerun.assets import model_dir, model_store
 from fdanyone_rerun.catalog import camera_entity
 from fdanyone_rerun.core import free_gpu
-from fdanyone_rerun.host_memory import require_host_memory
 from fdanyone_rerun.outputs import CameraRig, RunMetadata, read_camera_rig, read_run_metadata
 from fdanyone_rerun.rerun_log import (
     SPLATS,
@@ -85,12 +85,6 @@ def host_views(view_bytes: list[int], room_bytes: int) -> int:
     while count < len(view_bytes) and sum(view_bytes[count:]) > room_bytes:
         count += 1
     return count
-
-
-def waiting_frames(frames: UInt8[Tensor, "frames h w 3"]) -> UInt8[Tensor, "frames h w 3"]:
-    """A view's whole frames while they wait for their crop: in host memory. The GPU holds one view's at a time; on it, the
-    frames of 48 views (0.33 GB each) leave no room for MoGe-2."""
-    return frames.cpu()
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,13 +186,13 @@ def read_run_clip(
     body: BodyTrack | None = None,
     storage: ViewStorage = "full",
     prior: bool = False,
-) -> tuple[MultiViewClip, tuple[Float32[Tensor, "frames h w"], ...], tuple[CroppedStack, ...]]:
+) -> tuple[MultiViewClip, tuple[Float32[Tensor, "frames h w"] | CroppedStack, ...]]:
     """Every generated view of the run as a training clip on ``device``, and each view's soft person matte on the clip's
     grid, on ``device`` too.
 
     ``storage`` other than ``full`` may crop (it decides with the MoGe-2 maps counted in when ``prior``): then the mattes
-    come cropped, as 8-bit values, in the third item (the second is empty; else the third is), and the frames still whole
-    (the init and MoGe-2 read them so), in host memory. :func:`_crop_views` crops them after that.
+    come cropped, as 8-bit values, and the frames still whole (the init and MoGe-2 read them so), in host memory: on the GPU
+    the frames of 48 views (0.33 GB each) leave no room for MoGe-2. :func:`_crop_views` crops them after that.
 
     ``views``: the views' frames as the pipeline made them (uint8, camera order, on the GPU or in host memory): the person trains on them
     uncompressed. The list is consumed (each view is popped once read), so a resized view frees its full-size frames.
@@ -233,8 +227,7 @@ def read_run_clip(
 
     # The body is rebuilt on a thread while the matte model loads unless already built for the body layer.
     frames: list[UInt8[Tensor, "frames h w 3"]] = []
-    masks: list[Float32[Tensor, "frames h w"]] = []
-    cropped: list[CroppedStack] = []
+    masks: list[Float32[Tensor, "frames h w"] | CroppedStack] = []
     K: list[np.ndarray] = []
     sizes: list[tuple[int, int]] = []
     matte_model: MatteNet | None = None
@@ -257,7 +250,8 @@ def read_run_clip(
                 raise_if_stopped(cancel)
                 stored_wh: tuple[int, int] = (camera.image_width, camera.image_height)
                 target_wh: tuple[int, int] = fit_max_side(*stored_wh, max_side)
-                stored: UInt8[Tensor, "frames h w 3"] = decode(camera.video) if views is None else views.pop(0).to(device)
+                taken: UInt8[Tensor, "frames h w 3"] = decode(camera.video) if views is None else views.pop(0)
+                stored: UInt8[Tensor, "frames h w 3"] = taken.to(device)
                 if tuple(stored.shape) != (num_frames, camera.image_height, camera.image_width, 3):
                     raise ValueError(f"{output_dir}: view {camera.camera_id} frames are {tuple(stored.shape)}, expected {num_frames}x{camera.image_height}x{camera.image_width}x3")
                 mattes: UInt8[Tensor, "frames h w"] = camera_matte(
@@ -274,23 +268,21 @@ def read_run_clip(
                 )
                 if on_matte is not None:
                     on_matte(camera.camera_id, mattes)
-                matte: Float32[Tensor, "frames h w"] = resample_masks(mattes, None, target_wh, device, device, torch.float32)
-                if crop:
-                    # Exact at the stored size; resized mattes round to 1/255.
-                    bytes_: UInt8[Tensor, "frames h w"] = mattes if target_wh == stored_wh else (matte * 255.0).round().byte()
-                    cropped.append(CroppedStack.crop(bytes_, matte_tiles(bytes_), device, unit=True))
+                if not crop:
+                    masks.append(resample_masks(mattes, None, target_wh, device, device, torch.float32))
                 else:
-                    masks.append(matte)
-                del matte
+                    if target_wh != stored_wh:  # exact at the stored size; resized mattes round to 1/255
+                        mattes = (resample_masks(mattes, None, target_wh, device, device, torch.float32) * 255.0).round().byte()
+                    masks.append(CroppedStack.crop(mattes, matte_tiles(mattes), device, unit=True))
                 if target_wh != stored_wh:
-                    stored = torch.cat(
+                    taken = torch.cat(
                         [
                             resample_frames(stored[start : start + RESAMPLE_CHUNK].permute(0, 3, 1, 2), None, target_wh).permute(0, 2, 3, 1)
                             for start in range(0, num_frames, RESAMPLE_CHUNK)
                         ]
                     ).contiguous()
-                frames.append(waiting_frames(stored) if crop else stored)
-                del stored
+                frames.append(taken.to("cpu" if crop else device))
+                del taken, stored
                 K.append(scale_intrinsics(camera.intrinsics, stored_wh, target_wh))
                 sizes.append(stored_wh)
         finally:
@@ -315,7 +307,7 @@ def read_run_clip(
         stored_sizes=tuple(sizes),
         lenses=(None,) * len(rig.cameras),
     )
-    return clip, tuple(masks), tuple(cropped)
+    return clip, tuple(masks)
 
 
 OnPriorView: TypeAlias = Callable[[int, Float16[Tensor, "frames h w"], UInt8[Tensor, "frames h w 3"]], None]
@@ -343,7 +335,7 @@ def _prior_loss(clip: MultiViewClip, priors: ClipPriors | CroppedPriors, masks: 
 def _crop_views(
     clip: MultiViewClip,
     whole: list[UInt8[Tensor, "frames h w 3"]],
-    mattes: tuple[CroppedStack, ...],
+    mattes: list[CroppedStack],
     config: PersonConfig,
     device: torch.device,
     report: Report,
@@ -353,17 +345,17 @@ def _crop_views(
     """Each view's frames and mattes cropped to the person, and its MoGe-2 maps cropped alike (with ``config.prior``). The
     first views go to host memory when not all fit the GPU.
 
-    ``whole``: every view's full-size frames, which ``clip`` must not hold itself. The list is consumed, so a view's
-    full-size frames go as its cropped data comes.
+    ``whole``: every view's full-size frames, in host memory; ``clip`` must not hold them itself. Both lists are consumed, so
+    a view's full-size frames go as its cropped data comes, and a matte leaves the GPU when it moves to host memory.
     """
-    from open4dgs.prior_layer import compute_clip_priors
+    from open4dgs.prior_layer import compute_view_priors
 
     num_views: int = len(clip.camera_names)
     # Frames 3 bytes a pixel, mattes 1; the prior's depth 2, normals 3 and gate 1.
     view_bytes: list[int] = [matte.data.numel() * (10 if config.prior else 4) for matte in mattes]
-    held: int = sum(frames.nbytes for frames in whole if frames.is_cuda) + sum(matte.data.nbytes for matte in mattes)
+    held: int = sum(matte.data.nbytes for matte in mattes)
     in_host: int = num_views if config.view_storage == "host" else host_views(view_bytes, _view_room() + held)
-    require_host_memory(sum(view_bytes[:in_host]), f"training on {num_views} views")
+    require_host_memory(sum(view_bytes[:in_host]) - sum(frames.nbytes for frames in whole[:in_host]), f"training on {num_views} views")
     report(f"{num_views} views cropped to the person: {sum(view_bytes) / 1e9:.1f} GB, {in_host} views of them ({sum(view_bytes[:in_host]) / 1e9:.1f} GB) in host memory")
 
     predictor = _moge(clip, report) if config.prior else None
@@ -371,25 +363,21 @@ def _crop_views(
     kept_mattes: list[CroppedStack] = []
     depths: list[CroppedStack] = []
     normals: list[CroppedStack] = []
-    for view, matte in enumerate(mattes):
+    for view in range(num_views):
         raise_if_stopped(cancel)
         keep: torch.device = torch.device("cpu") if view < in_host else device
         frames: UInt8[Tensor, "frames h w 3"] = whole.pop(0).to(device)
+        matte: CroppedStack = mattes.pop(0)
         if predictor is not None:
-            one: MultiViewClip = dataclasses.replace(
-                clip, camera_names=clip.camera_names[view : view + 1], frames=(frames,), valid=clip.valid[view : view + 1], K=clip.K[view : view + 1],
-                world_T_cam=clip.world_T_cam[view : view + 1], stored_sizes=clip.stored_sizes[view : view + 1], lenses=(None,),
-            )  # fmt: skip
-            maps: ClipPriors = compute_clip_priors(one, one.camera_names, predictor, output_device=device)
-            depth, normal = maps.depth[0], maps.normals[0]
+            depth, normal = compute_view_priors(frames, float(clip.K[view, 0, 0]), predictor, output_device=device)
             if on_view is not None:
                 on_view(view, depth, normal)
             depths.append(CroppedStack.crop(depth, matte.tiles, keep))
             normals.append(CroppedStack.crop(normal, matte.tiles, keep))
-            del one, maps, depth, normal
+            del depth, normal
         pictures.append(CroppedStack.crop(frames, matte.tiles, keep))
         kept_mattes.append(dataclasses.replace(matte, data=matte.data.to(keep)))
-        del frames
+        del frames, matte
     del predictor
     free_gpu()
     priors: CroppedPriors | None = CroppedPriors(tuple(depths), tuple(normals)) if config.prior else None
@@ -431,7 +419,7 @@ def train_person(
     allocated, reserved = free_gpu()
     report(f"training the 4D person: {allocated:.2f} GB allocated, {reserved:.2f} GB reserved before it starts")
     with stage("read_and_masks"):
-        clip, masks, mattes = read_run_clip(
+        clip, read = read_run_clip(
             output_dir,
             config.max_side,
             device,
@@ -443,6 +431,9 @@ def train_person(
             storage=config.view_storage,
             prior=config.prior,
         )
+    masks: tuple[Float32[Tensor, "frames h w"], ...] = tuple(matte for matte in read if isinstance(matte, Tensor))
+    mattes: list[CroppedStack] = [matte for matte in read if isinstance(matte, CroppedStack)]
+    del read
     report(
         f"{len(clip.camera_names)} views x {len(clip.frame_indices)} frames at {clip.sizes[0][0]}x{clip.sizes[0][1]}, mattes in {seconds['read_and_masks']:.0f} s"
     )

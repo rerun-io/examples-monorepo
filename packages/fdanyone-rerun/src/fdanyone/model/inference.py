@@ -63,7 +63,7 @@ class GeneratedView:
 
     video: Path
     frames: Tensor | None
-    """uint8 ``[frames, H, W, 3]``, where the run's ``keep_frames`` put them; None: not kept."""
+    """uint8 ``[frames, H, W, 3]``, where the run's ``finish_view`` put them; None: not kept."""
 
 
 @dataclass(frozen=True)
@@ -377,10 +377,10 @@ def generate_views(
     devices: tuple[str, ...],
     seed: int,
     prefetch: GenerationPrefetch | None = None,
-    keep_frames: Callable[[Tensor], Tensor | None] = lambda frames: frames,
+    finish_view: Callable[[int, Path, Tensor], Tensor | None] = lambda _view, _video, frames: frames,
 ) -> GeneratedViews:
     """Generate proposal and target views with the pipeline's resolved backend (models from ``prefetch`` when given);
-    ``keep_frames``: as ``VaeExecutor.publish_targets``."""
+    ``finish_view``: as ``VaeExecutor.publish_targets``."""
 
     import torch
 
@@ -540,7 +540,7 @@ def generate_views(
             target_root = root / "target"
             target_root.mkdir()
             published = vae.publish_targets(
-                target_latents, target_root, Fraction(conditioning.fps_num, conditioning.fps_den), assets.tiny_decoder, keep_frames
+                target_latents, target_root, Fraction(conditioning.fps_num, conditioning.fps_den), assets.tiny_decoder, finish_view
             )
         _merge_view_stage_peak(metrics, "target_decode_and_publish", vae)
 

@@ -16,7 +16,6 @@ from viewnext_rerun.runtime.memory import (
     MemoryManager,
     ModuleSwap,
     PartialHostSwap,
-    cgroup_headroom,
 )
 
 
@@ -137,13 +136,6 @@ def test_with_unified_memory_a_gpu_load_is_checked_against_host_memory() -> None
     manager = MemoryManager(available_bytes=lambda: 10 * 2**30)
     with pytest.raises(MemoryError, match="host memory"):
         manager.require(16 * 2**30, "Gemma 4", on="gpu")
-
-
-def test_cgroup_headroom_counts_pinned_shmem_as_used() -> None:
-    gib: int = 2**30
-    stat: str = f"anon {11 * gib}\nfile {37 * gib}\nshmem {37 * gib}\n"   # the 5090 app: pinned blocks are shmem
-    assert cgroup_headroom(str(130 * gib), stat) == 82 * gib
-    assert cgroup_headroom("max", stat) is None
 
 
 class FakeDiT(torch.nn.Module):

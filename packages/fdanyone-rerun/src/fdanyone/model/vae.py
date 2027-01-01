@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING, TypeVar
 
 from simplecv.video_encoder import encode_h264
 
-from fdanyone.model.denoise import VIEW_HOOKS
 from fdanyone.config import INFERENCE
 from fdanyone.errors import FourDAnyoneError
 
@@ -356,11 +355,11 @@ class VaeExecutor:
         output_dir: Path,
         fps: Fraction,
         tiny_decoder: Path | None = None,
-        keep_frames: Callable[[Tensor], Tensor | None] = lambda frames: frames,
+        finish_view: Callable[[int, Path, Tensor], Tensor | None] = lambda _view, _video, frames: frames,
     ) -> tuple[tuple[Path, Tensor | None], ...]:
         """Decode every view and write its MP4 (NVENC, from the GPU frames, on the codec threads); returns each view's
-        path and what ``keep_frames`` makes of its uint8 ``[frames, H, W, 3]`` GPU frames (by default they stay there: the
-        4D person trains on them uncompressed). ``VIEW_HOOKS`` get each view as soon as its MP4 is written."""
+        path and what ``finish_view`` makes of it. It gets each view on a codec thread as soon as its MP4 is written: camera id,
+        video and uint8 ``[frames, H, W, 3]`` GPU frames (by default they stay there: the 4D person trains on them uncompressed)."""
 
         video_root = output_dir / "videos"
         video_root.mkdir(parents=True, exist_ok=False)
@@ -368,9 +367,7 @@ class VaeExecutor:
         def publish(camera_id: int, rgb_frames: Tensor) -> tuple[Path, Tensor | None]:
             LOGGER.info("Publishing target camera %02d", camera_id)
             path = encode_h264(rgb_frames.permute(0, 3, 1, 2), float(fps), video_root / f"{camera_id:02d}.mp4", quality=INFERENCE.target_nvenc_cq)
-            for hook in VIEW_HOOKS:
-                hook(camera_id, path)
-            return path, keep_frames(rgb_frames)
+            return path, finish_view(camera_id, path, rgb_frames)
 
         return self._decode_and_publish(latents, publish, tiny_decoder=tiny_decoder)
 

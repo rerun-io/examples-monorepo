@@ -68,16 +68,14 @@ from fdanyone_rerun.rerun_log import (
     TrainStep,
     load_body,
     log_body,
-    log_cameras,
     log_canonical_clip,
     log_conditioning,
     log_detections,
     log_matte,
     log_prior_view,
-    log_ring,
+    log_rig,
     log_train_step,
     log_view_video,
-    log_view_videos,
     preview_entity,
     reference_preview_entity,
     stage_layout,
@@ -132,10 +130,6 @@ def _link_or_copy(source: str, target: str) -> None:
         shutil.copy2(source, target)
 
 
-def _nothing_left(_rig: CameraRig, _output_dir: Path, _recording: rr.RecordingStream) -> None:
-    """The views layer has its cameras and videos already."""
-
-
 class RunStreamer:
     """Logs one run into its layers (:class:`RunLayers`) as it happens."""
 
@@ -154,7 +148,7 @@ class RunStreamer:
         """Why the 4D person's training failed (its error's first line); the run then ends with its views."""
         self.views_kept: int = 0
         """Views that a run which failed while making them left in the views layer; 0 for every other run."""
-        self._view_jobs: dict[int, Future[None]] = {}
+        self._view_jobs: list[Future[None]] = []
         """The logging of each view that came straight from the decoder."""
         self._view_lock: threading.Lock = threading.Lock()
         """Views finish on several codec threads."""
@@ -307,18 +301,19 @@ class RunStreamer:
         with self._view_lock:
             if not self.layers.is_open(VIEWS):
                 self.layers.open(VIEWS)
-            self._view_jobs[view] = self._submit(VIEWS, log_view_video, view, kept)
+            self._view_jobs.append(self._submit(VIEWS, log_view_video, view, kept))
 
     def _save_finished_views(self) -> None:
         """The run failed while it made its views: end the views layer with those that are in it, and show them."""
-        made: list[int] = [view for view, job in sorted(self._view_jobs.items()) if job.exception() is None]
-        if not made:
+        for job in self._view_jobs:
+            job.exception()  # waits
+        if not self._view_jobs or VIEWS in self._failed:
             return
-        self.views_kept = len(made)
+        self.views_kept = len(self._view_jobs)
         num_views: int = self.config.layout.num_views
-        self.message(f"the run failed; the {len(made)} of {num_views} views it had finished are kept")
+        self.message(f"the run failed; the {self.views_kept} of {num_views} views it had finished are kept")
         for layer in (DENOISE, VIEWS):
-            if self.layers.is_open(layer):
+            if self.layers.is_open(layer) and layer not in self._failed:
                 self._end(layer)
         self.final_layout = stage_layout(VIEWS_LAYOUT, num_views)
         self.layers.control.send_blueprint(self.final_layout, make_active=True, make_default=True)
@@ -453,10 +448,12 @@ class RunStreamer:
             metadata: RunMetadata = result.metadata
             self._end(DENOISE)
             rig: CameraRig = read_camera_rig(self.output_dir)
-            # The ring is in the skeletons layer since the conditioning, and each view's video in the views layer since it was made.
-            log_views = log_cameras if self._skeletons is None else log_view_videos
-            if len(self._view_jobs) == len(rig.cameras):
-                log_views = log_ring if self._skeletons is None else _nothing_left
+
+            def log_ring(recording: rr.RecordingStream) -> None:
+                """All the views layer still lacks (each video went in when it was made), unless the skeletons layer has it."""
+                if self._skeletons is None:
+                    log_rig(rig.cameras, recording)
+
             views: rr.RecordingStream = self._begin(VIEWS, VIEWS_LAYOUT)
             send_views(views, metadata=metadata, rig=rig, clip=self.config.clip_name)
             # Upstream's own breakdown of the views half, beside the stage clock (both go out with the next timing update).
@@ -469,8 +466,7 @@ class RunStreamer:
             )
             last: str = VIEWS
             if self.person is not None:
-                # The views' B-frame mp4s are re-encoded for the recording (NVENC, seconds): that runs beside the person's mattes.
-                views_logged: Future[None] = self._close_after(VIEWS, lambda recording: log_views(rig, self.output_dir, recording))
+                views_logged: Future[None] = self._close_after(VIEWS, log_ring)  # beside the person's mattes
                 self._next_stage("person")
                 self._fps = metadata.input.frame_rate
                 self._begin(TRAIN, None)  # each person stage shows its own layout (_person_stage)
@@ -515,7 +511,7 @@ class RunStreamer:
                     log_person(person, asog)
                     send_person(asog, person.summary)
             else:
-                log_views(rig, self.output_dir, views)
+                log_ring(views)
             self._wait_for_logging()
             self._next_stage("done")
             send_timing(self.layers.stream(last), self.seconds)  # the run's final timing goes into its last layer, once

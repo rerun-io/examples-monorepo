@@ -12,11 +12,12 @@ import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import Literal, TypeAlias
 
 import torch
+from simplecv.host_memory import SPARE_BYTES, available_bytes
 
 from fdanyone.errors import ConfigurationError
 from fdanyone.inputs import normalize_reference_paths
@@ -26,7 +27,6 @@ from fdanyone.views import VIEWS_PER_GROUP, resolve_view_plan
 from fdanyone_rerun.assets import EXAMPLE_VIDEO, gvhmr_root, model_dir
 from fdanyone_rerun.body_motion import BodyMotionFile, motion_for_clip, read_body_motion, refuse_overwriting, write_body_motion
 from fdanyone_rerun.catalog import clip_name, segment_id
-from fdanyone_rerun.host_memory import SPARE_BYTES, available_bytes
 from fdanyone_rerun.outputs import RunMetadata, read_run_metadata
 
 AttentionChoice: TypeAlias = Literal["auto", "sageattention", "sdpa", "flash_attn_3"]
@@ -159,9 +159,9 @@ class _ProgressHandler(logging.Handler):
 
 
 @contextmanager
-def observers(on_stage: StageCallback | None, on_step: StepCallback | None, on_view: ViewCallback | None = None) -> Iterator[None]:
+def observers(on_stage: StageCallback | None, on_step: StepCallback | None) -> Iterator[None]:
     """Attach the callbacks to upstream for the duration of the block."""
-    from fdanyone.model.denoise import STEP_HOOKS, VIEW_HOOKS
+    from fdanyone.model.denoise import STEP_HOOKS
 
     progress: logging.Logger = logging.getLogger("fdanyone.progress")
     level: int = progress.level
@@ -172,8 +172,6 @@ def observers(on_stage: StageCallback | None, on_step: StepCallback | None, on_v
         progress.addHandler(handler)
     if on_step is not None:
         STEP_HOOKS.append(on_step)
-    if on_view is not None:
-        VIEW_HOOKS.append(on_view)
     try:
         yield
     finally:
@@ -182,8 +180,6 @@ def observers(on_stage: StageCallback | None, on_step: StepCallback | None, on_v
             progress.setLevel(level)
         if on_step is not None:
             STEP_HOOKS.remove(on_step)
-        if on_view is not None:
-            VIEW_HOOKS.remove(on_view)
 
 
 @dataclass(slots=True)
@@ -197,12 +193,20 @@ class ViewsRun:
     kept (nobody trains on them, or too little RAM was free); the run directory's MP4s hold them."""
 
 
-def _keep_frames(num_views: int, frames: torch.Tensor) -> torch.Tensor | None:
-    """Where a finished view's frames wait for the training. One group of views stays on the GPU; the frames of more
-    would fill it before the run ends (0.33 GB a view), so they go to host memory, while enough of it is free."""
-    if num_views <= VIEWS_PER_GROUP:
-        return frames
-    return frames.cpu() if available_bytes() >= frames.nbytes + SPARE_BYTES else None
+def _frame_keeper(num_views: int) -> Callable[[torch.Tensor], torch.Tensor | None]:
+    """Where a finished view's frames wait for the training. One group of views stays on the GPU; the frames of more would fill
+    it before the run ends (0.33 GB a view), so they go to host memory. The first view decides, for all: a part is of no use."""
+
+    @cache
+    def fits_in_host(view_bytes: int) -> bool:
+        return available_bytes() >= num_views * view_bytes + SPARE_BYTES
+
+    def keep(frames: torch.Tensor) -> torch.Tensor | None:
+        if num_views <= VIEWS_PER_GROUP:
+            return frames
+        return frames.cpu() if fits_in_host(frames.nbytes) else None
+
+    return keep
 
 
 def run_views(
@@ -227,7 +231,14 @@ def run_views(
 
     models: Path = model_dir()
     external: BodyMotionFile | None = None if config.motion is None else read_body_motion(config.motion)
-    with observers(on_stage, on_step, on_view):
+    keep: Callable[[torch.Tensor], torch.Tensor | None] = _frame_keeper(config.layout.num_views)
+
+    def finish(view: int, video: Path, frames: torch.Tensor) -> torch.Tensor | None:
+        if on_view is not None:
+            on_view(view, video)
+        return keep(frames) if keep_views else None
+
+    with observers(on_stage, on_step):
         result = run_pipeline(
             video_path=str(config.video.expanduser().resolve()),
             output_dir=str(output_dir),
@@ -250,7 +261,7 @@ def run_views(
             reference_video_paths=[str(path) for path in config.reference_video_paths],
             external_motion=None if external is None else partial(motion_for_clip, external),
             cancel=cancel,
-            keep_frames=partial(_keep_frames, config.layout.num_views) if keep_views else lambda _frames: None,
+            finish_view=finish,
         )
     if config.save_motion is not None:
         write_body_motion(MotionResult.load(output_dir / "gvhmr"), config.save_motion)
