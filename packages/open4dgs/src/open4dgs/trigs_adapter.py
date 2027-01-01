@@ -663,7 +663,7 @@ def train_clip(
     live: TrainedClip = TrainedClip.from_params(params, meta, dev, trainer=trainer, scalars=writer.rows)
     torch.cuda.reset_peak_memory_stats(dev)
     torch.cuda.synchronize(dev)
-    start: float = time.perf_counter()
+    began: float = time.perf_counter()
     result = trainer.train_from_params(
         params=params,
         sh_degree=sh_degree,
@@ -678,7 +678,7 @@ def train_clip(
         progress_bar=_StepTicks(on_step, live) if on_step is not None else None,
     )
     torch.cuda.synchronize(dev)
-    train_seconds: float = time.perf_counter() - start
+    train_seconds: float = time.perf_counter() - began
     if prior is not None:
         prior.finish()
         writer.rows.update(prior.rows)
