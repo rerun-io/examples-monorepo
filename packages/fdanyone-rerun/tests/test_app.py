@@ -217,7 +217,7 @@ def test_the_settings_map_onto_the_shared_person_config(runs: Path, monkeypatch:
     assert seen == [expected]
 
 
-def test_a_layout_of_many_views_never_trains(runs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_48_views_never_train(runs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Whatever the request says: the checkbox is locked in the browser only. The run ends with its views, offered as a recording."""
     seen: list[object] = []
 
