@@ -4,7 +4,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, TypeAlias, get_args
+from typing import Literal, TypeAlias
 
 import numpy as np
 import torch
@@ -15,13 +15,35 @@ from posekit.multiview_people.layer import LAYER as MASKS_LAYER
 from rerun.chunk import RrdReader
 
 from studiorecon.benchmark_file import read_scene
-from studiorecon.clip import CLIP_LAYER, HALF_PIXEL, Scene, camera_positions, check_clip, layer_file, read_cameras, serve_clip, write_clip
-from studiorecon.contract import GENERATED_ROOM_LAYER, JOINTS_LAYER, PEOPLE_LAYER, ROOM_LAYER, SCENE_LAYER, checkpoint_file, window_layer
+from studiorecon.clip import (
+    CLIP_LAYER,
+    HALF_PIXEL,
+    Scene,
+    camera_positions,
+    check_clip,
+    layer_file,
+    read_cameras,
+    serve_clip,
+    view_cameras,
+    write_clip,
+)
+from studiorecon.contract import (
+    GENERATED_ROOM_LAYER,
+    JOINTS_LAYER,
+    NOVEL_VIEWS_LAYER,
+    PEOPLE_LAYER,
+    ROOM_LAYER,
+    SCENE_LAYER,
+    checkpoint_file,
+    window_layer,
+)
 from studiorecon.masks import read_people, write_people_masks
 from studiorecon.view import write_view
 
-StageName: TypeAlias = Literal["clip", "masks", "joints", "views", "room", "people", "scene"]
+StageName: TypeAlias = Literal["clip", "masks", "joints", "views", "room", "people", "scene", "novel_views"]
 """The stages in the order in which they run."""
+DEFAULT_STAGES: tuple[StageName, ...] = ("clip", "masks", "joints", "views", "room", "people", "scene")
+"""``novel_views`` runs when it is asked for."""
 WINDOW: int = 0
 """A scene has one window of people so far."""
 
@@ -38,8 +60,9 @@ class Config:
     """Folder that the file's recordings are relative to."""
     output_dir: Path
     """The scene folder is ``<output_dir>/<scene>``."""
-    stages: tuple[StageName, ...] = get_args(StageName)
-    """Stages to run. A process per stage frees the GPU between them. To repeat a stage and those after it, delete its layer."""
+    stages: tuple[StageName, ...] = DEFAULT_STAGES
+    """Stages to run. A process per stage frees the GPU between them. To repeat a stage and those after it, delete its layer.
+    ``novel_views`` draws videos from the cameras in the scene's ``novel_views`` and has to be named; after a change of them delete its layer."""
     generated_room: bool = True
     """Train the room on views from ViewNeXt too (the stage ``views``, which needs about 110 GB of RAM)."""
     room: Path | None = None
@@ -56,7 +79,7 @@ class Stage:
     """The files that say that the stage is done."""
     run: Callable[[], None]
     given: tuple[Path, ...] = ()
-    """Files from outside the scene folder that only this stage reads; they make no other stage old."""
+    """Files from outside the scene folder; they make only the stages that name them old."""
 
 
 def scene_stages(scene: Scene, seed: int, folder: Path, segment: str, generated_room: bool, given_room: Path | None = None) -> tuple[Stage, ...]:
@@ -92,6 +115,12 @@ def scene_stages(scene: Scene, seed: int, folder: Path, segment: str, generated_
 
         build_scene(folder, segment, WINDOW, scene.window, given_room)
 
+    def novel_views() -> None:
+        from studiorecon.novel_views import build_novel_views
+
+        build_novel_views(folder, segment, WINDOW, scene.window, view_cameras(scene), scene.caption, given_room)
+
+    given: tuple[Path, ...] = () if given_room is None else (given_room,)
     room_stages: tuple[Stage, ...] = (
         *((Stage("views", (layer_file(folder, GENERATED_ROOM_LAYER, segment),), views),) if generated_room else ()),
         Stage("room", (layer_file(folder, ROOM_LAYER, segment), checkpoint_file(folder, ROOM_LAYER, segment)), room),
@@ -102,7 +131,8 @@ def scene_stages(scene: Scene, seed: int, folder: Path, segment: str, generated_
         Stage("joints", (layer_file(folder, JOINTS_LAYER, segment),), joints),
         *(room_stages if given_room is None else ()),
         Stage("people", (layer_file(folder, people_layer, segment), checkpoint_file(folder, people_layer, segment)), people),
-        Stage("scene", (layer_file(folder, window_layer(SCENE_LAYER, WINDOW), segment),), join, () if given_room is None else (given_room,)),
+        Stage("scene", (layer_file(folder, window_layer(SCENE_LAYER, WINDOW), segment),), join, given),
+        Stage("novel_views", (layer_file(folder, window_layer(NOVEL_VIEWS_LAYER, WINDOW), segment),), novel_views, given),
     )
 
 

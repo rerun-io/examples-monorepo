@@ -6,9 +6,11 @@ The upstream code is ``recipes/artifixer-src``; the settings are upstream's defa
 """
 
 import functools
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+import cv2
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -19,12 +21,21 @@ from jaxtyping import BFloat16, Float32, Float64, Int64, UInt8
 from monopriors.models.rig_depth import unit_rays
 from numpy import ndarray
 from open4dgs.catalog_clip import MultiViewClip
+from open4dgs.properties import rrd_cells
 from open4dgs.trigs_adapter import TrainedClip, camera_config
+from posekit.multiview_people.layer import LAYER as PEOPLE_MASKS_LAYER
+from rerun import AnyValues, EncodedImage
+from rerun.chunk import RrdReader
 from scipy.spatial.transform import Rotation
 from simplecv.camera_parameters import Extrinsics, Intrinsics, PinholeParameters
+from simplecv.catalog_layers import atomic_recording
+from simplecv.run_record import RunStart, start_run, write_run_record
 from torch import Tensor
 
-from studiorecon.clip import HALF_PIXEL
+from studiorecon.clip import HALF_PIXEL, ViewCamera, clip_frames, layer_file, read_clip, serve_clip
+from studiorecon.contract import CLEAN_ROOM_LAYER
+from studiorecon.masks import ClipPeople, read_people_masks
+from studiorecon.room import RoomConfig, make_plates, plate_entity, room_clip
 
 ARTIFIXER: tuple[str, str] = ("nvidia/ArtiFixer", "f96352ad72c84a628d5844b6543e94ae8c4479b3")
 """Hub repository and commit of the model's weights."""
@@ -225,3 +236,72 @@ def clean_view(
     pictures: UInt8[Tensor, "views h w 3"] = torch.stack([(rgb * 255.0).round().to(torch.uint8).cpu() for rgb, _ in renders])
     opacity: Float32[Tensor, "views h w"] = torch.stack([alpha[..., 0].cpu() for _, alpha in renders])
     return clean_pictures(pictures, opacity, lenses, poses, references, caption)[-1]
+
+
+def clean_up_references(folder: Path, device: torch.device) -> MultiViewClip:
+    """The pictures of one moment that the clean-up gets from the input cameras: the plates, as the first frame of a clip."""
+    with serve_clip(folder, (PEOPLE_MASKS_LAYER,)) as local:
+        clip: MultiViewClip = read_clip(local, clip_frames(local))
+        people: ClipPeople = read_people_masks(local, clip)
+    return room_clip(clip, make_plates(clip, people, RoomConfig(), device))
+
+
+def clean_rooms(room: Path, cameras: Sequence[ViewCamera], caption: str) -> dict[str, UInt8[Tensor, "h w 3"]]:
+    """The cleaned picture of a room at every camera, by the camera's name. Needs the GPU for those that are not there yet.
+
+    Each picture is a layer ``clean_room_<camera>`` in the scene folder of the room, whose plates are the references. It is used again
+    while the room is not newer and the camera's lens and pose and the caption are the same.
+
+    Args:
+        room: The room's checkpoint, ``<scene folder>/room/<segment>.pt``.
+        cameras: Cameras with the image size of the room's clip.
+        caption: What the scene shows.
+    """
+    folder: Path = room.parents[1]
+    clean: dict[str, UInt8[Tensor, "h w 3"]] = {}
+    for camera in cameras:
+        picture: UInt8[Tensor, "h w 3"] | None = _read_clean_room(room, camera, caption)
+        if picture is not None:
+            clean[camera.name] = picture
+    missing: list[ViewCamera] = [camera for camera in cameras if camera.name not in clean]
+    if not missing:
+        return clean
+    device: torch.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model: TrainedClip = TrainedClip.load(room, device)
+    references: MultiViewClip = clean_up_references(folder, device)
+    for camera in missing:
+        layer: str = _clean_room_layer(camera)
+        run: RunStart = start_run({"camera": camera, "caption": caption}, source=Path(__file__))
+        picture = clean_view(model, torch.from_numpy(camera.lens).float(), torch.from_numpy(camera.pose).float(), references, caption)
+        with atomic_recording(layer_file(folder, layer, room.stem), application_id="studiorecon", recording_id=room.stem, send_properties=False) as recording:
+            png: bytes = cv2.imencode(".png", picture.numpy()[..., ::-1])[1].tobytes()
+            recording.log(plate_entity(camera.name, "clean"), EncodedImage(contents=png, media_type="image/png"), static=True)
+            recording.send_property(layer, AnyValues(image_from_camera=camera.lens.ravel(), world_T_cam=camera.pose.ravel(), caption=caption))
+            write_run_record(recording, run.finish(layer, room.stem))
+        clean[camera.name] = picture
+    return clean
+
+
+def _clean_room_layer(camera: ViewCamera) -> str:
+    """One layer per camera, so that a camera more does not touch the others."""
+    return f"{CLEAN_ROOM_LAYER}_{camera.name.replace('/', '_')}"
+
+
+def _read_clean_room(room: Path, camera: ViewCamera, caption: str) -> UInt8[Tensor, "h w 3"] | None:
+    """The cleaned picture that an earlier run left for this room, camera and caption."""
+    layer: str = _clean_room_layer(camera)
+    file: Path = layer_file(room.parents[1], layer, room.stem)
+    if not file.exists() or file.stat().st_mtime < room.stat().st_mtime:
+        return None
+    reader = RrdReader(file)
+    cells: dict[str, list] = rrd_cells(reader, layer)
+    same: bool = (
+        cells["caption"] == [caption]
+        and np.allclose(cells["image_from_camera"], camera.lens.ravel(), rtol=0.0, atol=1e-3)
+        and np.allclose(cells["world_T_cam"], camera.pose.ravel(), rtol=0.0, atol=1e-6)
+    )
+    if not same:
+        return None
+    (chunk,) = reader.stream().filter(content=plate_entity(camera.name, "clean")).to_chunks()
+    blob: bytes = chunk.to_record_batch().column("EncodedImage:blob")[0].values[0].values.to_numpy().tobytes()
+    return torch.from_numpy(cv2.imdecode(np.frombuffer(blob, np.uint8), cv2.IMREAD_COLOR_RGB))

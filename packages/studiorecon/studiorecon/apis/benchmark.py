@@ -3,14 +3,13 @@
 import dataclasses
 import math
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
 
 import torch
-from jaxtyping import Float32, UInt8
-from open4dgs.catalog_clip import MultiViewClip
+from jaxtyping import UInt8
 from open4dgs.trigs_adapter import TrainedClip
 from posekit.multiview_people.layer import LAYER as MASKS_LAYER
 from rerun.chunk import RrdReader
@@ -21,8 +20,8 @@ from torch import Tensor
 
 from studiorecon.apis.run import WINDOW, check_folder
 from studiorecon.benchmark_file import Benchmark, BenchmarkScene, read_benchmark
-from studiorecon.clean_up import clean_view
-from studiorecon.clip import Scene, clip_frames, layer_file, read_clip, serve_clip
+from studiorecon.clean_up import clean_rooms
+from studiorecon.clip import Scene, layer_file, read_lenses, serve_clip
 from studiorecon.contract import (
     GENERATED_ROOM_LAYER,
     JOINTS_LAYER,
@@ -36,9 +35,7 @@ from studiorecon.contract import (
     checkpoint_file,
     window_layer,
 )
-from studiorecon.masks import ClipPeople, read_people_masks
 from studiorecon.people import read_people_layer
-from studiorecon.room import RoomConfig, make_plates, room_clip
 from studiorecon.scene import join_models
 from studiorecon.score import score_scene
 
@@ -83,14 +80,6 @@ class BenchmarkConfig:
     """Score our people over the cleaned room too (``clean_up.clean_view``)."""
 
 
-def clean_up_references(folder: Path, device: torch.device) -> MultiViewClip:
-    """The pictures of one moment that the clean-up gets from the input cameras: the plates, as the first frame of a clip."""
-    with serve_clip(folder, (MASKS_LAYER,)) as local:
-        clip: MultiViewClip = read_clip(local, clip_frames(local))
-        people: ClipPeople = read_people_masks(local, clip)
-    return room_clip(clip, make_plates(clip, people, RoomConfig(), device))
-
-
 def score_run(scene: BenchmarkScene, run: Path, seed: int, clean_up: bool) -> Report:
     """The report of one scene: the baselines, and ours when the run holds the room and the people.
 
@@ -102,26 +91,23 @@ def score_run(scene: BenchmarkScene, run: Path, seed: int, clean_up: bool) -> Re
     check_folder(folder, segment, scene, seed)
     trained: tuple[str, str] = (ROOM_LAYER, window_layer(PEOPLE_LAYER, WINDOW))
     models: tuple[TrainedClip, TrainedClip] | None = None
-    clean_room: Callable[[str, Tensor, Tensor], Tensor] | None = None
+    clean: dict[str, UInt8[Tensor, "h w 3"]] | None = None
     if all(path(folder, layer, segment).exists() for layer in trained for path in (layer_file, checkpoint_file)):
         device: torch.device = torch.device("cuda")
         room, people = (TrainedClip.load(checkpoint_file(folder, layer, segment), device) for layer in trained)
         models = (join_models(room, people), people)
         if clean_up:
-            references: MultiViewClip = clean_up_references(folder, device)
-            cleaned: dict[str, Tensor] = {}  # the authors' camera may be a held-out one
+            names: list[str] = [*scene.held_out, *([] if scene.authors_camera is None else [scene.authors_camera.name])]
+            clean = clean_rooms(
+                checkpoint_file(folder, ROOM_LAYER, segment), read_lenses(scene.rrd, tuple(dict.fromkeys(names)), scene.max_side), scene.caption
+            )
 
-            def clean_room(name: str, K: Float32[Tensor, "3 3"], world_T_cam: Float32[Tensor, "4 4"]) -> UInt8[Tensor, "h w 3"]:
-                if name not in cleaned:
-                    cleaned[name] = clean_view(room, K, world_T_cam, references, scene.caption)
-                return cleaned[name]
-
-    report: Report = score_scene(scene, scene.held_out, scorer, seed=seed, models=models, clean_room=clean_room)
+    report: Report = score_scene(scene, scene.held_out, scorer, seed=seed, models=models, clean_rooms=clean)
     if (camera := scene.authors_camera) is not None:
         # A folder of its own: one more camera would change the people's masks, and with them the main scores.
         everyone: tuple[str, ...] = tuple(dict.fromkeys((*scene.held_out, camera.name)))
         alone: Report = score_scene(
-            scene, everyone, scorer / "authors_camera", seed=seed, models=models, clean_room=clean_room, only=camera.name, field_of_view=camera.field_of_view
+            scene, everyone, scorer / "authors_camera", seed=seed, models=models, clean_rooms=clean, only=camera.name, field_of_view=camera.field_of_view
         )
         report = dataclasses.replace(report, authors_camera=alone.scores)
     if models is None:

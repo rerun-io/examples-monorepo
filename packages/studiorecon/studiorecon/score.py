@@ -15,7 +15,7 @@ pixels, and it keeps what it makes in a folder of its own that no other stage re
 """
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,6 +39,7 @@ from studiorecon.clip import CLIP_LAYER, CameraFrames, Scene, check_clip, layer_
 from studiorecon.contract import Method, Region, Report, Score
 from studiorecon.masks import ClipPeople, read_people_masks, write_people_masks
 from studiorecon.room import raster_clip
+from studiorecon.scene import draw_frame
 
 FLOW_BATCH: int = 4
 """Frame pairs per call of the flow network."""
@@ -221,7 +222,7 @@ def score_scene(
     *,
     seed: int,
     models: tuple[TrainedClip, TrainedClip] | None = None,
-    clean_room: Callable[[str, Float32[Tensor, "3 3"], Float32[Tensor, "4 4"]], UInt8[Tensor, "h w 3"]] | None = None,
+    clean_rooms: Mapping[str, UInt8[Tensor, "h w 3"]] | None = None,
     only: str | None = None,
     field_of_view: tuple[float, float] = (1.0, 1.0),
 ) -> Report:
@@ -238,8 +239,8 @@ def score_scene(
         models: Room and people joined, and the people alone, both over ``scene.window``. The second one gives the drawn
             people for ``mask_iou``: in the joined model nothing tells a person from the wall. It draws them without the
             room, so what the room hides wrongly shows in the colour scores only.
-        clean_room: Name, lens and pose of a camera to its cleaned picture of the room, called once per scored camera. It never
-            gets a picture of that camera. The people alone are drawn over it.
+        clean_rooms: The cleaned picture of the room at every scored camera (``clean_up.clean_rooms``), made without a picture of
+            that camera. The people alone are drawn over it.
         only: Score this one of the held-out cameras. The others still help to find the people: with fewer cameras posekit
             loses some of them. Default: score all.
         field_of_view: The centred part of the width and of the height that gets scored, in the truth and in every method's picture.
@@ -258,7 +259,7 @@ def score_scene(
     cameras = camera_config(clip.world_T_cam, raster_clip(clip).K, clip.sizes, device)
     if models is not None and any(model.num_frames != frames for model in models):
         raise ValueError(f"{scene.name}: the models have {[model.num_frames for model in models]} frames, the window has {frames}")
-    ours: tuple[Method, ...] = () if models is None else ("ours",) if clean_room is None else ("ours", "ours_clean_room")
+    ours: tuple[Method, ...] = () if models is None else ("ours",) if clean_rooms is None else ("ours", "ours_clean_room")
     methods: tuple[Method, ...] = (*ours, "nearest_camera", "mean_colour")
     inputs: range = range(truth.held_out, len(clip.camera_names))
     flat: Float32[Tensor, "t 3"] = torch.stack([(clip.frames[c].double().sum(dim=(1, 2)) / clip.valid[c].sum() / 255.0).float() for c in inputs]).mean(dim=0)
@@ -273,15 +274,12 @@ def score_scene(
         nearest: int = min(inputs, key=lambda c: angles[camera, c])
         people: Bool[Tensor, "t h w"] = truth.people.mask(camera, truth.people.people)
         room: Float32[Tensor, "h w 3"] | None = None
-        if models is not None and clean_room is not None:
-            room = clean_room(name, clip.K[camera], clip.world_T_cam[camera]).to(device).float() / 255.0
+        if clean_rooms is not None:
+            room = clean_rooms[name].to(device).float() / 255.0
 
         def pictures(frame: int, camera: int = camera, nearest: int = nearest, room: Float32[Tensor, "h w 3"] | None = room) -> Float32[Tensor, "methods h w 3"]:
             near: Float32[Tensor, "h w 3"] = clip.frames[nearest][frame].to(device).float() / 255.0
-            drawn: list[Tensor] = [] if models is None else [models[0].render(cameras, camera, frame)[0]]
-            if models is not None and room is not None:
-                rgb, opacity = models[1].render(cameras, camera, frame)
-                drawn.append(rgb + (1.0 - opacity) * room)
+            drawn: tuple[Tensor, ...] = () if models is None else tuple(draw_frame(models, cameras, camera, frame, room))
             return torch.stack([*drawn, near, flat[frame].to(device).expand_as(near)])
 
         by_region: dict[Region, PictureScores] = score_pictures(

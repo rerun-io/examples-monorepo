@@ -20,6 +20,7 @@ skipped when its files exist and none is older than those of an earlier stage. T
 | room | `room.build_room(folder, segment, config, seed)` | `clip`, `people_masks`, `generated_room` | `room` + checkpoint |
 | people | `people.build_people(folder, segment, window, frames, config, seed)` | `clip`, `people_masks`, `joints` | `people_wNNN` + checkpoint |
 | scene | `scene.join_models(room, people) -> TrainedClip`, `scene.build_scene(folder, segment, window, frames)` | both checkpoints | `scene_wNNN` |
+| novel_views | `novel_views.build_novel_views(folder, segment, window, frames, cameras, caption, room)` | `clip` (its clock), both checkpoints; for the clean-up `people_masks` | `novel_views_wNNN`; beside the room `clean_room_<camera>` |
 | score | `score.score_scene(...) -> Report` | the source segment (held-out cameras), the joined model | a `Report` as JSON |
 
 ## Generated views of the room
@@ -110,6 +111,38 @@ $studiorecon --scene take-001 --room <runs>/take-000/room/<segment>.pt   # clip,
 - After a change to another room, delete the folder's `scene_w000`. `studiorecon-benchmark` scores only folders with their own room.
 - From Python: `scene.build_scene(folder, segment, window, frames, room=<checkpoint>)`.
 
+### Videos from other cameras
+
+The stage `novel_views` draws every frame of the window from cameras of your choice, as the models show it and with the people over a
+room that ArtiFixer cleaned. It reads no picture of these cameras and scores nothing. Name them in the scene file:
+
+```toml
+novel_views = [
+  { name = "rig_03/cam_00" },   # a camera of the recording: its calibration, without distortion
+  { name = "rig_90/cam_00", K = [[700, 0, 479.5], [0, 700, 359.5], [0, 0, 1]], world_T_cam = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]] },
+]
+```
+
+`K` is for pictures of the clip's size, pixel centres at integers; `world_T_cam` has OpenCV axes and metres. The stage runs only when it is named,
+after `people`, and takes `--room` too:
+
+```bash
+$studiorecon --scene take-001 --room <runs>/take-000/room/<segment>.pt --stages novel_views
+```
+
+| File | Entity | Content |
+| --- | --- | --- |
+| `<runs>/<scene>/novel_views_w000/<segment>.rrd` | `/world/rig_NN/cam_MM/pinhole/pred/studiorecon/novel_views/cleaned` | `VideoStream`: the people over the cleaned room |
+| | `.../novel_views/uncleaned` | `VideoStream`: room and people as the models draw them |
+| | `.../novel_views/camera` | static `image_from_camera` and `world_T_cam`, row by row |
+| `<scene folder of the room>/clean_room_rig_NN_cam_MM/<segment>.rrd` | `/world/rig_NN/cam_MM/pinhole/pred/studiorecon/room/clean` | the cleaned picture of the room, a static PNG |
+
+- The videos have the clip's timelines, `video_time` and `frame_index`. The layer logs no `Pinhole`, so it does not replace the calibration of a
+  recording that it is added to.
+- A cleaned picture is made once per camera and room, and every window that uses the room takes it from there. It is made again when the room is
+  newer, or when the camera or the `caption` is another. The benchmark uses the same files.
+- After a change of `novel_views`, delete the scene folder's `novel_views_w000`.
+
 Relative paths start at `packages/studiorecon`. Both tasks refuse a folder whose clip, room or people were made from other
 cameras, frames, another image size or another seed than the scene's: a camera that is held out now may have been an input then.
 
@@ -182,7 +215,7 @@ gives back the last one. The people then go on top, frame by frame: `people + (1
 through the model, which takes the scene as still, and no cleaned picture goes back into a training.
 `clean_up.clean_pictures` does the same for your own pictures of the room along a moving path.
 
-- `references` are pictures of the room from the input cameras; the benchmark takes the plates (`apis/benchmark.clean_up_references`).
+- `references` are pictures of the room from the input cameras; `clean_rooms` takes the plates of the room's own folder (`clean_up_references`).
 - The benchmark's clean-up gets the pose and the lens of a held-out camera, never its picture.
 - `caption` says in a few sentences what the scene shows; the benchmark reads it from the scene file.
 - The model invents what no camera saw, and small writing turns into letters that are not words. Do not measure in a cleaned picture.

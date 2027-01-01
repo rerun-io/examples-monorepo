@@ -8,8 +8,9 @@ Intrinsics in this package have pixel centres at integers (OpenCV, ``open4dgs.ca
 """
 
 import dataclasses
+import re
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -26,7 +27,7 @@ from open4dgs.catalog_clip import FRAME_TIMELINE, MultiViewClip, fit_max_side, r
 from open4dgs.splat_export import up_view_coordinates
 from posekit.apis.multiview_people import pick_cameras
 from posekit.multiview_people.clip import ClipSource, segment_cameras
-from rerun import AnyValues
+from rerun import AnyValues, RecordingStream
 from serde import coerce, serde
 from simplecv.camera_orient_utils import focus_of_attention
 from simplecv.camera_parameters import Extrinsics, Intrinsics, PinholeParameters
@@ -55,6 +56,39 @@ def rig_focus(world_T_cam: Float64[ndarray, "c 4 4"]) -> Float64[ndarray, "3"]:
 
 @serde(type_check=coerce, deny_unknown_fields=True)
 @dataclasses.dataclass(frozen=True, slots=True)
+class NovelView:
+    """A camera to draw the finished scene from (``novel_views``); no picture of it is ever read."""
+
+    name: str
+    """``rig_NN/cam_MM``: a camera of the recording, or any other number with ``K`` and ``world_T_cam``."""
+    K: list[list[float]] | None = None
+    """3x3 lens without distortion for pictures of the clip's size, pixel centres at integers. Default: that of the recording's camera."""
+    world_T_cam: list[list[float]] | None = None
+    """4x4 pose, OpenCV axes, metres. Default: that of the recording's camera."""
+
+    def __post_init__(self) -> None:
+        if re.fullmatch(r"rig_\d+/cam_\d+", self.name) is None:
+            raise ValueError(f"{self.name}: a camera to draw is named rig_NN/cam_MM")
+        if (self.K is None) != (self.world_T_cam is None):
+            raise ValueError(f"{self.name}: give both K and world_T_cam, or neither")
+        if self.K is not None and self.world_T_cam is not None and (np.shape(self.K), np.shape(self.world_T_cam)) != ((3, 3), (4, 4)):
+            raise ValueError(f"{self.name}: K must be 3x3 and world_T_cam 4x4")
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ViewCamera:
+    """Pose and lens of a camera to draw."""
+
+    name: str
+    """``rig_NN/cam_MM``."""
+    lens: Float64[ndarray, "3 3"]
+    """For pictures of the clip's size, pixel centres at integers."""
+    pose: Float64[ndarray, "4 4"]
+    """world_T_cam, OpenCV axes, metres."""
+
+
+@serde(type_check=coerce, deny_unknown_fields=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class Scene:
     """One recording and what the pipeline may use of it. Frame ranges are ``frame_index`` values, the end excluded."""
 
@@ -74,6 +108,8 @@ class Scene:
     """Longer side of the images, pixels."""
     caption: str = "A photo of an indoor room interior."
     """What the room looks like, for the generator of the views (``generated_room``) and for ``clean_up``: the generator's model was trained with about 300 words."""
+    novel_views: tuple[NovelView, ...] = ()
+    """The cameras that the stage ``novel_views`` draws from. They have nothing to do with the scorer's held-out cameras."""
 
     def __post_init__(self) -> None:
         if len(set(self.cameras)) != len(self.cameras) or len(self.cameras) < 2:
@@ -127,16 +163,8 @@ def read_cameras(rrd: Path, cameras: tuple[str, ...], frames: tuple[int, int], m
             numbers: Int64[ndarray, " n"] = np.asarray(stream.times, dtype=np.int64)
             if rows[-1] >= len(numbers) or not np.array_equal(numbers[rows], wanted):
                 raise ValueError(f"{local.segment}: {name} does not hold all of the frames {frames[0]} to {frames[1] - 1}; it has {numbers[0]} to {numbers[-1]}")
-        sizes: set[tuple[int, int]] = {(c.pinhole.intrinsics.width, c.pinhole.intrinsics.height) for c in source.calibrations}
-        if len(sizes) != 1:
-            raise ValueError(f"{local.segment}: the cameras have different image sizes {sorted(sizes)}")
-        stored_wh: tuple[int, int] = sizes.pop()
-        width, height = fit_max_side(*stored_wh, max_side)
-        target_wh: tuple[int, int] = (width // 2 * 2, height // 2 * 2)  # H.264 4:2:0 takes even sides
-        # The images are not needed for the maps; one zero frame per camera states their size.
-        views: UndistortedRigViews = undistort_rig_views(
-            np.zeros((len(cameras), stored_wh[1], stored_wh[0], 3), dtype=np.uint8), [_distorted_camera(c) for c in source.calibrations]
-        )
+        stored_wh, target_wh, views = _undistortion(source, max_side)
+        lenses: list[ViewCamera] = _view_cameras(source, cameras, stored_wh, target_wh, views)
         maps: Float32[ndarray, "c h w 2"] = np.stack([views.map_x, views.map_y], axis=-1)
         grids: Float32[Tensor, "c h w 2"] = torch.from_numpy((maps + 0.5) / np.array(stored_wh, dtype=np.float32) * 2.0 - 1.0).to(device)
         out: list[UInt8[Tensor, "t h w 3"]] = [torch.empty((len(wanted), target_wh[1], target_wh[0], 3), dtype=torch.uint8) for _ in cameras]
@@ -152,10 +180,8 @@ def read_cameras(rrd: Path, cameras: tuple[str, ...], frames: tuple[int, int], m
                 camera_names=cameras,
                 frames=tuple(out),
                 valid=tuple(valid_mask(grid[None], stored_wh, target_wh) for grid in grids),
-                K=torch.from_numpy(np.stack([scale_intrinsics(k - HALF_PIXEL, stored_wh, target_wh) for k in views.k_pinhole]).astype(np.float32)),
-                world_T_cam=torch.from_numpy(
-                    np.stack([np.asarray(c.pinhole.extrinsics.world_T_cam) for c in source.calibrations]).astype(np.float32)
-                ),
+                K=torch.from_numpy(np.stack([camera.lens for camera in lenses]).astype(np.float32)),
+                world_T_cam=torch.from_numpy(np.stack([camera.pose for camera in lenses]).astype(np.float32)),
                 fps=1e9 / float(np.median(np.diff(source.streams[0].t_ns))),
                 frame_indices=torch.from_numpy(wanted),
                 people=None,
@@ -163,6 +189,52 @@ def read_cameras(rrd: Path, cameras: tuple[str, ...], frames: tuple[int, int], m
             segment=local.segment,
             times_ns=np.asarray(source.streams[0].t_ns, dtype=np.int64)[rows],
         )
+
+
+def _undistortion(source: ClipSource, max_side: int) -> tuple[tuple[int, int], tuple[int, int], UndistortedRigViews]:
+    """The stored image size, the size of our pictures, and the lenses and maps without distortion.
+
+    Raises:
+        ValueError: If the cameras have different image sizes.
+    """
+    sizes: set[tuple[int, int]] = {(c.pinhole.intrinsics.width, c.pinhole.intrinsics.height) for c in source.calibrations}
+    if len(sizes) != 1:
+        raise ValueError(f"{source.segment}: the cameras have different image sizes {sorted(sizes)}")
+    stored_wh: tuple[int, int] = sizes.pop()
+    width, height = fit_max_side(*stored_wh, max_side)
+    # The images are not needed for the maps; one zero frame per camera states their size.
+    views: UndistortedRigViews = undistort_rig_views(
+        np.zeros((len(source.calibrations), stored_wh[1], stored_wh[0], 3), dtype=np.uint8), [_distorted_camera(c) for c in source.calibrations]
+    )
+    return stored_wh, (width // 2 * 2, height // 2 * 2), views  # H.264 4:2:0 takes even sides
+
+
+def _view_cameras(
+    source: ClipSource, names: Sequence[str], stored_wh: tuple[int, int], target_wh: tuple[int, int], views: UndistortedRigViews
+) -> list[ViewCamera]:
+    """Lens and pose of every camera for our pictures."""
+    return [
+        ViewCamera(name, scale_intrinsics(k - HALF_PIXEL, stored_wh, target_wh), np.asarray(calibration.pinhole.extrinsics.world_T_cam, dtype=np.float64))
+        for name, k, calibration in zip(names, views.k_pinhole, source.calibrations, strict=True)
+    ]
+
+
+def read_lenses(rrd: Path, cameras: tuple[str, ...], max_side: int) -> list[ViewCamera]:
+    """The cameras of ``read_cameras`` without their pictures: nothing is decoded."""
+    with serve_local_segment(rrd, {}, dataset=DATASET) as local:
+        source: ClipSource = ClipSource.open(local.dataset, local.segment, pick_cameras(local.dataset, local.segment, cameras))
+        stored_wh, target_wh, views = _undistortion(source, max_side)
+        return _view_cameras(source, cameras, stored_wh, target_wh, views)
+
+
+def view_cameras(scene: Scene) -> list[ViewCamera]:
+    """The cameras that ``novel_views`` of a scene names, in its order; the calibration of the recording fills in what the scene leaves out."""
+    named: tuple[str, ...] = tuple(view.name for view in scene.novel_views if view.K is None)
+    known: dict[str, ViewCamera] = {camera.name: camera for camera in read_lenses(scene.rrd, named, scene.max_side)} if named else {}
+    return [
+        known[view.name] if view.K is None else ViewCamera(view.name, np.array(view.K, dtype=np.float64), np.array(view.world_T_cam, dtype=np.float64))
+        for view in scene.novel_views
+    ]
 
 
 def camera_positions(rrd: Path) -> Float64[ndarray, "n 3"]:
@@ -176,11 +248,7 @@ def camera_positions(rrd: Path) -> Float64[ndarray, "n 3"]:
 def write_clip(path: Path, source: CameraFrames) -> None:
     """Write the cameras as an exoego:v2 recording under the source's segment id: pinholes without a lens, H.264 videos."""
     clip: MultiViewClip = source.clip
-    device: str = select_decode_device()
-    with (
-        tempfile.TemporaryDirectory(prefix="studiorecon-clip-") as scratch,
-        atomic_recording(path, application_id="studiorecon", recording_id=source.segment) as recording,
-    ):
+    with atomic_recording(path, application_id="studiorecon", recording_id=source.segment) as recording:
         recording.log("/world", up_view_coordinates(clip.world_T_cam.numpy()), static=True)
         recording.send_property("capture", AnyValues(fps=clip.fps))
         for name, frames, k_matrix, world_T_cam in zip(clip.camera_names, clip.frames, clip.K.numpy(), clip.world_T_cam.numpy(), strict=True):
@@ -192,8 +260,16 @@ def write_clip(path: Path, source: CameraFrames) -> None:
             )
             log_rig_node(recording, rig, reference=None, num_cameras=1, name=name, kind="exo")
             log_camera_node(recording, rig, cam, camera, name=name, kind="rgb", image_plane_distance=0.3)
-            video: Path = encode_h264(rearrange(frames, "t h w c -> t c h w").to(device), clip.fps, Path(scratch) / f"{rig}.mp4", cpu_threads=4)
-            log_video_stream(recording, video, schema.video_path(rig, cam), times_ns=source.times_ns, frame_indices=clip.frame_indices.numpy())
+            log_frames(recording, frames, clip.fps, schema.video_path(rig, cam), source.times_ns, clip.frame_indices.numpy())
+
+
+def log_frames(
+    recording: RecordingStream, frames: UInt8[Tensor, "t h w 3"], fps: float, entity: str, times_ns: Int64[ndarray, " t"], frame_indices: Int64[ndarray, " t"]
+) -> None:
+    """Pictures as an H.264 video stream on both timelines of the clip."""
+    with tempfile.TemporaryDirectory(prefix="studiorecon-video-") as scratch:
+        video: Path = encode_h264(rearrange(frames, "t h w c -> t c h w").to(select_decode_device()), fps, Path(scratch) / "video.mp4", cpu_threads=4)
+        log_video_stream(recording, video, entity, times_ns=times_ns, frame_indices=frame_indices)
 
 
 def layer_file(folder: Path, layer: str, segment: str) -> Path:
