@@ -17,7 +17,8 @@ skipped when its files exist and none is older than those of an earlier stage. T
 | masks | `masks.write_people_masks` / `read_people_masks` | `clip` | `people_masks` (posekit's layer) |
 | joints | `joints.write_joints(folder, segment)` / `read_joints(local, clip) -> Joints` | `clip`, `people_masks` | `joints` |
 | views | `generated_room.build_generated_room(folder, segment, stands, caption, seed)` | `clip`, `people_masks`, positions of all cameras | `generated_room` |
-| room | `room.build_room(folder, segment, config, seed)` | `clip`, `people_masks`, `generated_room` | `room` + checkpoint |
+| refine | `room.refine_room(folder, segment, config, seed, caption)` | `clip`, `people_masks`, `generated_room` | `refined_room` + checkpoint of the half-trained room |
+| room | `room.build_room(folder, segment, config, seed)` | `clip`, `people_masks`, `generated_room`, `refined_room` + checkpoint | `room` + checkpoint |
 | people | `people.build_people(folder, segment, window, frames, config, seed)` | `clip`, `people_masks`, `joints` | `people_wNNN` + checkpoint |
 | scene | `scene.join_models(room, people) -> TrainedClip`, `scene.build_scene(folder, segment, window, frames)` | both checkpoints | `scene_wNNN` |
 | score | `score.score_scene(...) -> Report` | the source segment (held-out cameras), the joined model | a `Report` as JSON |
@@ -41,6 +42,13 @@ Four cameras leave most of a room unseen from other places, so ViewNeXt (`packag
 4. `room.add_views` puts the views beside the plates at their fitted cameras. A view with fewer than 30 points or over 4 px is dropped.
    70 % of the training looks at views, each weighs 0.2 to 0.6 of a plate, and people, sticks, things near the camera and the
    generator's mark are left out. The model keeps the input cameras only.
+
+5. Half way through the training the room is refined once, as StudioRecon does, with ArtiFixer in place of Difix3D+. The stage `refine` trains the
+   first 1,750 of 3,500 steps, draws that room from 240 more places, and cleans the pictures (`refine.refine_path`: the same loop, up and down
+   by 15 % of its radius, the camera pitched to see the same point). The references are the plates. The stage `room` trains the other 1,750 steps with the
+   cleaned views beside plates and generated views, at weight 0.14: the paper's 0.7 where its real pictures weigh 5. What ArtiFixer
+   drew as a person is left out. The people are trained afterwards, on the videos alone. Each stage is a process that can have its own hold
+   of a shared GPU. `--no-refine-room` trains the room in one go without them.
 
 **Memory:** ViewNeXt needs about 110 GB of RAM while it loads and about 8 GB of GPU memory; it takes about 8 minutes for a scene, most of
 it to load. The first run downloads its weights (`VIEWNEXT_MODELS`). `--no-generated-room` trains the room on the plates alone.
@@ -99,11 +107,12 @@ the file, then give it to the others with `--room`:
 studiorecon="pixi run -e studiorecon --frozen studiorecon --benchmark scenes.toml --data <datasets> --output-dir <runs>"
 $studiorecon --scene take-000 --stages clip masks
 $studiorecon --scene take-000 --stages views      # ViewNeXt; each stage is a process of its own and can have its own hold of a shared GPU
+$studiorecon --scene take-000 --stages refine    # half of the training, then ArtiFixer
 $studiorecon --scene take-000 --stages room
 $studiorecon --scene take-001 --room <runs>/take-000/room/<segment>.pt   # clip, masks, joints, people, scene
 ```
 
-- The value is the room's checkpoint. It is read and never written, `views` and `room` do not run, and its age makes no stage old
+- The value is the room's checkpoint. It is read and never written, `views`, `refine` and `room` do not run, and its age makes no stage old
   but `scene`, which is built again when the room is newer.
 - The room may come from any frames and any seed. A room from other cameras, lenses or another image size is refused, and so is `--room`
   for a folder that has a room of its own.

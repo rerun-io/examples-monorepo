@@ -4,7 +4,8 @@ open4dgs trains it, as it trains the people. Its static rows do not move and liv
 "clip" of two equal frames: one picture per camera, the plate.
 
 With the layer ``generated_room`` the plates get company: generated views of the places between the input cameras
-(``add_views``). They are more cameras of the same room, drawn more often and trusted less than the plates.
+(``add_views``). They are more cameras of the same room, drawn more often and trusted less than the plates. Half way through the
+training come cleaned views of the room itself (``refine``, ``add_refined``); the training stops there, and the next stage goes on.
 """
 
 import dataclasses
@@ -37,9 +38,11 @@ from torch import Tensor
 
 from studiorecon.canvas import fit_canvas
 from studiorecon.clip import HALF_PIXEL, clip_frames, layer_file, read_clip, serve_clip
-from studiorecon.contract import GENERATED_ROOM_LAYER, ROOM_LAYER, checkpoint_file
+from studiorecon.contract import GENERATED_ROOM_LAYER, REFINED_ROOM_LAYER, ROOM_LAYER, checkpoint_file
 from studiorecon.generated_room import GeneratedRoom, find, read_generated_room
 from studiorecon.masks import ClipPeople, read_people_masks
+from studiorecon.refine import RefineConfig, clean_path, read_refined_room, refine_path, scale_path, write_refined_room
+from studiorecon.view_path import CameraPath
 
 POINT_SIZE: float = 0.8
 """Standard deviation of a start point, in steps between a plate's neighbouring points."""
@@ -75,6 +78,8 @@ class ViewsConfig:
     """Every how many views one gives start points: most of what only the views see has no point from a plate."""
     start_points: int = 8_000
     """Start points of each of these views."""
+    refine: RefineConfig | None = field(default_factory=RefineConfig)
+    """Cleaned views for the second part of the training (the stage ``refine``); None trains in one go without them."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,12 +222,13 @@ def raster_clip(clip: MultiViewClip) -> MultiViewClip:
 
 
 def train_room(
-    clip: MultiViewClip, plates: Plates, cloud: InitCloud, config: RoomConfig, trust: tuple[float, ...] = ()
+    clip: MultiViewClip, plates: Plates, cloud: InitCloud, config: RoomConfig, trust: tuple[float, ...] = (), start: TrainedClip | None = None
 ) -> tuple[TrainedClip, ClipPriors]:
     """Train the static Gaussians on the plates; returns them and the MoGe-2 maps they were held to.
 
     ``trust`` belongs to generated views: the last cameras of ``clip`` and ``plates`` are these, one weight each
-    (``add_views``). They are no cameras of the returned model.
+    (``add_views``). ``start`` is a model of the same ``cloud`` to go on from; its cameras are the first ones of ``clip``.
+    The returned model has all cameras; ``keep_inputs`` leaves it those that exist.
     """
     inputs: int = len(plates.rgb) - len(trust)
     room: MultiViewClip = room_clip(clip, plates)
@@ -230,21 +236,36 @@ def train_room(
     torch.cuda.empty_cache()
     masks: tuple[Float32[Tensor, "t h w"], ...] = tuple(repeat(seen.float(), "h w -> t h w", t=2) for seen in plates.seen)
     raster: MultiViewClip = raster_clip(room)
-    loss = MonoPriorLoss(config.prior.at_steps(config.train.horizon), priors, masks[:inputs], tuple(range(inputs)), raster.K)
+    prior: PriorConfig = config.prior.at_steps(config.train.horizon)
+    done: int = config.train.schedule_start
+    prior = dataclasses.replace(
+        prior, start_step=prior.start_step - done, ramp_end_step=prior.ramp_end_step - done, contradiction_start_step=prior.contradiction_start_step - done
+    )
+    loss = MonoPriorLoss(prior, priors, masks[:inputs], tuple(range(inputs)), raster.K)
     if config.views is None:
         return train_clip(raster, masks, cloud, config.train, holdout_names=(), prior=loss), priors
     shares: tuple[float, ...] = ((1.0 - config.views.share) / inputs,) * inputs + (config.views.share / len(trust),) * len(trust)
-    model: TrainedClip = train_clip(
-        raster, masks, cloud, config.train, holdout_names=(), prior=loss, camera_weights=(1.0,) * inputs + trust, camera_shares=shares
+    params: dict[str, Tensor] | None = None
+    if start is not None:
+        # The new cameras have learned no exposure yet.
+        more: Float32[Tensor, "added 3"] = torch.zeros((len(raster.K) - len(start.params["cam_gain"]), 3), device=start.params["cam_gain"].device)
+        params = dict(start.params) | {"cam_gain": torch.cat([start.params["cam_gain"], more + 1.0]), "cam_bias": torch.cat([start.params["cam_bias"], more])}
+    return train_clip(
+        raster, masks, cloud, config.train, holdout_names=(), prior=loss, camera_weights=(1.0,) * inputs + trust, camera_shares=shares, start=params
+    ), priors
+
+
+def keep_inputs(model: TrainedClip, inputs: int, config: TrainConfig) -> TrainedClip:
+    """A trained room with its first cameras only, those that exist."""
+    meta: CheckpointMeta = dataclasses.replace(
+        model.meta, train=config, world_T_cam=model.meta.world_T_cam[:inputs], K=model.meta.K[:inputs], sizes=model.meta.sizes[:inputs]
     )
-    own: MultiViewClip = pick_cameras(raster, plates, range(inputs))[0]
-    meta: CheckpointMeta = CheckpointMeta.for_clip(own, config.train, model.sh_degree, cloud.keyframe_step, (), render_depth=True)
     params: dict[str, Tensor] = {name: value[:inputs] if name in ("cam_gain", "cam_bias") else value for name, value in model.params.items()}
     return dataclasses.replace(
         TrainedClip.from_params(params, meta, model.params["means"].device, scalars=model.scalars),
         train_seconds=model.train_seconds,
         peak_gpu_bytes=model.peak_gpu_bytes,
-    ), priors
+    )
 
 
 def plate_entity(camera: str, kind: str) -> str:
@@ -326,28 +347,107 @@ def add_views(clip: MultiViewClip, plates: Plates, views: GeneratedRoom, config:
     return joined, pictures, tuple((config.weight_far + (config.weight_near - config.weight_far) * nearness).tolist())
 
 
-def build_room(folder: Path, segment: str, config: RoomConfig, seed: int) -> None:
-    """Build the room of a scene folder from its clip and people masks, and with ``config.views`` from its generated views;
-    writes the ``room`` layer and its checkpoint."""
-    config = dataclasses.replace(config, train=dataclasses.replace(config.train, seed=seed))
-    if config.views is not None:
-        config = dataclasses.replace(config, train=dataclasses.replace(config.train, steps=config.views.steps, relocate_start_step=config.views.steps))
-    run: RunStart = start_run(config, source=Path(__file__))
+def add_refined(
+    clip: MultiViewClip, plates: Plates, trust: tuple[float, ...], rgb: UInt8[ndarray, "n h w 3"], path: CameraPath, config: ViewsConfig, weight: float
+) -> tuple[MultiViewClip, Plates, tuple[float, ...]]:
+    """``add_views``' cameras and, after them, the cleaned views of the room with one weight for all. What ArtiFixer drew as a person is
+    left out, and the edge that an input picture lacks. Needs the GPU."""
+    inside: Bool[Tensor, "h w"] = torch.stack(clip.valid).all(dim=0)
+    people: Bool[Tensor, "n h w"] = dilate_masks(torch.from_numpy(find(rgb, MaskOptions())), config.grow_px)
+    pictures: tuple[UInt8[Tensor, "h w 3"], ...] = tuple(torch.from_numpy(rgb))
+    joined: MultiViewClip = dataclasses.replace(
+        clip,
+        camera_names=clip.camera_names + tuple(f"refined_{view:03d}" for view in range(len(rgb))),
+        frames=clip.frames + tuple(picture[None] for picture in pictures),
+        valid=clip.valid + (inside,) * len(rgb),
+        K=torch.cat([clip.K, torch.from_numpy(path.K).float()]),
+        world_T_cam=torch.cat([clip.world_T_cam, torch.from_numpy(path.world_T_cam).float()]),
+    )
+    return joined, Plates(rgb=plates.rgb + pictures, seen=(*plates.seen, *(inside & ~people))), trust + (weight,) * len(rgb)
+
+
+@dataclass(frozen=True, slots=True)
+class _Training:
+    """What a room is trained on."""
+
+    clip: MultiViewClip
+    """The input cameras, then the generated views."""
+    plates: Plates
+    """Their pictures."""
+    trust: tuple[float, ...]
+    """The weights of the generated views."""
+    cloud: InitCloud
+    """The start points."""
+    depth_m: Float32[Tensor, "c h w"]
+    """Depth of the input cameras' plates."""
+    loop: CameraPath | None
+    """The asked cameras of the generated views, for pictures of the plates' size."""
+
+
+def _room_config(config: RoomConfig, seed: int) -> RoomConfig:
+    """The settings with the seed, and the steps of a training with generated views."""
+    steps: int = config.train.steps if config.views is None else config.views.steps
+    return dataclasses.replace(config, train=dataclasses.replace(config.train, seed=seed, steps=steps, relocate_start_step=max(steps, config.train.relocate_start_step)))
+
+
+def _prepare(folder: Path, config: RoomConfig, seed: int) -> _Training:
+    """Plates, generated views and start points of a scene folder."""
     with serve_clip(folder, ("people_masks",)) as local:
         clip: MultiViewClip = read_clip(local, clip_frames(local))
         people: ClipPeople = read_people_masks(local, clip)
     plates: Plates = make_plates(clip, people, config, torch.device("cuda"))
     depth_m: Float32[Tensor, "c h w"] = room_depth(clip, plates).depth_m.cpu()
     if config.views is None:
-        model, priors = train_room(clip, plates, lift_plates(clip, plates, depth_m, config, seed), config)
-    else:
-        with serve_clip(folder, (GENERATED_ROOM_LAYER,)) as local:
-            every, pictures, trust = add_views(clip, plates, read_generated_room(local), config.views)
-        inputs: range = range(len(plates.rgb))
-        starts: range = range(len(inputs), len(pictures.rgb), config.views.start_every)
-        some: tuple[MultiViewClip, Plates] = pick_cameras(every, pictures, [*inputs, *starts])
-        depth: Float32[Tensor, "n h w"] = torch.cat([depth_m, room_depth(*some).depth_m.cpu()[len(inputs) :]])
-        points: list[int] = [config.points_per_camera] * len(inputs) + [config.views.start_points] * len(starts)
-        model, priors = train_room(every, pictures, lift_plates(*some, depth, config, seed, points), config, trust)
-    model.save(checkpoint_file(folder, ROOM_LAYER, segment))
-    write_room(layer_file(folder, ROOM_LAYER, segment), segment, clip, plates, depth_m, priors, run)
+        return _Training(clip, plates, (), lift_plates(clip, plates, depth_m, config, seed), depth_m, None)
+    with serve_clip(folder, (GENERATED_ROOM_LAYER,)) as local:
+        views: GeneratedRoom = read_generated_room(local)
+    every, pictures, trust = add_views(clip, plates, views, config.views)
+    inputs: range = range(len(plates.rgb))
+    starts: range = range(len(inputs), len(pictures.rgb), config.views.start_every)
+    some: tuple[MultiViewClip, Plates] = pick_cameras(every, pictures, [*inputs, *starts])
+    depth: Float32[Tensor, "n h w"] = torch.cat([depth_m, room_depth(*some).depth_m.cpu()[len(inputs) :]])
+    points: list[int] = [config.points_per_camera] * len(inputs) + [config.views.start_points] * len(starts)
+    loop: CameraPath = scale_path(views.asked, (views.rgb.shape[2], views.rgb.shape[1]), clip.sizes[0])
+    return _Training(every, pictures, trust, lift_plates(*some, depth, config, seed, points), depth_m, loop)
+
+
+def refine_room(folder: Path, segment: str, config: RoomConfig, seed: int, caption: str) -> None:
+    """Train the room up to ``refine.at``, and clean views of it; writes the ``refined_room`` layer and the half-trained room as its
+    checkpoint. ``build_room`` with the same settings goes on from them, also in another process."""
+    config = _room_config(config, seed)
+    assert config.views is not None and config.views.refine is not None
+    refine: RefineConfig = config.views.refine
+    run: RunStart = start_run({"room": config, "caption": caption}, source=Path(__file__))
+    training: _Training = _prepare(folder, config, seed)
+    assert training.loop is not None
+    steps: int = config.train.steps
+    half: TrainConfig = dataclasses.replace(config.train, steps=round(refine.at * steps), schedule_steps=steps)
+    draft, _ = train_room(training.clip, training.plates, training.cloud, dataclasses.replace(config, train=half), training.trust)
+    draft.save(checkpoint_file(folder, REFINED_ROOM_LAYER, segment))
+    inputs: range = range(len(training.depth_m))
+    plates: tuple[MultiViewClip, Plates] = pick_cameras(training.clip, training.plates, inputs)
+    path: CameraPath = refine_path(training.loop, plates[0].world_T_cam.double().numpy(), refine)
+    rgb: UInt8[ndarray, "n h w 3"] = clean_path(draft, path, room_clip(*plates), caption)
+    write_refined_room(layer_file(folder, REFINED_ROOM_LAYER, segment), segment, rgb, path, run)
+
+
+def build_room(folder: Path, segment: str, config: RoomConfig, seed: int) -> None:
+    """Build the room of a scene folder from its clip and people masks, with ``config.views`` from its generated views, and with
+    ``views.refine`` from what ``refine_room`` left; writes the ``room`` layer and its checkpoint."""
+    config = _room_config(config, seed)
+    run: RunStart = start_run(config, source=Path(__file__))
+    training: _Training = _prepare(folder, config, seed)
+    clip, plates, trust = training.clip, training.plates, training.trust
+    draft: TrainedClip | None = None
+    rest: TrainConfig = config.train
+    if config.views is not None and config.views.refine is not None:
+        draft = TrainedClip.load(checkpoint_file(folder, REFINED_ROOM_LAYER, segment), torch.device("cuda"))
+        done: int = draft.meta.train.steps
+        rest = dataclasses.replace(rest, steps=rest.steps - done, schedule_steps=rest.steps, schedule_start=done)
+        with serve_clip(folder, (REFINED_ROOM_LAYER,)) as local:
+            rgb, path = read_refined_room(local)
+        clip, plates, trust = add_refined(clip, plates, trust, rgb, path, config.views, config.views.refine.weight)
+    model, priors = train_room(clip, plates, training.cloud, dataclasses.replace(config, train=rest), trust, draft)
+    inputs: range = range(len(training.depth_m))
+    keep_inputs(model, len(inputs), config.train).save(checkpoint_file(folder, ROOM_LAYER, segment))
+    write_room(layer_file(folder, ROOM_LAYER, segment), segment, *pick_cameras(clip, plates, inputs), training.depth_m, priors, run)

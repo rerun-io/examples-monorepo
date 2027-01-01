@@ -187,16 +187,11 @@ def build_generated_room(folder: Path, segment: str, stands: Float64[ndarray, "m
 def write_generated_room(path: Path, segment: str, views: GeneratedRoom, run: RunStart) -> None:
     """The layer: on the timeline ``view`` the asked camera with its lossless picture and people mask, the fitted camera with
     what the fit says of it, and the run record."""
-    size_wh: tuple[int, int] = (views.rgb.shape[2], views.rgb.shape[1])
     with atomic_recording(path, application_id="studiorecon", recording_id=segment, send_properties=False) as recording:
         recording.log(f"{CAMERA}/pinhole/people", PEOPLE_MASK_ANNOTATION, static=True)
-        for view, (rgb, pose, K) in enumerate(zip(views.rgb, views.asked.world_T_cam, views.asked.K, strict=True)):
+        log_pictures(recording, CAMERA, views.rgb, views.asked)
+        for view, fitted in enumerate(views.fitted.world_T_cam):
             recording.set_time(VIEW_TIMELINE, sequence=view)
-            recording.log(CAMERA, rr.Transform3D(translation=pose[:3, 3], mat3x3=pose[:3, :3]))
-            recording.log(f"{CAMERA}/pinhole", rr.Pinhole(image_from_camera=K, resolution=size_wh, camera_xyz=rr.ViewCoordinates.RDF, image_plane_distance=0.3))
-            png: bytes = cv2.imencode(".png", rgb[..., ::-1])[1].tobytes()
-            recording.log(f"{CAMERA}/pinhole/image", rr.EncodedImage(contents=png, media_type="image/png"))
-            fitted: Float64[ndarray, "4 4"] = views.fitted.world_T_cam[view]
             recording.log(FITTED_CAMERA, rr.Transform3D(translation=fitted[:3, 3], mat3x3=fitted[:3, :3]))
             recording.log(FITTED_CAMERA, rr.AnyValues(error_px=views.fitted.error_px[view], points=views.fitted.points[view]))
         masks: list[bytes] = [encode_segmentation_png(mask.astype(np.uint8)) for mask in views.people]
@@ -204,23 +199,42 @@ def write_generated_room(path: Path, segment: str, views: GeneratedRoom, run: Ru
         write_run_record(recording, run.finish(GENERATED_ROOM_LAYER, segment))
 
 
+def log_pictures(recording: rr.RecordingStream, camera: str, rgb: UInt8[ndarray, "n h w 3"], path: CameraPath) -> None:
+    """A camera that goes along a path, with its lossless pictures, on the timeline ``view``."""
+    size_wh: tuple[int, int] = (rgb.shape[2], rgb.shape[1])
+    for view, (picture, pose, K) in enumerate(zip(rgb, path.world_T_cam, path.K, strict=True)):
+        recording.set_time(VIEW_TIMELINE, sequence=view)
+        recording.log(camera, rr.Transform3D(translation=pose[:3, 3], mat3x3=pose[:3, :3]))
+        recording.log(f"{camera}/pinhole", rr.Pinhole(image_from_camera=K, resolution=size_wh, camera_xyz=rr.ViewCoordinates.RDF, image_plane_distance=0.3))
+        png: bytes = cv2.imencode(".png", picture[..., ::-1])[1].tobytes()
+        recording.log(f"{camera}/pinhole/image", rr.EncodedImage(contents=png, media_type="image/png"))
+
+
+def read_pictures(table: pa.Table, camera: str) -> tuple[UInt8[ndarray, "n h w 3"], CameraPath]:
+    """What ``log_pictures`` wrote, from a table on the timeline ``view``."""
+    # Through Arrow: a list of Python integers per picture would take gigabytes.
+    pictures: list[bytes] = [cell.values[0].values.to_numpy().tobytes() for cell in table.column(f"{camera}/pinhole/image:EncodedImage:blob")]
+    lenses: list[list[float]] = [cell[0] for cell in table.column(f"{camera}/pinhole:Pinhole:image_from_camera").to_pylist()]
+    K: Float64[ndarray, "n 3 3"] = np.array(lenses, dtype=np.float64).reshape(-1, 3, 3).swapaxes(1, 2)
+    return np.stack([np.asarray(Image.open(BytesIO(png))) for png in pictures]), CameraPath(_poses(table, camera), K)
+
+
+def _poses(table: pa.Table, camera: str) -> Float64[ndarray, "n 4 4"]:
+    """The poses of a camera's Transform3D rows."""
+    turns, places = (np.array(table.column(f"{camera}:Transform3D:{part}").to_pylist(), dtype=np.float64)[:, 0] for part in ("mat3x3", "translation"))
+    return np.stack([rigid_from_columns(turn, place) for turn, place in zip(turns, places, strict=True)])
+
+
 def read_generated_room(local: LocalSegment) -> GeneratedRoom:
     """The ``generated_room`` layer of a served clip."""
-    numbers: tuple[str, ...] = (f"{CAMERA}/pinhole:Pinhole:image_from_camera", f"{FITTED_CAMERA}:error_px", f"{FITTED_CAMERA}:points")
-    images: tuple[str, ...] = (f"{CAMERA}/pinhole/image:EncodedImage:blob", f"{CAMERA}/pinhole/people:EncodedSegmentationImage:blob")
     view = local.dataset.filter_segments(local.segment).filter_contents([f"{CAMERA}/**", f"{FITTED_CAMERA}/**"])
     table: pa.Table = view.reader(index=VIEW_TIMELINE).to_arrow_table()
-    lenses, errors, points = ([cell[0] for cell in table.column(name).to_pylist()] for name in numbers)
-    # Through Arrow: a list of Python integers per picture would take gigabytes.
-    pictures, masks = ([cell.values[0].values.to_numpy().tobytes() for cell in table.column(name)] for name in images)
-
-    def poses(camera: str) -> Float64[ndarray, "n 4 4"]:
-        turns, places = (np.array(table.column(f"{camera}:Transform3D:{part}").to_pylist(), dtype=np.float64)[:, 0] for part in ("mat3x3", "translation"))
-        return np.stack([rigid_from_columns(turn, place) for turn, place in zip(turns, places, strict=True)])
-
+    rgb, asked = read_pictures(table, CAMERA)
+    errors, points = ([cell[0] for cell in table.column(f"{FITTED_CAMERA}:{name}").to_pylist()] for name in ("error_px", "points"))
+    masks: list[bytes] = [cell.values[0].values.to_numpy().tobytes() for cell in table.column(f"{CAMERA}/pinhole/people:EncodedSegmentationImage:blob")]
     return GeneratedRoom(
-        rgb=np.stack([np.asarray(Image.open(BytesIO(png))) for png in pictures]),
-        asked=CameraPath(poses(CAMERA), np.array(lenses, dtype=np.float64).reshape(-1, 3, 3).swapaxes(1, 2)),
-        fitted=FittedCameras(poses(FITTED_CAMERA), np.array(errors, dtype=np.float64), np.array(points, dtype=np.int64)),
+        rgb=rgb,
+        asked=asked,
+        fitted=FittedCameras(_poses(table, FITTED_CAMERA), np.array(errors, dtype=np.float64), np.array(points, dtype=np.int64)),
         people=np.stack([decode_segmentation_png(png) > 0 for png in masks]),
     )

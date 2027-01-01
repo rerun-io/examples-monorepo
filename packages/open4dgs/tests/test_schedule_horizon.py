@@ -22,3 +22,16 @@ def test_schedule_steps_shorter_than_steps_is_rejected() -> None:
 
     with pytest.raises(ValueError, match="schedule_steps"):
         TrainConfig(steps=20_000, schedule_steps=10_000)
+
+
+def test_a_run_that_goes_on_takes_the_learning_rate_where_the_first_one_left_it() -> None:
+    from open4dgs.trigs_adapter import TrainConfig
+    from trigs.core.trainer import _lr_schedule_progress
+
+    whole = TrainConfig(steps=600).to_trigs(30.0, 1, ())
+    first = TrainConfig(steps=250, schedule_steps=600).to_trigs(30.0, 1, ())
+    second = TrainConfig(steps=350, schedule_steps=600, schedule_start=250).to_trigs(30.0, 1, ())
+    assert [_lr_schedule_progress(first, step) for step in range(250)] == [_lr_schedule_progress(whole, step) for step in range(250)]
+    assert [_lr_schedule_progress(second, step) for step in range(350)] == [_lr_schedule_progress(whole, step) for step in range(250, 600)]
+    with pytest.raises(ValueError, match="schedule_start"):
+        TrainConfig(steps=400, schedule_steps=600, schedule_start=250)

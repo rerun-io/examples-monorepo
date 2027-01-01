@@ -47,8 +47,10 @@ def test_the_views_come_before_the_room_and_can_be_left_out(tmp_path: Path) -> N
 
     scene = Scene("take", tmp_path / "source.rrd", ("a", "b"), (0, 8), (0, 8))
     with_views, without = ([stage.name for stage in scene_stages(scene, 0, tmp_path, SEGMENT, generated_room=wanted)] for wanted in (True, False))
-    assert with_views.index("masks") < with_views.index("views") < with_views.index("room")
-    assert without == [name for name in with_views if name != "views"]
+    assert with_views.index("masks") < with_views.index("views") < with_views.index("refine") < with_views.index("room")
+    assert without == [name for name in with_views if name not in ("views", "refine")]
+    unrefined = [stage.name for stage in scene_stages(scene, 0, tmp_path, SEGMENT, generated_room=True, refine=False)]
+    assert unrefined == [name for name in with_views if name != "refine"]
 
 
 def test_a_stage_that_fails_stops_the_run(tmp_path: Path) -> None:
@@ -206,7 +208,7 @@ def test_a_second_window_takes_the_room_of_the_first(tmp_path: Path, second_wind
 
     folder, room = second_window
     before = room.read_bytes()
-    config = Config("take", write_benchmark(tmp_path), tmp_path, tmp_path / "runs", stages=("views", "room", "people", "scene"), room=room)
+    config = Config("take", write_benchmark(tmp_path), tmp_path, tmp_path / "runs", stages=("views", "refine", "room", "people", "scene"), room=room)
     main(config)
     out = capsys.readouterr().out
     assert "people: done before" in out and "scene: done before" not in out, "the old room makes no stage old"

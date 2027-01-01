@@ -18,7 +18,19 @@ from studiorecon.canvas import fit_canvas
 from studiorecon.clip import CLIP_LAYER, CameraFrames, layer_file, serve_clip, write_clip
 from studiorecon.contract import ROOM_LAYER
 from studiorecon.generated_room import GeneratedRoom
-from studiorecon.room import Plates, RoomConfig, ViewsConfig, add_views, lift_plates, make_plates, pick_cameras, raster_clip, train_room, write_room
+from studiorecon.room import (
+    Plates,
+    RoomConfig,
+    ViewsConfig,
+    add_views,
+    keep_inputs,
+    lift_plates,
+    make_plates,
+    pick_cameras,
+    raster_clip,
+    train_room,
+    write_room,
+)
 from studiorecon.view_path import CameraPath
 from studiorecon.view_poses import FittedCameras
 
@@ -207,9 +219,35 @@ def test_views_from_between_the_cameras_teach_the_room_and_the_model_keeps_the_i
         clip, plates = pick_cameras(scene.clip, truth_plates(scene), part)
         settings = dataclasses.replace(config, views=ViewsConfig() if views else None)
         model, _ = train_room(clip, plates, lift_plates(clip, plates, depth[part], settings, seed=0), settings, (0.5,) * views)
+        assert len(model.cameras) == len(part)
+        model = keep_inputs(model, 2, settings.train)
         assert model.meta.sizes == ((320, 240),) * 2 and len(model.cameras) == len(model.params["cam_gain"]) == 2
         raster = raster_clip(scene.clip)
         cameras = camera_config(raster.world_T_cam, raster.K, raster.sizes, torch.device("cuda"))
         scores.append(psnr(model.render(cameras, 6, 0)[0].cpu(), truth))
         assert psnr(model.render(model.cameras, 1, 0, appearance=True)[0].cpu(), torch.from_numpy(scene.empty_rgb[1]) / 255.0) > 20.0
     assert scores[1] > scores[0] + 5.0, scores
+
+
+@pytest.mark.integration
+def test_a_training_in_two_parts_goes_on_from_the_first_and_takes_more_views() -> None:
+    """The second part gets a view of a place that the first part never saw; a stop in between costs nothing elsewhere."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA GPU (gsplat rasterization)")
+    from open4dgs.evaluate import psnr
+
+    scene: SyntheticScene = synthetic_scene(cameras=1, size=(320, 240), extra=(0.5, 2.6, 3.1, 3.4))
+    config = RoomConfig(points_per_camera=20_000, train=dataclasses.replace(RoomConfig().train, steps=600), views=ViewsConfig())
+    clip, plates = pick_cameras(scene.clip, truth_plates(scene), range(4))
+    cloud = lift_plates(clip, plates, torch.from_numpy(scene.empty_depth_m[:4]), config, seed=0)
+    parts = [dataclasses.replace(config.train, steps=300, schedule_steps=600, schedule_start=start) for start in (0, 300)]
+    draft, _ = train_room(clip, plates, cloud, dataclasses.replace(config, train=parts[0]), (0.5, 0.5))
+    model, _ = train_room(scene.clip, truth_plates(scene), cloud, dataclasses.replace(config, train=parts[1]), (0.5, 0.5, 0.5), draft)
+    whole, _ = train_room(clip, plates, cloud, config, (0.5, 0.5))
+    assert len(model.cameras) == 5 and len(draft.cameras) == 4
+
+    def score(room, camera: int) -> float:  # noqa: ANN001
+        return psnr(room.render(room.cameras, camera, 0, appearance=True)[0].cpu(), torch.from_numpy(scene.empty_rgb[camera]) / 255.0)
+
+    assert score(model, 1) > max(score(draft, 1), score(whole, 1) - 1.5)
+    assert score(model, 4) > 20.0

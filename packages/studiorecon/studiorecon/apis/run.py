@@ -16,11 +16,20 @@ from rerun.chunk import RrdReader
 
 from studiorecon.benchmark_file import read_scene
 from studiorecon.clip import CLIP_LAYER, HALF_PIXEL, Scene, camera_positions, check_clip, layer_file, read_cameras, serve_clip, write_clip
-from studiorecon.contract import GENERATED_ROOM_LAYER, JOINTS_LAYER, PEOPLE_LAYER, ROOM_LAYER, SCENE_LAYER, checkpoint_file, window_layer
+from studiorecon.contract import (
+    GENERATED_ROOM_LAYER,
+    JOINTS_LAYER,
+    PEOPLE_LAYER,
+    REFINED_ROOM_LAYER,
+    ROOM_LAYER,
+    SCENE_LAYER,
+    checkpoint_file,
+    window_layer,
+)
 from studiorecon.masks import read_people, write_people_masks
 from studiorecon.view import write_view
 
-StageName: TypeAlias = Literal["clip", "masks", "joints", "views", "room", "people", "scene"]
+StageName: TypeAlias = Literal["clip", "masks", "joints", "views", "refine", "room", "people", "scene"]
 """The stages in the order in which they run."""
 WINDOW: int = 0
 """A scene has one window of people so far."""
@@ -42,9 +51,11 @@ class Config:
     """Stages to run. A process per stage frees the GPU between them. To repeat a stage and those after it, delete its layer."""
     generated_room: bool = True
     """Train the room on views from ViewNeXt too (the stage ``views``, which needs about 110 GB of RAM)."""
+    refine_room: bool = True
+    """Train the second half of the room on views of its first half that ArtiFixer cleaned too (the stage ``refine``); only with ``generated_room``."""
     room: Path | None = None
     """A finished room to use as it is, ``<scene folder>/room/<segment>.pt``, built from any frames of the same cameras: the stages
-    ``views`` and ``room`` do not run. After a change to another room, delete the scene folder's ``scene_w000``."""
+    ``views``, ``refine`` and ``room`` do not run. After a change to another room, delete the scene folder's ``scene_w000``."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,8 +70,9 @@ class Stage:
     """Files from outside the scene folder that only this stage reads; they make no other stage old."""
 
 
-def scene_stages(scene: Scene, seed: int, folder: Path, segment: str, generated_room: bool, given_room: Path | None = None) -> tuple[Stage, ...]:
-    """The stages of a scene, without the views when ``generated_room`` is False, and without views and room when there is a ``given_room``.
+def scene_stages(scene: Scene, seed: int, folder: Path, segment: str, generated_room: bool, given_room: Path | None = None, refine: bool = True) -> tuple[Stage, ...]:
+    """The stages of a scene, without the views when ``generated_room`` is False, and without those of the room when there is a ``given_room``;
+    ``refine`` cleans views of the half-trained room, which needs the generated ones.
     Each one loads its own module: the models of one are not needed by the others."""
     people_layer: str = window_layer(PEOPLE_LAYER, WINDOW)
 
@@ -77,10 +89,16 @@ def scene_stages(scene: Scene, seed: int, folder: Path, segment: str, generated_
 
         build_generated_room(folder, segment, camera_positions(scene.rrd), scene.caption, seed)
 
+    def refine_views() -> None:
+        from studiorecon.room import RoomConfig, ViewsConfig, refine_room
+
+        refine_room(folder, segment, RoomConfig(views=ViewsConfig()), seed, scene.caption)
+
     def room() -> None:
         from studiorecon.room import RoomConfig, ViewsConfig, build_room
 
-        build_room(folder, segment, RoomConfig(views=ViewsConfig() if generated_room else None), seed)
+        views_config: ViewsConfig = ViewsConfig() if refine else ViewsConfig(refine=None)
+        build_room(folder, segment, RoomConfig(views=views_config if generated_room else None), seed)
 
     def people() -> None:
         from studiorecon.people import PeopleConfig, build_people
@@ -94,6 +112,11 @@ def scene_stages(scene: Scene, seed: int, folder: Path, segment: str, generated_
 
     room_stages: tuple[Stage, ...] = (
         *((Stage("views", (layer_file(folder, GENERATED_ROOM_LAYER, segment),), views),) if generated_room else ()),
+        *(
+            (Stage("refine", (layer_file(folder, REFINED_ROOM_LAYER, segment), checkpoint_file(folder, REFINED_ROOM_LAYER, segment)), refine_views),)
+            if generated_room and refine
+            else ()
+        ),
         Stage("room", (layer_file(folder, ROOM_LAYER, segment), checkpoint_file(folder, ROOM_LAYER, segment)), room),
     )
     return (
@@ -193,7 +216,7 @@ def main(config: Config) -> None:
     check_folder(folder, segment, scene, seed)
     if config.room is not None:
         check_given_room(config.room, folder, segment, scene)
-    run_stages(scene_stages(scene, seed, folder, segment, config.generated_room, config.room), config.stages)
+    run_stages(scene_stages(scene, seed, folder, segment, config.generated_room, config.room, config.refine_room), config.stages)
     if layer_file(folder, MASKS_LAYER, segment).exists():
         with serve_clip(folder, (MASKS_LAYER,)) as local:
             _, doubtful = read_people(local)
