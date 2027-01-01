@@ -370,7 +370,7 @@ class MonoPriorLoss:
         active: list[int] = [
             i
             for i, s in enumerate(slots)
-            if not (isinstance(self._depth[s], CroppedStack) and self._depth[s].tiles.starts[frame_idx] == self._depth[s].tiles.starts[frame_idx + 1])
+            if not (isinstance(ds := self._depth[s], CroppedStack) and ds.tiles.starts[frame_idx] == ds.tiles.starts[frame_idx + 1])
         ]
         if not active:
             return depth.sum(dim=(-2, -1)) * 0.0

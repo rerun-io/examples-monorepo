@@ -53,3 +53,17 @@ def test_references_must_exist_and_not_repeat_the_source(tmp_path: Path) -> None
         validate_input_files(source, (source,))
     with pytest.raises(ConfigurationError, match="does not exist"):
         validate_input_files(source, (tmp_path / "missing.mp4",))
+
+
+def test_rcp_target_reuse_for_48_views_and_excluded_routes() -> None:
+    from fdanyone.model.routing import routing_steps, validate_routes
+
+    plan = resolve_view_plan(views_per_layer=16, layer_pitches=(-10, 15, 35))
+    reused = plan.rcp_target_camera_ids
+    assert reused is not None
+    assert reused == (19, 22, 25, 29, 16, 24)
+    routes = routing_steps(view_plan=plan, num_steps=4, tcr_stride=2, freeze_after_one_cycle=True, exclude=reused)
+    assert len(routes) == 4 and all(len(step) == 7 for step in routes)
+    validate_routes(routes, plan.num_target_views, exclude=reused)
+    assert resolve_view_plan(views_per_layer=6, layer_pitches=(15,)).rcp_target_camera_ids is None
+    assert resolve_view_plan(views_per_layer=16, layer_pitches=(-10, 15, 35), external_reference_count=1).rcp_target_camera_ids is None

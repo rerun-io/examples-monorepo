@@ -94,6 +94,25 @@ class ViewPlan:
         return tuple(RCP_CAMERA_ORDER.index(camera) for camera in cameras)
 
     @property
+    def rcp_target_camera_ids(self) -> tuple[int, ...] | None:
+        """Target camera IDs reused directly as the 6 RCP proposals (saving one target group and 6 skeleton encodes)."""
+        if (
+            not self.enable_rcp
+            or self.external_reference_count
+            or int(CAMERA.pitch_degrees) not in self.layer_pitches
+            or self.start_yaw != 0
+            or self.yaw_span != 360
+            or self.views_per_layer < 12
+            or self.num_target_views <= VIEWS_PER_GROUP
+        ):
+            return None
+        layer_index = self.layer_pitches.index(int(CAMERA.pitch_degrees))
+        base = layer_index * self.views_per_layer
+        step = 360.0 / self.views_per_layer
+        ids = tuple(base + (round(yaw / step) % self.views_per_layer) for yaw in (60.0, 135.0, 210.0, 285.0, 0.0, 180.0))
+        return ids if len(set(ids)) == VIEWS_PER_GROUP else None
+
+    @property
     def is_canonical_target_ring(self) -> bool:
         return (
             self.views_per_layer == CAMERA.count

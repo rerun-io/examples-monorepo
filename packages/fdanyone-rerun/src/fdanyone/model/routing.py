@@ -83,6 +83,7 @@ def routing_steps(
     num_steps: int,
     tcr_stride: int = 1,
     freeze_after_one_cycle: bool = False,
+    exclude: Sequence[int] = (),
 ) -> Routes:
     """Return fixed or TCR-shifted partitions of one global camera ring."""
 
@@ -90,7 +91,8 @@ def routing_steps(
         raise ValueError(f"num_steps must be positive, got {num_steps}.")
     if tcr_stride <= 0:
         raise ValueError(f"tcr_stride must be positive, got {tcr_stride}.")
-    camera_order = denoising_camera_order(view_plan)
+    excluded = set(exclude)
+    camera_order = tuple(camera_id for camera_id in denoising_camera_order(view_plan) if camera_id not in excluded)
 
     def step_offset(step_index: int) -> int:
         if not view_plan.enable_tcr:
@@ -110,8 +112,8 @@ def routing_steps(
     )
 
 
-def validate_routes(routes: Routes, num_views: int) -> None:
-    """Require every routing step to be an equal partition of canonical IDs."""
+def validate_routes(routes: Routes, num_views: int, *, exclude: Sequence[int] = ()) -> None:
+    """Require every routing step to be an equal partition of canonical IDs (minus any excluded IDs)."""
 
     if num_views <= 0:
         raise ValueError(f"Target denoising requires a positive camera count, got {num_views}.")
@@ -122,7 +124,8 @@ def validate_routes(routes: Routes, num_views: int) -> None:
 
     num_groups = len(routes[0])
     group_size = len(routes[0][0])
-    expected_ids = list(range(num_views))
+    excluded = set(exclude)
+    expected_ids = [camera_id for camera_id in range(num_views) if camera_id not in excluded]
     for step_index, groups in enumerate(routes):
         if len(groups) != num_groups:
             raise ValueError(f"Routing step {step_index} has {len(groups)} groups; every step must have {num_groups}.")
@@ -131,5 +134,5 @@ def validate_routes(routes: Routes, num_views: int) -> None:
         camera_ids = sorted(camera_id for group in groups for camera_id in group)
         if camera_ids != expected_ids:
             raise ValueError(
-                f"Routing step {step_index} is not a disjoint partition of cameras 0..{num_views - 1}: {groups}."
+                f"Routing step {step_index} is not a disjoint partition of expected cameras: {groups}."
             )
