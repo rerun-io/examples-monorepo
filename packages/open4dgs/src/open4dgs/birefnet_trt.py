@@ -51,10 +51,10 @@ def snapshot_digest(model_dir: Path, cache_dir: Path = DEFAULT_CACHE_DIR) -> str
     return files_content_hash([model_dir / name for name in names], cache_dir=cache_dir / "trt")
 
 
-def onnx_path(model_dir: Path, cache_dir: Path = DEFAULT_CACHE_DIR) -> Path:
+def onnx_path(model_dir: Path, cache_dir: Path = DEFAULT_CACHE_DIR, model_size: int = MODEL_SIZE) -> Path:
     """Where the ONNX export of this snapshot lives (with its ``.data`` weights sidecar)."""
     digest: str = snapshot_digest(model_dir.expanduser().resolve(), cache_dir)[:12]
-    return cache_dir / f"birefnet-{digest}_fp16_{MODEL_SIZE}_b{MAX_BATCH}_op{ONNX_OPSET}_v{EXPORT_VERSION}.onnx"
+    return cache_dir / f"birefnet-{digest}_fp16_{model_size}_b{MAX_BATCH}_op{ONNX_OPSET}_v{EXPORT_VERSION}.onnx"
 
 
 def engine_config() -> "trtkit.TrtBuildConfig":
@@ -110,17 +110,17 @@ class _Logits(torch.nn.Module):
         return self.model(image)[-1]
 
 
-def export_onnx(model_dir: Path, cache_dir: Path = DEFAULT_CACHE_DIR) -> Path:
+def export_onnx(model_dir: Path, cache_dir: Path = DEFAULT_CACHE_DIR, model_size: int = MODEL_SIZE) -> Path:
     """Export the snapshot to ONNX once (on the CPU: the dynamo exporter traces with fake tensors); published atomically."""
     from trtkit import export_onnx as export
     from trtkit.artifacts import build_once
 
-    path: Path = onnx_path(model_dir, cache_dir)
+    path: Path = onnx_path(model_dir, cache_dir, model_size=model_size)
 
     def build() -> None:
         export(
             _Logits(load_birefnet(model_dir, torch.device("cpu"))).eval(),
-            (torch.zeros((MAX_BATCH, 3, MODEL_SIZE, MODEL_SIZE), dtype=torch.float16),),
+            (torch.zeros((MAX_BATCH, 3, model_size, model_size), dtype=torch.float16),),
             path,
             input_names=["image"],
             output_names=["logits"],
@@ -145,12 +145,12 @@ def register_plugins() -> None:
         raise RuntimeError("TensorRT's plugin library did not register (the BiRefNet engine needs ModulatedDeformConv2d)")
 
 
-def build_engine(model_dir: Path, cache_dir: Path = DEFAULT_CACHE_DIR) -> Path:
+def build_engine(model_dir: Path, cache_dir: Path = DEFAULT_CACHE_DIR, model_size: int = MODEL_SIZE) -> Path:
     """Export (once) and build (once per machine) the engine; returns its path."""
     from trtkit import ensure_engine
 
     register_plugins()
-    return ensure_engine(export_onnx(model_dir, cache_dir), engine_config(), cache_dir=cache_dir / "trt")
+    return ensure_engine(export_onnx(model_dir, cache_dir, model_size=model_size), engine_config(), cache_dir=cache_dir / "trt")
 
 
 class BiRefNetTrt:
@@ -169,7 +169,13 @@ class BiRefNetTrt:
         return [run_chunked(self.runtime, {"image": image.contiguous()})["logits"]]
 
 
-def load_matte_model(model_dir: Path, device: torch.device, cache_dir: Path = DEFAULT_CACHE_DIR, backend: MatteBackend = "auto") -> MatteNet:
+def load_matte_model(
+    model_dir: Path,
+    device: torch.device,
+    cache_dir: Path = DEFAULT_CACHE_DIR,
+    backend: MatteBackend = "auto",
+    model_size: int = MODEL_SIZE,
+) -> MatteNet:
     """This snapshot's TensorRT engine on the current CUDA device, built on first use; the torch model on ``device``
     with ``backend="torch"``, on another device (trtkit binds an engine to the current one), without TensorRT, or when
     the engine cannot be built or loaded (the reason is printed)."""
@@ -178,7 +184,8 @@ def load_matte_model(model_dir: Path, device: torch.device, cache_dir: Path = DE
     if backend == "torch" or device.type != "cuda" or not tensorrt_available() or device.index not in (None, torch.cuda.current_device()):
         return load_birefnet(model_dir, device)
     try:
-        return BiRefNetTrt(build_engine(model_dir, cache_dir))
+        engine: Path = build_engine(model_dir, cache_dir) if model_size == MODEL_SIZE else build_engine(model_dir, cache_dir, model_size=model_size)
+        return BiRefNetTrt(engine)
     except BeartypeException:
         raise
     except (RuntimeError, ValueError, OSError) as error:

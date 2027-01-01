@@ -241,7 +241,8 @@ def read_run_clip(
             stack.callback(pool.shutdown, wait=False, cancel_futures=True)
             pending_body = pool.submit(load_body, output_dir, models)
         try:
-            matte_model = load_matte_model(resolve_snapshot(model_store()), device, backend=matte_backend)
+            matte_size: int = 512 if len(rig.cameras) >= 16 else 1024
+            matte_model = load_matte_model(resolve_snapshot(model_store()), device, backend=matte_backend, model_size=matte_size)
             resolved_body: BodyTrack = pending_body.result()
             if len(resolved_body.vertices) != num_frames:
                 raise ValueError(f"{output_dir}: the body has {len(resolved_body.vertices)} frames, the clip {num_frames}")
@@ -265,6 +266,7 @@ def read_run_clip(
                     MESH_PAD_PX,
                     device,
                     output_device=device,
+                    model_size=matte_size,
                 )
                 if on_matte is not None:
                     on_matte(camera.camera_id, mattes)
