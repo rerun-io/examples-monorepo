@@ -1,0 +1,44 @@
+# ArtiFixer (nv-tlabs/ArtiFixer) at a392c4d: a video model that repairs renders of a splat scene along a camera path,
+# from a few real pictures. Only the modules that inference imports, under upstream's name `model_training`: the
+# transformer, the few-step pipeline with an attention cache, its scheduler and the pose math. Training, data sets, the
+# evaluation scripts and `thirdparty` are left out. Consumer: packages/studiorecon; the weights are not part of this package.
+# Patch:
+#   0001 importing the transformer does not ask for a GPU (upstream picks an attention backend at import, for training).
+package:
+  name: artifixer-src
+  version: "1.3.0.a392c4d"
+
+source:
+  url: https://github.com/nv-tlabs/ArtiFixer/archive/a392c4dfe17459ef9952407accdb9fcdcdddba98.tar.gz
+  sha256: 8ba96ea0fbd8ba450c949c0b9f7ef1443d7c2c7ed76edd91e7186ad40145eeb1
+  patches:
+    - patches/0001-no-gpu-query-at-import.patch
+
+build:
+  number: 0
+  noarch: python
+  script:
+    # pixi-build reuses the host prefix between rebuilds: clear the target first.
+    - rm -rf "$SP_DIR/model_training"
+    - mkdir -p "$SP_DIR"
+    - >-
+      cp --parents
+      model_training/{__init__,constants}.py
+      model_training/net/{__init__,prope,transformer}.py
+      model_training/pipeline/{__init__,kv_cache_pipeline,pipeline_base}.py
+      model_training/schedulers/{__init__,flow_match}.py
+      model_training/utils/{__init__,pose_utils}.py
+      "$SP_DIR/"
+
+requirements:
+  host:
+    - python 3.12.*
+  # Run deps follow the mast3r/asmk convention: python (+ sibling source packages) only. Imports torch, diffusers,
+  # transformers, einops and tqdm; the consuming feature supplies them.
+  run:
+    - python >=3.11
+
+about:
+  homepage: https://github.com/nv-tlabs/ArtiFixer
+  license_file: LICENSE
+  summary: ArtiFixer's inference modules (a392c4d), import name `model_training`

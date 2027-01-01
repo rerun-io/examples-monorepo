@@ -11,12 +11,12 @@ from pathlib import Path
 
 import requests
 from serde import from_dict
-from serde.json import to_json
+from serde.json import from_json, to_json
 
 from viewnext_rerun.lift_blob import Lift, unpack_lifts
 from viewnext_rerun.project import Project, image_media_type, made_by, project_from_photos, with_new_geometry
-from viewnext_rerun.records import GenerateResult, RenderSummary
-from viewnext_rerun.studio import Mode, StudioRequest, photo_bytes, space_dir, studio_request
+from viewnext_rerun.records import CamerasPayload, GenerateResult, RenderSummary, TargetPath
+from viewnext_rerun.studio import ASPECTS, Mode, StudioRequest, photo_bytes, space_dir, studio_request
 from viewnext_rerun.watchdog import meminfo_kib
 
 POLL_INTERVAL_S: float = 0.25
@@ -166,16 +166,45 @@ def render(base: str, example: Example, out: Path, seed: int, prompt: str | None
     """
     scene: Project = template_project(example.template) if project is None else project
     req: StudioRequest = studio_request(scene, mode=example.mode, count=example.count)
+    geometry: str | None = next((name for view in scene["views"] if (name := made_by(view)) is not None), None)
+    job: GenerateResult = render_request(base, example, req, out, seed, prompt, timeout_s, sample_memory=sample_memory, geometry=geometry)
+    if project is not None:
+        (out / "scene.viewnext.json").write_text(json.dumps(project))
+    return job
+
+
+def save_request(folder: Path, req: StudioRequest) -> None:
+    """Save a request: `cameras.json` and one `input-NN.jpg` per input camera, whatever the photos' format is."""
+    folder.mkdir(parents=True, exist_ok=True)
+    for i, blob in enumerate(req.images):
+        (folder / f"input-{i:02d}.jpg").write_bytes(blob)
+    (folder / "cameras.json").write_text(to_json(req.cameras))
+
+
+def read_request(folder: Path) -> StudioRequest:
+    """The request that `save_request` left in `folder`."""
+    cameras: CamerasPayload = from_json(CamerasPayload, (folder / "cameras.json").read_text())
+    path: TargetPath = cameras.targets.path
+    # The model's own canvas may be named instead of the studio's size: 1376x768 for 16:9.
+    aspect: str | None = next((name for name, (width, height) in ASPECTS.items() if abs(path.width / path.height / (width / height) - 1.0) < 0.01), None)
+    if aspect is None:
+        raise ValueError(f"{folder}: the target cameras are {path.width}x{path.height}, not one of the studio's shapes {sorted(ASPECTS)}")
+    return StudioRequest([(folder / f"input-{i:02d}.jpg").read_bytes() for i in range(len(cameras.inputs))], cameras, aspect)
+
+
+def render_request(
+    base: str, example: Example, req: StudioRequest, out: Path, seed: int, prompt: str | None, timeout_s: float, *, sample_memory: bool = False, geometry: str | None = None
+) -> GenerateResult:
+    """Render `req` and save the same files as `render`; `example` gives the mode, the resolution and the names, and `geometry` only goes in the summary."""
     nonce: str = str(time.time_ns())
     blobs: list[bytes] = [fresh(b, nonce) for b in req.images] if example.fresh_caption else req.images
-    cameras_json: str = to_json(req.cameras)
     started: float = time.time()
     mem: MemorySampler | None = MemorySampler() if sample_memory else None
     gpu: GpuSampler | None = GpuSampler() if sample_memory else None
     with requests.Session() as http, mem or contextlib.nullcontext(), gpu or contextlib.nullcontext():
         urls: list[str] = [upload(http, base, blob, f"{i:02d}.jpg") for i, blob in enumerate(blobs)]
         body = {
-            "mode": example.mode, "image_url": urls[0], "extra_image_urls": urls[1:], "cameras_json_url": upload(http, base, cameras_json.encode(), "cameras.json"),
+            "mode": example.mode, "image_url": urls[0], "extra_image_urls": urls[1:], "cameras_json_url": upload(http, base, to_json(req.cameras).encode(), "cameras.json"),
             "prompt": prompt, "resolution": example.resolution, "aspect_ratio": req.aspect_ratio, "seed": seed,
         }
         job: GenerateResult = job_view(http.post(f"{base}/v1/generate", json=body, timeout=60))
@@ -200,15 +229,11 @@ def render(base: str, example: Example, out: Path, seed: int, prompt: str | None
             (out / f"view-{i:02d}.jpg").write_bytes(download(http, base + img.url, 120.0))
         if job.video is not None:
             (out / "video.mp4").write_bytes(download(http, base + job.video.url, 600.0))
-    for i, b in enumerate(req.images):
-        (out / f"input-{i:02d}.jpg").write_bytes(b)
-    (out / "cameras.json").write_text(cameras_json)
-    if project is not None:
-        (out / "scene.viewnext.json").write_text(json.dumps(project))
+    save_request(out, req)
     summary = RenderSummary(
         example=example.name, template=example.template, mode=example.mode, resolution=example.resolution, request_id=job.request_id,
         status=job.status, wall_s=round(wall, 1), prompt=job.prompt, error=job.error, timings=job.timings,
-        geometry=next((name for view in scene["views"] if (name := made_by(view)) is not None), None),
+        geometry=geometry,
         min_mem_available_gib=None if mem is None else mem.min_available_gib(), gpu_used_peak_mib=None if gpu is None else gpu.peak_mib,
     )
     (out / "summary.json").write_text(to_json(summary))

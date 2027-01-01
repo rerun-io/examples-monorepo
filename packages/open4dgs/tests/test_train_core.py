@@ -80,6 +80,15 @@ def test_psnr_and_masked_psnr_known_values() -> None:
     assert mask_box(torch.zeros(4, 4, dtype=torch.bool)) is None
 
 
+def test_cameras_up_is_vertical_for_tilted_cameras_on_one_side() -> None:
+    from open4dgs.evaluate import cameras_up, look_at
+
+    up = torch.nn.functional.normalize(torch.tensor([0.1, -0.2, 1.0]), dim=0)
+    eyes = torch.tensor([[2.0, 0.0, 1.5], [1.5, 1.0, 2.5], [0.5, 2.0, 1.0]])
+    poses = torch.stack([look_at(eye, torch.zeros(3), up) for eye in eyes])
+    torch.testing.assert_close(cameras_up(poses), up)
+
+
 def test_orbit_poses_ring_and_look_at() -> None:
     from open4dgs.evaluate import look_at, orbit_poses
 

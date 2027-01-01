@@ -65,6 +65,9 @@ class InitCloud:
     """How the cloud was made, e.g. ``body_surface`` or ``roma_v2_memfof``."""
     durations: Float32[ndarray, "n 1"] | None = None
     """Optional temporal extent per row, normalised like ``times``."""
+    scales: Float32[ndarray, "n 1"] | None = None
+    """Optional start size (standard deviation, metres) per row; None = TRiGS's rule (0.3 of the distance to the neighbours
+    of the keyframe; 1 cm for static rows)."""
     has_velocity: Bool[ndarray, " n"] | None = None
     is_static: Bool[ndarray, " n"] | None = None
     dynamic_protect: Bool[ndarray, " n"] | None = None
@@ -131,6 +134,8 @@ def log_init_cloud(cloud: InitCloud, recording: rr.RecordingStream, entity: str 
         }
         if cloud.durations is not None:
             components["durations"] = cloud.durations[rows, 0]
+        if cloud.scales is not None:
+            components["scales"] = cloud.scales[rows, 0]
         for name in _OPTIONAL_FLAGS:
             value: Bool[ndarray, " n"] | None = getattr(cloud, name)
             if value is not None:
@@ -187,6 +192,7 @@ def read_init_cloud(rrd_path: Path, entity: str = INIT_CLOUD_ENTITY) -> InitClou
         return value
 
     durations: ndarray | None = column("durations", np.float32)
+    scales: ndarray | None = column("scales", np.float32)
     flags: dict[str, ndarray | None] = {name: column(name, np.bool_) for name in _OPTIONAL_FLAGS}
     return InitCloud(
         positions=required("positions", np.float32, 3, "Points3D"),
@@ -203,6 +209,7 @@ def read_init_cloud(rrd_path: Path, entity: str = INIT_CLOUD_ENTITY) -> InitClou
         segment_id=prop.segment_id,
         method=prop.method,
         durations=durations.reshape(-1, 1) if durations is not None else None,
+        scales=scales.reshape(-1, 1) if scales is not None else None,
         **flags,
     )
 

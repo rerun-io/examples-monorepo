@@ -1,0 +1,176 @@
+"""The command: order, skipping, and the recording that it leaves for a person to open."""
+
+import dataclasses
+import shutil
+from collections.abc import Callable
+from pathlib import Path
+
+import pytest
+from scene_files import SEGMENT, write_benchmark, write_scene_folder
+from synthetic_models import write_models
+from synthetic_scene import SyntheticScene, synthetic_scene
+
+SIZE: tuple[int, int] = (192, 144)
+
+
+def test_stages_run_in_order_and_only_when_an_output_is_missing(tmp_path: Path) -> None:
+    from studiorecon.apis.run import Stage, run_stages
+
+    log: list[str] = []
+
+    def write(name: str, *files: str) -> Callable[[], None]:
+        def run() -> None:
+            log.append(name)
+            for file in files:
+                (tmp_path / file).touch()
+
+        return run
+
+    stages = (
+        Stage("clip", (tmp_path / "clip",), write("clip", "clip")),
+        Stage("room", (tmp_path / "room", tmp_path / "room.pt"), write("room", "room", "room.pt")),
+        Stage("scene", (tmp_path / "scene",), write("scene", "scene")),
+    )
+    assert run_stages(stages, ("room", "clip")) == ["clip", "room"] == log
+    assert run_stages(stages, ("clip", "room", "scene")) == ["scene"]
+    (tmp_path / "room.pt").unlink()  # a layer without its model is not done, and the scene was made from the old one
+    assert run_stages(stages, ("clip", "room")) == ["room"]
+    assert run_stages(stages, ("clip", "room", "scene")) == ["scene"]
+    assert run_stages(stages, ("clip", "room", "scene")) == []
+
+
+def test_the_views_come_before_the_room_and_can_be_left_out(tmp_path: Path) -> None:
+    from studiorecon.apis.run import scene_stages
+    from studiorecon.clip import Scene
+
+    scene = Scene("take", tmp_path / "source.rrd", ("a", "b"), (0, 8), (0, 8))
+    with_views, without = ([stage.name for stage in scene_stages(scene, 0, tmp_path, SEGMENT, generated_room=wanted)] for wanted in (True, False))
+    assert with_views.index("masks") < with_views.index("views") < with_views.index("room")
+    assert without == [name for name in with_views if name != "views"]
+
+
+def test_a_stage_that_fails_stops_the_run(tmp_path: Path) -> None:
+    from studiorecon.apis.run import Stage, run_stages
+
+    def fail() -> None:
+        raise ValueError("no people")
+
+    def unreachable() -> None:
+        raise AssertionError
+
+    stages = (Stage("people", (tmp_path / "people",), fail), Stage("scene", (tmp_path / "scene",), unreachable))
+    with pytest.raises(ValueError, match="no people"):
+        run_stages(stages, ("people", "scene"))
+
+
+def write_take(root: Path, scene: SyntheticScene) -> Path:
+    """The source of a scene whose third camera is held out, and an empty run folder for it."""
+    write_scene_folder(root / "source", scene, doubtful=(1,))
+    shutil.copy(root / "source" / "clip" / f"{SEGMENT}.rrd", root / "source.rrd")
+    return root / "runs" / "take"
+
+
+def cut(scene: SyntheticScene, cameras: slice = slice(None), frames: slice = slice(None)) -> SyntheticScene:
+    """The scene in a part of its cameras and frames."""
+    clip = scene.clip
+    clip = dataclasses.replace(
+        clip,
+        camera_names=clip.camera_names[cameras],
+        frames=tuple(video[frames] for video in clip.frames[cameras]),
+        valid=clip.valid[cameras],
+        K=clip.K[cameras],
+        world_T_cam=clip.world_T_cam[cameras],
+        frame_indices=clip.frame_indices[frames],
+    )
+    people = dataclasses.replace(scene.people, ids=tuple(ids[frames] for ids in scene.people.ids[cameras]))
+    return dataclasses.replace(scene, clip=clip, people=people, empty_rgb=scene.empty_rgb[cameras], empty_depth_m=scene.empty_depth_m[cameras])
+
+
+@pytest.mark.integration
+def test_the_command_writes_the_clip_and_one_recording_with_every_layer(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from posekit.multiview_people import layer
+    from rerun.chunk import RrdReader
+
+    from studiorecon.apis.run import Config, main
+
+    scene = synthetic_scene(cameras=2, extra=(0.3,), size=SIZE)
+    folder = write_take(tmp_path, scene)
+    config = Config("take", write_benchmark(tmp_path), tmp_path, tmp_path / "runs", stages=("clip",))
+    main(config)
+    write_scene_folder(tmp_path / "inputs", cut(scene, cameras=slice(2)), doubtful=(1,))
+    shutil.copytree(tmp_path / "inputs" / layer.LAYER, folder / layer.LAYER)
+    write_models(folder, SEGMENT, cut(scene, cameras=slice(2)))
+    (folder / "generated_room").mkdir()
+    shutil.copy(tmp_path / "source.rrd", folder / "generated_room" / f"{SEGMENT}.rrd")  # with the third camera, which is in no other layer
+    capsys.readouterr()
+    main(config)
+    out = capsys.readouterr().out
+    assert "clip: done before" in out
+    assert "person_01 is doubtful; seen in 4 frames" in out
+    assert "people in the model: 0\n" in out and "person_01 is not in the model: no start points" in out
+
+    reader = RrdReader(folder / f"{SEGMENT}.rrd")
+    assert [store.recording_id for store in reader.recordings()] == [SEGMENT]
+    assert len(reader.blueprints()) == 1
+    entities = {chunk.entity_path for chunk in reader.stream().to_chunks()}
+    assert "/world/rig_01/cam_00/pinhole/video" in entities and layer.camera_root("rig_00/cam_00") in entities
+    assert not any(entity.startswith("/world/rig_02") for entity in entities)  # not an input, and the generated views stay out
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("changed", "message"),
+    [
+        ({"cameras": (0, 2), "held_out": (1,)}, "clip of .*rig_01"),
+        ({"cameras": (0, 2), "held_out": (), "authors_camera": 1}, "clip of .*rig_01"),
+        ({"frames": "[0, 7]", "window": "[0, 7]"}, "clip of .*frames"),
+        ({"max_side": 96}, "clip of .*192"),
+        ({"window": "[0, 4]"}, "people_w000.* frames"),
+        ({"seed": 1}, "room.* seed 0, not 1"),
+    ],
+)
+def test_a_folder_of_another_scene_is_refused(tmp_path: Path, changed: dict, message: str) -> None:
+    from studiorecon.apis import benchmark, run
+
+    scene = synthetic_scene(cameras=2, extra=(0.3,), size=SIZE)
+    folder = write_take(tmp_path, scene)
+    inputs = cut(scene, cameras=slice(2))
+    write_scene_folder(folder, inputs)
+    write_models(folder, SEGMENT, inputs)
+    # The scene it was made for; the order of the cameras does not matter.
+    run.main(run.Config("take", write_benchmark(tmp_path, cameras=(1, 0)), tmp_path, tmp_path / "runs", stages=("masks",)))
+    file = write_benchmark(tmp_path, **changed)
+    with pytest.raises(ValueError, match=message):
+        run.main(run.Config("take", file, tmp_path, tmp_path / "runs", stages=("masks",)))
+    with pytest.raises(ValueError, match=message):
+        benchmark.main(benchmark.BenchmarkConfig(file, tmp_path, tmp_path / "runs"))
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("layer", ["room", "people_w000"])
+def test_a_model_that_saw_a_held_out_camera_is_refused(tmp_path: Path, layer: str) -> None:
+    from studiorecon.apis import benchmark, run
+
+    scene = synthetic_scene(cameras=2, extra=(0.3,), size=SIZE)
+    folder = write_take(tmp_path, scene)
+    write_scene_folder(folder, cut(scene, cameras=slice(2)))
+    write_models(folder, SEGMENT, cut(scene, cameras=slice(2)))
+    write_models(tmp_path / "leak", SEGMENT, cut(scene, cameras=slice(1, 3)))
+    shutil.copy(tmp_path / "leak" / layer / f"{SEGMENT}.pt", folder / layer)
+    with pytest.raises(ValueError, match=f"{layer}.*other cameras"):
+        benchmark.main(benchmark.BenchmarkConfig(write_benchmark(tmp_path), tmp_path, tmp_path / "runs"))
+    (folder / layer / f"{SEGMENT}.rrd").unlink()  # the scene stage reads the models only
+    with pytest.raises(ValueError, match=f"{layer}.*other cameras"):
+        run.main(run.Config("take", write_benchmark(tmp_path), tmp_path, tmp_path / "runs", stages=("scene",)))
+
+
+@pytest.mark.integration
+def test_layers_without_their_clip_are_refused(tmp_path: Path) -> None:
+    """Nobody can say which cameras they saw."""
+    from studiorecon.apis.run import Config, main
+
+    scene = synthetic_scene(cameras=2, extra=(0.3,), size=SIZE)
+    folder = write_take(tmp_path, scene)
+    write_models(folder, SEGMENT, cut(scene, cameras=slice(2)))
+    with pytest.raises(ValueError, match="must hold one clip"):
+        main(Config("take", write_benchmark(tmp_path), tmp_path, tmp_path / "runs", stages=("clip",)))

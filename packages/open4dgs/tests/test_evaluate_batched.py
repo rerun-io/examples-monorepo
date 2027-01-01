@@ -135,3 +135,17 @@ def test_scoring_runs_without_tf32_and_leaves_the_training_flags_alone(monkeypat
     metrics.frame("cam", 0, renders[0], alphas[0][..., 0], frames[0].float() / 255.0, masks[0])
     assert _fp32_flags() == training_flags
     assert seen and all(flags == ("ieee", "ieee", "ieee") for flags in seen), seen
+
+
+def test_score_pairs_on_known_pictures(monkeypatch: pytest.MonkeyPatch) -> None:
+    import torchmetrics.image.lpip as lpip_module
+
+    from open4dgs import evaluate
+
+    monkeypatch.setattr(lpip_module, "_NoTrainLpips", functools.partial(lpip_module._NoTrainLpips, pretrained=False, pnet_rand=True))
+    metrics = evaluate.Metrics(torch.device("cpu"))
+    target = torch.rand(1, 64, 72, 3, generator=torch.Generator().manual_seed(0)) * 0.8
+    scores = evaluate.score_pairs(metrics, torch.cat([target, target + 0.1]), target.expand(2, -1, -1, -1))
+    assert scores.psnr[0] == math.inf and scores.psnr[1] == pytest.approx(20.0, abs=1e-4)  # an offset of 0.1 is 20 dB
+    assert scores.ssim[0] == pytest.approx(1.0, abs=1e-6) and scores.ssim[1] < 1.0
+    assert scores.lpips[0] == 0.0 and scores.lpips[1] != 0.0  # a random network: its sign means nothing

@@ -1,0 +1,78 @@
+# The benchmark's takes, cameras and frames, fixed before the first score.
+# Takes and input cameras: the scene list that the authors of StudioRecon (arXiv 2607.09125) publish. They do not name the
+# held-out cameras ("at intermediate angles") nor the first frame. Our rule: four times, take the camera nearest to the
+# middle of the widest gap between the cameras chosen so far (angles around the people), and use the first 121 frames.
+# Harmony4D counts frames from 1. The end of a range is excluded.
+# The authors' page shows one held-out camera per scene (authors_camera; none is known for Grappling). It was added after the
+# first scores and gets table rows of its own: no setting is chosen on it. field_of_view is the part of our width and height
+# that their picture shows, from matching their first true frame with ours; it is centred to within a pixel.
+# caption is what the generator of the room's views and the clean-up are told; it was written by hand after the first scores.
+# Every stage and the scorer work at 1280x720, two thirds of the stored video.
+seed = 0
+
+[[scene]]
+name = "sword"
+rrd = "harmony4d/base/harmony4d__train__04_sword_part1__001_sword.rrd"
+cameras = ["rig_01/cam_00", "rig_06/cam_00", "rig_08/cam_00", "rig_09/cam_00"]
+held_out = ["rig_03/cam_00", "rig_05/cam_00", "rig_17/cam_00", "rig_18/cam_00"]
+authors_camera = { name = "rig_11/cam_00", field_of_view = [0.882, 0.881] }
+frames = [1, 122]
+window = [1, 122]
+max_side = 1280
+caption = """\
+The scene depicts a large indoor training room with a low drop ceiling. The ceiling is a grid of grey square tiles with \
+bright rectangular fluorescent light panels, air vents, smoke detectors and white ceiling fans. The floor is covered with \
+dark, almost black rubber mats that reflect the lights softly. On the mats there are two concentric circles painted in red, a \
+small red rectangle in the middle, and long straight strips of grey tape that meet at an angle. Along the edge of the mats \
+runs a border of light tan wood. The walls are plain and off-white with a black skirting board; one wall has a round clock, \
+another has closed white doors, a folding table and a flesh-coloured training dummy on a black base. On one side large glass \
+panes open to a bright lobby with white columns and potted plants, and a wooden double door stands beside them under a red \
+exit sign. On the opposite side a long mirror reflects the room, and tall blue padded mats lean against it. All around the \
+mats stand many slim aluminium tripods with small black cameras on top. In the middle of the room two people in black clothes \
+and white shoes face each other and hold long wooden practice swords. The light is even and white from the ceiling, with cool \
+daylight from the glass side.\
+"""
+
+[[scene]]
+name = "karate"
+rrd = "harmony4d/base/harmony4d__train__09_karate__005_karate.rrd"
+cameras = ["rig_01/cam_00", "rig_03/cam_00", "rig_06/cam_00", "rig_13/cam_00"]
+held_out = ["rig_05/cam_00", "rig_07/cam_00", "rig_14/cam_00", "rig_17/cam_00"]
+authors_camera = { name = "rig_14/cam_00", field_of_view = [0.902, 0.902] }
+frames = [1, 122]
+window = [1, 122]
+max_side = 1280
+caption = """\
+The scene depicts the inside of a karate school, a large hall with a low ceiling. The floor is covered with foam mats in wide \
+alternating stripes of red and blue. The walls are painted bright yellow with a black skirting board. One wall carries wooden \
+weapon racks with bo staffs and practice swords. Along another wall runs a long mirror above a row of dark dumbbells and \
+equipment bags, and black standing punching bags with white letters stand in front of it. Above the mirror a yellow beam \
+carries a long printed text, the student creed. Framed calligraphy scrolls hang on the wall near a dark doorway, and a \
+counter with shelves and a window stand at one side. The ceiling is partly pinkish and partly black square tiles, with bright \
+rectangular fluorescent light panels, air vents and white ceiling fans; a white beam across the ceiling carries words in \
+black letters. All around the mats stand many slim aluminium tripods with small black cameras on top. In the middle of the \
+hall two people in black karate uniforms with white stripes on the trousers face each other with raised fists. The light is \
+even, warm and bright from the ceiling.\
+"""
+
+[[scene]]
+name = "grappling"
+rrd = "harmony4d/base/harmony4d__train__02_grappling__001_grappling.rrd"
+cameras = ["rig_01/cam_00", "rig_03/cam_00", "rig_04/cam_00", "rig_14/cam_00"]
+held_out = ["rig_02/cam_00", "rig_08/cam_00", "rig_11/cam_00", "rig_15/cam_00"]
+frames = [1, 122]
+window = [1, 122]
+max_side = 1280
+caption = """\
+The scene depicts a large indoor training room with a low drop ceiling. The ceiling is a grid of grey square tiles with \
+bright rectangular fluorescent light panels, air vents, smoke detectors and white ceiling fans. The floor is covered with \
+dark, almost black rubber mats that reflect the lights softly. On the mats there are two concentric circles painted in red, a \
+small red rectangle in the middle, and long straight strips of grey tape. Along the edge of the mats runs a border of light \
+tan wood. The walls are plain and off-white with a black skirting board; one wall has a round clock, another has closed white \
+doors, a folding table and a flesh-coloured training dummy on a black base. On one side large glass panes open to a bright \
+lobby with white columns and potted plants, and a wooden double door stands beside them. On the opposite side a long mirror \
+reflects the room, and tall blue padded mats lean against it; a few people sit on the floor there. All around the mats stand \
+many slim aluminium tripods with small black cameras on top. In the middle of the room two barefoot men in black shorts face \
+each other, one in a black shirt and one in a white shirt with blue sleeves. The light is even and white from the ceiling, \
+with cool daylight from the glass side.\
+"""
