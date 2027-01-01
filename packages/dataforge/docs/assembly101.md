@@ -20,7 +20,8 @@ Three pinned Hugging Face sources, all fetched by `dataforge-download`:
   **Gated:** accept the terms on the dataset page and run `hf auth login`. Without access the
   download prints a warning and continues; conversion then writes no actions layer.
 
-The separate AssemblyHands annotation product is not ingested.
+The separate AssemblyHands annotation product is not ingested. SMPL-X body and hand labels for 20 of these sequences are a
+sub-dataset of their own, which shows the files of this one: [assemblyhands-x.md](assemblyhands-x.md).
 
 Recordings use `assembly101__<sequence>` identities. The catalog name is
 `dataforge.<tier>.assembly101`; registration supports `--catalog-name assembly101-sample` without
@@ -145,6 +146,12 @@ The measured source facts establish rigidity. All translations are converted fro
 mm to m. World up is +Y, using `world_up.WORLD_UP_VIEW_COORDINATES`; Assembly101
 has no ingested accelerometer for the gravity estimator. The source measurement
 (headset above wrists in +Y) supports this choice; pixel validation remains required.
+
+**One session lies in another world.** The 18 recordings of 2021-02-08 are turned by 134.3 degrees and shifted by about 1 m against
+all others (their up is (-0.72, -0.69, -0.02), so no signed axis can state it). The converter fits the eight exo camera centres to
+the common rig (`assembly101_world.py`; 3 mm residual for that session). Where the turn exceeds 10 degrees it logs a static
+`Transform3D` on `/world` into the common rig frame, and `property:world:*` (`note`, `turned_deg`, `fit_residual_mm`). Every pose below
+`/world` stays as shipped, so a reader of the numbers gets the turned frame. The 3D views have the origin `/`, so the transform applies.
 
 Exo lenses resolve only through matching `camera_extrinsics_fixed` sets (absolute
 tolerance 1e-3 in source mm, zero relative tolerance). Each camera uses its own
@@ -278,3 +285,6 @@ Registration time is added when `assembly101-sample` is registered.
   content or projected 2D.
 - The 88 sequences of the eight sessions without a nimble file have no exo Pinhole.
 - The AssemblyHands annotation product is not ingested, pending a decision.
+- The exo and ego videos drift apart in many sequences, because the exo videos lack frames: up to 11 frames in the six labelled
+  sequences of the small tier, 96 (1.6 s) in 9026-c12b. The ego poses and hand poses follow the ego videos. See
+  [assemblyhands-x.md](assemblyhands-x.md#clocks).

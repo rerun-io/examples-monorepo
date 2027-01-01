@@ -487,8 +487,8 @@ def check_stale_catalog_gpu_layers(dataset: DataforgeDataset, converted: list[st
     except (LookupError, NotFoundError):
         return
     reg_urls = {r["rerun_segment_id"]: {n: Path(unquote(urlparse(u).path)).resolve() for n, u in zip(r["rerun_layer_names"], r["rerun_storage_urls"], strict=True)} for r in entry.segment_table().select("rerun_segment_id", "rerun_layer_names", "rerun_storage_urls").to_arrow_table().to_pylist()}
-    prefix = f"{dataset.config.name}__"
-    stale = [f"  {rid}/{layer}: catalog has {reg.name}, local rebuilt {local}" for rid in converted if rid in reg_urls for layer in checked_layers if (reg := reg_urls[rid].get(layer)) is not None and reg != (local := dataset.targets(SequenceIdentity(dataset.config.name, tuple(rid.removeprefix(prefix).split("__"))))[layer].resolve()) and local.is_file()]
+    prefix = f"{dataset.config.recording_prefix}__"
+    stale = [f"  {rid}/{layer}: catalog has {reg.name}, local rebuilt {local}" for rid in converted if rid in reg_urls for layer in checked_layers if (reg := reg_urls[rid].get(layer)) is not None and reg != (local := dataset.targets(SequenceIdentity(dataset.config.recording_prefix, tuple(rid.removeprefix(prefix).split("__"))))[layer].resolve()) and local.is_file()]
     if stale:
         raise SystemExit("catalog already has an older GPU layer registered (SKIP would leave it stale); run `dataforge-register --replace`:\n" + "\n".join(stale))
 
@@ -505,7 +505,7 @@ def hold_raw_for_gpu_step(dataset: DataforgeDataset, rows: list[RemoteSequence])
     rows = rows or ([r for r in dataset.remote_sequences() if r.key in set(dataset.config.sequences)] if dataset.config.sequences else [])
     missing = [r for r in rows if not dataset.raw_present(r)]
     listed, unlisted, shares, n_layers = sum(r.size_bytes for r in missing if r.size_bytes is not None), sum(r.size_bytes is None for r in missing), same_device(paths.output_root(), dataset.raw_root), max(len(dataset.layers), 1)
-    unconverted: float = float(sum((r.size_bytes * sum(not t.is_file() for t in dataset.targets(SequenceIdentity(dataset.config.name, (r.key,))).values()) / n_layers for r in rows if shares and r.size_bytes is not None), 0.0))
+    unconverted: float = float(sum((r.size_bytes * sum(not t.is_file() for t in dataset.targets(SequenceIdentity(dataset.config.recording_prefix, (r.key,))).values()) / n_layers for r in rows if shares and r.size_bytes is not None), 0.0))
     out_bytes, peak_tar, free = round(unconverted * dataset.final_per_raw) if shares else 0, max((r.size_bytes for r in missing if r.size_bytes is not None), default=0), shutil.disk_usage(dataset.raw_root).free
     output, staging = (f" + {out_bytes / 1e9:.1f} GB of output on the same disk" if shares else ""), (f" + {peak_tar / 1e9:.1f} GB transient tar" if peak_tar else "")
     print(f"{dataset.config.name}: the GPU step ({dataset.gpu_step}) reads the raw, so this tier holds the raw of all {len(rows)} row(s) until that step has run; {len(rows) - len(missing)} on disk, {len(missing)} to fetch ({listed / 1e9:.1f} GB listed to fetch{f', {unlisted} row(s) unsized' if unlisted else ''}){output}{staging}; {free / 1e9:.0f} GB free under {dataset.raw_root}")

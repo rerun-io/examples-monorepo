@@ -61,12 +61,15 @@ def test_layers_start_with_base_and_never_repeat(command: str) -> None:
 
 @every_dataset
 def test_targets_are_one_rrd_per_layer_under_the_output_root(command: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path))
+    output_root: Path = tmp_path / command
+    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(output_root))
     dataset: DataforgeDataset = dataset_defaults[command].setup()
     identity: SequenceIdentity = sequence(dataset)
     targets: dict[str, Path] = dataset.targets(identity)
     assert list(targets) == list(dataset.layers)
-    assert targets == {layer: paths.rrd_path(tmp_path, layer=layer, identity=identity) for layer in dataset.layers}
+    # A sub-dataset's parent layers are the parent's own files, so they lie in the parent's tree: read, never written here.
+    assert targets == {layer: paths.rrd_path(dataset.layer_root(layer), layer=layer, identity=identity) for layer in dataset.layers}
+    assert any(target.is_relative_to(output_root) for target in targets.values())
 
 
 @pytest.mark.parametrize("command", FRAME_LIMITED)

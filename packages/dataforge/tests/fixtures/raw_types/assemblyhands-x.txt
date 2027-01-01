@@ -1,0 +1,6 @@
+# Raw file types of assemblyhands-x, read from the pinned label release (all 20 label files, README and teaser) (tools/dev/doc_inventory.py pin).
+.gitattributes
+README.md
+assets/teaser.webp
+smplx/nusar-*_action_both_*-a*_*_user_id_*_*.npz
+smplx/nusar-*_action_both_*_*_user_id_*_*.npz

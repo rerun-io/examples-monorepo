@@ -567,6 +567,10 @@ def content_rules(view: rrb.View) -> list[str]:
 class MemoryNpz(dict[str, object]):
     """In-memory stand-in for ``numpy.lib.npyio.NpzFile`` so unit tests never write ``.npz`` files."""
 
+    @property
+    def files(self) -> list[str]:
+        return list(self)
+
     def __enter__(self) -> MemoryNpz:
         return self
 
