@@ -288,5 +288,3 @@ Registration time is added when `assembly101-sample` is registered.
 - The exo and ego videos drift apart in many sequences, because the exo videos lack frames: up to 11 frames in the six labelled
   sequences of the small tier, 96 (1.6 s) in 9026-c12b. The ego poses and hand poses follow the ego videos. See
   [assemblyhands-x.md](assemblyhands-x.md#clocks).
-- The registered `dataforge.small.assembly101` and the full tree were converted before the `/world` transform below: their recordings of
-  2021-02-08 (5 of 75, 18 of 354) still open turned.
