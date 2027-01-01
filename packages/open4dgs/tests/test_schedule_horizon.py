@@ -25,8 +25,9 @@ def test_schedule_steps_shorter_than_steps_is_rejected() -> None:
 
 
 def test_a_run_that_goes_on_takes_the_learning_rate_where_the_first_one_left_it() -> None:
-    from open4dgs.trigs_adapter import TrainConfig
     from trigs.core.trainer import _lr_schedule_progress
+
+    from open4dgs.trigs_adapter import TrainConfig
 
     whole = TrainConfig(steps=600).to_trigs(30.0, 1, ())
     first = TrainConfig(steps=250, schedule_steps=600).to_trigs(30.0, 1, ())
