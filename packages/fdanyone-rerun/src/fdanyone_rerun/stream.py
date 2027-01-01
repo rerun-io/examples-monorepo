@@ -37,6 +37,7 @@ from jaxtyping import Float16, UInt8
 from open4dgs.trigs_adapter import require_fused_ssim
 from simplecv.gpu_handoff import DeviceHandoff, side_stream
 from torch import Tensor
+from trtkit.on_demand import clear_error_frames
 
 from fdanyone.errors import RunCancelled, raise_if_stopped
 from fdanyone.inputs import normalize_reference_paths, validate_input_files
@@ -349,7 +350,7 @@ class RunStreamer:
         """The person's training failed: end its layers with what they have, show the views, and let the run finish. An
         error of the views' own logging is raised here."""
         print("".join(traceback.format_exception(error)))
-        traceback.clear_frames(error.__traceback__)  # the trace is printed; the frames' GPU tensors go
+        clear_error_frames(error)  # the trace is printed; the frames' GPU tensors go
         free_gpu()
         self.person_error = str(error).partition("\n")[0] or type(error).__name__
         views_logged.result()
