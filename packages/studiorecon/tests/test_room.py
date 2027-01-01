@@ -21,7 +21,18 @@ from studiorecon.canvas import fit_canvas  # noqa: E402
 from studiorecon.clip import CameraFrames, raster_clip, serve_clip, write_clip  # noqa: E402
 from studiorecon.contract import CLIP_LAYER, ROOM_LAYER, layer_file  # noqa: E402
 from studiorecon.generated_room import GeneratedRoom  # noqa: E402
-from studiorecon.room import Plates, RoomConfig, ViewsConfig, add_views, keep_inputs, lift_plates, make_plates, pick_cameras, train_room, write_room  # noqa: E402
+from studiorecon.room import (  # noqa: E402
+    Plates,
+    RoomConfig,
+    ViewsConfig,
+    add_views,
+    keep_inputs,
+    lift_plates,
+    make_plates,
+    pick_cameras,
+    train_room,
+    write_room,
+)
 from studiorecon.view_path import CameraPath  # noqa: E402
 from studiorecon.view_poses import FittedCameras  # noqa: E402
 
