@@ -18,6 +18,7 @@ resize by ``s`` maps ``x -> (x + 0.5) s - 0.5`` (``scale_intrinsics``), the conv
 ``interpolate`` with ``align_corners=False``.
 """
 
+import dataclasses
 import re
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Sequence
@@ -134,6 +135,22 @@ class MultiViewClip:
     def nbytes(self) -> int:
         """Bytes held by the frames."""
         return sum(frames.numel() for frames in self.frames)
+
+    def select_cameras(self, indices: Sequence[int]) -> "MultiViewClip":
+        """Subset (or reorder) this clip to the cameras at ``indices``, slicing optional per-camera fields too."""
+        chosen: list[int] = list(indices)
+        roi: ClipRoi | None = None if self.roi is None else dataclasses.replace(self.roi, cameras=tuple(self.roi.cameras[i] for i in chosen))
+        return dataclasses.replace(
+            self,
+            camera_names=tuple(self.camera_names[i] for i in chosen),
+            frames=tuple(self.frames[i] for i in chosen),
+            valid=tuple(self.valid[i] for i in chosen),
+            K=self.K[chosen],
+            world_T_cam=self.world_T_cam[chosen],
+            stored_sizes=tuple(self.stored_sizes[i] for i in chosen) if self.stored_sizes else (),
+            lenses=tuple(self.lenses[i] for i in chosen) if self.lenses else (),
+            roi=roi,
+        )
 
 
 def select_frame_indices(frame_start: int, num_frames: int, frame_step: int, available: Int64[ndarray, " n"]) -> Int64[ndarray, " t"]:

@@ -14,42 +14,12 @@ BLUE: tuple[int, int, int] = (60, 60, 200)
 
 def _wall_colour(outside_mask: str, **choice: tuple[float, ...]) -> torch.Tensor:
     """The colour that a grey wall gets from two cameras at one place: the first one sees it red, the second one blue."""
-    import numpy as np
+    from wall_helpers import wall_clip, wall_plane
 
-    from open4dgs.catalog_clip import MultiViewClip
-    from open4dgs.init_cloud import InitCloud
     from open4dgs.trigs_adapter import TrainConfig, train_clip
 
-    clip = MultiViewClip(
-        camera_names=("rig_00/cam_00", "rig_01/cam_00"),
-        frames=tuple(torch.tensor(colour, dtype=torch.uint8).expand(2, SIDE, SIDE, 3).clone() for colour in (RED, BLUE)),
-        valid=(torch.ones(SIDE, SIDE, dtype=torch.bool),) * 2,
-        K=torch.tensor([[48.0, 0.0, 24.0], [0.0, 48.0, 24.0], [0.0, 0.0, 1.0]]).repeat(2, 1, 1),
-        world_T_cam=torch.eye(4).repeat(2, 1, 1),
-        fps=30.0,
-        frame_indices=torch.arange(2),
-        people=None,
-    )
-    x, y = np.meshgrid(np.linspace(-1.2, 1.2, 60, dtype=np.float32), np.linspace(-1.2, 1.2, 60, dtype=np.float32))
-    n: int = x.size
-    cloud = InitCloud(
-        positions=np.stack([x.ravel(), y.ravel(), np.full(n, 2.0, np.float32)], axis=-1),
-        velocities=np.zeros((n, 3), np.float32),
-        colors=np.full((n, 3), 0.5, np.float32),
-        times=np.zeros((n, 1), np.float32),
-        frames=np.zeros(n, np.int32),
-        frame_start=0,
-        frame_end=1,
-        keyframe_step=1,
-        fps=30.0,
-        source_frame_start=0,
-        dataset="",
-        segment_id="",
-        method="wall",
-        scales=np.full((n, 1), 0.04, np.float32),
-        is_static=np.ones(n, bool),
-        dynamic_allowed=np.zeros(n, bool),
-    )
+    clip = wall_clip([torch.tensor(colour, dtype=torch.uint8).expand(2, SIDE, SIDE, 3).clone() for colour in (RED, BLUE)])
+    cloud = wall_plane(1.2, 60, scale=0.04, color=0.5)
     config = TrainConfig(
         steps=1000,
         cameras_per_step=2,

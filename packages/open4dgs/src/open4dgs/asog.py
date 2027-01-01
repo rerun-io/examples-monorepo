@@ -215,7 +215,7 @@ def encode_asog(params: Mapping[str, Tensor], fps: float, num_frames: int, setti
     """
     options: AsogOptions = settings.options()
     runtime: TrigsRuntime = trigs_runtime(params, fps, num_frames)
-    moving: ndarray = np.flatnonzero(~runtime.static)
+    moving: Int64[ndarray, " m"] = np.flatnonzero(~runtime.static)
     if len(moving) < 2:
         raise ValueError(f"an .asog clip needs two moving Gaussians or more, got {len(moving)} of {len(runtime.static)}")
     if np.ptp(runtime.log_durations[moving]) == 0.0:  # the encoder divides by this range
