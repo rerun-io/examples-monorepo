@@ -6,7 +6,7 @@ import pytest
 from PIL import Image
 
 from viewnext_rerun.runtime import fast_postprocess as fast
-from viewnext_rerun.studio import WATERMARK_BOX
+from viewnext_rerun.studio import CANVASES, watermark_box
 
 
 @pytest.fixture(autouse=True)
@@ -25,9 +25,13 @@ def test_watermark_matches_space(size: tuple[int, int]) -> None:
     np.testing.assert_array_equal(image, pixels)
 
 
-def test_the_watermark_stays_in_the_box_that_users_of_a_view_leave_out() -> None:
-    marked: np.ndarray = np.asarray(fast.watermark(Image.new("RGB", (1376, 768)))).max(axis=2) > 0
-    x0, y0, x1, y1 = WATERMARK_BOX
+@pytest.mark.parametrize("aspect", CANVASES)
+def test_the_watermark_stays_in_the_box_that_users_of_a_view_leave_out(aspect: str) -> None:
+    from viewnext.cameras import canvas_for  # pyrefly: ignore[missing-import]
+
+    assert canvas_for(1, 1, "768p", aspect) == CANVASES[aspect]
+    marked: np.ndarray = np.asarray(fast.watermark(Image.new("RGB", CANVASES[aspect]))).max(axis=2) > 0
+    x0, y0, x1, y1 = watermark_box(CANVASES[aspect])
     assert marked[y0:y1, x0:x1].any(axis=0).mean() > 0.9
     marked[y0:y1, x0:x1] = False
     assert not marked.any()

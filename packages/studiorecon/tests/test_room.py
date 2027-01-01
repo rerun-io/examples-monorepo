@@ -14,11 +14,12 @@ from simplecv.run_record import read_run_record, start_run
 from synthetic_scene import ROOM, SyntheticScene, synthetic_scene
 
 from studiorecon import room
+from studiorecon.canvas import fit_canvas
 from studiorecon.clip import CLIP_LAYER, CameraFrames, layer_file, serve_clip, write_clip
 from studiorecon.contract import ROOM_LAYER
 from studiorecon.generated_room import GeneratedRoom
 from studiorecon.room import Plates, RoomConfig, ViewsConfig, add_views, lift_plates, make_plates, pick_cameras, raster_clip, train_room, write_room
-from studiorecon.view_path import CANVAS_WH, CameraPath
+from studiorecon.view_path import CameraPath
 from studiorecon.view_poses import FittedCameras
 
 
@@ -100,7 +101,8 @@ def test_views_join_the_plates_as_cameras_of_the_same_room_without_what_is_not_t
     # 33 views on the ring; the input cameras stand at views 0, 8, 16 and 24, the closing view at the first again.
     around = synthetic_scene(cameras=32, size=(16, 9), frames=1).clip.world_T_cam.double().numpy()
     asked = np.concatenate([around, around[:1]])
-    shown = synthetic_scene(size=CANVAS_WH, frames=1)
+    canvas = fit_canvas((320, 180))
+    shown = synthetic_scene(size=canvas.view_wh, frames=1)
     rgb = np.repeat(shown.empty_rgb, 8, axis=0)
     rgb = np.concatenate([rgb, rgb[:1]])
     people = np.zeros(rgb.shape[:3], dtype=bool)
@@ -112,7 +114,7 @@ def test_views_join_the_plates_as_cameras_of_the_same_room_without_what_is_not_t
     near[8, :10, :10] = 0.0  # no depth is not near
     monkeypatch.setattr(room, "find", lambda rgb, options: sticks[:len(rgb)])
     monkeypatch.setattr(room, "view_depth", lambda clip: near[[int(name[-3:]) for name in clip.camera_names]])
-    K = np.tile(scale_intrinsics(scene.clip.K[0].double().numpy(), scene.clip.sizes[0], CANVAS_WH), (33, 1, 1))
+    K = np.tile(scale_intrinsics(scene.clip.K[0].double().numpy(), scene.clip.sizes[0], canvas.view_wh), (33, 1, 1))
     made = asked.copy()
     made[:, :3, 3] += 0.05  # the generator did not quite follow
     points, error_px = np.full(33, 99), np.ones(33)
@@ -146,6 +148,23 @@ def test_views_join_the_plates_as_cameras_of_the_same_room_without_what_is_not_t
     lost = dataclasses.replace(views, fitted=dataclasses.replace(views.fitted, points=np.zeros(33, dtype=np.int64)))
     with pytest.raises(ValueError, match="no generated view"):
         add_views(scene.clip, plates, lost, ViewsConfig())
+
+
+def test_no_pixel_beside_a_bar_teaches_the_room(monkeypatch: pytest.MonkeyPatch) -> None:
+    """3:2 photos lie between bars above and below on a 4:3 canvas; the lens of a view is the photo's again."""
+    scene = synthetic_scene(size=(300, 200), frames=1)
+    canvas = fit_canvas((300, 200))
+    K = np.stack([canvas.view_from_photo(k) for k in scene.clip.K.double().numpy()])
+    poses = scene.clip.world_T_cam.double().numpy()
+    rgb = synthetic_scene(size=canvas.view_wh, frames=1).empty_rgb
+    views = GeneratedRoom(rgb, CameraPath(poses, K), FittedCameras(poses, np.ones(4), np.full(4, 99)), np.zeros(rgb.shape[:3], dtype=bool))
+    monkeypatch.setattr(room, "find", lambda rgb, options: np.zeros(rgb.shape[:3], dtype=bool))
+    monkeypatch.setattr(room, "view_depth", lambda clip: torch.full((4, 200, 300), 3.0, dtype=torch.float16))
+    clip, pictures, _ = add_views(scene.clip, Plates(rgb=tuple(torch.from_numpy(scene.empty_rgb)), seen=scene.clip.valid), views, ViewsConfig(grow_px=4))
+    np.testing.assert_allclose(clip.K[4:], scene.clip.K, atol=1e-3)
+    for seen in pictures.seen[4:]:
+        assert not seen[:5].any() and not seen[-5:].any(), "the rims beside the bars"
+        assert seen[10:170].all(), "the sides have no bar"
 
 
 @pytest.mark.integration

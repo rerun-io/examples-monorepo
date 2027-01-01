@@ -30,8 +30,10 @@ Four cameras leave most of a room unseen from other places, so ViewNeXt (`packag
    tripod close in front teaches the room a tripod. It goes out to every input camera, where the generator has a photo to hold
    on to, and starts before the widest gap between them. It needs the positions of the stands, never their pictures; a recording
    that has only its input cameras works too, then these are the stands.
-2. The request is the first frame of every input camera, the loop, and the scene's `caption`. ViewNeXt answers it as a batch job
-   in its own environment, `viewnext-oneshot`. The answer stays in `<folder>/generated_room/request_0` and is used again while the
+2. The request is the first frame of every input camera, the loop, and the scene's `caption`. Photos may have any shape
+   (`canvas.fit_canvas`): ViewNeXt draws in 16:9, 4:3, 1:1, 3:4 and 9:16, and a photo goes whole onto the nearest of these, between
+   black bars where the shapes differ. The views come back cut to the photo's shape, and the rim beside a bar is never used.
+   ViewNeXt answers as a batch job in its own environment, `viewnext-oneshot`. The answer stays in `<folder>/generated_room/request_0` and is used again while the
    input cameras and the caption are the same; delete the folder to render anew.
 3. The generator drifts from its cameras by some pixels, so `view_poses.fit_cameras` finds the camera that each view was really made with:
    SIFT points shared by the views and the input pictures, and a bundle adjustment that holds the input cameras (one to two minutes on
@@ -42,6 +44,33 @@ Four cameras leave most of a room unseen from other places, so ViewNeXt (`packag
 
 **Memory:** ViewNeXt needs about 110 GB of RAM while it loads and about 8 GB of GPU memory; it takes about 8 minutes for a scene, most of
 it to load. The first run downloads its weights (`VIEWNEXT_MODELS`). `--no-generated-room` trains the room on the plates alone.
+
+**From another project:** ViewNeXt needs libraries of its own, so it always runs in the environment `viewnext-rerun` of a pixi
+manifest. In a checkout of this repository that is found by itself. When `studiorecon` is installed as a dependency, set
+
+```bash
+export VIEWNEXT_MANIFEST=/path/to/examples-monorepo/pixi.toml   # the file, not its folder
+export VIEWNEXT_MODELS=/path/to/weights                         # optional; default: packages/viewnext-rerun/data/models there
+```
+
+`git clone --depth 1 https://github.com/rerun-io/examples-monorepo` gives such a file; `pixi install --locked -e viewnext-rerun` in the clone
+installs the environment beforehand, else the first render does. Any manifest with an environment `viewnext-rerun` that has the task
+`viewnext-oneshot` will do. Without one the stage stops and says what to set. There is no `tools/` folder in an installed package; the command is
+
+```bash
+python -c "import tyro; from studiorecon.apis.run import Config, main; main(tyro.cli(Config))" --benchmark scenes.toml --data <datasets> --scene <name> --output-dir <runs>
+```
+
+**Many windows of one recording:** most of a render is loading, so let one process answer them all. Write the clip of every window into a
+scene folder of its own, then
+
+```python
+render_generated_rooms(folders, stands, caption, seed)       # one ViewNeXt process for all folders without an answer
+for folder in folders:
+    build_generated_room(folder, segment, stands, caption, seed)  # finds the answer; needs the people masks too
+```
+
+A call that is stopped keeps its finished answers, and the same call goes on with the rest.
 
 On an earlier loop of 145 views on Sword, median shift against the input picture of the same camera, 1280x720 pixels:
 
@@ -124,7 +153,7 @@ Harmony4D, four cameras in, four others held out, 1280x720, full frame, seed 0; 
 - Generated views are inventions where no input camera looks; the fitted cameras are weakest there, 2 to 4 px off at an input
   camera whose own picture is not in the fit. The loop does not close: its end lies 3.5 to 5.7 px off its start.
 - The views show one moment. The floor that the people hide in the first frame stays unknown.
-- The caption is written by hand, one per scene. The views need 16:9 pictures. Only four input cameras were tried; ViewNeXt's Studio takes at most 8.
+- The caption is written by hand, one per scene. Only four input cameras were tried; ViewNeXt's Studio takes at most 8.
 - The views are 4 to 9 of 255 darker than the photos. The room learns an exposure per picture, the people do not.
 - A room that was trained with the views stays when you ask for `--no-generated-room` later: delete its layer to train it again.
 - A scene is one window of frames, 121 in the benchmark; longer takes are not joined.

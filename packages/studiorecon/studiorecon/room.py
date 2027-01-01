@@ -34,8 +34,8 @@ from posekit.ops.people_masks import dilate_masks
 from simplecv.catalog_layers import atomic_recording
 from simplecv.run_record import RunStart, start_run, write_run_record
 from torch import Tensor
-from viewnext_rerun.studio import WATERMARK_BOX
 
+from studiorecon.canvas import fit_canvas
 from studiorecon.clip import HALF_PIXEL, clip_frames, layer_file, read_clip, serve_clip
 from studiorecon.contract import GENERATED_ROOM_LAYER, ROOM_LAYER, checkpoint_file
 from studiorecon.generated_room import GeneratedRoom, find, read_generated_room
@@ -280,8 +280,8 @@ def add_views(clip: MultiViewClip, plates: Plates, views: GeneratedRoom, config:
     """The input cameras with their plates and, after them, the generated views in the size of the plates, at the cameras
     that they were made with; and the views' weights.
 
-    A view counts where it shows the room: without people, sticks, things beside the loop, the generator's mark, and the
-    edge that an input picture lacks, because the generator copies its black. Needs the GPU.
+    A view counts where it shows the room: without people, sticks, things beside the loop, the generator's mark, the
+    rim beside the bars of its canvas, and the edge that an input picture lacks, because the generator copies its black. Needs the GPU.
 
     Raises:
         ValueError: If no view has a camera.
@@ -303,8 +303,7 @@ def add_views(clip: MultiViewClip, plates: Plates, views: GeneratedRoom, config:
         frame_indices=clip.frame_indices[:1],
     )
     left_out: Bool[ndarray, "n view_h view_w"] = views.people[good] | find(rgb, STICKS)
-    x0, y0, x1, y1 = WATERMARK_BOX
-    left_out[:, y0:y1, x0:x1] = True
+    left_out |= fit_canvas(size_wh).spoiled()
     scaled: UInt8[ndarray, "n h w"] = np.stack([cv2.resize(mask.astype(np.uint8), size_wh, interpolation=cv2.INTER_NEAREST) for mask in left_out])
     depth_m: Float16[Tensor, "n h w"] = view_depth(loop)
     covered: Bool[Tensor, "n h w"] = dilate_masks(torch.from_numpy(scaled).bool() | ((depth_m > 0) & (depth_m < config.near_m)), config.grow_px)
