@@ -122,8 +122,16 @@ $studiorecon --scene take-001 --room <runs>/take-000/room/<segment>.pt   # clip,
 Relative paths start at `packages/studiorecon`. Both tasks refuse a folder whose clip, room or people were made from other
 cameras, frames, another image size or another seed than the scene's: a camera that is held out now may have been an input then.
 
-The splats are one `AnimatedSogSplats3D`; they need `rerun-canonical` (a stock viewer shows one still pose) and exist
-only inside the window, on the timeline `frame_index`.
+The scene layer `scene_wNNN` holds the splats three times, for views of the whole, of the room and of the people:
+
+| Entity | Content |
+| --- | --- |
+| `/world/pred/studiorecon/window_NNN/splats` (`contract.splats_entity`) | room and people, one `AnimatedSogSplats3D` |
+| `/world/pred/studiorecon/window_NNN/people_splats` (`contract.people_splats_entity`) | the people alone, one `AnimatedSogSplats3D` |
+| `/world/pred/studiorecon/room/splats` (`contract.ROOM_SPLATS`) | the room alone, one static `GaussianSplats3D` |
+
+For room and people together show the first one, never the other two in one view. The layout shows the first one. The animated ones need
+`rerun-canonical` (a stock viewer shows one still pose) and exist only inside the window, on the timeline `frame_index`; the room has no time.
 
 Conventions: metres; OpenCV camera axes; intrinsics with pixel centres at integers. gsplat and monoprior's rig depth put
 the first centre at 0.5: add `clip.HALF_PIXEL` at the border of the call.
