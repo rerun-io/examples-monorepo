@@ -40,9 +40,10 @@ from studiorecon.contract import (
 )
 from studiorecon.masks import MASKS_LAYER, ClipPeople, read_people_masks
 from studiorecon.people import read_people_layer
+from studiorecon.people_on_bodies import SkinnedClip
 from studiorecon.room import RoomConfig, make_plates, room_clip
-from studiorecon.scene import join_models
 from studiorecon.score import score_scene
+from studiorecon.skinned_scene import SkinnedScene, load_models
 
 PAPER: dict[str, tuple[float, float, float]] = {"sword": (20.14, 0.648, 0.206), "karate": (19.90, 0.688, 0.160), "grappling": (19.50, 0.646, 0.204)}
 """PSNR, SSIM and LPIPS of StudioRecon's full method per scene: arXiv 2607.09125, Table 1."""
@@ -103,13 +104,13 @@ def score_run(scene: BenchmarkScene, run: Path, seed: int, clean_up: bool) -> Re
     segment: str = RrdReader(scene.rrd).recordings()[0].recording_id
     check_folder(folder, segment, scene, seed)
     trained: tuple[str, str] = (ROOM_LAYER, window_layer(PEOPLE_LAYER, WINDOW))
-    models: tuple[TrainedClip, TrainedClip] | None = None
+    models: tuple[TrainedClip | SkinnedScene, TrainedClip | SkinnedClip] | None = None
     clean_room: Callable[[str, Tensor, Tensor], Tensor] | None = None
     if all(path(folder, layer, segment).exists() for layer in trained for path in (layer_file, checkpoint_file)):
         device: torch.device = torch.device("cuda")
-        room, people = (TrainedClip.load(checkpoint_file(folder, layer, segment), device) for layer in trained)
-        models = (join_models(room, people), people)
+        models = load_models(checkpoint_file(folder, trained[0], segment), checkpoint_file(folder, trained[1], segment), device)
         if clean_up:
+            room: TrainedClip = TrainedClip.load(checkpoint_file(folder, ROOM_LAYER, segment), device)
             references: MultiViewClip = clean_up_references(folder, device)
             cleaned: dict[str, Tensor] = {}  # the authors' camera may be a held-out one
 

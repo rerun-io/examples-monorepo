@@ -38,6 +38,8 @@ from torchvision.models.optical_flow import Raft_Large_Weights, raft_large
 from studiorecon.clip import NEAR_M, CameraFrames, Scene, check_clip, raster_clip, read_cameras, rig_focus, serve_clip, write_clip
 from studiorecon.contract import CLIP_LAYER, Method, Region, Report, Score, layer_file
 from studiorecon.masks import MASKS_LAYER, ClipPeople, read_people_masks, write_people_masks
+from studiorecon.people_on_bodies import SkinnedClip
+from studiorecon.skinned_scene import SkinnedScene
 
 FLOW_BATCH: int = 4
 """Frame pairs per call of the flow network."""
@@ -219,7 +221,7 @@ def score_scene(
     folder: Path,
     *,
     seed: int,
-    models: tuple[TrainedClip, TrainedClip] | None = None,
+    models: tuple[TrainedClip | SkinnedScene, TrainedClip | SkinnedClip] | None = None,
     clean_room: Callable[[str, Float32[Tensor, "3 3"], Float32[Tensor, "4 4"]], UInt8[Tensor, "h w 3"]] | None = None,
     only: str | None = None,
     field_of_view: tuple[float, float] = (1.0, 1.0),

@@ -15,10 +15,13 @@ from rerun.chunk import RrdReader
 from simplecv.gpu_memory import free_gpu
 
 from studiorecon.benchmark_file import read_scene
+from studiorecon.body_fit import build_bodies
 from studiorecon.clip import HALF_PIXEL, Scene, camera_positions, check_clip, read_cameras, serve_clip, write_clip
 from studiorecon.contract import (
+    BODIES_LAYER,
     CLIP_LAYER,
     GENERATED_ROOM_LAYER,
+    HELD_LAYER,
     JOINTS_LAYER,
     PEOPLE_LAYER,
     REFINED_ROOM_LAYER,
@@ -30,15 +33,20 @@ from studiorecon.contract import (
     window_layer,
 )
 from studiorecon.generated_room import build_generated_room
+from studiorecon.held import HELD_ID, build_held
 from studiorecon.joints import write_joints
 from studiorecon.masks import MASKS_LAYER, read_people, write_people_masks
 from studiorecon.people import PeopleConfig, build_people, read_people_layer
+from studiorecon.people_on_bodies import SkinnedClip, SkinnedMeta, build_people_on_bodies, load_people
 from studiorecon.room import RoomConfig, ViewsConfig, build_room, refine_room
 from studiorecon.scene import build_scene
+from studiorecon.skinned import SkinnedConfig
 from studiorecon.view import write_view
 
-StageName: TypeAlias = Literal["clip", "masks", "joints", "views", "refine", "room", "people", "scene"]
+StageName: TypeAlias = Literal["clip", "masks", "joints", "views", "refine", "room", "bodies", "held", "people", "scene"]
 """The stages in the order in which they run."""
+PeopleWay: TypeAlias = Literal["free", "body"]
+"""How the people are made."""
 
 
 @dataclass
@@ -59,6 +67,11 @@ class Config:
     """Train the room on views from ViewNeXt too (the stage ``views``, which needs about 110 GB of RAM)."""
     refine_room: bool = True
     """Train the second half of the room on views of its first half that ArtiFixer cleaned too (the stage ``refine``); only with ``generated_room``."""
+    people: PeopleWay = "free"
+    """``free``: splats that move on their own. ``body``: splats on a fitted SMPL-X body, carried by its skeleton (the stage ``bodies``, by mamma in
+    its own environment, then ``people``). No viewer shows those yet, so there is no stage ``scene``: score them, or render them from Python."""
+    held: bool = False
+    """Reconstruct one long straight thing in each person's hand too, such as a practice sword (the stage ``held``); only with ``--people body``."""
     room: Path | None = None
     """A finished room to use as it is, ``<scene folder>/room/<segment>.pt``, built from any frames of the same cameras: the stages
     ``views``, ``refine`` and ``room`` do not run. After a change to another room, delete the scene folder's ``scene_w000``."""
@@ -76,9 +89,20 @@ class Stage:
     """Files from outside the scene folder that only this stage reads; they make no other stage old."""
 
 
-def scene_stages(scene: Scene, seed: int, folder: Path, segment: str, generated_room: bool, given_room: Path | None = None, refine: bool = True) -> tuple[Stage, ...]:
+def scene_stages(
+    scene: Scene,
+    seed: int,
+    folder: Path,
+    segment: str,
+    generated_room: bool,
+    given_room: Path | None = None,
+    refine: bool = True,
+    people: PeopleWay = "free",
+    held: bool = False,
+) -> tuple[Stage, ...]:
     """The stages of a scene, without the views when ``generated_room`` is False, and without those of the room when there is a ``given_room``;
-    ``refine`` cleans views of the half-trained room, which needs the generated ones."""
+    ``refine`` cleans views of the half-trained room, which needs the generated ones; ``people`` on a body need the stage
+    ``bodies`` and have no ``scene`` yet, and ``held`` adds what they hold."""
     people_layer: str = window_layer(PEOPLE_LAYER, WINDOW)
     clip_file: Path = layer_file(folder, CLIP_LAYER, segment)
     views_config: ViewsConfig | None = None if not generated_room else ViewsConfig() if refine else ViewsConfig(refine=None)
@@ -98,22 +122,27 @@ def scene_stages(scene: Scene, seed: int, folder: Path, segment: str, generated_
         lambda: build_room(folder, segment, RoomConfig(views=views_config), seed),
     )
     room_stages: tuple[Stage, ...] = (views, refined, room) if generated_room and refine else (views, room) if generated_room else (room,)
-    return (
-        Stage("clip", (clip_file,), lambda: write_clip(clip_file, read_cameras(scene.rrd, scene.cameras, scene.frames, scene.max_side))),
-        Stage("masks", (layer_file(folder, MASKS_LAYER, segment),), lambda: write_people_masks(folder, segment, scene.people)),
-        Stage("joints", (layer_file(folder, JOINTS_LAYER, segment),), lambda: write_joints(folder, segment)),
-        *(room_stages if given_room is None else ()),
-        Stage(
-            "people",
-            (layer_file(folder, people_layer, segment), checkpoint_file(folder, people_layer, segment)),
-            lambda: build_people(folder, segment, WINDOW, scene.window, PeopleConfig(), seed),
-        ),
+    files: tuple[Path, Path] = (layer_file(folder, people_layer, segment), checkpoint_file(folder, people_layer, segment))
+    people_stages: tuple[Stage, ...] = (
+        Stage("people", files, lambda: build_people(folder, segment, WINDOW, scene.window, PeopleConfig(), seed)),
         Stage(
             "scene",
             (layer_file(folder, window_layer(SCENE_LAYER, WINDOW), segment),),
             lambda: build_scene(folder, segment, WINDOW, scene.window, given_room),
             () if given_room is None else (given_room,),
         ),
+    )
+    body_stages: tuple[Stage, ...] = (
+        Stage("bodies", (layer_file(folder, BODIES_LAYER, segment),), lambda: build_bodies(folder, segment)),
+        *((Stage("held", (layer_file(folder, HELD_LAYER, segment),), lambda: build_held(folder, segment)),) if held else ()),
+        Stage("people", files, lambda: build_people_on_bodies(folder, segment, WINDOW, scene.window, SkinnedConfig(), seed, held)),
+    )
+    return (
+        Stage("clip", (clip_file,), lambda: write_clip(clip_file, read_cameras(scene.rrd, scene.cameras, scene.frames, scene.max_side))),
+        Stage("masks", (layer_file(folder, MASKS_LAYER, segment),), lambda: write_people_masks(folder, segment, scene.people)),
+        Stage("joints", (layer_file(folder, JOINTS_LAYER, segment),), lambda: write_joints(folder, segment)),
+        *(room_stages if given_room is None else ()),
+        *(people_stages if people == "free" else body_stages),
     )
 
 
@@ -159,11 +188,30 @@ def check_folder(folder: Path, segment: str, scene: Scene, seed: int) -> None:
         if not checkpoint.exists():
             continue
         # Also a model without its layer: the scene stage reads only the models.
-        meta: CheckpointMeta = TrainedClip.load(checkpoint, torch.device("cpu")).meta
+        meta: CheckpointMeta | SkinnedMeta = load_people(checkpoint, torch.device("cpu")).meta
         if meta.train.seed != seed:
             raise ValueError(f"{checkpoint} was trained with seed {meta.train.seed}, not {seed}: delete the folder or use another one")
         if not _trained_on(meta, cameras):
-            raise ValueError(f"{checkpoint} was trained on other cameras than {sorted(scene.cameras)} at {cameras.sizes[0]}: delete the folder or use another one")
+            raise ValueError(
+                f"{checkpoint} was trained on other cameras than {sorted(scene.cameras)} at {cameras.sizes[0]}: delete the folder or use another one"
+            )
+
+
+def check_people(folder: Path, segment: str, way: PeopleWay, held: bool = False) -> None:
+    """Refuse a scene folder whose people were made the other way, and one with held things when they are not wanted.
+
+    Raises:
+        ValueError: If they were.
+    """
+    checkpoint: Path = checkpoint_file(folder, window_layer(PEOPLE_LAYER, WINDOW), segment)
+    if not checkpoint.exists():
+        return
+    people: TrainedClip | SkinnedClip = load_people(checkpoint, torch.device("cpu"))
+    made: PeopleWay = "body" if isinstance(people, SkinnedClip) else "free"
+    if made != way:
+        raise ValueError(f"the people in {checkpoint} were made with --people {made}: delete {checkpoint.parent} to make them with --people {way}")
+    if isinstance(people, SkinnedClip) and not held and any(body.person >= HELD_ID for body in people.people.bodies):
+        raise ValueError(f"the people in {checkpoint} were made with --held: delete {checkpoint.parent} to make them without")
 
 
 def check_given_room(room: Path, folder: Path, segment: str, scene: Scene) -> None:
@@ -180,10 +228,12 @@ def check_given_room(room: Path, folder: Path, segment: str, scene: Scene) -> No
         raise ValueError(f"{folder} has a room of its own: delete {own.parent} or leave out --room")
     cameras: MultiViewClip = read_cameras(scene.rrd, tuple(sorted(scene.cameras)), (scene.frames[0], scene.frames[0] + 1), scene.max_side).clip
     if not _trained_on(TrainedClip.load(room, torch.device("cpu")).meta, cameras):
-        raise ValueError(f"{room} was trained on other cameras than {sorted(scene.cameras)} at {cameras.sizes[0]}: a room serves only its own cameras")
+        raise ValueError(
+            f"{room} was trained on other cameras than {sorted(scene.cameras)} at {cameras.sizes[0]}: a room serves only its own cameras"
+        )
 
 
-def _trained_on(meta: CheckpointMeta, cameras: MultiViewClip) -> bool:
+def _trained_on(meta: CheckpointMeta | SkinnedMeta, cameras: MultiViewClip) -> bool:
     """Whether a model saw exactly these cameras; it holds the rasterizer's intrinsics (``room.raster_clip``)."""
     return (
         meta.sizes == cameras.sizes
@@ -202,9 +252,14 @@ def main(config: Config) -> None:
     folder: Path = config.output_dir / scene.name
     segment: str = RrdReader(scene.rrd).recordings()[0].recording_id
     check_folder(folder, segment, scene, seed)
+    check_people(folder, segment, config.people, config.held)
+    if config.held and config.people == "free":
+        raise ValueError("--held needs --people body: only bodies have hands")
     if config.room is not None:
         check_given_room(config.room, folder, segment, scene)
-    run_stages(scene_stages(scene, seed, folder, segment, config.generated_room, config.room, config.refine_room), config.stages)
+    run_stages(
+        scene_stages(scene, seed, folder, segment, config.generated_room, config.room, config.refine_room, config.people, config.held), config.stages
+    )
     if layer_file(folder, MASKS_LAYER, segment).exists():
         with serve_clip(folder, (MASKS_LAYER,)) as local:
             _, doubtful = read_people(local)
