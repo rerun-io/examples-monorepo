@@ -21,6 +21,7 @@ from h3_edit.people import PeopleMasks, read_people
 from h3_edit.plate import clean_plate, fill_from_plate, is_fixed
 from h3_edit.remove import remove_person
 from h3_edit.rerun_log import blueprint, log_frames
+from h3_edit.shadow import with_shadow
 from h3_edit.video import Video, read_video
 
 View: TypeAlias = Literal["auto", "fixed", "moving"]
@@ -45,6 +46,9 @@ class RemoveConfig:
     """The layer's ``frame_index`` of the video's first frame."""
     view: View = "auto"
     """Whether the camera stands still. Then the background comes from the frames that show it, and H3 draws only the rest."""
+    shadow: bool = False
+    """Experimental, for a camera that moves: SAM 3 looks for the person's shadow on the ground, and it goes too. Finds hard shadows only.
+    With a fixed camera the shadow goes in any case."""
     seed: int = 1
     """Another seed draws another background."""
     output_dir: Path = Path("outputs/h3-edit")
@@ -104,6 +108,8 @@ def run(config: RemoveConfig, models: Models, on_stage: OnStage) -> Path:
     if config.view == "fixed" or (config.view == "auto" and is_fixed(frames, masks.chosen | masks.others)):
         on_stage("The camera stands still: taking the background from the other frames")
         frames, left = fill_from_plate(frames, masks.chosen, clean_plate(frames, masks.chosen | masks.others), keep=masks.others)
+    elif config.shadow and left.any():
+        left = with_shadow(frames, left, masks.others, on_stage)
     parts: Iterator[Part] = (Part(start, frames[start : start + CLIP_FRAMES]) for start in range(0, len(frames), CLIP_FRAMES))
     if left.any():
         if not models.loaded:

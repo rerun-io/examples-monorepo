@@ -1748,6 +1748,7 @@ python = "3.12.*"
 
 [feature.h3-edit.pypi-dependencies]
 h3-edit = { path = "packages/h3-edit", editable = true }
+sam3 = { path = "packages/sam3", editable = true }
 
 [feature.h3-edit.activation.env]
 PACKAGE_DIR = "packages/h3-edit"

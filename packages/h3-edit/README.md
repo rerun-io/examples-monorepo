@@ -9,6 +9,7 @@ Two video tools on MiniMax H3 (`packages/minimax-h3`), without ComfyUI:
 pixi run -e h3-edit --frozen h3-outpaint clip.mp4 --shape 16:9
 pixi run -e h3-edit --frozen h3-remove clip.mp4 --mask mask.mp4                      # white where the person is
 pixi run -e h3-edit --frozen h3-remove clip.mp4 --people layer.rrd --camera rig_01/cam_00 --person 1   # posekit's people_masks
+pixi run -e h3-edit --frozen h3-remove clip.mp4 --mask mask.mp4 --shadow             # moving camera: the hard shadow too (experimental)
 pixi run -e h3-edit --frozen h3-edit-app                     # outpainting in the browser
 ```
 
@@ -42,7 +43,19 @@ Loading needs 90 GB of free RAM; a run needs 26 GB of free GPU memory.
 1. The mask grows by 5 pixels of the picture that H3 draws (15 pixels of a 4K video, which is drawn smaller), and the person turns pure green.
 2. H3's Ref2VA transformer with akatz-ai's person-remover LoRA draws windows of 22 frames. A later window sees the last
    18 finished frames.
-3. Only the pixels in the grown mask change. A window without the person is a copy. Shadows stay, unless the mask covers them.
+3. Only the pixels in the grown mask change. A window without the person is a copy. Shadows stay, unless the mask covers them or `--shadow` finds them.
+
+**`--shadow` (experimental, for a camera that moves)** adds the person's shadow on the ground to the mask (`shadow.py`). SAM 3 finds
+all shadows; the tool keeps those that start at the feet and point the same way through the clip, and fills short gaps from the
+frames around them. It also draws the ground right at the shoes again. Three clips were tried:
+
+| Clip | Shadow | Result |
+|---|---|---|
+| Tennis court, shadows of trees beside it | hard, long | gone; a faint band stays in some frames |
+| Hiker on stones | hard, dark | gone |
+| Person with a stroller in the shade | soft | SAM 3 does not find it; a dark patch and the shadow on the wall stay |
+
+So use it in sunlight. The first use downloads SAM 3 (`facebook/sam3`, about 7 GB) from Hugging Face.
 
 `--view` overrides the check for a fixed camera. People who are not chosen keep their pixels. What a person carries stays,
 unless the mask covers it. As with outpainting, the file is encoded again: H.264 (CRF 14) and AAC sound.

@@ -1,6 +1,7 @@
 """Removing a person from a file: the masks, the run, and the H3 that both tools share."""
 
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -59,10 +60,13 @@ def test_a_removal_reads_the_mask_and_writes_the_file(monkeypatch: pytest.Monkey
     monkeypatch.setattr(remove_api, "fetch", lambda *_: None)
     clip, mask = white_box(tmp_path / "in.mp4", 30, slice(0, 64)), white_box(tmp_path / "mask.mp4", 30, slice(16, 48))
     config: RemoveConfig = RemoveConfig(clip, mask, view="moving", output_dir=tmp_path / "out")
+    monkeypatch.setattr(remove_api, "with_shadow", lambda _video, person, _others, _on_stage: person | (torch.arange(64) >= 60)[:, None])
     with rr.RecordingStream("test"):
         path: Path = remove_api.run(config, Models(), lambda _line: None)
+        remove_api.run(replace(config, shadow=True), Models(), lambda _line: None)
     assert read_video(path).frames.shape == (30, 3, 64, 96)
     assert seen[0].shape == (30, 64, 96) and seen[0][:, 16:48, 16:48].all() and seen[0].sum() == 30 * 32 * 32
+    assert seen[1][:, 60:].all() and seen[1].sum() == seen[0].sum() + 30 * 4 * 96
 
 
 def test_a_mask_of_another_length_is_an_error(tmp_path: Path) -> None:
@@ -71,8 +75,9 @@ def test_a_mask_of_another_length_is_an_error(tmp_path: Path) -> None:
         remove_api.run(RemoveConfig(clip, mask, output_dir=tmp_path), Models(), lambda _line: None)
 
 
-def test_a_fixed_camera_needs_no_model(tmp_path: Path) -> None:
-    """A white square passes in front of a grey room: every place is seen at some time."""
+def test_a_fixed_camera_needs_no_model(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A white square passes in front of a grey room: every place is seen at some time. The plate has its own step for shadows."""
+    monkeypatch.setattr(remove_api, "with_shadow", lambda *_: pytest.fail("SAM 3 is not needed here"))
     video: torch.Tensor = torch.full((40, 3, 64, 96), 90, dtype=torch.uint8)
     video[:, :, ::8] = 140
     mask: torch.Tensor = torch.zeros_like(video)
@@ -85,7 +90,7 @@ def test_a_fixed_camera_needs_no_model(tmp_path: Path) -> None:
     models: Models = Models()
     lines: list[str] = []
     with rr.RecordingStream("test"):
-        path: Path = remove_api.run(RemoveConfig(tmp_path / "in.mp4", tmp_path / "mask.mp4", output_dir=tmp_path), models, lines.append)
+        path: Path = remove_api.run(RemoveConfig(tmp_path / "in.mp4", tmp_path / "mask.mp4", output_dir=tmp_path, shadow=True), models, lines.append)
     assert not models.loaded and any("stands still" in line for line in lines)
     assert read_video(path).frames.max() < 170
 
