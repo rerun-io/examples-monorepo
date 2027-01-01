@@ -134,14 +134,17 @@ def main(config: Config) -> None:
     weight: Tensor = torch.tensor([config.pos_weight], device=device)
     for epoch in range(config.epochs):
         order: Tensor = torch.randperm(train_features.shape[0], device=device)
+        loss: Tensor | None = None
         for start in range(0, len(order), 1024):
             chosen: Tensor = order[start : start + 1024]
-            loss: Tensor = F.binary_cross_entropy_with_logits(head(train_features[chosen]), target[chosen], pos_weight=weight)
+            loss = F.binary_cross_entropy_with_logits(head(train_features[chosen]), target[chosen], pos_weight=weight)
             optimiser.zero_grad(set_to_none=True)
             loss.backward()
             optimiser.step()
         for group in optimiser.param_groups:
             group["lr"] *= 0.3
+        if loss is None:
+            raise ValueError("No training crops for the pinch head")
         print(f"pinch head epoch {epoch}: loss {float(loss):.4f}", flush=True)
     with torch.inference_mode():
         new: PinchScores = scores(head(val_features)[:, 0].cpu(), val_contact)

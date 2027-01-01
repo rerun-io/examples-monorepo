@@ -56,7 +56,8 @@ def test_precision_limited_scale_calibration_is_stationary() -> None:
     generator: torch.Generator = torch.Generator().manual_seed(12)
     pose, observation = _visible_scene(model, Side.LEFT, generator, (0, 1))
     noisy: HandObservation = _noisy(observation, generator, 1.5, 5.0)
-    result: ScaleCalibration = calibrate_scale(model, [noisy], [pose], CalibrationConfig(iterations=60))
+    # An accepted step can meet the ordinary tolerance first on ARM. Exercise the precision limit on every BLAS backend.
+    result: ScaleCalibration = calibrate_scale(model, [noisy], [pose], CalibrationConfig(iterations=60, relative_tolerance=0.0))
     assert result.converged
     assert result.termination == "stationary"
 

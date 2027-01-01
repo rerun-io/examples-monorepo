@@ -41,6 +41,10 @@ ignore = ["E501", "F722", "F821", "UP037", "UP040"]
 [tool.vulture]
 paths = ["handtrack", "tests"]
 ignore_names = [
+    # RT-DETR telemetry, manifest and per-side AP fields used through serde.
+    "retries", "duration_s", "layer_bytes", "target_bytes", "total_bytes", "eligible_count",
+    "wall_utc", "nvdec_util_mean", "gpu_mem_mib", "ap75_left", "ap75_right",
+    "__class__",  # FrozenStatisticsBatchNorm2d replaces the module type in place.
     "detnet_input",  # apis.run_pipeline.RunRecord field, serialised into identity.json
     "weights_sha256",  # DetNetExportReport field, serialised
     "fill_latest_at",  # data.label_fields.RowValues: read by the Rerun dataloader
@@ -55,8 +59,8 @@ ignore_names = [
     "contact_f1", "contact_precision", "contact_recall", "hidden_error_share", "mka", "mka_truth", "mkpe", "mpvpe", "mpvpe_p90",
     "onset_latency_frames", "onset_precision", "onset_recall", "over100", "over50", "p90", "p95", "pinch_distance_mae", "pinch_f1",
     "pinch_precision", "pinch_recall", "scored_frames", "read_truth", "frame_scores", "score_hand",
-    # torch.backends.cudnn.benchmark, a torch switch set in apis/train.py.
-    "benchmark",
+    # torch.backends.cudnn.benchmark / allow_tf32, torch switches set in apis/.
+    "benchmark", "allow_tf32",
     # Upstream fake CPU network methods called by the external HandTracker.
     "getInputImageSizes", "regress_pose_use_skeleton",
     # Reference evaluator: retained serialized metrics and run provenance.
