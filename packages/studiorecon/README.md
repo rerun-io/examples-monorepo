@@ -46,13 +46,13 @@ Four cameras leave most of a room unseen from other places, so ViewNeXt (`packag
 5. Half way through the training the room is refined once, as StudioRecon does, with ArtiFixer in place of Difix3D+. The stage `refine` trains the
    first 1,750 of 3,500 steps, draws that room from 240 more places, and cleans the pictures (`refine.refine_path`: the same loop, up and down
    by 15 % of its radius, the camera pitched to see the same point). The references are the plates. The stage `room` trains the other 1,750 steps with the
-   cleaned views beside plates and generated views, at weight 0.14: the paper's 0.7 where its real pictures weigh 5. What ArtiFixer
+   cleaned views beside plates and generated views, at weight 0.7, as in the paper. What ArtiFixer
    drew as a person is left out. The people are trained afterwards, on the videos alone. Each stage is a process that can have its own hold
    of a shared GPU. `--no-refine-room` trains the room in one go without them.
 
 **Memory:** ViewNeXt needs about 110 GB of RAM while it loads and about 8 GB of GPU memory; the stage `views` takes about 7 minutes, most of
 it to load: with eight cameras at 4:3 (960x720) 414 s on an RTX 5090, 128 s of them the render, and 77 GB at the peak of the process. `refine` took
-209 s there and `room` 97 s. A `views` that is stopped after the render goes on from the answer; `refine` and `room` start anew. The first run downloads its weights (`VIEWNEXT_MODELS`). `--no-generated-room` trains the room on the plates alone.
+209 s there and `room` 97 s, before LPIPS was in the loss. A `views` that is stopped after the render goes on from the answer; `refine` and `room` start anew. The first run downloads its weights (`VIEWNEXT_MODELS`). `--no-generated-room` trains the room on the plates alone.
 
 **From another project:** ViewNeXt needs libraries of its own, so it always runs in the environment `viewnext-rerun` of a pixi
 manifest. In a checkout of this repository that is found by itself. When `studiorecon` is installed as a dependency, set
@@ -127,6 +127,9 @@ For room and people together show the first one, never the other two in one view
 Conventions: metres; OpenCV camera axes; intrinsics with pixel centres at integers. gsplat and monoprior's rig depth put
 the first centre at 0.5: add `clip.HALF_PIXEL` at the border of the call.
 
+A camera draws nothing nearer than 0.3 m (`clip.NEAR_M`): the Gaussians there are its own housing and tripod, which the other cameras
+saw and a real camera does not. The scores, the clean-up and the pictures that ArtiFixer gets all use this limit.
+
 ## Benchmark
 
 `benchmarks/public.toml` fixes takes, cameras and frames; it was written before the first score. Later it got `authors_camera`, the one
@@ -150,22 +153,92 @@ middle frame beside ours. The table has our row twice: `ours` as the models draw
 
 Harmony4D, four cameras in, four others held out, 1280x720, full frame, seed 0; PSNR / SSIM / LPIPS with AlexNet:
 
-| Take | Ours | Ours, room cleaned by ArtiFixer | StudioRecon, as published |
+| Take | Ours, the 3D scene | Ours, room cleaned by ArtiFixer | StudioRecon, as published |
 | --- | --- | --- | --- |
-| Sword | 18.42 / 0.756 / 0.353 | 20.81 / 0.792 / 0.257 | 20.14 / 0.648 / 0.206 |
-| Sword, `--no-refine-room` | 18.31 / 0.746 / 0.375 | 20.74 / 0.790 / 0.264 | |
-| Karate | 19.23 / 0.766 / 0.279 | 20.76 / 0.811 / 0.182 | 19.90 / 0.688 / 0.160 |
-| Grappling | 16.92 / 0.714 / 0.381 | 20.29 / 0.790 / 0.233 | 19.50 / 0.646 / 0.204 |
+| Sword | 19.00 / 0.768 / 0.322 | 20.67 / 0.793 / 0.261 | 20.14 / 0.648 / 0.206 |
+| Karate | 20.59 / 0.797 / 0.229 | 20.87 / 0.815 / 0.180 | 19.90 / 0.688 / 0.160 |
+| Grappling | 17.94 / 0.757 / 0.326 | 20.64 / 0.801 / 0.225 | 19.50 / 0.646 / 0.204 |
 
-- The two Sword rows share generated views and people and differ in the stage `refine` only; one seed. PSNR rises at three of the four held-out
-  cameras and falls at rig_17 (16.93 to 16.51); SSIM and LPIPS are better at all four. Karate and Grappling were scored before the stage
-  existed, so their rows are without it.
-- All rows come from the two commands above, all 121 frames. Karate and Grappling used ViewNeXt answers that were rendered before,
-  for the same cameras and captions.
+The same with the room's settings before (cleaned views at weight 0.14, 0.8 L1 + 0.2 SSIM, no LPIPS), on the same generated views and people:
+
+| Take | The 3D scene | Room cleaned by ArtiFixer |
+| --- | --- | --- |
+| Sword | 18.73 / 0.756 / 0.349 | 20.75 / 0.792 / 0.257 |
+| Karate | 20.48 / 0.786 / 0.249 | 21.09 / 0.816 / 0.178 |
+| Grappling | 17.74 / 0.742 / 0.350 | 20.50 / 0.798 / 0.225 |
+
+- **The 3D scene is better, the finished picture is level.** The scene gains 0.011 to 0.015 in SSIM and 0.020 to 0.027 in LPIPS on each take. After the clean-up the
+  means differ by -0.22 to +0.14 dB, -0.001 to +0.003 in SSIM and 0.000 to 0.004 in LPIPS, less than another seed changes the 3D room. At the authors' camera
+  of Sword the finished picture is worse, 22.42 / 0.835 / 0.196 to 21.26 / 0.823 / 0.207. What the new settings improve is what a viewer shows.
+- All rows draw nothing nearer than 0.3 m. Without that limit Sword's scene has 18.94 / 0.768 / 0.322, Karate's 19.90 / 0.793 / 0.233 and Grappling's 15.99 / 0.698 / 0.378:
+  black Gaussians of the camera's own housing cover the picture of Grappling's rig_08. The limit drops 0 to 14 Gaussians that reach the picture of a camera, and no person.
+- The rows of the first table come from the two commands above, all 121 frames, one seed. Grappling and Karate used ViewNeXt answers that were
+  rendered before, for the same cameras and captions.
 - The column in the middle cleans the final picture, not the 3D scene: that the scene file does not hold.
 - The published rows are not a like-for-like test: the paper does not name its held-out cameras, its frames or its LPIPS network.
-  On these numbers we are, with the clean-up, ahead in PSNR and SSIM and behind in LPIPS; without it behind in PSNR too.
-- A Sword run takes about 15 minutes on an RTX 5090: 7 for the views, 4 for `refine`, 1.5 for `room`, 2 for the rest; and 2.5 more to score.
+  On these numbers we are, with the clean-up, ahead in PSNR and SSIM and behind in LPIPS; without it behind in PSNR on Sword and Grappling too.
+- A Sword run takes about 16 minutes on an RTX 5090: 8 for the views, 4.5 for `refine`, 2.3 for `room`, 1.5 for the rest; and 2 more to score. LPIPS in the loss
+  takes 1.6 of them.
+
+### How the room was chosen
+
+On Sword, never on a held-out camera: a room is built without one of its input cameras (rig_01, rig_06, rig_09) and scored at that camera,
+as the 3D room alone, without a clean-up. Mean change against an unrefined room (`--no-refine-room`, 0.8 L1 + 0.2 SSIM, no LPIPS), same camera and seed:
+
+| Room | Rooms | PSNR | SSIM | LPIPS | Training |
+| --- | --- | --- | --- | --- | --- |
+| refined (`refine`), views weigh 0.7 | 6 | +0.20 ± 0.08 | +0.023 | -0.034 | 20 s, and 140 s in ArtiFixer |
+| **refined, and LPIPS in the loss: the default** | 6 | +0.36 ± 0.04 | +0.028 | -0.055 | 120 s, and 140 s in ArtiFixer |
+| LPIPS in the loss only | 3 | +0.04 | +0.007 | -0.030 | 120 s |
+| ViewNeXt's views cleaned by ArtiFixer first | 3 | +0.02 | 0.000 | -0.006 | 20 s, and a pass over 145 views |
+| the default, with ViewNeXt's views cleaned too | 3 | +0.39 | +0.031 | -0.063 | |
+| the paper's training: 7,000 steps of one full picture, colour by direction of degree 3 | 3 | +0.32 | +0.026 | -0.036 | 480 s |
+
+Six rooms are three cameras with two seeds, three are one seed; ± is the standard error of the mean. **The same room trained with another seed moves by up to 0.29 dB,
+0.005 in SSIM and 0.009 in LPIPS.** Against the default on the same rooms, cleaning ViewNeXt's views gives LPIPS -0.005, within that spread,
+and the paper's training gives LPIPS +0.022. Other trials: cleaned views at weight 0.14 help less than at 0.7; raw first frames with the people in them,
+as ArtiFixer's references, score like the plates; LPIPS in the people's loss changes nothing in their boxes.
+
+The default against the settings before it (refined too, but cleaned views at weight 0.14, 0.8 L1 + 0.2 SSIM, no LPIPS), seed 0. They were chosen
+on Sword and not tuned again for the other takes:
+
+| Left-out input camera | PSNR | SSIM | LPIPS |
+| --- | --- | --- | --- |
+| Sword rig_01 | 17.08 to 17.48 | 0.746 to 0.760 | 0.439 to 0.391 |
+| Sword rig_06 | 18.61 to 18.92 | 0.763 to 0.777 | 0.305 to 0.279 |
+| Grappling rig_03 | 16.07 to 16.25 | 0.656 to 0.672 | 0.460 to 0.436 |
+| Grappling rig_04 | 16.69 to 16.77 | 0.711 to 0.722 | 0.431 to 0.392 |
+| Karate rig_01 | 18.63 to 18.75 | 0.758 to 0.769 | 0.312 to 0.283 |
+| Karate rig_03 | 16.91 to 17.25 | 0.701 to 0.723 | 0.371 to 0.326 |
+
+All six are better in all three numbers, on average by 0.24 dB, 0.015 and 0.035. SSIM and LPIPS gain more than another seed changes them (measured on
+Sword); the PSNR gain is smaller than that, so it is not a claim.
+
+### What differs from the paper
+
+| | StudioRecon | Here |
+| --- | --- | --- |
+| Generated views | GEN3C, 481 on straight lines between the inputs; the released code cleans each with Difix | ViewNeXt, 145 on one closed loop, cameras fitted afterwards; not cleaned |
+| Views half way | 240, cleaned by Difix, weight 0.7 beside 1 to 3 for a generated view | 240, cleaned by ArtiFixer, weight 0.7 beside 0.2 to 0.6 for a generated view |
+| Room training | 7,000 steps of one full picture, colour of degree 3, Gaussians are added | 3,500 steps of two pictures, a quarter of their pixels each, one colour from all directions, a fixed number of Gaussians |
+| Room, extra | | MoGe-2 depth and normals, an exposure per picture |
+| Real pictures of the room | the first frame, people masked | the median of the frames in which nobody covers a pixel |
+| Start points | Pi3 | DMap with the known cameras |
+| People | Gaussians on a fitted SMPL body, moved by its skeleton; LPIPS in the loss | free 4D Gaussians; joints only place the start |
+| Final picture | Difix on every frame, people included | ArtiFixer on the room, the people drawn over it |
+
+**Difix on the finished frames** was tested and left out. On Sword without one input camera (rig_01; room, people
+and joints from the other three), at that camera, every 4th of 121 frames; Difix had the nearest input's frame as reference and blended three
+earlier outputs along RAFT flow, as in the paper:
+
+| Picture | PSNR / SSIM / LPIPS |
+| --- | --- |
+| room cleaned by ArtiFixer, people over it (ours) | 17.63 / 0.720 / 0.335 |
+| the same through Difix, the paper's settings | 17.55 / 0.701 / 0.326 |
+| the same through Difix, the released code's settings | 17.38 / 0.706 / 0.323 |
+
+On the uncleaned render it does what the paper says (LPIPS 0.476 to 0.352), but the cleaned room is better without it. It takes 1.6 s per
+frame on an RTX 5090, adds lines to the floor and the walls, and does not repair the people. This is one camera of one take.
 
 ## Limits
 
@@ -174,7 +247,8 @@ Harmony4D, four cameras in, four others held out, 1280x720, full frame, seed 0; 
 - Generated views are inventions where no input camera looks; the fitted cameras are weakest there, 2 to 4 px off at an input
   camera whose own picture is not in the fit. The loop does not close: its end lies 3.5 to 5.7 px off its start.
 - The views show one moment. The floor that the people hide in the first frame stays unknown.
-- The caption is written by hand, one per scene. ViewNeXt takes at most 8 input cameras, and looks at the nearest four for each part of its video.
+- The caption is written by hand, one per scene. The pipeline takes any number of input cameras from two on; four and eight were tried.
+  ViewNeXt gets the 4 nearest input pictures for each window of 56 views.
 - The views are 4 to 9 of 255 darker than the photos. The room learns an exposure per picture, the people do not.
 - A room that was trained with the views stays when you ask for `--no-generated-room` later: delete its layer to train it again.
 - A scene is one window of frames, 121 in the benchmark; longer takes are not joined.
@@ -183,8 +257,6 @@ Harmony4D, four cameras in, four others held out, 1280x720, full frame, seed 0; 
 - The pipeline keeps every person it can place, also bystanders with few joints; the scorer counts those on the stage. On
   Grappling's rig_08 the scorer's masks swap one fighter's id near the end, so its people score covers one fighter.
 - Karate's joints lie 36 to 45 mm off the shipped ones as a whole body; the cause is not known.
-- The refinement brings little: 0.1 dB on Sword, where cleaning the final picture brings 2.4 dB more. An earlier trial of training on cleaned
-  views scored 17.6 dB; its code and settings were not kept. This one adds the views half way and trusts them little (0.14 of a plate).
 
 ## Clean-up
 

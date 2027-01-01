@@ -34,5 +34,6 @@ def test_a_run_that_goes_on_takes_the_learning_rate_where_the_first_one_left_it(
     second = TrainConfig(steps=350, schedule_steps=600, schedule_start=250).to_trigs(30.0, 1, ())
     assert [_lr_schedule_progress(first, step) for step in range(250)] == [_lr_schedule_progress(whole, step) for step in range(250)]
     assert [_lr_schedule_progress(second, step) for step in range(350)] == [_lr_schedule_progress(whole, step) for step in range(250, 600)]
+    assert (first.sh_warmup_step_offset, second.sh_warmup_step_offset) == (0, 250), "nor does the colour by direction start again at degree 0"
     with pytest.raises(ValueError, match="schedule_start"):
         TrainConfig(steps=400, schedule_steps=600, schedule_start=250)

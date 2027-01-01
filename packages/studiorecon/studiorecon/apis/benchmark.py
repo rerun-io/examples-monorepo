@@ -26,6 +26,7 @@ from studiorecon.contract import (
     GENERATED_ROOM_LAYER,
     JOINTS_LAYER,
     PEOPLE_LAYER,
+    REFINED_ROOM_LAYER,
     ROOM_LAYER,
     SCENE_LAYER,
     WINDOW,
@@ -128,7 +129,7 @@ def score_run(scene: BenchmarkScene, run: Path, seed: int, clean_up: bool) -> Re
     if models is None:
         return report
     layers: tuple[str, ...] = tuple(
-        layer for layer in (MASKS_LAYER, JOINTS_LAYER, GENERATED_ROOM_LAYER, *trained, window_layer(SCENE_LAYER, WINDOW)) if layer_file(folder, layer, segment).exists()
+        layer for layer in (MASKS_LAYER, JOINTS_LAYER, GENERATED_ROOM_LAYER, REFINED_ROOM_LAYER, *trained, window_layer(SCENE_LAYER, WINDOW)) if layer_file(folder, layer, segment).exists()
     )
     with serve_clip(folder, layers) as local:
         records: dict[str, RunRecord] = {layer: read_run_record(local.dataset, segment, layer) for layer in layers}

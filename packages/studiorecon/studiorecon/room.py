@@ -100,6 +100,8 @@ class RoomConfig:
             steps=1000,
             cameras_per_step=2,
             sh_degree=0,
+            ssim_lambda=0.3,
+            lambda_lpips=0.1,
             outside_mask="ignore",
             lambda_alpha_mask=0.0,
             lambda_alpha_outside_mask=0.0,
@@ -108,7 +110,7 @@ class RoomConfig:
             learn_appearance=True,
         )
     )
-    """Trainer settings: the start points already lie on the surfaces, so the centres move little and none is relocated.
+    """Trainer settings: the picture loss is StudioRecon's. The start points already lie on the surfaces, so the centres move little and none is relocated.
     Chosen without held-out cameras: over 12 rooms built without one input camera (three takes, 1280x720), 2,000 steps gave the same score at that camera."""
     prior: PriorConfig = field(default_factory=lambda: PriorConfig(lambda_depth=0.25, lambda_normal=0.25, start_fraction=0.0, ramp_end_fraction=0.1))
     """MoGe-2 depth and normal losses: most of a room is seen by one camera, and only they hold its surface there. The plates have them, generated views do not: other views hold what they see."""

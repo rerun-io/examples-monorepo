@@ -44,6 +44,9 @@ from open4dgs.init_cloud import InitCloud
 from open4dgs.prior import MonoPriorLoss
 from open4dgs.trigs_trainer import HostSizedCameraConfig, Open4dgsTrainer
 
+GSPLAT_NEAR_M: float = 0.01
+"""gsplat's own near plane."""
+
 
 @serde(deny_unknown_fields=True)
 @dataclass(frozen=True, slots=True)
@@ -61,13 +64,16 @@ class TrainConfig:
     18,000 steps 4.8 % (more than 18,000 steps of the 25,000 schedule, 3.4 %)."""
     schedule_start: int = 0
     """Steps of the schedule that an earlier run took, when this one goes on from its model (``train_clip(start=...)``): the learning
-    rate goes on from there. Adam's moments start anew."""
+    rate and the degree of the colour by direction go on from there. Adam's moments start anew."""
     cameras_per_step: int = 4
     """Cameras rendered per optimizer step (TRiGS ``batch_cameras``); cost per step scales with it."""
     sh_degree: int = 3
     """Maximum spherical-harmonics degree (TRiGS warms it up from 0 over 3,000 steps)."""
     ssim_lambda: float = 0.2
     """D-SSIM weight in the RGB loss."""
+    lambda_lpips: float = 0.0
+    """Weight of LPIPS (VGG) beside L1 and D-SSIM, on the pixels that the step renders (every second one with
+    ``pixel_stride=2``), black outside the mask."""
     lambda_alpha_outside_mask: float = 0.1
     """Alpha outside the person mask pushed to 0."""
     lambda_alpha_mask: float = 0.5
@@ -156,6 +162,7 @@ class TrainConfig:
             lr_decay_steps=self.schedule_steps if self.schedule_steps is not None else 0,
             lr_schedule_total_steps=self.horizon if self.schedule_start else 0,
             lr_schedule_offset_steps=self.schedule_start,
+            sh_warmup_step_offset=self.schedule_start,
             fps=fps,
             keyframe_stride=keyframe_step,
             batch_cameras=self.cameras_per_step,
@@ -390,11 +397,14 @@ class TrainedClip:
         return float(self.trainer._eval_render_time(self.params, frame, cam, self.capture_times, self.trigs_config))
 
     def rasterize(
-        self, cameras: CameraConfig, cam: int, t: float | Tensor, config: TrigsTrainingConfig | None = None
+        self, cameras: CameraConfig, cam: int, t: float | Tensor, config: TrigsTrainingConfig | None = None, near_m: float = GSPLAT_NEAR_M
     ) -> tuple[Tensor, Tensor, Tensor, dict]:
         """The trainer's raw render of camera ``cam`` at time ``t`` (seconds; a tensor carries its gradient): colours,
-        alphas, gamma, info. ``config`` defaults to ``trigs_config``."""
-        return self.trainer._render(self.params, cameras, cam, t, self.sh_degree, config or self.trigs_config)
+        alphas, gamma, info. ``config`` defaults to ``trigs_config``; Gaussians whose centre is nearer than ``near_m`` are not drawn."""
+        config = config or self.trigs_config
+        inputs: dict = self.trainer._render_inputs(self.params, cameras, cam, t, self.sh_degree, config)
+        inputs["raster_kwargs"] = {"near_plane": near_m}
+        return self.trainer._rasterize_inputs(self.params, inputs, cameras, cam, config)
 
     def deform(self, t: float) -> tuple[Float32[Tensor, "n 3"], Float32[Tensor, "n 4"], Tensor]:
         """Centres, wxyz quaternions and temporal opacity gamma of every row at time ``t`` (seconds)."""
@@ -414,17 +424,23 @@ class TrainedClip:
         return self.trainer._photometric_losses(affine, colors, alphas, gt, masks, frame, cam, self.trigs_config)  # pyrefly: ignore[bad-argument-type]
 
     def render(
-        self, cameras: CameraConfig, cam: int, frame: int, appearance: bool = False, compensation: CameraCompensation | None = None
+        self,
+        cameras: CameraConfig,
+        cam: int,
+        frame: int,
+        appearance: bool = False,
+        compensation: CameraCompensation | None = None,
+        near_m: float = GSPLAT_NEAR_M,
     ) -> tuple[Float32[Tensor, "h w 3"], Float32[Tensor, "h w 1"]]:
         """RGB (premultiplied over black, clamped to [0, 1]) and alpha of camera ``cam`` of ``cameras`` at clip frame ``frame``.
 
         Raw by default (no appearance affine, as TRiGS evaluates). ``appearance``: apply the camera's learned affine (the
         identity for held-out cameras). ``compensation``: render at capture time + ``offset_s`` with that affine instead
-        of the learned values (the held-out test-time fit).
+        of the learned values (the held-out test-time fit). ``near_m``: see ``rasterize``.
         """
         t: float = self.capture_time(cam, frame) + compensation.offset_s if compensation is not None else self.render_time(cameras, cam, frame)
         with torch.no_grad():
-            rgb, alpha, _, _ = self.rasterize(cameras, cam, t)
+            rgb, alpha, _, _ = self.rasterize(cameras, cam, t, near_m=near_m)
         out: Tensor = rgb[0]
         if compensation is not None:
             out = out * out.new_tensor(compensation.gain) + out.new_tensor(compensation.bias)
@@ -658,6 +674,7 @@ def train_clip(
         fused_regularisers=config.fused_regularisers,
         camera_weights=camera_weights,
         camera_shares=camera_shares,
+        lambda_lpips=config.lambda_lpips,
     )
     trainer.camera_loss_hook = prior
     # The model as it trains: TRiGS updates ``params`` in place; the returned clip replaces them with the result's.
