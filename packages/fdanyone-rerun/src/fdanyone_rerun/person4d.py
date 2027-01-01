@@ -87,6 +87,12 @@ def host_views(view_bytes: list[int], room_bytes: int) -> int:
     return count
 
 
+def waiting_frames(frames: UInt8[Tensor, "frames h w 3"]) -> UInt8[Tensor, "frames h w 3"]:
+    """A view's whole frames while they wait for their crop: in host memory. The GPU holds one view's at a time; on it, the
+    frames of 48 views (0.33 GB each) leave no room for MoGe-2."""
+    return frames.cpu()
+
+
 @dataclass(frozen=True, slots=True)
 class PersonConfig:
     """Train the 4D person of a 4DAnyone run (Open4DGS / TRiGS) and log it as Animated SOG."""
@@ -191,8 +197,8 @@ def read_run_clip(
     grid, on ``device`` too.
 
     ``storage`` other than ``full`` may crop (it decides with the MoGe-2 maps counted in when ``prior``): then the mattes
-    come cropped, as 8-bit values, in the third item (the second is empty; else the third is), and the frames still whole (the init and MoGe-2 read them so), the first ones in host
-    memory when not all fit the GPU. :func:`_crop_views` crops them after that.
+    come cropped, as 8-bit values, in the third item (the second is empty; else the third is), and the frames still whole
+    (the init and MoGe-2 read them so), in host memory. :func:`_crop_views` crops them after that.
 
     ``views``: the views' frames as the pipeline made them (uint8, camera order, on the GPU or in host memory): the person trains on them
     uncompressed. The list is consumed (each view is popped once read), so a resized view frees its full-size frames.
@@ -217,12 +223,13 @@ def read_run_clip(
 
     width, height = fit_max_side(rig.cameras[0].image_width, rig.cameras[0].image_height, max_side)
     pixels: int = num_frames * height * width
-    # The pipeline's views are on the GPU already: they are part of the room.
+    # The pipeline's views on the GPU are part of the room.
     room: int = _view_room() + (0 if views is None else sum(view.nbytes for view in views if view.is_cuda))
     # Full size: frames 3 bytes a pixel and mattes 4 (float32); the prior's depth 2, normals 3 and gate 1.
     crop: bool = storage == "host" or (storage == "auto" and len(rig.cameras) * pixels * (13 if prior else 7) > room)
-    off_gpu: int = 0 if not crop else len(rig.cameras) if storage == "host" else host_views([4 * pixels] * len(rig.cameras), room)
-    require_host_memory(off_gpu * 3 * pixels, f"training on {len(rig.cameras)} views")
+    if crop:
+        in_host: int = 0 if views is None else sum(view.nbytes for view in views if not view.is_cuda)
+        require_host_memory(max(len(rig.cameras) * 3 * pixels - in_host, 0), f"training on {len(rig.cameras)} views")
 
     # The body is rebuilt on a thread while the matte model loads unless already built for the body layer.
     frames: list[UInt8[Tensor, "frames h w 3"]] = []
@@ -246,7 +253,7 @@ def read_run_clip(
             if len(resolved_body.vertices) != num_frames:
                 raise ValueError(f"{output_dir}: the body has {len(resolved_body.vertices)} frames, the clip {num_frames}")
             vertices: Float32[np.ndarray, "frames verts 3"] = resolved_body.vertices.astype(np.float32)
-            for position, camera in enumerate(rig.cameras):
+            for camera in rig.cameras:
                 raise_if_stopped(cancel)
                 stored_wh: tuple[int, int] = (camera.image_width, camera.image_height)
                 target_wh: tuple[int, int] = fit_max_side(*stored_wh, max_side)
@@ -282,7 +289,7 @@ def read_run_clip(
                             for start in range(0, num_frames, RESAMPLE_CHUNK)
                         ]
                     ).contiguous()
-                frames.append(stored.cpu() if position < off_gpu else stored)
+                frames.append(waiting_frames(stored) if crop else stored)
                 del stored
                 K.append(scale_intrinsics(camera.intrinsics, stored_wh, target_wh))
                 sizes.append(stored_wh)

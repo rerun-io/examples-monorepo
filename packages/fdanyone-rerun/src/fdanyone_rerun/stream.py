@@ -99,6 +99,8 @@ STAGE_TIMINGS: dict[str, str] = {MOTION_STAGE: "motion", CONDITIONING_STAGE: "co
 """The ``timing`` property's key for the stage each upstream label starts; other labels do not start a stage."""
 
 
+PRIOR_VIEWS_IN_FLIGHT: int = 4
+"""Views whose MoGe-2 maps (GPU memory, ~540 MB each) may wait for the logging thread at once."""
 MATTES_IN_FLIGHT: int = 6
 """Views whose mattes (GPU memory, ~110 MB each) may wait for the logging thread at once."""
 PREVIEWS_IN_FLIGHT: int = 4
@@ -173,6 +175,7 @@ class RunStreamer:
         self._failed: set[str] = set()
         """Layers whose logging failed on the logging thread: they are never registered."""
         self._matte_jobs: list[Future[None]] = []
+        self._prior_jobs: list[Future[None]] = []
         self._skeletons: Path | None = None
         """The run's copy of the conditioning, once logged (the skeletons layer carries the camera ring)."""
         self._body_track: BodyTrack | None = None
@@ -341,8 +344,11 @@ class RunStreamer:
         self._matte_jobs.append(self._submit(MATTES, log_matte, view, mattes, self._fps, gpu=(mattes,)))
 
     def _on_prior_view(self, view: int, depth: Float16[Tensor, "frames h w"], normals: UInt8[Tensor, "frames h w 3"]) -> None:
-        # Each view encodes while MoGe-2 predicts the next (GPU-bound), not at the start of training (host-bound).
-        self._submit(PRIOR, log_prior_view, view, depth, normals, self._fps, gpu=(depth, normals))
+        # Each view encodes while MoGe-2 predicts the next (GPU-bound), not at the start of training (host-bound). MoGe-2
+        # waits once PRIOR_VIEWS_IN_FLIGHT views' maps are queued (GPU memory).
+        while len(self._prior_jobs) >= PRIOR_VIEWS_IN_FLIGHT:
+            self._prior_jobs.pop(0).result()
+        self._prior_jobs.append(self._submit(PRIOR, log_prior_view, view, depth, normals, self._fps, gpu=(depth, normals)))
 
     def _on_train_step(self, step: TrainStep) -> None:
         # Scalars always go; renders and snapshots (GPU memory until logged) are dropped while the backlog is full, so

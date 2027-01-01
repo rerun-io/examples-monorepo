@@ -1,6 +1,8 @@
 """The streamer's phase logic and its layouts (motion, body, diffusion, result, training, person), without a GPU."""
 
 import math
+import time
+import weakref
 from collections.abc import Callable
 from pathlib import Path
 
@@ -394,6 +396,33 @@ def test_each_stage_leaves_its_layer_with_its_properties_and_no_run_directory(tm
     assert {"person", "timing", "run_asog"} <= groups["asog"] and not any("timing" in found for layer, found in groups.items() if layer != "asog")
     timing: set[str] = {name.split(":")[-1] for chunk in layers["asog"] if str(chunk.entity_path) == "/__properties/timing" for name in chunk.to_record_batch().schema.names}
     assert {"motion_s", "views_target_denoise_s", "views_total_s", "person_s", "person_train_s"} <= timing, timing
+
+
+def test_the_prior_maps_waiting_for_the_log_are_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each view's maps hold 0.5 GB of GPU memory until they are logged, and MoGe-2 is faster than the log."""
+    from fdanyone_rerun import stream
+    from fdanyone_rerun.person4d import PersonConfig
+
+    alive: list[weakref.ref[torch.Tensor]] = []
+    most: list[int] = []
+
+    def train_person(*args: object, observer: object, **kwargs: object) -> TrainedPerson:
+        observer.on_stage("prior")  # type: ignore[attr-defined]
+        for view in range(12):
+            depth = torch.ones(5, 64, 32).half()
+            alive.append(weakref.ref(depth))
+            observer.on_prior_view(view, depth, torch.zeros(5, 64, 32, 3, dtype=torch.uint8))  # type: ignore[attr-defined]
+            del depth
+            most.append(sum(ref() is not None for ref in alive))
+        observer.on_stage("train")  # type: ignore[attr-defined]
+        return _summary()
+
+    _fake_run(monkeypatch, lambda *args: None, train_person)
+    monkeypatch.setattr(stream, "log_prior_view", lambda *args: time.sleep(0.05))
+    streamer = _streamer(tmp_path)
+    streamer.person = PersonConfig()
+    streamer.run()
+    assert max(most) <= stream.PRIOR_VIEWS_IN_FLIGHT + 1, most
 
 
 def test_a_layer_whose_logging_fails_is_never_registered(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
