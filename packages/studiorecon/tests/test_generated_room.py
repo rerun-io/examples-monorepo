@@ -16,8 +16,8 @@ from viewnext_rerun.client import read_request
 from viewnext_rerun.records import JobStatus, RenderSummary
 
 from studiorecon import generated_room
-from studiorecon.clip import layer_file, serve_clip
-from studiorecon.contract import GENERATED_ROOM_LAYER
+from studiorecon.clip import serve_clip
+from studiorecon.contract import GENERATED_ROOM_LAYER, layer_file
 from studiorecon.generated_room import GeneratedRoom, build_generated_room, read_generated_room, view_request, write_generated_room
 from studiorecon.view_path import CANVAS_WH, VIEWS, CameraPath, camera_loop
 from studiorecon.view_poses import FittedCameras

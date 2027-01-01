@@ -12,6 +12,7 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 import cv2
 import depth_png
@@ -22,7 +23,7 @@ from einops import repeat
 from jaxtyping import Bool, Float16, Float32, Float64, Int64, UInt8, UInt16
 from monopriors.models.moge_v2 import MoGeV2TorchPredictor
 from monopriors.models.rig_depth import DMapRigConfig, DMapRigDepthPredictor, RigDepthPrediction
-from monopriors.models.rig_depth.undistort import DistortedCamera, UndistortedRigViews, undistort_rig_views
+from monopriors.models.rig_depth.undistort import DistortedCamera
 from numpy import ndarray
 from open4dgs.catalog_clip import MultiViewClip, scale_intrinsics
 from open4dgs.init_cloud import InitCloud
@@ -32,14 +33,16 @@ from open4dgs.trigs_adapter import CheckpointMeta, TrainConfig, TrainedClip, tra
 from posekit.apis.people_masks import MaskOptions
 from posekit.ops.people_masks import dilate_masks
 from simplecv.catalog_layers import atomic_recording
+from simplecv.gpu_memory import free_gpu
+from simplecv.ops.depth import quantize_depth_m_to_mm
 from simplecv.run_record import RunStart, start_run, write_run_record
 from torch import Tensor
 from viewnext_rerun.studio import WATERMARK_BOX
 
-from studiorecon.clip import HALF_PIXEL, clip_frames, layer_file, read_clip, serve_clip
-from studiorecon.contract import GENERATED_ROOM_LAYER, ROOM_LAYER, checkpoint_file
+from studiorecon.clip import HALF_PIXEL, clip_frames, raster_clip, read_clip, serve_clip
+from studiorecon.contract import GENERATED_ROOM_LAYER, ROOM_LAYER, checkpoint_file, layer_file
 from studiorecon.generated_room import GeneratedRoom, find, read_generated_room
-from studiorecon.masks import ClipPeople, read_people_masks
+from studiorecon.masks import MASKS_LAYER, ClipPeople, read_people_masks
 
 POINT_SIZE: float = 0.8
 """Standard deviation of a start point, in steps between a plate's neighbouring points."""
@@ -147,25 +150,17 @@ def room_depth(clip: MultiViewClip, plates: Plates) -> RigDepthPrediction:
     images: UInt8[ndarray, "c h w 3"] = torch.stack(plates.rgb).numpy()
     k_half: Float64[ndarray, "c 3 3"] = clip.K.numpy().astype(np.float64) + HALF_PIXEL
     height, width = images.shape[1:3]
-    views: UndistortedRigViews = undistort_rig_views(images, [DistortedCamera(k, width, height) for k in k_half])
+    cameras: list[DistortedCamera] = [DistortedCamera(k, width, height) for k in k_half]
     predictor = DMapRigDepthPredictor("cuda", DMapRigConfig())
     try:
-        return predictor(views.images, views.rays, views.cam_types, clip.world_T_cam.numpy().astype(np.float64))
+        return predictor.predict_distorted(images, cameras, clip.world_T_cam.numpy().astype(np.float64), map_to_original=False).prediction
     finally:
         predictor.close()
 
 
 def pick_cameras(clip: MultiViewClip, plates: Plates, cameras: Sequence[int]) -> tuple[MultiViewClip, Plates]:
     """Some cameras of a clip with their plates."""
-    part: MultiViewClip = dataclasses.replace(
-        clip,
-        camera_names=tuple(clip.camera_names[c] for c in cameras),
-        frames=tuple(clip.frames[c] for c in cameras),
-        valid=tuple(clip.valid[c] for c in cameras),
-        K=clip.K[list(cameras)],
-        world_T_cam=clip.world_T_cam[list(cameras)],
-    )
-    return part, Plates(rgb=tuple(plates.rgb[c] for c in cameras), seen=tuple(plates.seen[c] for c in cameras))
+    return clip.select_cameras(cameras), Plates(rgb=tuple(plates.rgb[c] for c in cameras), seen=tuple(plates.seen[c] for c in cameras))
 
 
 def lift_plates(
@@ -211,11 +206,6 @@ def lift_plates(
     )
 
 
-def raster_clip(clip: MultiViewClip) -> MultiViewClip:
-    """The clip for the rasterizer, which puts the first pixel centre at 0.5."""
-    return dataclasses.replace(clip, K=clip.K + torch.from_numpy(HALF_PIXEL).float())
-
-
 def train_room(
     clip: MultiViewClip, plates: Plates, cloud: InitCloud, config: RoomConfig, trust: tuple[float, ...] = ()
 ) -> tuple[TrainedClip, ClipPriors]:
@@ -227,7 +217,7 @@ def train_room(
     inputs: int = len(plates.rgb) - len(trust)
     room: MultiViewClip = room_clip(clip, plates)
     priors: ClipPriors = compute_clip_priors(room, room.camera_names[:inputs], MoGeV2TorchPredictor())
-    torch.cuda.empty_cache()
+    free_gpu()
     masks: tuple[Float32[Tensor, "t h w"], ...] = tuple(repeat(seen.float(), "h w -> t h w", t=2) for seen in plates.seen)
     raster: MultiViewClip = raster_clip(room)
     loss = MonoPriorLoss(config.prior.at_steps(config.train.horizon), priors, masks[:inputs], tuple(range(inputs)), raster.K)
@@ -237,7 +227,7 @@ def train_room(
     model: TrainedClip = train_clip(
         raster, masks, cloud, config.train, holdout_names=(), prior=loss, camera_weights=(1.0,) * inputs + trust, camera_shares=shares
     )
-    own: MultiViewClip = pick_cameras(raster, plates, range(inputs))[0]
+    own: MultiViewClip = raster.select_cameras(range(inputs))
     meta: CheckpointMeta = CheckpointMeta.for_clip(own, config.train, model.sh_degree, cloud.keyframe_step, (), render_depth=True)
     params: dict[str, Tensor] = {name: value[:inputs] if name in ("cam_gain", "cam_bias") else value for name, value in model.params.items()}
     return dataclasses.replace(
@@ -247,7 +237,7 @@ def train_room(
     ), priors
 
 
-def plate_entity(camera: str, kind: str) -> str:
+def plate_entity(camera: str, kind: Literal["plate", "seen", "depth", "normals"]) -> str:
     """Where a camera (``rig_01/cam_00``) holds its ``plate``, ``seen`` mask, ``depth`` or ``normals`` of the room."""
     return f"/world/{camera}/pinhole/pred/studiorecon/room/{kind}"
 
@@ -259,7 +249,7 @@ def write_room(path: Path, segment: str, clip: MultiViewClip, plates: Plates, de
             for kind, image in (("plate", rgb), ("normals", normals[0])):
                 png: UInt8[ndarray, " n"] = cv2.imencode(".png", image.numpy()[..., ::-1])[1]
                 recording.log(plate_entity(camera, kind), rr.EncodedImage(contents=png.tobytes(), media_type="image/png"), static=True)
-            millimetres: UInt16[ndarray, "h w"] = (depth.nan_to_num(0.0, 0.0, 0.0) * 1000.0).round().clamp(0, 65535).cpu().numpy().astype(np.uint16)
+            millimetres: UInt16[ndarray, "h w"] = quantize_depth_m_to_mm(depth).cpu().numpy()
             recording.log(
                 plate_entity(camera, "depth"),
                 rr.EncodedDepthImage(blob=depth_png.encode(millimetres), media_type="image/png", meter=1000.0),
@@ -301,6 +291,8 @@ def add_views(clip: MultiViewClip, plates: Plates, views: GeneratedRoom, config:
         K=torch.from_numpy(np.stack([scale_intrinsics(k, (rgb.shape[2], rgb.shape[1]), size_wh) for k in views.asked.K[good]])).float(),
         world_T_cam=torch.from_numpy(views.fitted.world_T_cam[good]).float(),
         frame_indices=clip.frame_indices[:1],
+        stored_sizes=(),  # a generated view has no stored video
+        lenses=(),
     )
     left_out: Bool[ndarray, "n view_h view_w"] = views.people[good] | find(rgb, STICKS)
     x0, y0, x1, y1 = WATERMARK_BOX
@@ -322,6 +314,8 @@ def add_views(clip: MultiViewClip, plates: Plates, views: GeneratedRoom, config:
         valid=clip.valid + loop.valid,
         K=torch.cat([clip.K, loop.K]),
         world_T_cam=torch.cat([clip.world_T_cam, loop.world_T_cam]),
+        stored_sizes=(),
+        lenses=(),
     )
     pictures = Plates(rgb=(*plates.rgb, *(frames[0] for frames in loop.frames)), seen=(*plates.seen, *(inside & ~covered)))
     return joined, pictures, tuple((config.weight_far + (config.weight_near - config.weight_far) * nearness).tolist())
@@ -334,7 +328,7 @@ def build_room(folder: Path, segment: str, config: RoomConfig, seed: int) -> Non
     if config.views is not None:
         config = dataclasses.replace(config, train=dataclasses.replace(config.train, steps=config.views.steps, relocate_start_step=config.views.steps))
     run: RunStart = start_run(config, source=Path(__file__))
-    with serve_clip(folder, ("people_masks",)) as local:
+    with serve_clip(folder, (MASKS_LAYER,)) as local:
         clip: MultiViewClip = read_clip(local, clip_frames(local))
         people: ClipPeople = read_people_masks(local, clip)
     plates: Plates = make_plates(clip, people, config, torch.device("cuda"))

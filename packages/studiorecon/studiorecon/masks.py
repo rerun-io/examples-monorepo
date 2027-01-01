@@ -17,7 +17,10 @@ from simplecv.catalog_layers import LocalSegment
 from simplecv.segmentation_media import decode_segmentation_png
 from torch import Tensor
 
-from studiorecon.clip import CLIP_LAYER, layer_file
+from studiorecon.contract import CLIP_LAYER, layer_file
+
+MASKS_LAYER: str = layer.LAYER
+"""Posekit's ``people_masks`` layer name."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,7 +43,7 @@ def write_people_masks(folder: Path, segment: str, people: int | None) -> None:
     """Track everybody in the clip (posekit's ``people_masks`` layer), with the number of people when it is known."""
     multiview_people.main(
         multiview_people.MultiviewPeopleConfig(
-            output_dir=folder / layer.LAYER,
+            output_dir=folder / MASKS_LAYER,
             rrd=layer_file(folder, CLIP_LAYER, segment),
             tracker=RigTrackerConfig(identity=RigIdentityConfig(people=people)),
         )

@@ -14,8 +14,7 @@ from simplecv.catalog_layers import atomic_recording
 from simplecv.run_record import RunStart, start_run, write_run_record
 from torch import Tensor
 
-from studiorecon.clip import layer_file
-from studiorecon.contract import PEOPLE_LAYER, ROOM_LAYER, SCENE_LAYER, checkpoint_file, splats_entity, window_layer
+from studiorecon.contract import PEOPLE_LAYER, ROOM_LAYER, SCENE_LAYER, checkpoint_file, layer_file, splats_entity, window_layer
 
 
 def join_models(room: TrainedClip, people: TrainedClip) -> TrainedClip:
@@ -44,11 +43,7 @@ def join_models(room: TrainedClip, people: TrainedClip) -> TrainedClip:
 def build_scene(folder: Path, segment: str, window: int, frames: tuple[int, int]) -> None:
     """Write the scene layer of a window from the checkpoints of its room and people; a full scene needs a GPU for the SH palette.
 
-    Args:
-        folder: The scene folder.
-        segment: Its segment.
-        window: Index of the window.
-        frames: ``frame_index`` range of the window, the end excluded: the checkpoints count from 0.
+    ``frames`` is the ``frame_index`` range of the window (end excluded); checkpoints count from 0.
 
     Raises:
         ValueError: If the people were trained on another number of frames.

@@ -9,7 +9,7 @@ Intrinsics in this package have pixel centres at integers (OpenCV, ``open4dgs.ca
 
 import dataclasses
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -37,8 +37,8 @@ from simplecv.catalog_video_reader import CatalogVideoReader, select_decode_devi
 from simplecv.video_encoder import encode_h264
 from torch import Tensor
 
-CLIP_LAYER: str = "clip"
-"""The clip recording's name; it is the base of the layers that the other stages write."""
+from studiorecon.contract import CLIP_LAYER, layer_file
+
 DATASET: str = "studiorecon"
 """Dataset of the private catalog that serves a clip and its layers to a stage."""
 DECODE_CHUNK: int = 16
@@ -46,6 +46,10 @@ DECODE_CHUNK: int = 16
 HALF_PIXEL: Float64[ndarray, "3 3"] = np.array([[0.0, 0.0, 0.5], [0.0, 0.0, 0.5], [0.0, 0.0, 0.0]])
 """Added to an intrinsics matrix with pixel centres at integers, it gives the one with the first centre at 0.5."""
 
+
+def raster_clip(clip: MultiViewClip) -> MultiViewClip:
+    """The clip for the rasterizer, which puts the first pixel centre at 0.5."""
+    return dataclasses.replace(clip, K=clip.K + torch.from_numpy(HALF_PIXEL).float())
 
 
 def rig_focus(world_T_cam: Float64[ndarray, "c 4 4"]) -> Float64[ndarray, "3"]:
@@ -192,17 +196,12 @@ def write_clip(path: Path, source: CameraFrames) -> None:
             )
             log_rig_node(recording, rig, reference=None, num_cameras=1, name=name, kind="exo")
             log_camera_node(recording, rig, cam, camera, name=name, kind="rgb", image_plane_distance=0.3)
-            video: Path = encode_h264(rearrange(frames, "t h w c -> t c h w").to(device), clip.fps, Path(scratch) / f"{rig}.mp4", cpu_threads=4)
+            video: Path = encode_h264(rearrange(frames, "t h w c -> t c h w").to(device), clip.fps, Path(scratch) / f"{rig}_{cam}.mp4", cpu_threads=4)
             log_video_stream(recording, video, schema.video_path(rig, cam), times_ns=source.times_ns, frame_indices=clip.frame_indices.numpy())
 
 
-def layer_file(folder: Path, layer: str, segment: str) -> Path:
-    """Where a scene folder holds one layer of its segment."""
-    return folder / layer / f"{segment}.rrd"
-
-
 @contextmanager
-def serve_clip(folder: Path, layers: tuple[str, ...] = ()) -> Iterator[LocalSegment]:
+def serve_clip(folder: Path, layers: tuple[str, ...] = ()) -> Generator[LocalSegment]:
     """Serve a scene folder's clip and the named layers of it on a private catalog."""
     clips: list[Path] = sorted((folder / CLIP_LAYER).glob("*.rrd"))
     if len(clips) != 1:
@@ -225,10 +224,12 @@ def check_clip(folder: Path, cameras: tuple[str, ...], frames: tuple[int, int], 
     """
     with serve_clip(folder) as local:
         held: tuple[int, int] = clip_frames(local)
-        clip: MultiViewClip = read_clip(local, (held[0], held[0] + 1))
-    if (set(clip.camera_names), held, clip.sizes[0]) != (set(cameras), frames, size_wh):
+        source: ClipSource = ClipSource.open(local.dataset, local.segment, pick_cameras(local.dataset, local.segment, ()))
+    held_cameras: list[str] = [camera.name for camera in source.cameras]
+    held_size: tuple[int, int] = (source.calibrations[0].pinhole.intrinsics.width, source.calibrations[0].pinhole.intrinsics.height)
+    if (set(held_cameras), held, held_size) != (set(cameras), frames, size_wh):
         raise ValueError(
-            f"{folder} holds a clip of {sorted(clip.camera_names)}, frames {held}, size {clip.sizes[0]}, "
+            f"{folder} holds a clip of {sorted(held_cameras)}, frames {held}, size {held_size}, "
             f"not of {sorted(cameras)}, frames {frames}, size {size_wh}: delete the folder or use another one"
         )
 

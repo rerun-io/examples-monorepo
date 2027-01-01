@@ -6,17 +6,20 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-from open4dgs.init_cloud import read_init_cloud
-from open4dgs.prior import ClipPriors, camera_normals, encode_normals
-from open4dgs.properties import rrd_cells
-from open4dgs.trigs_adapter import TrainConfig, TrainedClip, camera_config, untrained_clip
-from rerun.chunk import RrdReader
-from simplecv.run_record import start_run
-from synthetic_scene import COLOURS, RADII, SyntheticScene, synthetic_scene
 
-from studiorecon.clip import HALF_PIXEL, layer_file
-from studiorecon.contract import PRED_ROOT, checkpoint_file
-from studiorecon.people import PeopleConfig, PeopleStart, read_people_layer, start_people, train_people, write_people
+pytest.importorskip("trigs", reason="TRiGS comes from recipes/open4dgs-trigs-src (open4dgs envs)")
+
+from open4dgs.init_cloud import read_init_cloud  # noqa: E402
+from open4dgs.prior import ClipPriors, camera_normals, encode_normals  # noqa: E402
+from open4dgs.properties import rrd_cells  # noqa: E402
+from open4dgs.trigs_adapter import TrainConfig, TrainedClip, camera_config, untrained_clip  # noqa: E402
+from rerun.chunk import RrdReader  # noqa: E402
+from simplecv.run_record import start_run  # noqa: E402
+from synthetic_scene import COLOURS, RADII, SyntheticScene, synthetic_scene  # noqa: E402
+
+from studiorecon.clip import raster_clip  # noqa: E402
+from studiorecon.contract import PRED_ROOT, checkpoint_file, layer_file  # noqa: E402
+from studiorecon.people import PeopleConfig, PeopleStart, read_people_layer, start_people, train_people, write_people  # noqa: E402
 
 CPU = torch.device("cpu")
 CONFIG = PeopleConfig(keyframe_step=2, points_per_view=500)
@@ -105,8 +108,8 @@ def test_the_trained_people_hold_in_a_camera_between_the_inputs() -> None:
     config = dataclasses.replace(CONFIG, train=TrainConfig(steps=800))
     begin = start_people("take", scene.clip, scene.people, scene.joints, priors, config, torch.device("cuda"))
     model = train_people(scene.clip, scene.people, begin, priors, config)
-    k_half = between.clip.K + torch.from_numpy(HALF_PIXEL).float()
-    cameras = camera_config(between.clip.world_T_cam, k_half, between.clip.sizes, torch.device("cuda"))
+    raster = raster_clip(between.clip)
+    cameras = camera_config(raster.world_T_cam, raster.K, raster.sizes, torch.device("cuda"))
     for camera in range(4):
         rgb, alpha = model.render(cameras, camera, 5)
         truth = between.people.mask(camera)[5]

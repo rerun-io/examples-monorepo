@@ -8,6 +8,8 @@ from jaxtyping import Float32, Int64
 from numpy import ndarray
 from serde import serde
 
+CLIP_LAYER: str = "clip"
+"""The clip recording's name; it is the base of the layers that the other stages write."""
 JOINTS_LAYER: str = "joints"
 """Triangulated COCO-133 joints per person."""
 ROOM_LAYER: str = "room"
@@ -20,6 +22,8 @@ SCENE_LAYER: str = "scene"
 """Room and people as one animated splat clip, one layer per window."""
 PRED_ROOT: str = "/world/pred/studiorecon"
 """Root of the package's 3D entities."""
+WINDOW: int = 0
+"""A scene has one window of people so far."""
 
 Method: TypeAlias = Literal["ours", "ours_clean_room", "nearest_camera", "mean_colour"]
 """Who made the scored picture: this pipeline, the same with its people drawn over the cleaned picture of the room
@@ -36,6 +40,11 @@ def window_layer(layer: str, window: int) -> str:
 def splats_entity(window: int) -> str:
     """The one entity that holds room and people of a window: a viewer sorts only the splats of one entity."""
     return f"{PRED_ROOT}/window_{window:03d}/splats"
+
+
+def layer_file(folder: Path, layer: str, segment: str) -> Path:
+    """Where a scene folder holds one layer of its segment."""
+    return folder / layer / f"{segment}.rrd"
 
 
 def checkpoint_file(folder: Path, layer: str, segment: str) -> Path:

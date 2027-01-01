@@ -40,15 +40,7 @@ def test_the_fit_finds_the_true_cameras_and_leaves_an_empty_view_alone() -> None
     ignored = np.stack([scene.people.mask(4 + view)[7].numpy() for view in range(VIEWS)])
     rgb[5] = 128
     real = [torch.from_numpy(wallpaper(scene, camera, 0))[None] for camera in range(4)]
-    clip = dataclasses.replace(
-        everything,
-        camera_names=everything.camera_names[:4],
-        frames=tuple(real),
-        valid=everything.valid[:4],
-        K=everything.K[:4],
-        world_T_cam=everything.world_T_cam[:4],
-        frame_indices=everything.frame_indices[:1],
-    )
+    clip = dataclasses.replace(everything.select_cameras(range(4)), frames=tuple(real), frame_indices=everything.frame_indices[:1])
     people = np.stack([scene.people.mask(camera)[0].numpy() for camera in range(4)])
 
     # The drift of the generator: a turn and a move that change slowly along the ring.

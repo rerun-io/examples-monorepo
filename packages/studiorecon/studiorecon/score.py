@@ -35,10 +35,9 @@ from simplecv.catalog_layers import LocalSegment
 from torch import Tensor
 from torchvision.models.optical_flow import Raft_Large_Weights, raft_large
 
-from studiorecon.clip import CLIP_LAYER, CameraFrames, Scene, check_clip, layer_file, read_cameras, rig_focus, serve_clip, write_clip
-from studiorecon.contract import Method, Region, Report, Score
-from studiorecon.masks import ClipPeople, read_people_masks, write_people_masks
-from studiorecon.room import raster_clip
+from studiorecon.clip import CameraFrames, Scene, check_clip, raster_clip, read_cameras, rig_focus, serve_clip, write_clip
+from studiorecon.contract import CLIP_LAYER, Method, Region, Report, Score, layer_file
+from studiorecon.masks import MASKS_LAYER, ClipPeople, read_people_masks, write_people_masks
 
 FLOW_BATCH: int = 4
 """Frame pairs per call of the flow network."""
@@ -92,9 +91,9 @@ def read_truth(scene: Scene, held_out: tuple[str, ...], folder: Path) -> Truth:
         check_clip(folder, held_out + scene.cameras, scene.window, source.clip.sizes[0])
     else:
         write_clip(layer_file(folder, CLIP_LAYER, source.segment), source)
-    if not layer_file(folder, layer.LAYER, source.segment).exists():
+    if not layer_file(folder, MASKS_LAYER, source.segment).exists():
         write_people_masks(folder, source.segment, scene.people)
-    with serve_clip(folder, (layer.LAYER,)) as local:
+    with serve_clip(folder, (MASKS_LAYER,)) as local:
         everybody: ClipPeople = read_people_masks(local, source.clip)  # not the clip read back: a catalog sorts its cameras by name
         places: dict[int, Float64[ndarray, "3"]] = mean_positions(local)
 
@@ -261,7 +260,7 @@ def score_scene(
     ours: tuple[Method, ...] = () if models is None else ("ours",) if clean_room is None else ("ours", "ours_clean_room")
     methods: tuple[Method, ...] = (*ours, "nearest_camera", "mean_colour")
     inputs: range = range(truth.held_out, len(clip.camera_names))
-    flat: Float32[Tensor, "t 3"] = torch.stack([(clip.frames[c].double().sum(dim=(1, 2)) / clip.valid[c].sum() / 255.0).float() for c in inputs]).mean(dim=0)
+    flat: Float32[Tensor, "t 3"] = torch.stack([(clip.frames[c].sum(dim=(1, 2), dtype=torch.float64) / clip.valid[c].sum() / 255.0).float() for c in inputs]).mean(dim=0)
     angles: Float64[ndarray, "c c"] = angles_around(clip.world_T_cam, truth.centre)
     width, height = clip.sizes[0]
     left, top = round(width * (1.0 - field_of_view[0]) / 2), round(height * (1.0 - field_of_view[1]) / 2)
@@ -276,11 +275,14 @@ def score_scene(
         if models is not None and clean_room is not None:
             room = clean_room(name, clip.K[camera], clip.world_T_cam[camera]).to(device).float() / 255.0
 
-        def pictures(frame: int, camera: int = camera, nearest: int = nearest, room: Float32[Tensor, "h w 3"] | None = room) -> Float32[Tensor, "methods h w 3"]:
+        # The people alone in every frame: they go over the clean room, and their opacity is the drawn mask.
+        figures: list[tuple[Tensor, Tensor]] = [] if models is None else [models[1].render(cameras, camera, frame) for frame in range(frames)]
+
+        def pictures(frame: int, camera: int = camera, nearest: int = nearest, room: Tensor | None = room, figures: list[tuple[Tensor, Tensor]] = figures) -> Float32[Tensor, "methods h w 3"]:
             near: Float32[Tensor, "h w 3"] = clip.frames[nearest][frame].to(device).float() / 255.0
             drawn: list[Tensor] = [] if models is None else [models[0].render(cameras, camera, frame)[0]]
-            if models is not None and room is not None:
-                rgb, opacity = models[1].render(cameras, camera, frame)
+            if room is not None:
+                rgb, opacity = figures[frame]
                 drawn.append(rgb + (1.0 - opacity) * room)
             return torch.stack([*drawn, near, flat[frame].to(device).expand_as(near)])
 
@@ -295,7 +297,7 @@ def score_scene(
         )
         overlap: float | None = None
         if models is not None:
-            alpha: Tensor = torch.stack([models[1].render(cameras, camera, frame)[1][..., 0].cpu() for frame in range(frames)])
+            alpha: Tensor = torch.stack([opacity[..., 0].cpu() for _, opacity in figures])
             overlap = mask_overlap((alpha > MASK_THRESHOLD)[seen], people[seen], (truth.people.mask(camera) & ~people)[seen])
             middle: int = frames // 2
             drawn: UInt8[Tensor, "ours h w 3"] = (pictures(middle)[: len(ours)] * 255.0).round().to(torch.uint8).cpu()

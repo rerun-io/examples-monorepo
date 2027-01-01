@@ -16,7 +16,8 @@ def room_model(scene: SyntheticScene, *, sh_degree: int = 1, points_per_camera: 
     """Static Gaussians on the walls that the cameras see."""
     from open4dgs.trigs_adapter import TrainConfig, untrained_clip
 
-    from studiorecon.room import Plates, RoomConfig, lift_plates, raster_clip, room_clip
+    from studiorecon.clip import raster_clip
+    from studiorecon.room import Plates, RoomConfig, lift_plates, room_clip
 
     plates = Plates(rgb=tuple(torch.from_numpy(scene.empty_rgb)), seen=scene.clip.valid)
     cloud = lift_plates(scene.clip, plates, torch.from_numpy(scene.empty_depth_m), RoomConfig(points_per_camera=points_per_camera), seed=0)
@@ -59,7 +60,7 @@ def people_model(scene: SyntheticScene, *, sh_degree: int = 3) -> "TrainedClip":
     """The points of ``people_cloud`` as Gaussians."""
     from open4dgs.trigs_adapter import TrainConfig, untrained_clip
 
-    from studiorecon.room import raster_clip
+    from studiorecon.clip import raster_clip
 
     cloud = people_cloud(scene)
     model = untrained_clip(raster_clip(scene.clip), cloud, TrainConfig(sh_degree=sh_degree), (), torch.device("cpu"))
@@ -73,8 +74,7 @@ def write_models(folder: Path, segment: str, scene: SyntheticScene) -> None:
     from open4dgs.prior import ClipPriors
     from simplecv.run_record import start_run
 
-    from studiorecon.clip import layer_file
-    from studiorecon.contract import ROOM_LAYER, checkpoint_file
+    from studiorecon.contract import ROOM_LAYER, checkpoint_file, layer_file
     from studiorecon.people import PeopleStart, write_people
     from studiorecon.room import Plates, write_room
 

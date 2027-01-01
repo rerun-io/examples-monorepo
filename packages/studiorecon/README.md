@@ -43,18 +43,8 @@ Four cameras leave most of a room unseen from other places, so ViewNeXt (`packag
 **Memory:** ViewNeXt needs about 110 GB of RAM while it loads and about 8 GB of GPU memory; it takes about 8 minutes for a scene, most of
 it to load. The first run downloads its weights (`VIEWNEXT_MODELS`). `--no-generated-room` trains the room on the plates alone.
 
-On an earlier loop of 145 views on Sword, median shift against the input picture of the same camera, 1280x720 pixels:
-
-| View, input camera | asked | fitted without that picture | fitted | best pose for this view |
-| --- | --- | --- | --- | --- |
-| 0, rig_08 | 0.5 | 4.1 | 0.2 | 0.2 |
-| 46, rig_01 | 4.2 | 2.5 | 1.4 | 1.2 |
-| 81, rig_06 | 3.9 | 2.0 | 1.3 | 0.8 |
-| 88, rig_09 | 7.7 | 2.6 | 2.2 | 2.1 |
-| 144, rig_08 | 6.7 | 3.5 | 2.9 | 2.4 |
-
-The last column is the part that no camera can repair: there the generator invented another room. A fit needs input pictures
-along the loop; without one within about 100 degrees it may be worse than the asked camera (view 0).
+On an earlier loop on Sword, at the input cameras, the asked cameras were up to 8 px off and the fitted ones up to 3 px; 2 to 4 px when
+the input picture itself was left out of the fit. Without an input picture within about 100 degrees a fit may be worse than the asked camera.
 
 ## Models and the command
 

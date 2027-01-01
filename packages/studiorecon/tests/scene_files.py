@@ -19,7 +19,8 @@ def write_scene_folder(folder: Path, scene: SyntheticScene, doubtful: tuple[int,
     from simplecv.run_record import start_run, write_run_record
     from simplecv.segmentation_media import encode_segmentation_png
 
-    from studiorecon.clip import CLIP_LAYER, CameraFrames, layer_file, write_clip
+    from studiorecon.clip import CameraFrames, write_clip
+    from studiorecon.contract import CLIP_LAYER, layer_file
 
     clip = scene.clip
     frames = clip.frame_indices.numpy()

@@ -8,6 +8,7 @@ ViewNeXt runs as one process in its own environment and leaves its answer in the
 again, whatever loop it was asked for, when it was made from the same input cameras and caption.
 """
 
+import os
 import subprocess
 from dataclasses import dataclass
 from io import BytesIO
@@ -24,9 +25,9 @@ from open4dgs.catalog_clip import MultiViewClip, scale_intrinsics
 from open4dgs.selfcap_clip import rigid_from_columns
 from PIL import Image
 from posekit.apis.people_masks import PEOPLE_MASK_ANNOTATION, MaskOptions, PeopleMasker
-from posekit.multiview_people.layer import LAYER as PEOPLE_MASKS_LAYER
 from serde.json import from_json
 from simplecv.catalog_layers import LocalSegment, atomic_recording
+from simplecv.process_utils import child_environment
 from simplecv.run_record import RunStart, start_run, write_run_record
 from simplecv.segmentation_media import decode_segmentation_png, encode_segmentation_png, log_encoded_segmentation_images
 from simplecv.video_io import open_decoder
@@ -34,9 +35,9 @@ from viewnext_rerun.client import read_request, save_request
 from viewnext_rerun.records import CameraInput, CamerasPayload, CameraTargets, RenderSummary, TargetPath
 from viewnext_rerun.studio import FPS, WATERMARK_BOX, StudioRequest
 
-from studiorecon.clip import HALF_PIXEL, clip_frames, layer_file, read_clip, serve_clip
-from studiorecon.contract import GENERATED_ROOM_LAYER, PRED_ROOT
-from studiorecon.masks import read_people_masks
+from studiorecon.clip import HALF_PIXEL, clip_frames, read_clip, serve_clip
+from studiorecon.contract import GENERATED_ROOM_LAYER, PRED_ROOT, layer_file
+from studiorecon.masks import MASKS_LAYER, read_people_masks
 from studiorecon.view_path import CANVAS_WH, CameraPath, camera_loop
 from studiorecon.view_poses import FittedCameras, fit_cameras
 
@@ -103,7 +104,7 @@ def render_views(request: Path, caption: str, seed: int) -> None:
     """
     pixi: list[str] = ["pixi", "run", "--manifest-path", str(REPOSITORY / "pixi.toml"), "-e", "viewnext-rerun", "--frozen"]
     task: list[str] = ["viewnext-oneshot", str(request.resolve()), "--prompt", caption, "--mode", "video", "--resolution", "768p", "--seed", str(seed)]
-    subprocess.run([*pixi, *task], check=True)
+    subprocess.run([*pixi, *task], env=child_environment(os.environ), check=True)
 
 
 def read_views(answer: Path, clip: MultiViewClip, caption: str) -> tuple[UInt8[ndarray, "n h w 3"], CameraPath]:
@@ -144,7 +145,7 @@ def build_generated_room(folder: Path, segment: str, stands: Float64[ndarray, "m
         seed: Seed of the generator.
     """
     run: RunStart = start_run({"caption": caption, "seed": seed}, source=Path(__file__))
-    with serve_clip(folder, (PEOPLE_MASKS_LAYER,)) as local:
+    with serve_clip(folder, (MASKS_LAYER,)) as local:
         first: int = clip_frames(local)[0]
         clip: MultiViewClip = read_clip(local, (first, first + 1))
         people_in_clip: Bool[ndarray, "c clip_h clip_w"] = np.concatenate([ids.numpy() > 0 for ids in read_people_masks(local, clip).ids])

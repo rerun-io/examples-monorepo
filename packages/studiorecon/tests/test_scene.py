@@ -8,10 +8,13 @@ import torch
 from synthetic_models import people_model, room_model
 from synthetic_scene import synthetic_scene
 
+pytest.importorskip("trigs", reason="TRiGS comes from recipes/open4dgs-trigs-src (open4dgs envs)")
+
+from studiorecon.contract import checkpoint_file, layer_file, splats_entity  # noqa: E402
+from studiorecon.scene import build_scene, join_models  # noqa: E402
+
 
 def test_the_room_holds_still_through_the_window_and_the_people_move_as_before() -> None:
-    from studiorecon.scene import join_models
-
     scene = synthetic_scene(frames=8)
     room, people = room_model(scene), people_model(scene)
     joined = join_models(room, people)
@@ -27,8 +30,6 @@ def test_the_room_holds_still_through_the_window_and_the_people_move_as_before()
 
 
 def test_a_lower_sh_degree_is_padded_with_zeros() -> None:
-    from studiorecon.scene import join_models
-
     scene = synthetic_scene(frames=4)
     room, people = room_model(scene, sh_degree=1), people_model(scene, sh_degree=3)
     room.params["shN"][:] = 0.1
@@ -43,10 +44,6 @@ def test_a_lower_sh_degree_is_padded_with_zeros() -> None:
 def test_the_layer_plays_the_people_at_the_frames_of_the_window(tmp_path: Path) -> None:
     from gsplat_rust_renderer.asog_decode import decode, evaluate, parse_asog
     from rerun.chunk import RrdReader
-
-    from studiorecon.clip import layer_file
-    from studiorecon.contract import checkpoint_file, splats_entity
-    from studiorecon.scene import build_scene
 
     scene = synthetic_scene(frames=8)
     room_model(scene).save(checkpoint_file(tmp_path, "room", "take"))
@@ -74,9 +71,6 @@ def test_the_layer_plays_the_people_at_the_frames_of_the_window(tmp_path: Path) 
 
 
 def test_people_of_another_number_of_frames_are_refused(tmp_path: Path) -> None:
-    from studiorecon.contract import checkpoint_file
-    from studiorecon.scene import build_scene
-
     people_model(synthetic_scene(frames=8)).save(checkpoint_file(tmp_path, "people_w000", "take"))
     with pytest.raises(ValueError, match="8 frames"):
         build_scene(tmp_path, "take", 0, (1, 10))
@@ -87,8 +81,6 @@ def test_a_render_shows_the_room_behind_the_people() -> None:
     if not torch.cuda.is_available():
         pytest.skip("needs a CUDA GPU")
     from open4dgs.trigs_adapter import TrainedClip
-
-    from studiorecon.scene import join_models
 
     scene = synthetic_scene(frames=8, size=(320, 240))
     room, people = (TrainedClip.from_params(dict(m.params), m.meta, torch.device("cuda")) for m in (room_model(scene), people_model(scene)))

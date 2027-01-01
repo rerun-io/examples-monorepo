@@ -1,6 +1,5 @@
 """The clean-up: what ArtiFixer is told about the cameras, and which picture comes back where."""
 
-import dataclasses
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -13,6 +12,9 @@ if TYPE_CHECKING:
     from open4dgs.catalog_clip import MultiViewClip
 
 pytest.importorskip("trigs", reason="TRiGS comes from recipes/open4dgs-trigs-src (open4dgs envs)")
+
+from studiorecon import clean_up  # noqa: E402
+from studiorecon.clean_up import camera_conditions, path_to_camera  # noqa: E402
 
 
 def poses_at(*places: tuple[float, float, float]) -> torch.Tensor:
@@ -27,8 +29,6 @@ def lens(focal: float) -> torch.Tensor:
 
 
 def test_cameras_become_opengl_centimetres_relative_to_the_first_view() -> None:
-    from studiorecon.clean_up import camera_conditions
-
     # Five views one metre apart to the right, all in front of a reference that stands 1 m further back.
     path = poses_at((5, 0, 0), (6, 0, 0), (7, 0, 0), (8, 0, 0), (9, 0, 0))
     cameras = camera_conditions(lens(16.0).repeat(5, 1, 1), path, lens(32.0)[None], poses_at((5, 0, -1)), (32, 16))
@@ -44,8 +44,6 @@ def test_cameras_become_opengl_centimetres_relative_to_the_first_view() -> None:
 
 
 def test_a_turn_to_the_right_is_a_negative_turn_about_opengls_up() -> None:
-    from studiorecon.clean_up import camera_conditions
-
     turned = torch.eye(4)
     turned[:3, :3] = torch.tensor([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]])  # looks along the world's +x
     poses = torch.stack([torch.eye(4), *[turned] * 4])
@@ -73,8 +71,6 @@ class EchoPipeline:
 
 @pytest.mark.parametrize(("views", "padded"), [(1, 25), (25, 25), (26, 53)])
 def test_the_pictures_come_back_in_order_and_references_stay_references(monkeypatch: pytest.MonkeyPatch, views: int, padded: int) -> None:
-    from studiorecon import clean_up
-
     pipeline = EchoPipeline()
     monkeypatch.setattr(clean_up, "load_pipeline", lambda: pipeline)
     monkeypatch.setattr(clean_up, "encode_caption", lambda caption: torch.zeros(512, 4096, dtype=torch.bfloat16))
@@ -97,8 +93,6 @@ def test_the_pictures_come_back_in_order_and_references_stay_references(monkeypa
 
 
 def test_the_path_to_a_camera_is_straight_and_slow_at_both_ends() -> None:
-    from studiorecon.clean_up import path_to_camera
-
     ends = poses_at((0, 0, 0), (4, 0, 0))
     ends[1, :3, :3] = torch.tensor([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]])
     lenses, poses = path_to_camera(torch.stack([lens(16.0), lens(32.0)]), ends)
@@ -111,9 +105,11 @@ def test_the_path_to_a_camera_is_straight_and_slow_at_both_ends() -> None:
 
 
 @pytest.mark.integration
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="gsplat and ArtiFixer run on CUDA only")
 def test_artifixer_keeps_the_synthetic_room() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("gsplat and ArtiFixer run on CUDA only")
     from huggingface_hub import try_to_load_from_cache
+    from open4dgs.evaluate import psnr
     from open4dgs.trigs_adapter import TrainedClip
 
     from studiorecon.clean_up import ARTIFIXER, TEXT_ENCODER, WAN, clean_view
@@ -127,9 +123,7 @@ def test_artifixer_keeps_the_synthetic_room() -> None:
     scene = synthetic_scene(size=(640, 352), extra=(0.3,))
     plates = Plates(rgb=tuple(torch.from_numpy(scene.empty_rgb)), seen=scene.clip.valid)
     whole = room_clip(scene.clip, plates)
-    inputs = dataclasses.replace(whole, frames=whole.frames[:4], camera_names=whole.camera_names[:4], valid=whole.valid[:4], K=whole.K[:4], world_T_cam=whole.world_T_cam[:4])
     model = room_model(scene, points_per_camera=40_000)
     room = TrainedClip.from_params(dict(model.params), model.meta, torch.device("cuda"))
-    picture = clean_view(room, whole.K[4], whole.world_T_cam[4], inputs, "An empty room with checkered walls.")
-    error = (picture.float() - torch.from_numpy(scene.empty_rgb[4]).float()) / 255.0
-    assert -10 * float(torch.log10((error**2).mean())) > 18.0
+    picture = clean_view(room, whole.K[4], whole.world_T_cam[4], whole.select_cameras(range(4)), "An empty room with checkered walls.")
+    assert psnr(picture.float() / 255.0, torch.from_numpy(scene.empty_rgb[4]).float() / 255.0) > 18.0
