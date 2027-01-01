@@ -32,6 +32,7 @@ from jaxtyping import Float32, Float64
 from numpy import ndarray
 from serde import serde
 from serde.json import from_json, to_json
+from simplecv.catalog_layers import atomic_write
 from torch import Tensor, nn
 from trigs.core import losses as trigs_losses
 from trigs.core.camera import CameraConfig
@@ -451,17 +452,17 @@ class TrainedClip:
     def save(self, path: Path) -> None:
         """Checkpoint (.pt): the parameters on the CPU and ``meta`` as JSON (plus its fps, frames and SH degree as plain
         values, which checkpoints had before ``meta``)."""
-        path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(
-            {
-                "params": {name: value.detach().cpu() for name, value in self.params.items()},
-                "meta": to_json(self.meta),
-                "sh_degree": self.sh_degree,
-                "fps": self.fps,
-                "num_frames": self.num_frames,
-            },
-            path,
-        )
+        with atomic_write(path) as partial:
+            torch.save(
+                {
+                    "params": {name: value.detach().cpu() for name, value in self.params.items()},
+                    "meta": to_json(self.meta),
+                    "sh_degree": self.sh_degree,
+                    "fps": self.fps,
+                    "num_frames": self.num_frames,
+                },
+                partial,
+            )
 
 
 def frozen_parameters(params: Mapping[str, Tensor], device: torch.device) -> nn.ParameterDict:

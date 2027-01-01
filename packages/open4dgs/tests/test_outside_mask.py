@@ -17,46 +17,16 @@ def _train(outside_mask: str, outside_colour: int) -> tuple[torch.Tensor, list[t
     """A wall of one colour 2 m in front of a camera; the mask is the left half. The right half shows ``outside_colour``, but
     for the ``SSIM_REACH`` pixels beside the mask: an SSIM window that touches the mask still reads those.
     Returns the trained picture and the colour loss of every step."""
-    import numpy as np
+    from wall_helpers import wall_clip, wall_plane
 
-    from open4dgs.catalog_clip import MultiViewClip
-    from open4dgs.init_cloud import InitCloud
     from open4dgs.trigs_adapter import TrainConfig, train_clip
 
     image = torch.tensor(WALL, dtype=torch.uint8).expand(2, SIDE, SIDE, 3).clone()
     image[:, :, SIDE // 2 + SSIM_REACH :] = outside_colour
     mask = torch.zeros(2, SIDE, SIDE)
     mask[:, :, : SIDE // 2] = 1.0
-    clip = MultiViewClip(
-        camera_names=("rig_00/cam_00",),
-        frames=(image,),
-        valid=(torch.ones(SIDE, SIDE, dtype=torch.bool),),
-        K=torch.tensor([[[64.0, 0.0, 32.0], [0.0, 64.0, 32.0], [0.0, 0.0, 1.0]]]),
-        world_T_cam=torch.eye(4)[None],
-        fps=30.0,
-        frame_indices=torch.arange(2),
-        people=None,
-    )
-    x, y = np.meshgrid(np.linspace(-1.0, 1.0, 80, dtype=np.float32), np.linspace(-1.0, 1.0, 80, dtype=np.float32))
-    n: int = x.size
-    cloud = InitCloud(
-        positions=np.stack([x.ravel(), y.ravel(), np.full(n, 2.0, np.float32)], axis=-1),
-        velocities=np.zeros((n, 3), np.float32),
-        colors=np.full((n, 3), 0.7, np.float32),
-        times=np.zeros((n, 1), np.float32),
-        frames=np.zeros(n, np.int32),
-        frame_start=0,
-        frame_end=1,
-        keyframe_step=1,
-        fps=30.0,
-        source_frame_start=0,
-        dataset="",
-        segment_id="",
-        method="wall",
-        scales=np.full((n, 1), 0.03, np.float32),
-        is_static=np.ones(n, bool),
-        dynamic_allowed=np.zeros(n, bool),
-    )
+    clip = wall_clip([image])
+    cloud = wall_plane(1.0, 80, scale=0.03, color=0.7)
     config = TrainConfig(
         steps=600,
         cameras_per_step=1,

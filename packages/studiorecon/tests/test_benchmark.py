@@ -7,12 +7,15 @@ import pytest
 
 pytest.importorskip("trigs", reason="TRiGS comes from recipes/open4dgs-trigs-src (open4dgs envs)")
 
+from studiorecon.apis.benchmark import table  # noqa: E402
+from studiorecon.benchmark_file import read_benchmark, read_scene  # noqa: E402
+from studiorecon.clip import Scene  # noqa: E402
+from studiorecon.contract import Report, Score  # noqa: E402
+
 BENCHMARKS: Path = Path(__file__).parents[1] / "benchmarks"
 
 
 def test_the_benchmark_files_hold_out_what_they_say() -> None:
-    from studiorecon.benchmark_file import read_benchmark
-
     harmony, form_hoi = (read_benchmark(BENCHMARKS / f"{name}.toml", Path("data")).scenes for name in ("public", "form_hoi"))
     assert [scene.name for scene in harmony] == ["sword", "karate", "grappling"]
     for scene in harmony + form_hoi:
@@ -27,16 +30,12 @@ def test_the_benchmark_files_hold_out_what_they_say() -> None:
 
 
 def test_an_unknown_field_names_the_file(tmp_path: Path) -> None:
-    from studiorecon.benchmark_file import read_benchmark
-
     (tmp_path / "bad.toml").write_text((BENCHMARKS / "public.toml").read_text() + 'heldout = ["rig_02/cam_00"]\n')
     with pytest.raises(ValueError, match="bad.toml"):
         read_benchmark(tmp_path / "bad.toml", tmp_path)
 
 
 def test_a_field_of_view_wider_than_ours_is_refused(tmp_path: Path) -> None:
-    from studiorecon.benchmark_file import read_benchmark
-
     (tmp_path / "wide.toml").write_text((BENCHMARKS / "public.toml").read_text().replace("0.882", "1.1"))
     with pytest.raises(ValueError, match="field of view"):
         read_benchmark(tmp_path / "wide.toml", tmp_path)
@@ -44,17 +43,12 @@ def test_a_field_of_view_wider_than_ours_is_refused(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("hidden", ["rig_11/cam_00", "rig_03/cam_00"])
 def test_a_scene_file_that_gives_a_hidden_camera_to_the_stages_is_refused(tmp_path: Path, hidden: str) -> None:
-    from studiorecon.benchmark_file import read_scene
-
     (tmp_path / "leak.toml").write_text((BENCHMARKS / "public.toml").read_text().replace('"rig_09/cam_00"]', f'"rig_09/cam_00", "{hidden}"]', 1))
     with pytest.raises(ValueError, match=f"{hidden}.* are held out and input cameras"):
         read_scene(tmp_path / "leak.toml", tmp_path, "sword")
 
 
 def test_a_stage_gets_a_scene_by_name_without_its_held_out_cameras() -> None:
-    from studiorecon.benchmark_file import read_scene
-    from studiorecon.clip import Scene
-
     scene, seed = read_scene(BENCHMARKS / "public.toml", Path("data"), "karate")
     assert type(scene) is Scene and "rig_05" not in repr(scene) and seed == 0
     assert "rig_14" not in repr(scene) and "authors" not in repr(scene)
@@ -66,10 +60,6 @@ def test_a_stage_gets_a_scene_by_name_without_its_held_out_cameras() -> None:
 
 
 def test_the_table_averages_the_turns_of_a_rig_and_marks_the_papers_numbers() -> None:
-    from studiorecon.apis.benchmark import table
-    from studiorecon.clip import Scene
-    from studiorecon.contract import Report, Score
-
     def report(scene: str, psnr: float) -> Report:
         score = Score("rig_00/cam_00", "mean_colour", "full", psnr, 0.5, 0.25, 121, None, 0.0, "rig_01/cam_00", 2 * psnr, 1.0)
         return Report(scene, "abc", 0, 121, (960, 540), (0, 2), {1: "no start points"}, {"room": 29.4}, (score,))
@@ -87,10 +77,6 @@ def test_the_table_averages_the_turns_of_a_rig_and_marks_the_papers_numbers() ->
 
 
 def test_the_authors_camera_has_rows_of_its_own_and_changes_no_other_row() -> None:
-    from studiorecon.apis.benchmark import table
-    from studiorecon.clip import Scene
-    from studiorecon.contract import Report, Score
-
     def score(camera: str, psnr: float) -> Score:
         return Score(camera, "ours", "full", psnr, 0.5, 0.25, 121, None, 0.0, "rig_01/cam_00", psnr, 1.0)
 

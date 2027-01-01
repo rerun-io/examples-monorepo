@@ -24,14 +24,14 @@ from open4dgs.trigs_adapter import TrainConfig, TrainedClip, train_clip
 from rerun import AnyValues
 from rerun.chunk import RrdReader
 from simplecv.catalog_layers import atomic_recording
+from simplecv.gpu_memory import free_gpu
 from simplecv.run_record import RunStart, start_run, write_run_record
 from torch import Tensor
 
-from studiorecon.clip import DATASET, layer_file, read_clip, serve_clip
-from studiorecon.contract import JOINTS_LAYER, PEOPLE_LAYER, PRED_ROOT, Joints, checkpoint_file, window_layer
+from studiorecon.clip import DATASET, raster_clip, read_clip, serve_clip
+from studiorecon.contract import JOINTS_LAYER, PEOPLE_LAYER, PRED_ROOT, Joints, checkpoint_file, layer_file, window_layer
 from studiorecon.joints import read_joints
-from studiorecon.masks import ClipPeople, read_people_masks
-from studiorecon.room import raster_clip
+from studiorecon.masks import MASKS_LAYER, ClipPeople, read_people_masks
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,11 +155,11 @@ def build_people(folder: Path, segment: str, window: int, frames: tuple[int, int
     """Reconstruct the people of one window of a scene folder."""
     config = dataclasses.replace(config, train=dataclasses.replace(config.train, seed=seed))
     run: RunStart = start_run(config, source=Path(__file__))
-    with serve_clip(folder, ("people_masks", JOINTS_LAYER)) as local:
+    with serve_clip(folder, (MASKS_LAYER, JOINTS_LAYER)) as local:
         clip: MultiViewClip = read_clip(local, frames)
         people: ClipPeople = read_people_masks(local, clip)
         joints: Joints = read_joints(local, clip)
     priors: ClipPriors = compute_clip_priors(clip, clip.camera_names, MoGeV2TorchPredictor())
-    torch.cuda.empty_cache()
+    free_gpu()
     start: PeopleStart = start_people(segment, clip, people, joints, priors, config, torch.device("cuda"))
     write_people(folder, segment, window, start, train_people(clip, people, start, priors, config), run)

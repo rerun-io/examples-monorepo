@@ -11,28 +11,34 @@ import torch
 from open4dgs.catalog_clip import MultiViewClip
 from open4dgs.properties import rrd_cells
 from open4dgs.trigs_adapter import CheckpointMeta, TrainedClip
-from posekit.multiview_people.layer import LAYER as MASKS_LAYER
 from rerun.chunk import RrdReader
+from simplecv.gpu_memory import free_gpu
 
 from studiorecon.benchmark_file import read_scene
-from studiorecon.clip import CLIP_LAYER, HALF_PIXEL, Scene, camera_positions, check_clip, layer_file, read_cameras, serve_clip, write_clip
+from studiorecon.clip import HALF_PIXEL, Scene, camera_positions, check_clip, read_cameras, serve_clip, write_clip
 from studiorecon.contract import (
+    CLIP_LAYER,
     GENERATED_ROOM_LAYER,
     JOINTS_LAYER,
     PEOPLE_LAYER,
     REFINED_ROOM_LAYER,
     ROOM_LAYER,
     SCENE_LAYER,
+    WINDOW,
     checkpoint_file,
+    layer_file,
     window_layer,
 )
-from studiorecon.masks import read_people, write_people_masks
+from studiorecon.generated_room import build_generated_room
+from studiorecon.joints import write_joints
+from studiorecon.masks import MASKS_LAYER, read_people, write_people_masks
+from studiorecon.people import PeopleConfig, build_people, read_people_layer
+from studiorecon.room import RoomConfig, ViewsConfig, build_room, refine_room
+from studiorecon.scene import build_scene
 from studiorecon.view import write_view
 
 StageName: TypeAlias = Literal["clip", "masks", "joints", "views", "refine", "room", "people", "scene"]
 """The stages in the order in which they run."""
-WINDOW: int = 0
-"""A scene has one window of people so far."""
 
 
 @dataclass
@@ -72,60 +78,42 @@ class Stage:
 
 def scene_stages(scene: Scene, seed: int, folder: Path, segment: str, generated_room: bool, given_room: Path | None = None, refine: bool = True) -> tuple[Stage, ...]:
     """The stages of a scene, without the views when ``generated_room`` is False, and without those of the room when there is a ``given_room``;
-    ``refine`` cleans views of the half-trained room, which needs the generated ones.
-    Each one loads its own module: the models of one are not needed by the others."""
+    ``refine`` cleans views of the half-trained room, which needs the generated ones."""
     people_layer: str = window_layer(PEOPLE_LAYER, WINDOW)
-
-    def clip() -> None:
-        write_clip(layer_file(folder, CLIP_LAYER, segment), read_cameras(scene.rrd, scene.cameras, scene.frames, scene.max_side))
-
-    def joints() -> None:
-        from studiorecon.joints import write_joints
-
-        write_joints(folder, segment)
-
-    def views() -> None:
-        from studiorecon.generated_room import build_generated_room
-
-        build_generated_room(folder, segment, camera_positions(scene.rrd), scene.caption, seed)
-
-    def refine_views() -> None:
-        from studiorecon.room import RoomConfig, ViewsConfig, refine_room
-
-        refine_room(folder, segment, RoomConfig(views=ViewsConfig()), seed, scene.caption)
-
-    def room() -> None:
-        from studiorecon.room import RoomConfig, ViewsConfig, build_room
-
-        views_config: ViewsConfig = ViewsConfig() if refine else ViewsConfig(refine=None)
-        build_room(folder, segment, RoomConfig(views=views_config if generated_room else None), seed)
-
-    def people() -> None:
-        from studiorecon.people import PeopleConfig, build_people
-
-        build_people(folder, segment, WINDOW, scene.window, PeopleConfig(), seed)
-
-    def join() -> None:
-        from studiorecon.scene import build_scene
-
-        build_scene(folder, segment, WINDOW, scene.window, given_room)
-
-    room_stages: tuple[Stage, ...] = (
-        *((Stage("views", (layer_file(folder, GENERATED_ROOM_LAYER, segment),), views),) if generated_room else ()),
-        *(
-            (Stage("refine", (layer_file(folder, REFINED_ROOM_LAYER, segment), checkpoint_file(folder, REFINED_ROOM_LAYER, segment)), refine_views),)
-            if generated_room and refine
-            else ()
-        ),
-        Stage("room", (layer_file(folder, ROOM_LAYER, segment), checkpoint_file(folder, ROOM_LAYER, segment)), room),
+    clip_file: Path = layer_file(folder, CLIP_LAYER, segment)
+    views_config: ViewsConfig | None = None if not generated_room else ViewsConfig() if refine else ViewsConfig(refine=None)
+    views = Stage(
+        "views",
+        (layer_file(folder, GENERATED_ROOM_LAYER, segment),),
+        lambda: build_generated_room(folder, segment, camera_positions(scene.rrd), scene.caption, seed),
     )
+    refined = Stage(
+        "refine",
+        (layer_file(folder, REFINED_ROOM_LAYER, segment), checkpoint_file(folder, REFINED_ROOM_LAYER, segment)),
+        lambda: refine_room(folder, segment, RoomConfig(views=views_config), seed, scene.caption),
+    )
+    room = Stage(
+        "room",
+        (layer_file(folder, ROOM_LAYER, segment), checkpoint_file(folder, ROOM_LAYER, segment)),
+        lambda: build_room(folder, segment, RoomConfig(views=views_config), seed),
+    )
+    room_stages: tuple[Stage, ...] = (views, refined, room) if generated_room and refine else (views, room) if generated_room else (room,)
     return (
-        Stage("clip", (layer_file(folder, CLIP_LAYER, segment),), clip),
+        Stage("clip", (clip_file,), lambda: write_clip(clip_file, read_cameras(scene.rrd, scene.cameras, scene.frames, scene.max_side))),
         Stage("masks", (layer_file(folder, MASKS_LAYER, segment),), lambda: write_people_masks(folder, segment, scene.people)),
-        Stage("joints", (layer_file(folder, JOINTS_LAYER, segment),), joints),
+        Stage("joints", (layer_file(folder, JOINTS_LAYER, segment),), lambda: write_joints(folder, segment)),
         *(room_stages if given_room is None else ()),
-        Stage("people", (layer_file(folder, people_layer, segment), checkpoint_file(folder, people_layer, segment)), people),
-        Stage("scene", (layer_file(folder, window_layer(SCENE_LAYER, WINDOW), segment),), join, () if given_room is None else (given_room,)),
+        Stage(
+            "people",
+            (layer_file(folder, people_layer, segment), checkpoint_file(folder, people_layer, segment)),
+            lambda: build_people(folder, segment, WINDOW, scene.window, PeopleConfig(), seed),
+        ),
+        Stage(
+            "scene",
+            (layer_file(folder, window_layer(SCENE_LAYER, WINDOW), segment),),
+            lambda: build_scene(folder, segment, WINDOW, scene.window, given_room),
+            () if given_room is None else (given_room,),
+        ),
     )
 
 
@@ -143,7 +131,7 @@ def run_stages(stages: Sequence[Stage], wanted: Sequence[StageName]) -> list[Sta
         elif stage.name in wanted:
             for path in stage.outputs:
                 path.unlink(missing_ok=True)
-            torch.cuda.empty_cache()  # what the stage before held: ViewNeXt is another process
+            free_gpu()  # what the stage before held: ViewNeXt is another process
             started: float = time.perf_counter()
             stage.run()
             print(f"{stage.name}: {time.perf_counter() - started:.0f} s")
@@ -223,8 +211,6 @@ def main(config: Config) -> None:
         for person, frames in sorted(doubtful.items()):
             print(f"person_{person:02d} is doubtful; seen in {frames} frames, not reconstructed")
     if layer_file(folder, window_layer(PEOPLE_LAYER, WINDOW), segment).exists():
-        from studiorecon.people import read_people_layer
-
         people, left_out = read_people_layer(folder, segment, WINDOW)
         print(f"people in the model: {', '.join(map(str, people))}")
         for person, why in left_out.items():

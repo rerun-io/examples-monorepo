@@ -17,8 +17,8 @@ from viewnext_rerun.records import JobStatus, RenderSummary
 
 from studiorecon import generated_room
 from studiorecon.canvas import fit_canvas
-from studiorecon.clip import layer_file, serve_clip
-from studiorecon.contract import GENERATED_ROOM_LAYER
+from studiorecon.clip import serve_clip
+from studiorecon.contract import GENERATED_ROOM_LAYER, layer_file
 from studiorecon.generated_room import (
     GeneratedRoom,
     build_generated_room,

@@ -8,17 +8,20 @@ import depth_png
 import numpy as np
 import pytest
 import torch
-from open4dgs.catalog_clip import scale_intrinsics
-from open4dgs.prior import ClipPriors
-from simplecv.run_record import read_run_record, start_run
-from synthetic_scene import ROOM, SyntheticScene, synthetic_scene
 
-from studiorecon import room
-from studiorecon.canvas import fit_canvas
-from studiorecon.clip import CLIP_LAYER, CameraFrames, layer_file, serve_clip, write_clip
-from studiorecon.contract import ROOM_LAYER
-from studiorecon.generated_room import GeneratedRoom
-from studiorecon.room import (
+pytest.importorskip("trigs", reason="TRiGS comes from recipes/open4dgs-trigs-src (open4dgs envs)")
+
+from open4dgs.catalog_clip import scale_intrinsics  # noqa: E402
+from open4dgs.prior import ClipPriors  # noqa: E402
+from simplecv.run_record import read_run_record, start_run  # noqa: E402
+from synthetic_scene import ROOM, SyntheticScene, synthetic_scene  # noqa: E402
+
+from studiorecon import room  # noqa: E402
+from studiorecon.canvas import fit_canvas  # noqa: E402
+from studiorecon.clip import CameraFrames, raster_clip, serve_clip, write_clip  # noqa: E402
+from studiorecon.contract import CLIP_LAYER, ROOM_LAYER, layer_file  # noqa: E402
+from studiorecon.generated_room import GeneratedRoom  # noqa: E402
+from studiorecon.room import (  # noqa: E402
     Plates,
     RoomConfig,
     ViewsConfig,
@@ -27,12 +30,11 @@ from studiorecon.room import (
     lift_plates,
     make_plates,
     pick_cameras,
-    raster_clip,
     train_room,
     write_room,
 )
-from studiorecon.view_path import CameraPath
-from studiorecon.view_poses import FittedCameras
+from studiorecon.view_path import CameraPath  # noqa: E402
+from studiorecon.view_poses import FittedCameras  # noqa: E402
 
 
 def truth_plates(scene: SyntheticScene) -> Plates:
@@ -134,7 +136,8 @@ def test_views_join_the_plates_as_cameras_of_the_same_room_without_what_is_not_t
     views = GeneratedRoom(rgb, CameraPath(asked, K), FittedCameras(made, error_px, points), people)
     scene.clip.valid[2][:, :6] = False
     plates = Plates(rgb=tuple(torch.from_numpy(scene.empty_rgb)), seen=scene.clip.valid)
-    clip, pictures, trust = add_views(scene.clip, plates, views, ViewsConfig(grow_px=2))
+    inputs = dataclasses.replace(scene.clip, stored_sizes=((1920, 1080),) * 4, lenses=(None,) * 4)  # as the catalog gives them
+    clip, pictures, trust = add_views(inputs, plates, views, ViewsConfig(grow_px=2))
 
     assert clip.camera_names[4:] == tuple(f"view_{view:03d}" for view in range(33) if view not in (30, 31)), "a view without a known camera is left out"
     assert len(clip.camera_names) == len(pictures.rgb) == len(pictures.seen) == 4 + 31 and len(trust) == 31
@@ -155,6 +158,8 @@ def test_views_join_the_plates_as_cameras_of_the_same_room_without_what_is_not_t
     ):
         assert seen[row, column] == expected, name
     assert pictures.seen[4 + 9][76, 150], "a mask belongs to one view"
+    some, _ = pick_cameras(clip, pictures, (0, 4, 34))
+    assert some.camera_names == (scene.clip.camera_names[0], "view_000", "view_032")
     np.testing.assert_allclose([trust[view] for view in (0, 2, 4, 6, 8, 30)], [0.6, 0.4, 0.2, 0.4, 0.6, 0.6], atol=1e-6)
 
     lost = dataclasses.replace(views, fitted=dataclasses.replace(views.fitted, points=np.zeros(33, dtype=np.int64)))

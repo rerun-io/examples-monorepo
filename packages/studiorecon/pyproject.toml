@@ -36,7 +36,7 @@ ignore_decorators = ["@pytest.fixture*"]
 exclude = ["*/.pixi/*", "*/__pycache__/*", "*/build/*", "*/dist/*", "*/node_modules/*"]
 sort_by_size = true
 min_confidence = 60
-ignore_names = ["pytestmark", "rr_config", "local_attn_size"]
+ignore_names = ["pytestmark", "local_attn_size"]
 
 [tool.pytest.ini_options]
 # pytest-beartype: beartype checks studiorecon only while pytest runs (AGENTS.md, Beartype).

@@ -16,13 +16,13 @@ from simplecv.catalog_layers import atomic_recording
 from simplecv.run_record import RunStart, start_run, write_run_record
 from torch import Tensor
 
-from studiorecon.clip import layer_file
 from studiorecon.contract import (
     PEOPLE_LAYER,
     ROOM_LAYER,
     ROOM_SPLATS,
     SCENE_LAYER,
     checkpoint_file,
+    layer_file,
     people_splats_entity,
     splats_entity,
     window_layer,

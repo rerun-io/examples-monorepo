@@ -18,6 +18,10 @@ from synthetic_scene import synthetic_scene
 
 pytest.importorskip("trigs", reason="TRiGS comes from recipes/open4dgs-trigs-src (open4dgs envs)")
 
+from studiorecon.clip import Scene, raster_clip, read_cameras  # noqa: E402
+from studiorecon.contract import Report  # noqa: E402
+from studiorecon.score import angles_around, flow_to_previous, mask_overlap, read_truth, score_pictures, score_scene  # noqa: E402
+
 INPUTS: tuple[str, ...] = tuple(f"rig_{rig:02d}/cam_00" for rig in range(4))
 HELD_OUT: tuple[str, ...] = ("rig_04/cam_00", "rig_05/cam_00")
 SIZE: tuple[int, int] = (192, 144)
@@ -43,8 +47,6 @@ def score_known(
     truth: torch.Tensor, picture: Callable[[int], torch.Tensor], valid: torch.Tensor | None = None, area: tuple[int, int, int, int] = (0, 0, 128, 96)
 ) -> dict:
     from open4dgs.evaluate import Metrics
-
-    from studiorecon.score import score_pictures
 
     flow = torch.zeros(len(truth) - 1, *truth.shape[1:3], 2)
     flow[..., 0] = -2.0  # a pixel was 2 px further left in the frame before
@@ -128,8 +130,6 @@ def test_pixels_that_the_source_does_not_cover_cannot_be_wrong() -> None:
 
 
 def test_mask_overlap_skips_other_people_and_frames_without_true_people() -> None:
-    from studiorecon.score import mask_overlap
-
     drawn, people, others = (torch.zeros(2, 10, 10, dtype=torch.bool) for _ in range(3))
     people[0, :, :4] = True
     drawn[:, :, 2:8] = True  # drawn in the second frame too, where the masks missed the people
@@ -140,8 +140,6 @@ def test_mask_overlap_skips_other_people_and_frames_without_true_people() -> Non
 
 def test_angles_are_horizontal_and_seen_from_the_people() -> None:
     from open4dgs.evaluate import look_at
-
-    from studiorecon.score import angles_around
 
     up = torch.tensor([0.0, 0.0, 1.0])
     eyes = torch.tensor([[3.0, 1.0, 1.0], [1.0, 3.0, 2.5], [0.0, 1.0, 1.5]])
@@ -169,9 +167,7 @@ def write_scene(root: Path, *, frames: int = FRAMES, noise: bool = False) -> Non
     shutil.copy(root / "scorer" / "clip" / f"{SEGMENT}.rrd", root / "source.rrd")
 
 
-def scene_at(root: Path) -> "object":
-    from studiorecon.clip import Scene
-
+def scene_at(root: Path) -> Scene:
     return Scene(name="synthetic", rrd=root / "source.rrd", cameras=INPUTS, frames=(0, FRAMES), window=(0, FRAMES), max_side=SIZE[0])
 
 
@@ -179,8 +175,6 @@ def scene_at(root: Path) -> "object":
 def test_the_flow_leads_to_the_frame_before() -> None:
     """The direction that ``score_known`` writes by hand; ``score_pictures`` reads the frame before at pixel + flow."""
     from torchvision.models.optical_flow import Raft_Large_Weights, raft_large
-
-    from studiorecon.score import flow_to_previous
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     # RAFT needs 128 px; the picture moves 6 px to the right and 2 px down per frame, and its height is no multiple of 8.
@@ -196,9 +190,6 @@ def test_the_flow_leads_to_the_frame_before() -> None:
 @pytest.mark.integration
 def test_the_baselines_of_a_scene_and_the_leak_rule(tmp_path: Path) -> None:
     """Noise in the held-out videos changes the scores, and nothing that the pipeline may read."""
-    from studiorecon.clip import read_cameras
-    from studiorecon.score import score_scene
-
     reports, clips = {}, {}
     for name in ("clean", "noise"):
         write_scene(tmp_path / name, noise=name == "noise")
@@ -226,7 +217,6 @@ def test_the_baselines_of_a_scene_and_the_leak_rule(tmp_path: Path) -> None:
 @pytest.mark.integration
 def test_the_authors_camera_is_scored_alone_with_the_people_that_all_cameras_find(tmp_path: Path) -> None:
     from studiorecon.apis.benchmark import BenchmarkConfig, main
-    from studiorecon.contract import Report
 
     write_scene(tmp_path)
     folder = tmp_path / "score" / "take"
@@ -247,8 +237,6 @@ def test_the_authors_camera_is_scored_alone_with_the_people_that_all_cameras_fin
     [{"held_out": HELD_OUT[:1]}, {"window": (1, FRAMES)}, {"max_side": SIZE[0] // 2}],
 )
 def test_the_scorers_folder_of_another_scene_is_refused(tmp_path: Path, other: dict) -> None:
-    from studiorecon.score import read_truth
-
     write_scene(tmp_path)
     held_out = other.pop("held_out", HELD_OUT)
     with pytest.raises(ValueError, match="holds a clip of"):
@@ -257,8 +245,6 @@ def test_the_scorers_folder_of_another_scene_is_refused(tmp_path: Path, other: d
 
 @pytest.mark.usefixtures("random_lpips")
 def test_an_input_camera_is_never_scored(tmp_path: Path) -> None:
-    from studiorecon.score import score_scene
-
     write_scene(tmp_path)
     with pytest.raises(ValueError, match="rig_01.* are held out and input cameras"):
         score_scene(scene_at(tmp_path), (INPUTS[1],), tmp_path / "scorer", seed=0, field_of_view=(0.5, 0.5))
@@ -266,8 +252,6 @@ def test_an_input_camera_is_never_scored(tmp_path: Path) -> None:
 
 @pytest.mark.integration
 def test_every_held_out_camera_has_its_own_masks_and_bystanders_do_not_count(tmp_path: Path) -> None:
-    from studiorecon.score import read_truth
-
     write_scene(tmp_path)
     truth = read_truth(scene_at(tmp_path), HELD_OUT, tmp_path / "scorer")
     assert truth.people.people == (0, 1) and truth.held_out == 2
@@ -278,19 +262,19 @@ def test_every_held_out_camera_has_its_own_masks_and_bystanders_do_not_count(tmp
 
 
 @pytest.mark.integration
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="gsplat renders on CUDA only")
 def test_a_model_at_the_true_surface_beats_the_baselines(tmp_path: Path) -> None:
     """The splats of the true surfaces, drawn at the held-out cameras: a wrong pose or lens would show."""
+    if not torch.cuda.is_available():
+        pytest.skip("gsplat renders on CUDA only")
     from open4dgs.trigs_adapter import TrainConfig, untrained_clip
 
-    from studiorecon.room import Plates, RoomConfig, lift_plates, raster_clip
-    from studiorecon.score import score_scene
+    from studiorecon.room import Plates, RoomConfig, lift_plates
 
     write_scene(tmp_path, frames=2)
     truth = synthetic_scene(cameras=24, frames=1, size=(768, 576))
     config = RoomConfig(points_per_camera=60_000)
 
-    def splats(seen: torch.Tensor):  # noqa: ANN202
+    def splats(seen: torch.Tensor):
         plates = Plates(rgb=tuple(frames[0] for frames in truth.clip.frames), seen=tuple(seen))
         cloud = lift_plates(truth.clip, plates, torch.from_numpy(truth.depth_m[:, 0]), config, seed=0)
         still = dataclasses.replace(truth.clip, frames=tuple(f.expand(2, -1, -1, -1) for f in truth.clip.frames), frame_indices=torch.arange(2))
@@ -313,14 +297,13 @@ def test_a_model_at_the_true_surface_beats_the_baselines(tmp_path: Path) -> None
 
 
 @pytest.mark.integration
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="gsplat renders on CUDA only")
 @pytest.mark.usefixtures("random_lpips")
 def test_the_report_says_who_is_in_the_model_and_what_the_stages_cost(tmp_path: Path) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("gsplat renders on CUDA only")
     from simplecv.run_record import start_run
 
     from studiorecon.apis.benchmark import BenchmarkConfig, main
-    from studiorecon.clip import read_cameras
-    from studiorecon.contract import Report
 
     size = (256, 192)  # RAFT needs 128 px
     scene = synthetic_scene(cameras=4, size=size, extra=(0.3,))

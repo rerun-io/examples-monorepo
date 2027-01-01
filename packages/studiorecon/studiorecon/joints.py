@@ -24,9 +24,9 @@ from simplecv.catalog_layers import LocalSegment, atomic_recording
 from simplecv.catalog_video_reader import select_decode_device
 from simplecv.run_record import RunStart, start_run, write_run_record
 
-from studiorecon.clip import clip_frames, layer_file, read_clip, serve_clip
-from studiorecon.contract import JOINTS_LAYER, PRED_ROOT, Joints
-from studiorecon.masks import ClipPeople, read_people_masks
+from studiorecon.clip import clip_frames, read_clip, serve_clip
+from studiorecon.contract import JOINTS_LAYER, PRED_ROOT, Joints, layer_file
+from studiorecon.masks import MASKS_LAYER, ClipPeople, read_people_masks
 
 POSE_FRAMES: int = 16
 """Frames of one camera per pose call."""
@@ -88,7 +88,7 @@ def write_joints(folder: Path, segment: str) -> None:
     """The ``joints`` layer: every frame of the clip, for the people to reconstruct."""
     config = SapiensPoseConfig()
     run: RunStart = start_run(config, source=Path(__file__))
-    with serve_clip(folder, (layer.LAYER,)) as local:
+    with serve_clip(folder, (MASKS_LAYER,)) as local:
         # posekit writes one row of this entity for every frame that it segmented.
         clock: pa.Table = local.dataset.filter_segments(segment).filter_contents([layer.UNSURE]).reader(index=FRAME_TIMELINE).to_arrow_table()
         clip: MultiViewClip = read_clip(local, clip_frames(local))

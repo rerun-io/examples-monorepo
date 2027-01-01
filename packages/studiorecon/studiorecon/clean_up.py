@@ -22,6 +22,7 @@ from open4dgs.catalog_clip import MultiViewClip
 from open4dgs.trigs_adapter import TrainedClip, camera_config
 from scipy.spatial.transform import Rotation
 from simplecv.camera_parameters import Extrinsics, Intrinsics, PinholeParameters
+from simplecv.gpu_memory import free_gpu
 from torch import Tensor
 
 from studiorecon.clip import HALF_PIXEL
@@ -197,7 +198,7 @@ def clean_pictures(
     pictures = rearrange((cleaned.float() * 255.0).round().to(torch.uint8), "n c h w -> n h w c").cpu()
     # Now, not later: a small tensor in one of these large cached blocks would keep all of it from the next model.
     del cleaned, latents
-    torch.cuda.empty_cache()
+    free_gpu()
     return pictures
 
 
@@ -221,7 +222,7 @@ def clean_view(
     path: tuple[Tensor, Tensor] = path_to_camera(torch.stack([references.K[nearest], K]), torch.stack([references.world_T_cam[nearest], world_T_cam]))
     lenses, poses = path
     cameras = camera_config(poses, lenses + torch.from_numpy(HALF_PIXEL).float(), references.sizes[:1] * PATH_VIEWS, room.params["means"].device)
-    renders: list[tuple[Tensor, Tensor]] = [room.render(cameras, view, 0) for view in range(PATH_VIEWS)]
-    pictures: UInt8[Tensor, "views h w 3"] = torch.stack([(rgb * 255.0).round().to(torch.uint8).cpu() for rgb, _ in renders])
-    opacity: Float32[Tensor, "views h w"] = torch.stack([alpha[..., 0].cpu() for _, alpha in renders])
+    renders: list[list[Tensor]] = [[part.cpu() for part in room.render(cameras, view, 0)] for view in range(PATH_VIEWS)]
+    pictures: UInt8[Tensor, "views h w 3"] = torch.stack([(rgb * 255.0).round().to(torch.uint8) for rgb, _ in renders])
+    opacity: Float32[Tensor, "views h w"] = torch.stack([alpha[..., 0] for _, alpha in renders])
     return clean_pictures(pictures, opacity, lenses, poses, references, caption)[-1]

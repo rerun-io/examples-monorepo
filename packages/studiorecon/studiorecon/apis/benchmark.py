@@ -12,31 +12,32 @@ import torch
 from jaxtyping import Float32, UInt8
 from open4dgs.catalog_clip import MultiViewClip
 from open4dgs.trigs_adapter import TrainedClip
-from posekit.multiview_people.layer import LAYER as MASKS_LAYER
 from rerun.chunk import RrdReader
 from serde.json import to_json
 from simplecv.catalog_layers import atomic_write
 from simplecv.run_record import RunRecord, read_run_record
 from torch import Tensor
 
-from studiorecon.apis.run import WINDOW, check_folder
+from studiorecon.apis.run import check_folder
 from studiorecon.benchmark_file import Benchmark, BenchmarkScene, read_benchmark
 from studiorecon.clean_up import clean_view
-from studiorecon.clip import Scene, clip_frames, layer_file, read_clip, serve_clip
+from studiorecon.clip import Scene, clip_frames, read_clip, serve_clip
 from studiorecon.contract import (
     GENERATED_ROOM_LAYER,
     JOINTS_LAYER,
     PEOPLE_LAYER,
     ROOM_LAYER,
     SCENE_LAYER,
+    WINDOW,
     Method,
     Region,
     Report,
     Score,
     checkpoint_file,
+    layer_file,
     window_layer,
 )
-from studiorecon.masks import ClipPeople, read_people_masks
+from studiorecon.masks import MASKS_LAYER, ClipPeople, read_people_masks
 from studiorecon.people import read_people_layer
 from studiorecon.room import RoomConfig, make_plates, room_clip
 from studiorecon.scene import join_models
