@@ -150,7 +150,8 @@ html, body, gradio-app, .gradio-container { height: 100%; }
 .gradio-container { overflow-y: auto !important; }
 footer { display: none !important; }
 #main-row { min-height: 30rem; }
-#viewer { flex: 1 1 0; min-height: 0; }
+/* Under the left column on a narrow page (a tablet held upright) no height is left to share: the viewer keeps this much. */
+#viewer { flex: 1 1 0; min-height: 26rem; }
 /* The left column never scrolls. The tabs keep their natural height and only shrink when the window is too short, so Run
    sits right under them; inside Outputs the run log is what gives way, scrolling by itself. Only the Input tab, on a
    window too short for its clip, settings and examples, scrolls inside its own panel. */
