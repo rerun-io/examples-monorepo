@@ -50,8 +50,9 @@ Four cameras leave most of a room unseen from other places, so ViewNeXt (`packag
    drew as a person is left out. The people are trained afterwards, on the videos alone. Each stage is a process that can have its own hold
    of a shared GPU. `--no-refine-room` trains the room in one go without them.
 
-**Memory:** ViewNeXt needs about 110 GB of RAM while it loads and about 8 GB of GPU memory; it takes about 8 minutes for a scene, most of
-it to load. The first run downloads its weights (`VIEWNEXT_MODELS`). `--no-generated-room` trains the room on the plates alone.
+**Memory:** ViewNeXt needs about 110 GB of RAM while it loads and about 8 GB of GPU memory; the stage `views` takes about 7 minutes, most of
+it to load: with eight cameras at 4:3 (960x720) 414 s on an RTX 5090, 128 s of them the render, and 77 GB at the peak of the process. `refine` took
+209 s there and `room` 97 s. A `views` that is stopped after the render goes on from the answer; `refine` and `room` start anew. The first run downloads its weights (`VIEWNEXT_MODELS`). `--no-generated-room` trains the room on the plates alone.
 
 **From another project:** ViewNeXt needs libraries of its own, so it always runs in the environment `viewnext-rerun` of a pixi
 manifest. In a checkout of this repository that is found by itself. When `studiorecon` is installed as a dependency, set
@@ -161,16 +162,20 @@ Harmony4D, four cameras in, four others held out, 1280x720, full frame, seed 0; 
 
 | Take | Ours | Ours, room cleaned by ArtiFixer | StudioRecon, as published |
 | --- | --- | --- | --- |
-| Sword | 18.31 / 0.747 / 0.375 | 20.75 / 0.791 / 0.264 | 20.14 / 0.648 / 0.206 |
+| Sword | 18.42 / 0.756 / 0.353 | 20.81 / 0.792 / 0.257 | 20.14 / 0.648 / 0.206 |
+| Sword, `--no-refine-room` | 18.31 / 0.746 / 0.375 | 20.74 / 0.790 / 0.264 | |
 | Karate | 19.23 / 0.766 / 0.279 | 20.76 / 0.811 / 0.182 | 19.90 / 0.688 / 0.160 |
 | Grappling | 16.92 / 0.714 / 0.381 | 20.29 / 0.790 / 0.233 | 19.50 / 0.646 / 0.204 |
 
+- The two Sword rows share generated views and people and differ in the stage `refine` only; one seed. PSNR rises at three of the four held-out
+  cameras and falls at rig_17 (16.93 to 16.51); SSIM and LPIPS are better at all four. Karate and Grappling were scored before the stage
+  existed, so their rows are without it.
 - All rows come from the two commands above, all 121 frames. Karate and Grappling used ViewNeXt answers that were rendered before,
   for the same cameras and captions.
-- The clean-up is of the final picture, not of the 3D scene: the scene file holds the uncleaned room.
+- The column in the middle cleans the final picture, not the 3D scene: that the scene file does not hold.
 - The published rows are not a like-for-like test: the paper does not name its held-out cameras, its frames or its LPIPS network.
   On these numbers we are, with the clean-up, ahead in PSNR and SSIM and behind in LPIPS; without it behind in PSNR too.
-- A Sword run takes about 11 minutes on an RTX 5090, 8 of them for ViewNeXt, and 2.5 more to score.
+- A Sword run takes about 15 minutes on an RTX 5090: 7 for the views, 4 for `refine`, 1.5 for `room`, 2 for the rest; and 2.5 more to score.
 
 ## Limits
 
@@ -179,7 +184,7 @@ Harmony4D, four cameras in, four others held out, 1280x720, full frame, seed 0; 
 - Generated views are inventions where no input camera looks; the fitted cameras are weakest there, 2 to 4 px off at an input
   camera whose own picture is not in the fit. The loop does not close: its end lies 3.5 to 5.7 px off its start.
 - The views show one moment. The floor that the people hide in the first frame stays unknown.
-- The caption is written by hand, one per scene. Only four input cameras were tried; ViewNeXt's Studio takes at most 8.
+- The caption is written by hand, one per scene. ViewNeXt takes at most 8 input cameras, and looks at the nearest four for each part of its video.
 - The views are 4 to 9 of 255 darker than the photos. The room learns an exposure per picture, the people do not.
 - A room that was trained with the views stays when you ask for `--no-generated-room` later: delete its layer to train it again.
 - A scene is one window of frames, 121 in the benchmark; longer takes are not joined.
@@ -188,15 +193,15 @@ Harmony4D, four cameras in, four others held out, 1280x720, full frame, seed 0; 
 - The pipeline keeps every person it can place, also bystanders with few joints; the scorer counts those on the stage. On
   Grappling's rig_08 the scorer's masks swap one fighter's id near the end, so its people score covers one fighter.
 - Karate's joints lie 36 to 45 mm off the shipped ones as a whole body; the cause is not known.
-- The scene file and the recording to open hold the uncleaned room; only the benchmark's pictures are cleaned. A room trained on
-  cleaned views scored 17.6 dB on Sword's held-out cameras, the cleaned final picture 20.5 dB.
+- The refinement brings little: 0.1 dB on Sword, where cleaning the final picture brings 2.4 dB more. An earlier trial of training on cleaned
+  views scored 17.6 dB; its code and settings were not kept. This one adds the views half way and trusts them little (0.14 of a plate).
 
 ## Clean-up
 
 `clean_up.clean_view(room, K, world_T_cam, references, caption)` cleans the room for one still camera with ArtiFixer 1.3B
 (`recipes/artifixer-src`). It draws the room alone on 25 views from the nearest input camera to that camera, cleans them, and
 gives back the last one. The people then go on top, frame by frame: `people + (1 - people's opacity) * room`. They never go
-through the model, which takes the scene as still, and no cleaned picture goes back into a training.
+through the model, which takes the scene as still. These pictures go into no training; the cleaned views of the stage `refine` do.
 `clean_up.clean_pictures` does the same for your own pictures of the room along a moving path.
 
 - `references` are pictures of the room from the input cameras; the benchmark takes the plates (`apis/benchmark.clean_up_references`).
