@@ -1,5 +1,6 @@
 """``encode_h264``: frame tensors to a 4:2:0 H.264 MP4 without B-frames (a VideoStream takes its packets as they are)."""
 
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -38,3 +39,37 @@ def test_gpu_frames_encode_on_nvenc(tmp_path: Path) -> None:
         pytest.skip("needs CUDA (NVENC)")
     frames: torch.Tensor = _frames("cuda")
     _check(encode_h264(frames, 25.0, tmp_path / "gpu.mp4"), frames)
+
+
+@pytest.mark.integration
+def test_frames_from_a_busy_side_stream_arrive_whole(tmp_path: Path) -> None:
+    """A thread encodes on its own CUDA stream while that stream gets other work: NVENC must wait for each frame's colour conversion."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs CUDA (NVENC)")
+    frames: torch.Tensor = _frames("cuda")
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    busy, done = threading.Event(), threading.Event()
+
+    def keep_busy() -> None:
+        # Work queued before the encode does not show the fault: the stream is drained while NVENC opens.
+        load: torch.Tensor = torch.rand(8192, 8192, device="cuda")
+        waiting: list[torch.cuda.Event] = []
+        with torch.cuda.stream(side):
+            while not done.is_set():
+                torch.mm(load, load)
+                waiting.append(side.record_event())
+                if len(waiting) > 3:  # a few products ahead of the encoder at any time, not an endless queue
+                    busy.set()
+                    waiting.pop(0).synchronize()
+
+    thread = threading.Thread(target=keep_busy)
+    thread.start()
+    assert busy.wait(timeout=30)
+    try:
+        with torch.cuda.stream(side):
+            path: Path = encode_h264(frames, 25.0, tmp_path / "side.mp4")
+    finally:
+        done.set()
+        thread.join()
+    _check(path, frames)
