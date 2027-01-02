@@ -12,6 +12,7 @@ on the left, the viewer filling the rest of the window. When the browser has no 
 import dataclasses
 import json
 import shutil
+import tempfile
 import threading
 import time
 from collections import deque
@@ -31,7 +32,8 @@ from trtkit.on_demand import clear_error_frames
 
 from fdanyone.errors import RunCancelled, raise_if_stopped
 from fdanyone_rerun.assets import EXAMPLE_VIDEO, PACKAGE_ROOT
-from fdanyone_rerun.core import RunConfig, ViewLayout, free_gpu
+from fdanyone_rerun.core import RunConfig, free_gpu
+from fdanyone_rerun.gradio_ui.camera_layouts import CAMERA_LAYOUTS, DEFAULT_LAYOUT, CameraLayout, preview_js, settings_js, write_preview
 from fdanyone_rerun.layers import LayerTarget, RunLayers, merge_layers
 from fdanyone_rerun.person4d import PersonConfig, PersonSummary
 from fdanyone_rerun.stream import RunStreamer
@@ -50,8 +52,6 @@ PRIOR_INFO: str = (
     "falls from 30° to 16° at the same PSNR. Uses up to 11 GB of GPU memory; turn it off for a faster run."
 )
 """The prior setting's hint: what it adds and what it costs."""
-VIEW_CHOICES: tuple[int, ...] = (6, 12, 18, 24)
-"""Views on the ring (multiples of six, upstream's group size)."""
 READY: str = "Upload a clip of one person (at least 121 frames), or pick an example, then press Run."
 DESCRIPTION: str = (
     app_title("4DAnyone") + "\n\n"
@@ -80,13 +80,15 @@ NOTICE_CSS: str = """
 #webgpu-notice-block { display: none; }
 #webgpu-notice { padding: 0.6rem 0.8rem; margin-bottom: 0.4rem; border: 1px solid #b45309; border-radius: var(--radius-lg);
     background: #2a1a05; color: #fde68a; font-size: 0.9rem; }
+/* One column (a tablet held upright): the viewer goes on top, so the cameras of a picked layout are in sight. */
+@media (max-width: 800px) { #main-row > .column:has(#viewer) { order: -1; } }
 """
-"""The WebGPU notice, on top of :data:`simplecv.app_theme.APP_CSS`; its block takes no room until the check shows it."""
+"""The WebGPU notice and the narrow page's order, on top of :data:`simplecv.app_theme.APP_CSS`; its block takes no room until the check shows it."""
 
 Update: TypeAlias = str | dict[str, object]
 """A Markdown or Textbox value, or ``gr.skip()`` (no change)."""
-RunYield: TypeAlias = tuple[bytes | None, Update, Update, Update]
-"""One step of a run: Rerun bytes, the status box, the Outputs summary and the run log."""
+RunYield: TypeAlias = tuple[bytes | None, Update, Update, Update, bool | dict[str, object]]
+"""One step of a run: Rerun bytes, the status box, the Outputs summary, the run log, and whether the viewer shows a run."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,18 +143,20 @@ def summary_table(views: int, wall_s: float, person: PersonSummary | None, saved
 
 
 def run_app(
-    video: str | None, views_per_layer: int | float, seed: int | float, train: bool, steps: int | float, prior: bool
+    video: str | None, layout: str, seed: int | float, train: bool, steps: int | float, prior: bool
 ) -> Generator[RunYield, None, None]:
     """Run 4DAnyone on ``video`` (then train its 4D person) in a worker thread and pump the recording into the viewer
-    until it ends; the status line shows the newest progress line, the run log all of them (newest first)."""
+    until it ends; the status line shows the newest progress line, the run log all of them (newest first). ``layout``: a
+    name of :data:`CAMERA_LAYOUTS`."""
     skip: dict[str, object] = gr.skip()
     if video is None:
-        yield None, "Choose a video first.", skip, skip
+        yield None, "Choose a video first.", skip, skip, skip
         return
-    config: RunConfig = RunConfig(video=Path(video), layout=ViewLayout(views_per_layer=int(views_per_layer)), seed=int(seed))
-    person: PersonConfig | None = dataclasses.replace(PersonConfig().with_steps(int(steps)), prior=prior) if train else None
+    choice: CameraLayout = CAMERA_LAYOUTS[layout]
+    config: RunConfig = RunConfig(video=Path(video), layout=choice.layout, seed=int(seed))
+    person: PersonConfig | None = dataclasses.replace(PersonConfig().with_steps(int(steps)), prior=prior) if train and choice.trains else None
     while not SLOT.lock.acquire(timeout=PUMP_SECONDS):
-        yield b"", "Waiting for the previous run to stop…", skip, skip
+        yield b"", "Waiting for the previous run to stop…", skip, skip, skip
     # The slot is ours, and the worker's as soon as it starts: it waits for the GPU too, because a Stop leaves this
     # generator where it is, and whatever it held would stay held.
     SLOT.recording = None
@@ -235,25 +239,29 @@ def run_app(
         while worker.is_alive():
             worker.join(PUMP_SECONDS)
             if waiting:
-                yield b"", waiting, skip, skip
+                yield b"", waiting, skip, skip, skip
                 continue
             latest: str = streamer.messages[-1] if streamer is not None and streamer.messages else "starting"
-            yield pending(), f"{latest} ({time.perf_counter() - started:.0f} s)", skip, log_text()
+            yield pending(), f"{latest} ({time.perf_counter() - started:.0f} s)", skip, log_text(), streamer is not None
         if errors:
             raise errors[0]
         wall_s: float = time.perf_counter() - started
         if stop.is_set() or streamer is None or layers is None:
-            yield pending(), f"Stopped after {wall_s:.0f} s", "Stopped.", log_text()
+            yield pending(), f"Stopped after {wall_s:.0f} s", "Stopped.", log_text(), skip
             return
         merge_layers(layers, saved, streamer.final_layout)  # one file to download: every layer of the run
         shutil.rmtree(layers.directory)  # the app registers nothing: the merged file is the run's one copy
         SLOT.recording = saved
-        person_line: str = " and the 4D person" if person is not None else ""
+        views_made: int = config.layout.num_views
+        done: str = f"Done in {wall_s:.0f} s: {views_made} views{' and the 4D person' if person is not None else ''}."
+        if streamer.person_error is not None:
+            done = f"The {views_made} views are done ({wall_s:.0f} s), but the 4D person could not be trained: {streamer.person_error}"
         yield (
             pending(),
-            f"Done in {wall_s:.0f} s: {config.layout.num_views} views{person_line}.",
-            summary_table(config.layout.num_views, wall_s, streamer.person_summary, saved),
+            done,
+            summary_table(views_made, wall_s, streamer.person_summary, saved),
             log_text(),
+            True,
         )
     finally:
         # A closed page ends this generator (a Stop sets the stop event in stop_status): the worker stops its subprocess
@@ -287,6 +295,9 @@ def build(examples: list[Path] | None = None) -> gr.Blocks:
         examples: The example clips; None: :func:`example_videos`.
     """
     clips: list[Path] = examples if examples is not None else example_videos()
+    # Gradio copies the file into its cache as it builds the viewer.
+    preview: Path = Path(tempfile.mkdtemp(prefix="fdanyone-layouts-")) / "layouts.rrd"
+    write_preview(preview)
     # fill_width: Gradio caps the page at 1,536 px otherwise; fill_height with the main row's scale=1: the row takes the
     # height the header leaves (simplecv.app_theme), so the page fits the window.
     with gr.Blocks(title="Rerun × 4DAnyone", fill_width=True, fill_height=True) as demo:
@@ -299,10 +310,8 @@ def build(examples: list[Path] | None = None) -> gr.Blocks:
                         video: gr.Video = gr.Video(
                             value=str(clips[0]) if clips else None, label="Source clip", sources=["upload"], format=None, elem_id="source-video"
                         )
+                        layout: gr.Dropdown = gr.Dropdown(label="Camera layout", choices=list(CAMERA_LAYOUTS), value=DEFAULT_LAYOUT, info=CAMERA_LAYOUTS[DEFAULT_LAYOUT].hint, elem_id="layout")
                         with gr.Accordion("Advanced settings", open=False):
-                            views: gr.Dropdown = gr.Dropdown(
-                                label="Views (one ring, 15° above the person)", choices=list(VIEW_CHOICES), value=ViewLayout().views_per_layer
-                            )
                             seed: gr.Number = gr.Number(label="Seed", value=RunConfig().seed, precision=0)
                             train: gr.Checkbox = gr.Checkbox(label="Train the 4D person after the views", value=True)
                             steps: gr.Number = gr.Number(label="Training steps", value=APP_STEPS, precision=0, minimum=100)
@@ -313,7 +322,7 @@ def build(examples: list[Path] | None = None) -> gr.Blocks:
                     with gr.Tab("Outputs", id="outputs"):
                         run_summary: gr.Markdown = gr.Markdown("No run yet.", elem_id="run-summary")
                         recording: gr.File = gr.File(
-                            label="Recording (.rrd, 4D person included)", interactive=False, visible=False, elem_id="recording"
+                            label="Recording (.rrd)", interactive=False, visible=False, elem_id="recording"
                         )
                         run_log: gr.Textbox = gr.Textbox(
                             label="Run log (newest first)", lines=8, max_lines=8, autoscroll=False, interactive=False, elem_id="run-log"
@@ -324,12 +333,16 @@ def build(examples: list[Path] | None = None) -> gr.Blocks:
                 status: gr.Markdown = gr.Markdown(READY, elem_id="run-status")
             with gr.Column(scale=3):
                 gr.HTML('<div id="webgpu-notice"></div>', padding=False, elem_id="webgpu-notice-block")
+                run_shows: gr.Checkbox = gr.Checkbox(value=False, visible="hidden", elem_id="run-shows")
                 viewer: Rerun = Rerun(
-                    streaming=True, panel_states={"time": "collapsed", "blueprint": "hidden", "selection": "hidden"}, height="100%", elem_id="viewer"
+                    value=preview, streaming=True, panel_states={"time": "collapsed", "blueprint": "hidden", "selection": "hidden"}, height="100%", elem_id="viewer"
                 )
         run_event = run_button.click(lambda: gr.Tabs(selected="outputs"), outputs=[tabs]).then(
-            run_app, inputs=[video, views, seed, train, steps, prior], outputs=[viewer, status, run_summary, run_log]
+            run_app, inputs=[video, layout, seed, train, steps, prior], outputs=[viewer, status, run_summary, run_log, run_shows]
         )
+        # In the browser alone (no fn): the cameras of a pick show at once, however far away the server is.
+        gr.on([demo.load, layout.change], fn=None, js=preview_js(), inputs=[layout, run_shows], outputs=[viewer])
+        layout.change(fn=None, js=settings_js(), inputs=[layout], outputs=[layout, train])
         run_event.success(latest_recording, outputs=[recording])
         stop_button.click(stop_status, outputs=[status], cancels=[run_event])
     return demo

@@ -345,7 +345,9 @@ def train_person(
 
     steps: int = config.train.steps
     middle: int = len(clip.frame_indices) // 2
-    side: int = len(clip.camera_names) // 4  # a quarter of the ring from the front
+    rig: CameraRig = read_camera_rig(output_dir)
+    front: int = rig.nearest_view(0.0)
+    side: int = rig.nearest_view(90.0)
     snapshot_seconds: float = 0.0
     shown: set[str] = set()
     """Scalars sent while training; the rest (the prior loss's terms) arrive with the trained clip."""
@@ -366,7 +368,7 @@ def train_person(
             shown.update(scalars)
         renders: dict[str, UInt8[Tensor, "h w 3"]] = {}
         if config.preview_every > 0 and (done % config.preview_every == 0 or last):
-            for entity, camera in ((TRAIN_PREVIEW_FRONT, 0), (TRAIN_PREVIEW_SIDE, side)):
+            for entity, camera in ((TRAIN_PREVIEW_FRONT, front), (TRAIN_PREVIEW_SIDE, side)):
                 rgb, _ = live.render(live.cameras, camera, middle)
                 renders[entity] = (rgb * 255).round().byte()  # on the GPU: the logging thread encodes and copies
         snapshot: DeviceSplats | None = None
