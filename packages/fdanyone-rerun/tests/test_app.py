@@ -126,17 +126,43 @@ def test_the_gpu_lock_is_held_around_a_run_only(runs: Path, monkeypatch: pytest.
     os.close(mine)
 
 
-def test_a_page_closed_while_waiting_for_the_gpu_leaves_nothing_behind(runs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _places_in_line(path: Path) -> int:
+    """How many jobs the kernel has blocked on the lock file: a job that only polls is never among them."""
+    waiting: list[str] = [line for line in Path("/proc/locks").read_text().splitlines() if "-> FLOCK" in line]
+    return sum(line.split()[6].endswith(f":{path.stat().st_ino}") for line in waiting)
+
+
+@pytest.mark.parametrize("leave", ["stop", "close the page"])
+def test_a_run_stands_in_line_for_the_gpu_and_gives_up_its_place(runs: Path, monkeypatch: pytest.MonkeyPatch, leave: str) -> None:
+    """A run that polled would lose the GPU to every job in line. Stop must work without the run's generator, which Gradio
+    abandons where it is when Stop cancels the event."""
     lock: Path = runs / "gpu.lock"
     release_other: Callable[[], None] = _hold_gpu_lock(lock)
     monkeypatch.setattr(app.SLOT, "gpu_lock", lock)
     run = start(runs)
-    assert status(next(run)).startswith("Waiting for the GPU")
-    run.close()  # the page goes away
+    assert next(said for said in map(status, run) if "ahead" in said) == "Waiting for the GPU: 1 job ahead"
+    assert _places_in_line(lock) == 1
+    if leave == "stop":
+        assert list(app.stop_status())[-1] == "Stopped."
+        assert [status(step) for step in run][-1].startswith("Stopped after")
+    else:
+        run.close()
+    assert app.SLOT.lock.acquire(timeout=5)  # the run slot is free, though the other job still holds the GPU
+    app.SLOT.lock.release()
+    assert _places_in_line(lock) == 0
     release_other()
     assert not list(runs.glob("*.rrd"))  # no recording was opened
-    assert app.SLOT.lock.acquire(blocking=False)  # the run slot is free
-    app.SLOT.lock.release()
+
+
+def test_the_app_serves_the_viewer_as_a_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    """WebKit (every browser on an iPad) cannot load the viewer from the component's own 213 MB ``data:`` URL."""
+    launched: dict[str, object] = {}
+    monkeypatch.setattr(app, "rerun_web_assets_kwargs", lambda: {"middleware": ["split viewer"]})
+    monkeypatch.setattr(app.SLOT, "gpu_lock", None)
+    demo: gr.Blocks = build(examples=[])
+    monkeypatch.setattr(demo, "launch", lambda **kwargs: launched.update(kwargs))
+    app.launch(demo, app.Config())
+    assert launched["app_kwargs"] == {"middleware": ["split viewer"]}
 
 
 @pytest.mark.parametrize(("train", "prior"), [(True, False), (True, True), (False, True)])

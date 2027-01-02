@@ -10,13 +10,10 @@ on the left, the viewer filling the rest of the window. When the browser has no 
 """
 
 import dataclasses
-import fcntl
 import json
-import os
 import shutil
 import threading
 import time
-import traceback
 from collections import deque
 from collections.abc import Generator, Iterator
 from dataclasses import dataclass
@@ -27,9 +24,12 @@ import gradio as gr
 import rerun as rr
 from gradio_rerun import Rerun
 from simplecv.app_theme import APP_CSS, DARK_HEAD, EXAMPLES_PER_PAGE, app_title, run_table
+from simplecv.gpu_queue import gpu_turn, waiting_line
+from simplecv.rerun_web_assets import rerun_web_assets_kwargs
 from simplecv.run_record import start_run
+from trtkit.on_demand import clear_error_frames
 
-from fdanyone.errors import RunCancelled
+from fdanyone.errors import RunCancelled, raise_if_stopped
 from fdanyone_rerun.assets import EXAMPLE_VIDEO, PACKAGE_ROOT
 from fdanyone_rerun.core import RunConfig, ViewLayout, free_gpu
 from fdanyone_rerun.layers import LayerTarget, RunLayers, merge_layers
@@ -140,13 +140,6 @@ def summary_table(views: int, wall_s: float, person: PersonSummary | None, saved
     return run_table(rows)
 
 
-def _release(gpu_lock: int | None) -> None:
-    """Free the GPU flock (when held) and the run slot."""
-    if gpu_lock is not None:
-        os.close(gpu_lock)
-    SLOT.lock.release()
-
-
 def run_app(
     video: str | None, views_per_layer: int | float, seed: int | float, train: bool, steps: int | float, prior: bool
 ) -> Generator[RunYield, None, None]:
@@ -160,65 +153,73 @@ def run_app(
     person: PersonConfig | None = dataclasses.replace(PersonConfig().with_steps(int(steps)), prior=prior) if train else None
     while not SLOT.lock.acquire(timeout=PUMP_SECONDS):
         yield b"", "Waiting for the previous run to stop…", skip, skip
-    # The slot is ours: whatever fails before the worker owns it releases it (and the GPU flock) here.
-    gpu_lock: int | None = None
-    try:
-        if SLOT.gpu_lock is not None:
-            gpu_lock = os.open(SLOT.gpu_lock, os.O_RDWR | os.O_CREAT, 0o664)
-            while True:
-                try:
-                    fcntl.flock(gpu_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    yield b"", "Waiting for the GPU (another job holds it)…", skip, skip
-                    time.sleep(PUMP_SECONDS)
-        SLOT.recording = None
-        RUNS_DIR.mkdir(parents=True, exist_ok=True)
-        saved: Path = RUNS_DIR / f"{config.segment}.rrd"
-        # Each stage's stream writes its layer file and the bytes the viewer gets (one byte stream per stage stream).
-        streams: list[rr.BinaryStream] = []
+    # The slot is ours, and the worker's as soon as it starts: it waits for the GPU too, because a Stop leaves this
+    # generator where it is, and whatever it held would stay held.
+    SLOT.recording = None
+    saved: Path = RUNS_DIR / f"{config.segment}.rrd"
+    # Each stage's stream writes its layer file and the bytes the viewer gets (one byte stream per stage stream).
+    streams: list[rr.BinaryStream] = []
 
-        def live(recording: rr.RecordingStream) -> list[rr.BinaryStream]:
-            streams.append(recording.binary_stream())
-            return [streams[-1]]
+    def live(recording: rr.RecordingStream) -> list[rr.BinaryStream]:
+        streams.append(recording.binary_stream())
+        return [streams[-1]]
 
-        layers: RunLayers = RunLayers(
-            config.segment, LayerTarget(output_dir=RUNS_DIR, dataset=APPLICATION_ID, catalog_url=None), live, start_run(config, source=Path(__file__))
-        )
-        streamer: RunStreamer = RunStreamer(config, layers, previews=True, person=person)
-    except BaseException:
-        _release(gpu_lock)
-        raise
+    stop: threading.Event = threading.Event()
+    waiting: str = "" if SLOT.gpu_lock is None else waiting_line(None)
+    """Where the run stands while other jobs have the GPU."""
+    streamer: RunStreamer | None = None
+    layers: RunLayers | None = None
+    """The run and its layer files, once it has the GPU."""
+    started: float = time.perf_counter()
     errors: list[BaseException] = []
 
+    def say(line: str) -> None:
+        """Where the run stands in the line for the GPU; a Stop leaves the line."""
+        nonlocal waiting
+        raise_if_stopped(stop)
+        waiting = line
+
     def work() -> None:
+        nonlocal streamer, layers, started, waiting
         try:
-            streamer.run()
+            with gpu_turn(SLOT.gpu_lock, say):
+                waiting = ""
+                try:
+                    started = time.perf_counter()  # the wait is not the run's time
+                    RUNS_DIR.mkdir(parents=True, exist_ok=True)
+                    target: LayerTarget = LayerTarget(output_dir=RUNS_DIR, dataset=APPLICATION_ID, catalog_url=None)
+                    layers = RunLayers(config.segment, target, live, start_run(config, source=Path(__file__)))
+                    run: RunStreamer = RunStreamer(config, layers, previews=True, person=person)
+                    run.stop = stop
+                    streamer = run
+                    run.run()
+                except BaseException as error:
+                    clear_error_frames(error)  # the trace stays; the frames' tensors go
+                    raise
+                finally:
+                    free_gpu()  # a stopped or failed run leaves no cached GPU memory to the next job
         except RunCancelled:
-            pass  # a Stop; keeping it would keep its frames, the trainer's GPU memory among them, alive
+            pass
         except BaseException as error:  # re-raised by the generator below, beartype violations included
-            traceback.clear_frames(error.__traceback__)  # the trace stays; the frames' tensors go
             errors.append(error)
         finally:
-            free_gpu()  # a stopped or failed run leaves no cached GPU memory to the next job
-            _release(gpu_lock)
+            SLOT.lock.release()
 
     worker: threading.Thread = threading.Thread(target=work, name=f"fdanyone-{config.run_id}", daemon=True)
-    started: float = time.perf_counter()
     try:
         worker.start()
     except BaseException:
-        _release(gpu_lock)
+        SLOT.lock.release()
         raise
     SLOT.worker = worker
-    SLOT.stop = streamer.stop
+    SLOT.stop = stop
     logged: int = 0
     lines_shown: deque[str] = deque(maxlen=RUN_LOG_LINES)
 
     def log_text() -> Update:
         """The run log textbox after this poll: new progress lines stamped with the seconds since Run, newest first."""
         nonlocal logged
-        new: list[str] = streamer.messages[logged:]
+        new: list[str] = streamer.messages[logged:] if streamer is not None else []
         if not new:
             return skip
         logged += len(new)
@@ -233,12 +234,15 @@ def run_app(
     try:
         while worker.is_alive():
             worker.join(PUMP_SECONDS)
-            latest: str = streamer.messages[-1] if streamer.messages else "starting"
+            if waiting:
+                yield b"", waiting, skip, skip
+                continue
+            latest: str = streamer.messages[-1] if streamer is not None and streamer.messages else "starting"
             yield pending(), f"{latest} ({time.perf_counter() - started:.0f} s)", skip, log_text()
         if errors:
             raise errors[0]
         wall_s: float = time.perf_counter() - started
-        if streamer.stop.is_set():
+        if stop.is_set() or streamer is None or layers is None:
             yield pending(), f"Stopped after {wall_s:.0f} s", "Stopped.", log_text()
             return
         merge_layers(layers, saved, streamer.final_layout)  # one file to download: every layer of the run
@@ -254,7 +258,7 @@ def run_app(
     finally:
         # A closed page ends this generator (a Stop sets the stop event in stop_status): the worker stops its subprocess
         # at once, the rest at the next stage, denoising step or training step, and frees the slot when it has.
-        streamer.stop.set()
+        stop.set()
 
 
 def latest_recording() -> gr.File:
@@ -343,5 +347,6 @@ def launch(demo: gr.Blocks, config: Config) -> None:
         css=APP_CSS + NOTICE_CSS,
         head=DARK_HEAD,
         js=WEBGPU_CHECK_JS,
+        app_kwargs=rerun_web_assets_kwargs(),  # the viewer as a cached file: an iPad cannot load it from the component's script
         show_error=True,
     )

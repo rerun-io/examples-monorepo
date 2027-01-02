@@ -27,13 +27,13 @@ from rerun.catalog import CatalogClient, DatasetEntry
 from simplecv.app_theme import APP_CSS, DARK_HEAD, app_title, run_table
 from simplecv.catalog_rig_layout import CatalogCamera, catalog_components
 from simplecv.catalog_video_reader import CatalogVideoReader, relay_video
+from simplecv.gpu_queue import gpu_turn
 from simplecv.rerun_log_utils import log_pinhole
 from simplecv.rerun_web_assets import rerun_web_assets_kwargs
 
 from posekit.multiview_people import layer
 from posekit.multiview_people.catalogs import ANSWER_SECONDS, catalog_address, dataset_names, is_on_this_machine, segment_problem, within
 from posekit.multiview_people.clip import ClipSource, PeopleClip, default_cameras, segment_cameras, segment_clip
-from posekit.multiview_people.gpu_queue import gpu_turn
 from posekit.multiview_people.rig_tracker import FramePeople, RigPeopleTracker, RigTrackerConfig
 
 # Beartype runs only under pytest; its violations must not become a message in the page.

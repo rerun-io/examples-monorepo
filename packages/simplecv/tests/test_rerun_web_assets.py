@@ -1,6 +1,9 @@
 """The Rerun viewer of a Gradio app: a small script and a cached WASM file instead of one script with the WASM as text."""
 
 import base64
+import shutil
+import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -43,6 +46,40 @@ def test_the_wasm_comes_whole_typed_for_streaming_compilation_and_cached_for_goo
     assert "immutable" in wasm.headers["cache-control"]
     assert ("content-encoding" in wasm.headers) == (encoding == "br")
     assert wasm.content == WASM  # the client has unpacked it
+
+
+def test_a_broken_download_of_the_wasm_is_tried_again(served: TestClient, tmp_path: Path) -> None:
+    """Runs the served script's own loader on a network that breaks off twice, then on one that never works."""
+    node: str | None = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    loader: str = served.get(f"{COMPONENT}/index.js").text.split("import.meta.url); ", 1)[1]
+    harness: Path = tmp_path / "loader.mjs"
+    harness.write_text(f"""
+globalThis.setTimeout = (done) => queueMicrotask(done);
+const load = () => null, u = null;
+for (const failures of [2, Infinity]) {{
+  let calls = 0;
+  globalThis.fetch = async () => null;
+  WebAssembly.compileStreaming = async () => {{ if (++calls <= failures) throw new TypeError("Load failed"); return "module"; }};
+  const result = await ({loader.rstrip(";")}).catch(String);
+  console.log(calls, result);
+}}
+""")
+    done = subprocess.run([node, str(harness)], capture_output=True, text=True, check=True)
+    assert done.stdout.splitlines() == ["3 module", "4 TypeError: Load failed"]
+
+
+def test_the_video_trimmer_wasm_comes_compressed_and_cached(tmp_path: Path) -> None:
+    trimmer: Path = tmp_path / "ffmpeg-core.wasm"
+    trimmer.write_bytes(WASM)
+    split: SplitViewer | None = split_viewer(BUNDLE)
+    assert split is not None
+    client: TestClient = TestClient(RerunWebAssets(Starlette(), split, trimmer=trimmer))
+    answer: httpx.Response = client.get("/static/ffmpeg/ffmpeg-core.wasm", headers={"Accept-Encoding": "br"})
+    assert answer.content == WASM
+    assert answer.headers["content-encoding"] == "br"
+    assert "max-age=" in answer.headers["cache-control"]
 
 
 def test_every_other_request_goes_to_gradio(served: TestClient) -> None:
