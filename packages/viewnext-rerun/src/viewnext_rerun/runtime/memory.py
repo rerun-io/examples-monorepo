@@ -10,9 +10,8 @@ from typing import Literal, Protocol, runtime_checkable
 
 import torch
 from safetensors.torch import load_file, save_file
+from simplecv.host_memory import available_bytes
 from trtkit.on_demand import clear_error_frames, empty_cache
-
-from viewnext_rerun.watchdog import meminfo_kib
 
 GIB: int = 2**30
 COMPLETE: str = "COMPLETE"
@@ -29,30 +28,6 @@ class Movable(Protocol):
     """A torch module or a monopriors predictor, as far as a visit to the GPU needs one."""
 
     def to(self, device: Literal["cuda", "cpu"]) -> object: ...
-
-
-def _cgroup_dir() -> Path | None:
-    try:
-        line: str = Path("/proc/self/cgroup").read_text().splitlines()[0]
-    except (OSError, IndexError):
-        return None
-    folder: Path = Path("/sys/fs/cgroup") / line.split("::", 1)[-1].lstrip("/")
-    return folder if (folder / "memory.max").exists() else None
-
-
-def cgroup_headroom(limit: str, stat: str) -> int | None:
-    if limit == "max":
-        return None
-    used: dict[str, int] = {k: int(v) for line in stat.splitlines() for k, v in [line.split()]}
-    return int(limit) - used.get("anon", 0) - used.get("shmem", 0)
-
-
-def system_available_bytes() -> int:
-    free: int = meminfo_kib(Path("/proc/meminfo").read_text(), "MemAvailable") * 1024
-    if (folder := _cgroup_dir()) is None:
-        return free
-    headroom: int | None = cgroup_headroom((folder / "memory.max").read_text().strip(), (folder / "memory.stat").read_text())
-    return free if headroom is None else min(free, headroom)
 
 
 def cuda_free_bytes() -> int:
@@ -73,7 +48,7 @@ def discrete_gpu_probe() -> Callable[[], int] | None:
 
 
 class MemoryManager:
-    def __init__(self, available_bytes: Callable[[], int] = system_available_bytes, log: Callable[[str], None] | None = None, gpu_available_bytes: Callable[[], int] | None = None) -> None:
+    def __init__(self, available_bytes: Callable[[], int] = available_bytes, log: Callable[[str], None] | None = None, gpu_available_bytes: Callable[[], int] | None = None) -> None:
         self._available, self._gpu_available = available_bytes, gpu_available_bytes
         self._log: Callable[[str], None] = log if log is not None else _print
         self._lock: threading.RLock = threading.RLock()

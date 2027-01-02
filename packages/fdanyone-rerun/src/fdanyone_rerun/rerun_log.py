@@ -170,10 +170,9 @@ def log_rig(cameras: Sequence[CameraGeometry], recording: rr.RecordingStream) ->
         )
 
 
-def log_view_videos(rig: CameraRig, output_dir: Path, recording: rr.RecordingStream) -> None:
-    """Every generated view's video, under its pinhole."""
-    for camera in rig.cameras:
-        log_video(output_dir / camera.video, Path(f"{pinhole_entity(camera.camera_id)}/video"), timeline=VIDEO_TIME, recording=recording, frame_index=FRAME_INDEX)
+def log_view_video(view: int, video: Path, recording: rr.RecordingStream) -> None:
+    """One generated view's video, under its pinhole."""
+    log_video(video, Path(f"{pinhole_entity(view)}/video"), timeline=VIDEO_TIME, recording=recording, frame_index=FRAME_INDEX)
 
 
 DETECTIONS: str = f"{SOURCE_PINHOLE}/detections"
@@ -591,9 +590,3 @@ def log_canonical_clip(clip: CanonicalClip, recording: rr.RecordingStream) -> No
     """Log upstream's canonical clip (its 121 frames from ``start_time``, as the pipeline's stage record hands them over:
     the decoded frames, on the GPU)."""
     _log_clip_frames(clip.pixels, clip.fps, recording)
-
-
-def log_cameras(rig: CameraRig, output_dir: Path, recording: rr.RecordingStream) -> None:
-    """Every generated view's camera and video."""
-    log_rig(rig.cameras, recording)
-    log_view_videos(rig, output_dir, recording)

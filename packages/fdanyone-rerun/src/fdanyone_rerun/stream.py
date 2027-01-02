@@ -68,14 +68,14 @@ from fdanyone_rerun.rerun_log import (
     TrainStep,
     load_body,
     log_body,
-    log_cameras,
     log_canonical_clip,
     log_conditioning,
     log_detections,
     log_matte,
     log_prior_view,
+    log_rig,
     log_train_step,
-    log_view_videos,
+    log_view_video,
     preview_entity,
     reference_preview_entity,
     stage_layout,
@@ -97,6 +97,8 @@ STAGE_TIMINGS: dict[str, str] = {MOTION_STAGE: "motion", CONDITIONING_STAGE: "co
 """The ``timing`` property's key for the stage each upstream label starts; other labels do not start a stage."""
 
 
+PRIOR_VIEWS_IN_FLIGHT: int = 4
+"""Views whose MoGe-2 maps (GPU memory, ~540 MB each) may wait for the logging thread at once."""
 MATTES_IN_FLIGHT: int = 6
 """Views whose mattes (GPU memory, ~110 MB each) may wait for the logging thread at once."""
 PREVIEWS_IN_FLIGHT: int = 4
@@ -144,6 +146,12 @@ class RunStreamer:
         """The 4D person's training, once it has run."""
         self.person_error: str | None = None
         """Why the 4D person's training failed (its error's first line); the run then ends with its views."""
+        self.views_kept: int = 0
+        """Views that a run which failed while making them left in the views layer; 0 for every other run."""
+        self._view_jobs: list[Future[None]] = []
+        """The logging of each view that came straight from the decoder."""
+        self._view_lock: threading.Lock = threading.Lock()
+        """Views finish on several codec threads."""
         self.stop: threading.Event = threading.Event()
         """Set from another thread to cancel: the run stops at its next stage boundary, batch or step."""
         self.output_dir: Path = Path()
@@ -161,6 +169,7 @@ class RunStreamer:
         self._failed: set[str] = set()
         """Layers whose logging failed on the logging thread: they are never registered."""
         self._matte_jobs: list[Future[None]] = []
+        self._prior_jobs: list[Future[None]] = []
         self._skeletons: Path | None = None
         """The run's copy of the conditioning, once logged (the skeletons layer carries the camera ring)."""
         self._body_track: BodyTrack | None = None
@@ -199,9 +208,9 @@ class RunStreamer:
         recording.reset_time()
 
     def _begin(self, layer: str, layout: str | None, *, rig: CameraRig | None = None, progress: bool = True) -> rr.RecordingStream:
-        """Open ``layer`` for the stage that starts now and show ``layout`` (active, not the default; None keeps the
+        """Open ``layer`` (unless its first data came earlier) for the stage that starts now and show ``layout`` (active, not the default; None keeps the
         current one); with ``progress`` the progress lines go to this layer from now on."""
-        recording: rr.RecordingStream = self.layers.open(layer)
+        recording: rr.RecordingStream = self.layers.stream(layer) if self.layers.is_open(layer) else self.layers.open(layer)
         if progress:
             self._current = recording
         if layout is not None:
@@ -284,6 +293,31 @@ class RunStreamer:
         entities: list[str] = [reference_preview_entity(index) for index in range(count)] if view_indices is None else [preview_entity(view) for view in view_indices]
         self._preview_jobs.append(self._submit(DENOISE, log_previews, step_index, entities, latents, gpu=(latents,)))
 
+    def on_view(self, view: int, video: Path) -> None:
+        """Upstream's view hook: a finished view goes into the views layer at once, so a later failure cannot take it."""
+        kept: Path = self.output_dir.parent / "views" / f"{view:02d}.mp4"
+        kept.parent.mkdir(exist_ok=True)
+        _link_or_copy(str(video), str(kept))
+        with self._view_lock:
+            if not self.layers.is_open(VIEWS):
+                self.layers.open(VIEWS)
+            self._view_jobs.append(self._submit(VIEWS, log_view_video, view, kept))
+
+    def _save_finished_views(self) -> None:
+        """The run failed while it made its views: end the views layer with those that are in it, and show them."""
+        for job in self._view_jobs:
+            job.exception()  # waits
+        if not self._view_jobs or VIEWS in self._failed:
+            return
+        self.views_kept = len(self._view_jobs)
+        num_views: int = self.config.layout.num_views
+        self.message(f"the run failed; the {self.views_kept} of {num_views} views it had finished are kept")
+        for layer in (DENOISE, VIEWS):
+            if self.layers.is_open(layer) and layer not in self._failed:
+                self._end(layer)
+        self.final_layout = stage_layout(VIEWS_LAYOUT, num_views)
+        self.layers.control.send_blueprint(self.final_layout, make_active=True, make_default=True)
+
     def _person_stage(self, name: str) -> None:
         """A stage of the person's training starts: its layer opens (the one before closes once its logging is done) and
         its layout shows."""
@@ -305,8 +339,11 @@ class RunStreamer:
         self._matte_jobs.append(self._submit(MATTES, log_matte, view, mattes, self._fps, gpu=(mattes,)))
 
     def _on_prior_view(self, view: int, depth: Float16[Tensor, "frames h w"], normals: UInt8[Tensor, "frames h w 3"]) -> None:
-        # Each view encodes while MoGe-2 predicts the next (GPU-bound), not at the start of training (host-bound).
-        self._submit(PRIOR, log_prior_view, view, depth, normals, self._fps, gpu=(depth, normals))
+        # Each view encodes while MoGe-2 predicts the next (GPU-bound), not at the start of training (host-bound). MoGe-2
+        # waits once PRIOR_VIEWS_IN_FLIGHT views' maps are queued (GPU memory).
+        while len(self._prior_jobs) >= PRIOR_VIEWS_IN_FLIGHT:
+            self._prior_jobs.pop(0).result()
+        self._prior_jobs.append(self._submit(PRIOR, log_prior_view, view, depth, normals, self._fps, gpu=(depth, normals)))
 
     def _on_train_step(self, step: TrainStep) -> None:
         # Scalars always go; renders and snapshots (GPU memory until logged) are dropped while the backlog is full, so
@@ -399,12 +436,24 @@ class RunStreamer:
                 base, video=self.config.video.expanduser().resolve(), references=references, clip=self.config.clip_name,
                 run_id=self.config.run_id, start_time=self.config.start_time,
             )  # fmt: skip
-            result: ViewsRun = run_views(self.config, self.output_dir, on_stage=self.on_stage, on_step=self.on_step, cancel=self.stop)
+            try:
+                result: ViewsRun = run_views(
+                    self.config, self.output_dir, on_stage=self.on_stage, on_step=self.on_step, on_view=self.on_view, keep_views=self.person is not None, cancel=self.stop
+                )
+            except (RunCancelled, *BeartypeException):
+                raise
+            except Exception:
+                self._save_finished_views()
+                raise
             metadata: RunMetadata = result.metadata
             self._end(DENOISE)
             rig: CameraRig = read_camera_rig(self.output_dir)
-            # The ring is in the skeletons layer since the conditioning: the views layer adds the videos only.
-            log_views = log_cameras if self._skeletons is None else log_view_videos
+
+            def log_ring(recording: rr.RecordingStream) -> None:
+                """All the views layer still lacks (each video went in when it was made), unless the skeletons layer has it."""
+                if self._skeletons is None:
+                    log_rig(rig.cameras, recording)
+
             views: rr.RecordingStream = self._begin(VIEWS, VIEWS_LAYOUT)
             send_views(views, metadata=metadata, rig=rig, clip=self.config.clip_name)
             # Upstream's own breakdown of the views half, beside the stage clock (both go out with the next timing update).
@@ -417,8 +466,7 @@ class RunStreamer:
             )
             last: str = VIEWS
             if self.person is not None:
-                # The views' B-frame mp4s are re-encoded for the recording (NVENC, seconds): that runs beside the person's mattes.
-                views_logged: Future[None] = self._close_after(VIEWS, lambda recording: log_views(rig, self.output_dir, recording))
+                views_logged: Future[None] = self._close_after(VIEWS, log_ring)  # beside the person's mattes
                 self._next_stage("person")
                 self._fps = metadata.input.frame_rate
                 self._begin(TRAIN, None)  # each person stage shows its own layout (_person_stage)
@@ -449,7 +497,8 @@ class RunStreamer:
                 except Exception as error:  # above all too little GPU memory or RAM: the views took minutes and are good
                     self._keep_the_views(error, views_logged)
                 del body_track
-                result.views.clear()
+                if result.views is not None:
+                    result.views.clear()
                 if person is None:
                     last = TRAIN
                 else:
@@ -462,8 +511,7 @@ class RunStreamer:
                     log_person(person, asog)
                     send_person(asog, person.summary)
             else:
-                result.views.clear()  # no person: the views' GPU frames go now
-                log_views(rig, self.output_dir, views)
+                log_ring(views)
             self._wait_for_logging()
             self._next_stage("done")
             send_timing(self.layers.stream(last), self.seconds)  # the run's final timing goes into its last layer, once

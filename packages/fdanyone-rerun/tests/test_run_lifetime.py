@@ -27,6 +27,7 @@ def test_a_run_after_a_stop_waits_for_the_stopped_one(tmp_path: Path, monkeypatc
             self.messages: list[str] = []
             self.person_summary: None = None
             self.person_error: None = None
+            self.views_kept: int = 0
             self.final_layout: None = None
 
         def on_stage(self, *_args: object) -> None:
@@ -68,6 +69,7 @@ def test_stop_stops_a_run_whose_generator_gradio_left_open(tmp_path: Path, monke
             self.messages: list[str] = []
             self.person_summary: None = None
             self.person_error: None = None
+            self.views_kept: int = 0
             self.final_layout: None = None
 
         def run(self) -> None:

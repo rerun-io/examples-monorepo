@@ -1,6 +1,8 @@
 """The streamer's phase logic and its layouts (motion, body, diffusion, result, training, person), without a GPU."""
 
 import math
+import time
+import weakref
 from collections.abc import Callable
 from pathlib import Path
 
@@ -158,7 +160,7 @@ def _summary() -> TrainedPerson:
     return TrainedPerson(summary=summary, asog=b"", fps=25.0)
 
 
-def _fake_run(monkeypatch: pytest.MonkeyPatch, log_cameras: Callable[..., None], train_person: Callable[..., TrainedPerson | None]) -> list[Path]:
+def _fake_run(monkeypatch: pytest.MonkeyPatch, log_rig: Callable[..., None], train_person: Callable[..., TrainedPerson | None]) -> list[Path]:
     """``RunStreamer.run`` with the views, the camera logging and the training replaced."""
     from fdanyone_rerun import stream
     from fdanyone_rerun.outputs import GenerationRecord, InputRecord, MotionRecord, RunMetadata
@@ -187,7 +189,7 @@ def _fake_run(monkeypatch: pytest.MonkeyPatch, log_cameras: Callable[..., None],
 
     monkeypatch.setattr(stream, "run_views", run_views)
     monkeypatch.setattr(stream, "read_camera_rig", lambda output_dir: _rig(_ring_poses(12)))
-    monkeypatch.setattr(stream, "log_cameras", log_cameras)
+    monkeypatch.setattr(stream, "log_rig", log_rig)
     monkeypatch.setattr(stream, "train_person", train_person)
     monkeypatch.setattr(stream, "require_fused_ssim", lambda: None)
     monkeypatch.setattr(stream, "log_person", lambda person, recording: None)
@@ -202,7 +204,7 @@ def test_cameras_log_while_the_person_trains(tmp_path: Path, monkeypatch: pytest
     training = threading.Event()
     logged = threading.Event()
 
-    def log_cameras(rig: object, output_dir: Path, recording: rr.RecordingStream) -> None:
+    def log_rig(cameras: object, recording: rr.RecordingStream) -> None:
         assert training.wait(timeout=10), "the cameras were logged before training started, not beside it"
         logged.set()
 
@@ -210,7 +212,7 @@ def test_cameras_log_while_the_person_trains(tmp_path: Path, monkeypatch: pytest
         training.set()
         return _summary()
 
-    _fake_run(monkeypatch, log_cameras, train_person)
+    _fake_run(monkeypatch, log_rig, train_person)
     streamer = _streamer(tmp_path)
     streamer.person = PersonConfig()
     streamer.run()
@@ -232,7 +234,7 @@ def test_a_failed_training_keeps_the_views(tmp_path: Path, monkeypatch: pytest.M
         observer.on_stage("prior")
         raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 5.18 GiB.\nmore")
 
-    _fake_run(monkeypatch, lambda rig, output_dir, recording: logged.append("views"), train_person)
+    _fake_run(monkeypatch, lambda _cameras, _recording: logged.append("views"), train_person)
     streamer = _streamer(tmp_path)
     streamer.person = PersonConfig()
     show = streamer._show
@@ -245,6 +247,46 @@ def test_a_failed_training_keeps_the_views(tmp_path: Path, monkeypatch: pytest.M
     assert shown[-1] == VIEWS_LAYOUT
     assert {"base", "views", "train"} <= {path.stem for path in (tmp_path / "layers").glob("*/*.rrd")}
     assert streamer.final_layout is not None and stream.stage_layouts(12, None)[-1][0] == VIEWS_LAYOUT
+
+
+def test_a_run_that_fails_late_keeps_the_views_it_had_finished(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Three of twelve views are finished when the run fails: their videos are in a closed views layer, and it shows them."""
+    from fdanyone_rerun import stream
+
+    logged: list[tuple[int, bytes]] = []
+
+    def run_views(config: RunConfig, output_dir: Path, *, on_stage: Callable[..., None], on_view: Callable[[int, Path], None], **_: object) -> ViewsRun:
+        on_stage("Recovering human motion with GVHMR", 0.15, StageRecord())
+        on_stage(GENERATION_STAGE, 0.45, StageRecord())
+        for view in range(3):
+            video: Path = tmp_path / f"made-{view}.mp4"
+            video.write_bytes(b"%d" % view)
+            on_view(view, video)
+            video.unlink()  # upstream deletes its scratch directory
+        raise torch.OutOfMemoryError("CUDA out of memory")
+
+    monkeypatch.setattr(stream, "run_views", run_views)
+    monkeypatch.setattr(stream, "log_view_video", lambda view, video, recording: logged.append((view, video.read_bytes())))
+    streamer = _streamer(tmp_path)
+    with pytest.raises(torch.OutOfMemoryError):
+        streamer.run()
+    assert logged == [(0, b"0"), (1, b"1"), (2, b"2")]
+    assert streamer.views_kept == 3 and streamer.final_layout is not None
+    assert not streamer.layers.is_open("views") and streamer.layers.path("views").is_file()
+    assert "3 of 12 views" in streamer.messages[-1]
+
+
+def test_a_run_that_fails_before_any_view_keeps_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fdanyone_rerun import stream
+
+    def run_views(*_: object, **__: object) -> ViewsRun:
+        raise RuntimeError("no person found")
+
+    monkeypatch.setattr(stream, "run_views", run_views)
+    streamer = _streamer(tmp_path)
+    with pytest.raises(RuntimeError, match="no person found"):
+        streamer.run()
+    assert streamer.views_kept == 0 and streamer.final_layout is None
 
 
 def test_a_stop_during_training_still_stops_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -261,10 +303,10 @@ def test_a_stop_during_training_still_stops_the_run(tmp_path: Path, monkeypatch:
 
 
 def test_a_camera_logging_error_fails_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def log_cameras(rig: object, output_dir: Path, recording: rr.RecordingStream) -> None:
+    def log_rig(cameras: object, recording: rr.RecordingStream) -> None:
         raise RuntimeError("Mp4Reader failed")
 
-    _fake_run(monkeypatch, log_cameras, lambda *args, **kwargs: None)
+    _fake_run(monkeypatch, log_rig, lambda *args, **kwargs: None)
     streamer = _streamer(tmp_path)
     with pytest.raises(RuntimeError, match="Mp4Reader failed"):
         streamer.run()
@@ -354,6 +396,33 @@ def test_each_stage_leaves_its_layer_with_its_properties_and_no_run_directory(tm
     assert {"person", "timing", "run_asog"} <= groups["asog"] and not any("timing" in found for layer, found in groups.items() if layer != "asog")
     timing: set[str] = {name.split(":")[-1] for chunk in layers["asog"] if str(chunk.entity_path) == "/__properties/timing" for name in chunk.to_record_batch().schema.names}
     assert {"motion_s", "views_target_denoise_s", "views_total_s", "person_s", "person_train_s"} <= timing, timing
+
+
+def test_the_prior_maps_waiting_for_the_log_are_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each view's maps hold 0.5 GB of GPU memory until they are logged, and MoGe-2 is faster than the log."""
+    from fdanyone_rerun import stream
+    from fdanyone_rerun.person4d import PersonConfig
+
+    alive: list[weakref.ref[torch.Tensor]] = []
+    most: list[int] = []
+
+    def train_person(*args: object, observer: object, **kwargs: object) -> TrainedPerson:
+        observer.on_stage("prior")  # type: ignore[attr-defined]
+        for view in range(12):
+            depth = torch.ones(5, 64, 32).half()
+            alive.append(weakref.ref(depth))
+            observer.on_prior_view(view, depth, torch.zeros(5, 64, 32, 3, dtype=torch.uint8))  # type: ignore[attr-defined]
+            del depth
+            most.append(sum(ref() is not None for ref in alive))
+        observer.on_stage("train")  # type: ignore[attr-defined]
+        return _summary()
+
+    _fake_run(monkeypatch, lambda *args: None, train_person)
+    monkeypatch.setattr(stream, "log_prior_view", lambda *args: time.sleep(0.05))
+    streamer = _streamer(tmp_path)
+    streamer.person = PersonConfig()
+    streamer.run()
+    assert max(most) <= stream.PRIOR_VIEWS_IN_FLIGHT + 1, most
 
 
 def test_a_layer_whose_logging_fails_is_never_registered(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -12,17 +12,18 @@ import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import Literal, TypeAlias
 
 import torch
+from simplecv.host_memory import SPARE_BYTES, available_bytes
 
 from fdanyone.errors import ConfigurationError
 from fdanyone.inputs import normalize_reference_paths
 from fdanyone.motion.result import MotionResult
 from fdanyone.video import CanonicalClip, validate_clip_options
-from fdanyone.views import resolve_view_plan
+from fdanyone.views import VIEWS_PER_GROUP, resolve_view_plan
 from fdanyone_rerun.assets import EXAMPLE_VIDEO, gvhmr_root, model_dir
 from fdanyone_rerun.body_motion import BodyMotionFile, motion_for_clip, read_body_motion, refuse_overwriting, write_body_motion
 from fdanyone_rerun.catalog import clip_name, segment_id
@@ -45,6 +46,9 @@ StageCallback: TypeAlias = Callable[[str, float, StageRecord], None]
 """``on_stage(label, fraction, record)``: an upstream stage starts; ``fraction`` is its 0-1 position in the run."""
 StepCallback: TypeAlias = Callable[[int, tuple[int, ...] | None, torch.Tensor], None]
 """``on_step(step_index, view_indices, clean_estimate)``: one group finished a denoising step (STEP_HOOKS)."""
+ViewCallback: TypeAlias = Callable[[int, Path], None]
+"""``on_view(view, video)``: a view is finished and its MP4 written; called on a codec thread. The file is deleted with
+upstream's scratch directory, so an observer that reads it later links it first."""
 
 
 def free_gpu() -> tuple[float, float]:
@@ -183,9 +187,26 @@ class ViewsRun:
     """A finished views run."""
 
     metadata: RunMetadata
-    views: list[torch.Tensor]
-    """The generated views' uint8 ``[frames, H, W, 3]`` GPU frames in camera order (the 4D person trains on them; take
-    them out of the list, so the frames go once used)."""
+    views: list[torch.Tensor] | None
+    """The generated views' uint8 ``[frames, H, W, 3]`` frames in camera order (the 4D person trains on them; take them
+    out of the list, so the frames go once used): on the GPU for one group of views, in host memory for more. None: not
+    kept (nobody trains on them, or too little RAM was free); the run directory's MP4s hold them."""
+
+
+def _frame_keeper(num_views: int) -> Callable[[torch.Tensor], torch.Tensor | None]:
+    """Where a finished view's frames wait for the training. One group of views stays on the GPU; the frames of more would fill
+    it before the run ends (0.33 GB a view), so they go to host memory. The first view decides, for all: a part is of no use."""
+
+    @cache
+    def fits_in_host(view_bytes: int) -> bool:
+        return available_bytes() >= num_views * view_bytes + SPARE_BYTES
+
+    def keep(frames: torch.Tensor) -> torch.Tensor | None:
+        if num_views <= VIEWS_PER_GROUP:
+            return frames
+        return frames.cpu() if fits_in_host(frames.nbytes) else None
+
+    return keep
 
 
 def run_views(
@@ -194,10 +215,12 @@ def run_views(
     *,
     on_stage: StageCallback | None = None,
     on_step: StepCallback | None = None,
+    on_view: ViewCallback | None = None,
+    keep_views: bool = True,
     cancel: threading.Event | None = None,
 ) -> ViewsRun:
     """Run upstream 4DAnyone on ``config`` into ``output_dir`` (upstream's run directory, which must not exist yet) and
-    return the run's metadata and its views' GPU frames."""
+    return the run's metadata and, with ``keep_views``, its views' frames."""
     from fdanyone.device import configure_inference_cuda_allocator, has_low_memory_gpu
 
     # As upstream's inference.py: the allocator policy must be set before the first CUDA allocation.
@@ -208,6 +231,13 @@ def run_views(
 
     models: Path = model_dir()
     external: BodyMotionFile | None = None if config.motion is None else read_body_motion(config.motion)
+    keep: Callable[[torch.Tensor], torch.Tensor | None] = _frame_keeper(config.layout.num_views)
+
+    def finish(view: int, video: Path, frames: torch.Tensor) -> torch.Tensor | None:
+        if on_view is not None:
+            on_view(view, video)
+        return keep(frames) if keep_views else None
+
     with observers(on_stage, on_step):
         result = run_pipeline(
             video_path=str(config.video.expanduser().resolve()),
@@ -231,6 +261,7 @@ def run_views(
             reference_video_paths=[str(path) for path in config.reference_video_paths],
             external_motion=None if external is None else partial(motion_for_clip, external),
             cancel=cancel,
+            finish_view=finish,
         )
     if config.save_motion is not None:
         write_body_motion(MotionResult.load(output_dir / "gvhmr"), config.save_motion)

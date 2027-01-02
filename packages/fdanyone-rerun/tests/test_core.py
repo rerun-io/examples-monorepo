@@ -100,3 +100,17 @@ def test_observers_detach_after_an_error() -> None:
     progress.info("after", extra={"fraction": 1.0})
     assert stages == [("Recovering human motion with GVHMR", 0.15, StageRecord())]
     assert STEP_HOOKS == []
+
+
+def test_the_frames_of_many_views_wait_in_host_memory_when_all_of_them_fit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A finished view's frames: one group stays where the decoder made them; more would fill the GPU before the run ends."""
+    from fdanyone_rerun import core
+
+    frames = torch.zeros((2, 4, 4, 3), dtype=torch.uint8)
+    assert core._frame_keeper(6)(frames) is frames
+    monkeypatch.setattr(core, "available_bytes", lambda: core.SPARE_BYTES + 48 * frames.nbytes)
+    keep = core._frame_keeper(48)
+    kept = keep(frames)
+    monkeypatch.setattr(core, "available_bytes", lambda: core.SPARE_BYTES)
+    assert kept is not None and torch.equal(kept, frames) and keep(frames) is not None, "the first view decides for all"
+    assert core._frame_keeper(48)(frames) is None, "too little RAM: the views' MP4s are what is left"

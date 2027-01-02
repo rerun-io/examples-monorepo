@@ -32,30 +32,25 @@ class CameraLayout:
     """The run's camera rig."""
     time: str = ""
     """What is known of a run's time (the example clip, RTX 5090)."""
-    trains: bool = False
-    """The app trains the 4D person on these views. Off above 6 views: their training data does not fit the GPU."""
 
     @property
     def hint(self) -> str:
         """What the app says under the dropdown when this layout is picked."""
-        said: list[str] = ["The viewer shows where the new cameras stand."]
-        if self.time:
-            said.append(f"Time: {self.time}.")
-        if not self.trains:
-            said.append(VIEWS_ONLY)
-        return " ".join(said)
+        return "The viewer shows where the new cameras stand." + (f" Time: {self.time}." if self.time else "")
 
 
-VIEWS_ONLY: str = "Views only for now; training for this many views comes later."
-"""Said of the layouts the app does not train on."""
-
+TIME_OF_24: str = "about 8 min with training, about 5 min views only, for the example clip on an RTX 5090"
+"""Measured on both 24-view layouts with the app's settings (481 s and 475 s; the views alone 305 s)."""
 
 CAMERA_LAYOUTS: dict[str, CameraLayout] = {
-    "6 views, full circle": CameraLayout(ViewLayout(views_per_layer=6), trains=True),
-    "24 views, full circle": CameraLayout(ViewLayout(views_per_layer=24), time="5.5 to 6 min for the example clip on an RTX 5090"),
-    "48 views, full circle at three heights": CameraLayout(ViewLayout(views_per_layer=16, layer_pitches=(-10, 15, 35)), time="not measured yet"),
+    "6 views, full circle": CameraLayout(ViewLayout(views_per_layer=6)),
+    "24 views, full circle": CameraLayout(ViewLayout(views_per_layer=24), time=TIME_OF_24),
+    "48 views, full circle at three heights": CameraLayout(
+        ViewLayout(views_per_layer=16, layer_pitches=(-10, 15, 35)),
+        time="about 15 min with training, about 9 min views only, for the example clip on an RTX 5090",  # 867 s; the views alone 546 s
+    ),
     "24 views, front half at two heights": CameraLayout(
-        ViewLayout(views_per_layer=12, layer_pitches=(0, 30), start_yaw=-90, yaw_span=180), time="not run yet, same number of views as 24"
+        ViewLayout(views_per_layer=12, layer_pitches=(0, 30), start_yaw=-90, yaw_span=180), time=TIME_OF_24
     ),
 }
 """Upstream's four example layouts by name (https://github.com/robbyant-research/4DAnyone#inference); the first is the app's default."""
@@ -150,16 +145,9 @@ def write_preview(path: Path) -> None:
     recording.disconnect()
 
 
-def settings_js() -> str:
-    """The browser's function for a pick, ``layout name -> updates of the dropdown and the training checkbox``: the
-    layout's hint, and the training on where the app trains, off and locked elsewhere."""
-    updates: dict[str, list[dict[str, object]]] = {
-        name: [
-            {"__type__": "update", "info": choice.hint},
-            {"__type__": "update", "value": choice.trains, "interactive": choice.trains, "info": None if choice.trains else VIEWS_ONLY},
-        ]
-        for name, choice in CAMERA_LAYOUTS.items()
-    }
+def hint_js() -> str:
+    """The browser's function for a pick, ``layout name -> update of the dropdown``: the layout's hint."""
+    updates: dict[str, dict[str, str]] = {name: {"__type__": "update", "info": choice.hint} for name, choice in CAMERA_LAYOUTS.items()}
     return f"(name) => ({json.dumps(updates)})[name]"
 
 

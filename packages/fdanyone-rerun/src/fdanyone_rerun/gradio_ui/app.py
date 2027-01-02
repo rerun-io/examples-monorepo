@@ -33,7 +33,7 @@ from trtkit.on_demand import clear_error_frames
 from fdanyone.errors import RunCancelled, raise_if_stopped
 from fdanyone_rerun.assets import EXAMPLE_VIDEO, PACKAGE_ROOT
 from fdanyone_rerun.core import RunConfig, free_gpu
-from fdanyone_rerun.gradio_ui.camera_layouts import CAMERA_LAYOUTS, DEFAULT_LAYOUT, CameraLayout, preview_js, settings_js, write_preview
+from fdanyone_rerun.gradio_ui.camera_layouts import CAMERA_LAYOUTS, DEFAULT_LAYOUT, hint_js, preview_js, write_preview
 from fdanyone_rerun.layers import LayerTarget, RunLayers, merge_layers
 from fdanyone_rerun.person4d import PersonConfig, PersonSummary
 from fdanyone_rerun.stream import RunStreamer
@@ -152,9 +152,8 @@ def run_app(
     if video is None:
         yield None, "Choose a video first.", skip, skip, skip
         return
-    choice: CameraLayout = CAMERA_LAYOUTS[layout]
-    config: RunConfig = RunConfig(video=Path(video), layout=choice.layout, seed=int(seed))
-    person: PersonConfig | None = dataclasses.replace(PersonConfig().with_steps(int(steps)), prior=prior) if train and choice.trains else None
+    config: RunConfig = RunConfig(video=Path(video), layout=CAMERA_LAYOUTS[layout].layout, seed=int(seed))
+    person: PersonConfig | None = dataclasses.replace(PersonConfig().with_steps(int(steps)), prior=prior) if train else None
     while not SLOT.lock.acquire(timeout=PUMP_SECONDS):
         yield b"", "Waiting for the previous run to stop…", skip, skip, skip
     # The slot is ours, and the worker's as soon as it starts: it waits for the GPU too, because a Stop leaves this
@@ -243,9 +242,9 @@ def run_app(
                 continue
             latest: str = streamer.messages[-1] if streamer is not None and streamer.messages else "starting"
             yield pending(), f"{latest} ({time.perf_counter() - started:.0f} s)", skip, log_text(), streamer is not None
-        if errors:
-            raise errors[0]
         wall_s: float = time.perf_counter() - started
+        if errors and (streamer is None or layers is None or streamer.views_kept == 0):
+            raise errors[0]
         if stop.is_set() or streamer is None or layers is None:
             yield pending(), f"Stopped after {wall_s:.0f} s", "Stopped.", log_text(), skip
             return
@@ -253,8 +252,13 @@ def run_app(
         shutil.rmtree(layers.directory)  # the app registers nothing: the merged file is the run's one copy
         SLOT.recording = saved
         views_made: int = config.layout.num_views
+        if errors:  # it failed while making the views, but some were finished
+            views_made = streamer.views_kept
         done: str = f"Done in {wall_s:.0f} s: {views_made} views{' and the 4D person' if person is not None else ''}."
-        if streamer.person_error is not None:
+        if errors:
+            reason: str = str(errors[0]).partition("\n")[0] or type(errors[0]).__name__
+            done = f"The run failed after {wall_s:.0f} s: {reason} The {views_made} of {config.layout.num_views} views it had finished are kept."
+        elif streamer.person_error is not None:
             done = f"The {views_made} views are done ({wall_s:.0f} s), but the 4D person could not be trained: {streamer.person_error}"
         yield (
             pending(),
@@ -342,7 +346,7 @@ def build(examples: list[Path] | None = None) -> gr.Blocks:
         )
         # In the browser alone (no fn): the cameras of a pick show at once, however far away the server is.
         gr.on([demo.load, layout.change], fn=None, js=preview_js(), inputs=[layout, run_shows], outputs=[viewer])
-        layout.change(fn=None, js=settings_js(), inputs=[layout], outputs=[layout, train])
+        layout.change(fn=None, js=hint_js(), inputs=[layout], outputs=[layout])
         run_event.success(latest_recording, outputs=[recording])
         stop_button.click(stop_status, outputs=[status], cancels=[run_event])
     return demo

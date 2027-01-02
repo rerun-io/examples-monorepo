@@ -25,6 +25,7 @@ class QuickStreamer:
 
     hold: bool = False
     person_error: str | None = None
+    views_kept: int = 0
 
     def __init__(self, _config: object, layers: RunLayers, **_kwargs: object) -> None:
         self.layers: RunLayers = layers
@@ -97,6 +98,19 @@ def test_a_run_saves_a_valid_recording_and_offers_it_by_name(runs: Path) -> None
     assert logs and logs[0].endswith(" s  starting")  # each line stamped with the seconds since Run
     offered = app.latest_recording()
     assert offered.visible and saved.name in str(offered.value)
+
+
+def test_a_run_that_failed_late_offers_the_views_it_finished(runs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class Failing(QuickStreamer):
+        def run(self) -> None:
+            super().run()
+            self.views_kept = 4
+            raise RuntimeError("CUDA out of memory.\nmore")
+
+    monkeypatch.setattr(app, "RunStreamer", Failing)
+    last: app.RunYield = list(start(runs))[-1]
+    assert "failed" in status(last) and "CUDA out of memory. The 4 of 6 views" in status(last)
+    assert app.latest_recording().visible
 
 
 def test_a_run_whose_training_failed_offers_its_views(runs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -191,8 +205,7 @@ def test_the_settings_map_onto_the_shared_person_config(runs: Path, monkeypatch:
     assert seen == [expected]
 
 
-def test_a_layout_of_many_views_never_trains(runs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Whatever the request says: the checkbox is locked in the browser only. The run ends with its views, offered as a recording."""
+def test_many_views_without_training_end_as_a_recording(runs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[object] = []
 
     class Recording(QuickStreamer):
@@ -201,7 +214,7 @@ def test_a_layout_of_many_views_never_trains(runs: Path, monkeypatch: pytest.Mon
             seen.append(kwargs["person"])
 
     monkeypatch.setattr(app, "RunStreamer", Recording)
-    last: app.RunYield = list(run_app(str(runs / "clip.mp4"), "48 views, full circle at three heights", 42, True, 1234, True))[-1]
+    last: app.RunYield = list(run_app(str(runs / "clip.mp4"), "48 views, full circle at three heights", 42, False, 1234, True))[-1]
     assert seen == [None]
     assert status(last).startswith("Done in") and status(last).endswith(": 48 views.")
     assert app.latest_recording().visible

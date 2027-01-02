@@ -51,6 +51,26 @@ TORCH_PREDICTOR: str = "MoGeV2TorchPredictor fp16 autocast"
 """Layer property ``predictor`` of maps from the torch predictor (a clip with a camera outside the engine's aspect range)."""
 
 
+def compute_view_priors(
+    frames: UInt8[Tensor, "frames h w 3"], fx: float, predictor: object, batch_size: int = 8, device: torch.device | None = None, output_device: torch.device | None = None
+) -> tuple[Float16[Tensor, "frames h w"], UInt8[Tensor, "frames h w 3"]]:
+    """MoGe-2 depth and coded normals of one camera's (undistorted) frames, ``fx`` pixels its focal length; the devices as in
+    :func:`compute_clip_priors`."""
+    dev: torch.device = device if device is not None else torch.device("cuda")
+    out: torch.device = output_device if output_device is not None else torch.device("cpu")
+    # The calibrated focal fixes MoGe's shift recovery (metrictrail ``recover_metric_depth`` pattern); MoGe assumes a
+    # centred principal point.
+    fov_x: float = math.degrees(2.0 * math.atan(frames.shape[2] / (2.0 * fx)))
+    d_parts: list[Tensor] = []
+    n_parts: list[Tensor] = []
+    for start in range(0, frames.shape[0], batch_size):
+        prediction = predictor.predict_geometry(frames[start : start + batch_size].to(dev), fov_x=fov_x)  # type: ignore[attr-defined]
+        valid: Tensor = (prediction.mask_bhw > 0.5) & (prediction.depth_bhw > 0)
+        d_parts.append(torch.where(valid, prediction.depth_bhw, 0.0).half().to(out))
+        n_parts.append(encode_normals(prediction.normals_bhw3, valid).to(out))
+    return torch.cat(d_parts), torch.cat(n_parts)
+
+
 def compute_clip_priors(
     clip: MultiViewClip,
     camera_names: Sequence[str],
@@ -63,28 +83,15 @@ def compute_clip_priors(
     """MoGe-2 maps for ``camera_names`` at every clip frame, from the clip's own (undistorted, resized) frames, on
     ``output_device`` (None: the CPU; the trainer's GPU keeps them resident for the prior loss);
     ``on_view(position, depth, normals)`` gets each view's maps as soon as they exist."""
-    dev: torch.device = device if device is not None else torch.device("cuda")
-    out: torch.device = output_device if output_device is not None else torch.device("cpu")
-    depths: list[Tensor] = []
-    normals: list[Tensor] = []
+    maps: list[tuple[Tensor, Tensor]] = []
     for name in camera_names:
         cam: int = clip.camera_names.index(name)
-        # The calibrated focal fixes MoGe's shift recovery (metrictrail ``recover_metric_depth`` pattern); MoGe assumes a
-        # centred principal point.
-        fov_x: float = math.degrees(2.0 * math.atan(clip.frames[cam].shape[2] / (2.0 * float(clip.K[cam, 0, 0]))))
-        d_parts: list[Tensor] = []
-        n_parts: list[Tensor] = []
-        for start in range(0, clip.frames[cam].shape[0], batch_size):
-            batch: Tensor = clip.frames[cam][start : start + batch_size].to(dev)
-            prediction = predictor.predict_geometry(batch, fov_x=fov_x)  # type: ignore[attr-defined]
-            valid: Tensor = (prediction.mask_bhw > 0.5) & (prediction.depth_bhw > 0)
-            d_parts.append(torch.where(valid, prediction.depth_bhw, 0.0).half().to(out))
-            n_parts.append(encode_normals(prediction.normals_bhw3, valid).to(out))
-        depths.append(torch.cat(d_parts))
-        normals.append(torch.cat(n_parts))
+        maps.append(compute_view_priors(clip.frames[cam], float(clip.K[cam, 0, 0]), predictor, batch_size, device, output_device))
         if on_view is not None:
-            on_view(len(depths) - 1, depths[-1], normals[-1])
-    return ClipPriors(camera_names=tuple(camera_names), frame_indices=clip.frame_indices.clone(), depth=tuple(depths), normals=tuple(normals))
+            on_view(len(maps) - 1, *maps[-1])
+    return ClipPriors(
+        camera_names=tuple(camera_names), frame_indices=clip.frame_indices.clone(), depth=tuple(depth for depth, _ in maps), normals=tuple(normals for _, normals in maps)
+    )
 
 
 def as_stored(priors: ClipPriors) -> ClipPriors:

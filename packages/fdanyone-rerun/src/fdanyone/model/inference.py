@@ -12,6 +12,7 @@ import logging
 import math
 from dataclasses import dataclass
 from fractions import Fraction
+from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, TypedDict
@@ -61,8 +62,8 @@ class GeneratedView:
     """One target view: its frames as the decoder made them and their published MP4 (an NVENC copy)."""
 
     video: Path
-    frames: Tensor
-    """uint8 ``[frames, H, W, 3]`` on the GPU."""
+    frames: Tensor | None
+    """uint8 ``[frames, H, W, 3]``, where the run's ``finish_view`` put them; None: not kept."""
 
 
 @dataclass(frozen=True)
@@ -87,7 +88,7 @@ class GeneratedViews:
         return tuple(view.video for view in self.targets)
 
     @property
-    def target_frames(self) -> tuple[Tensor, ...]:
+    def target_frames(self) -> tuple[Tensor | None, ...]:
         return tuple(view.frames for view in self.targets)
 
 
@@ -376,8 +377,10 @@ def generate_views(
     devices: tuple[str, ...],
     seed: int,
     prefetch: GenerationPrefetch | None = None,
+    finish_view: Callable[[int, Path, Tensor], Tensor | None] = lambda _view, _video, frames: frames,
 ) -> GeneratedViews:
-    """Generate proposal and target views with the pipeline's resolved backend (models from ``prefetch`` when given)."""
+    """Generate proposal and target views with the pipeline's resolved backend (models from ``prefetch`` when given);
+    ``finish_view``: as ``VaeExecutor.publish_targets``."""
 
     import torch
 
@@ -537,7 +540,7 @@ def generate_views(
             target_root = root / "target"
             target_root.mkdir()
             published = vae.publish_targets(
-                target_latents, target_root, Fraction(conditioning.fps_num, conditioning.fps_den), assets.tiny_decoder
+                target_latents, target_root, Fraction(conditioning.fps_num, conditioning.fps_den), assets.tiny_decoder, finish_view
             )
         _merge_view_stage_peak(metrics, "target_decode_and_publish", vae)
 
