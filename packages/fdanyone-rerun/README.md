@@ -257,9 +257,12 @@ What a run leaves out, and when:
 - **16 or more views that do not fit the GPU at full size**: MoGe-2 runs on every 2nd to 6th frame of a view. The views take
   turns, so each frame keeps about 8 views with maps, and the prior's weight grows as much.
 
-With 24 and 48 views, real cameras that the model never saw lost at most 0.8 % on the clips used for tuning. On one clip
+With 24 views on a full circle and with 48, real cameras that the model never saw lost at most 0.8 % on the clips used for tuning. On one clip
 kept aside for the end (48 views) the worst losses were surface normals 2.4 %, flicker 2.2 % and face 2.0 %; the limits
 were 3 %, and 5 % for the face.
+
+24 views on the front half circle lose more depth: 3.5 % on the cameras they cover (1.09 to 1.13 cm) and 8.5 % on one above
+them, the mean of three seeds on one clip. The cause is most likely MXFP8. The pictures stay level.
 
 The fused glue (`fdanyone/model/fused.py`, Triton) replaces the eager FP32 RMSNorm + RoPE, LayerNorm + modulation,
 gated residuals and FP8 activation quantisation of every block with one pass each; one six-view forward drops from
