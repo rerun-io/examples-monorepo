@@ -13,7 +13,7 @@ from dataforge.hands import log_keypoints3d
 from dataforge.logging_toolkit import annotation_context
 from dataforge.temporal_keypoints import bridge_short_gaps, drop_bone_outliers
 from dataforge.triangulation import Camera, TriangulationBatch, triangulate_frames
-from jaxtyping import Float32, Float64, Int64
+from jaxtyping import Float32, Float64
 from numpy import ndarray
 from open4dgs.catalog_clip import FRAME_TIMELINE, MultiViewClip
 from open4dgs.evaluate import mask_box
@@ -24,7 +24,7 @@ from simplecv.catalog_layers import LocalSegment, atomic_recording
 from simplecv.catalog_video_reader import select_decode_device
 from simplecv.run_record import RunStart, start_run, write_run_record
 
-from studiorecon.clip import clip_frames, read_clip, serve_clip
+from studiorecon.clip import clip_frames, layer_rows, read_clip, serve_clip
 from studiorecon.contract import JOINTS_LAYER, PRED_ROOT, Joints, layer_file
 from studiorecon.masks import MASKS_LAYER, ClipPeople, read_people_masks
 
@@ -114,26 +114,18 @@ def read_joints(local: LocalSegment, clip: MultiViewClip) -> Joints:
     Raises:
         ValueError: If the layer lacks one of the frames.
     """
-    table: pa.Table = (
-        local.dataset.filter_segments(local.segment).filter_contents(f"{PRED_ROOT}/people/**").reader(index=FRAME_TIMELINE).to_arrow_table()
-    )
+    table: pa.Table = layer_rows(local, clip, f"{PRED_ROOT}/people/**")
     suffix: str = "/coco133_xyz:Points3D:positions"
     people: tuple[int, ...] = tuple(sorted(int(name.removesuffix(suffix).rpartition("_")[2]) for name in table.column_names if name.endswith(suffix)))
-    wanted: Int64[ndarray, " frames"] = clip.frame_indices.numpy()
-    held: Int64[ndarray, " rows"] = table.column(FRAME_TIMELINE).to_numpy().astype(np.int64)
-    missing: list[int] = np.setdiff1d(wanted, held).tolist()
-    if missing:
-        raise ValueError(f"{local.segment}: no joints at the frames {missing}")
-    table = table.take(np.searchsorted(held, wanted))
 
     def rows(component: str, *shape: int) -> Float32[ndarray, "people frames *shape"]:
         # Every row holds all 133 joints, so the flat values are dense.
         columns = [np.array(table.column(f"{joints_entity(person)}:{component}").to_pylist(), dtype=np.float32) for person in people]
-        return np.stack(columns).reshape(len(people), len(wanted), *shape)
+        return np.stack(columns).reshape(len(people), len(clip.frame_indices), *shape)
 
     return Joints(
         people=people,
-        frame_indices=wanted,
+        frame_indices=clip.frame_indices.numpy(),
         xyz=rows("Points3D:positions", 133, 3),
         confidence=rows("simplecv.KeypointConfidence3D:confidences", 133),
     )

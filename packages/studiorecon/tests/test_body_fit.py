@@ -17,7 +17,7 @@ from studiorecon import body_fit
 from studiorecon.body import Body, bone_motion, move_points
 from studiorecon.body_fit import bodies_from_fits, build_bodies, denied_by, read_bodies, smooth_body
 from studiorecon.clip import read_clip, serve_clip
-from studiorecon.contract import BODIES_LAYER, layer_file
+from studiorecon.contract import BODIES_LAYER
 
 
 def fitted(person: int, frames: list[int], turns_deg: list[float]) -> FittedPerson:
@@ -34,18 +34,13 @@ def fitted(person: int, frames: list[int], turns_deg: list[float]) -> FittedPers
     )
 
 
-def answer(request: BodyRequest, people: tuple[FittedPerson, ...]) -> BodyFits:
+def answer(people: tuple[FittedPerson, ...]) -> BodyFits:
     return BodyFits(
-        request=request,
         faces=np.array([[0, 1, 2], [1, 2, 3]]),
         weights=np.array([[1, 0], [0, 1], [0, 1], [0, 1]], np.float32),
         parents=np.array([-1, 0]),
         people=people,
     )
-
-
-def request_of(frames: int, people: tuple[int, ...] = (0,)) -> BodyRequest:
-    return BodyRequest(cameras=(), frame_indices=np.arange(10, 10 + frames), people=people)
 
 
 def hand(body: Body, frame: int) -> np.ndarray:
@@ -54,7 +49,7 @@ def hand(body: Body, frame: int) -> np.ndarray:
 
 
 def test_a_frame_without_a_fit_takes_the_nearest_pose_and_is_marked_absent() -> None:
-    (body,) = bodies_from_fits(answer(request_of(5), (fitted(0, [0, 1, 4], [0.0, 90.0, 0.0]),)))
+    (body,) = bodies_from_fits(answer((fitted(0, [0, 1, 4], [0.0, 90.0, 0.0]),)), frames=5)
     assert body.present.tolist() == [True, True, False, False, True]
     np.testing.assert_allclose(hand(body, 2), [2.0, 1.0, 0.0], atol=1e-6)  # as in frame 1: at x = 1, the elbow bent up
     np.testing.assert_allclose(hand(body, 3), [6.0, 0.0, 0.0], atol=1e-6)  # as in frame 4
@@ -63,14 +58,14 @@ def test_a_frame_without_a_fit_takes_the_nearest_pose_and_is_marked_absent() -> 
 def test_smoothing_drops_a_jump_of_one_frame_and_keeps_a_steady_turn() -> None:
     steady = [4.0 * f for f in range(15)]
     jumped = [*steady[:7], 120.0, *steady[8:]]
-    (body,) = bodies_from_fits(answer(request_of(15), (fitted(0, list(range(15)), jumped),)))
+    (body,) = bodies_from_fits(answer((fitted(0, list(range(15)), jumped),)), frames=15)
     bends = np.rad2deg(smooth_body(body).poses[:, 1, 2].numpy())
     np.testing.assert_allclose(bends[3:12], steady[3:12], atol=4.0)  # beside the jump the median takes the next frame's value, 4 degrees on
 
 
 def test_smoothing_goes_the_short_way_past_half_a_turn() -> None:
     degrees = np.array([170.0 + 4.0 * f for f in range(15)])  # past 180 the same turn is written with the other sign
-    (body,) = bodies_from_fits(answer(request_of(15), (fitted(0, list(range(15)), np.where(degrees > 180, degrees - 360, degrees).tolist()),)))
+    (body,) = bodies_from_fits(answer((fitted(0, list(range(15)), np.where(degrees > 180, degrees - 360, degrees).tolist()),)), frames=15)
     off = Rotation.from_rotvec(smooth_body(body).poses[3:12, 1].numpy()) * Rotation.from_rotvec([[0, 0, np.deg2rad(d)] for d in degrees[3:12]]).inv()
     assert np.rad2deg(off.magnitude()).max() < 1.5
 
@@ -85,7 +80,7 @@ def test_the_stage_asks_for_the_clips_people_and_writes_what_comes_back(tmp_path
         asked.append(request)
         for camera in request.cameras:
             assert len(list((folder / "frames" / camera.name).glob("*.png"))) == len(list((folder / "masks" / camera.name).glob("*.png"))) == 6
-        write_fits(folder, answer(request, (fitted(0, [0, 1, 2, 3, 4, 5], [10.0] * 6), fitted(1, [2, 3], [20.0, 20.0]))))
+        write_fits(folder, answer((fitted(0, [0, 1, 2, 3, 4, 5], [10.0] * 6), fitted(1, [2, 3], [20.0, 20.0]))))
 
     monkeypatch.setattr(body_fit, "run_fitter", fit)
     build_bodies(tmp_path, SEGMENT)
@@ -102,26 +97,12 @@ def test_the_stage_asks_for_the_clips_people_and_writes_what_comes_back(tmp_path
     np.testing.assert_array_equal(first.weights, [[1, 0], [0, 1], [0, 1], [0, 1]])
     np.testing.assert_array_equal(first.parents, [-1, 0])
     np.testing.assert_allclose(first.rest_vertices[3], [2.0, 0.1, 0.0], atol=1e-6)
-    assert not (tmp_path / BODIES_LAYER / "exchange").exists()
-
-
-def test_an_answer_to_another_request_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    scene = synthetic_scene(frames=6)
-    write_scene_folder(tmp_path, scene)
-
-    def fit(folder: Path) -> None:
-        request = read_request(folder)
-        write_fits(folder, answer(dataclasses.replace(request, cameras=request.cameras[:1]), (fitted(0, [0], [0.0]),)))
-
-    monkeypatch.setattr(body_fit, "run_fitter", fit)
-    with pytest.raises(ValueError, match="another request"):
-        build_bodies(tmp_path, SEGMENT)
-    assert not layer_file(tmp_path, BODIES_LAYER, SEGMENT).exists()
+    assert not list(tmp_path.glob(f"{BODIES_LAYER}-*"))  # the copy of the pictures is gone
 
 
 def test_nobody_fitted_is_an_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     write_scene_folder(tmp_path, synthetic_scene(frames=6))
-    monkeypatch.setattr(body_fit, "run_fitter", lambda folder: write_fits(folder, answer(read_request(folder), ())))
+    monkeypatch.setattr(body_fit, "run_fitter", lambda folder: write_fits(folder, answer(())))
     with pytest.raises(ValueError, match="nobody"):
         build_bodies(tmp_path, SEGMENT)
 

@@ -1,6 +1,7 @@
 """The bodies of a short clip from a saved request (``posekit.body_fit``): landmarks on the caller's own masks, triangulation, and the
 sliding-window fitter. Nobody is tracked here: the masks say who is who."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,6 +21,8 @@ from mamma.landmarks.estimator import LandmarkEstimator
 
 MIN_MASK_PX: int = 200
 """A person with fewer pixels in a camera is not looked at there."""
+RUN_UP: int = 20
+"""Frames from the clip's start that are played backwards first. The fitter goes forward in time and is poor in its first frames."""
 
 
 @dataclass
@@ -32,8 +35,6 @@ class FitClipConfig:
     """Landmark network."""
     body_models: Path = Path("data/body_models")
     """Folder with ``smplx/SMPLX_NEUTRAL.npz`` and ``downsampled_verts/verts_512.pkl``."""
-    run_up: int = 20
-    """Frames from the clip's start that are played backwards first. The fitter goes forward in time and is poor in its first frames."""
 
 
 def main(config: FitClipConfig) -> None:
@@ -49,7 +50,7 @@ def main(config: FitClipConfig) -> None:
         emit_stride=1, weight_floor=0.0, weight_floor_contact=0.0, compile_iter=False,
     )  # fmt: skip
     stage = FittingStage(cameras, fitter)
-    order: list[int] = with_run_up(len(request.frame_indices), config.run_up)
+    order: list[int] = with_run_up(len(request.frame_indices), RUN_UP)
     lead: int = len(order) - len(request.frame_indices)
     found: dict[int, dict[int, FitResult]] = {person: {} for person in request.people}
 
@@ -66,7 +67,7 @@ def main(config: FitClipConfig) -> None:
         for camera in cameras:
             picture, ids = (read_png(config.request / kind / camera.name / f"{number:06d}.png") for kind in ("frames", "masks"))
             frames.append(torch.from_numpy(picture[..., ::-1].copy()).permute(2, 0, 1).cuda())
-            people.append(people_in(ids, request.people))
+            people.append(people_in(ids, request.people, torch.device("cuda")))
         output: TickFitOutput = stage.step(tick, network.estimate(frames, people))
         for person, (_, valid) in output.triangulated.items():
             anchors[person][row] = int(valid.sum())
@@ -77,7 +78,6 @@ def main(config: FitClipConfig) -> None:
     parents: Int64[ndarray, " bones"] = model["kintree_table"][0].astype(np.int64)
     parents[0] = -1
     fits = BodyFits(
-        request=request,
         faces=model["f"].astype(np.int64),
         weights=model["weights"].astype(np.float32),
         parents=parents,
@@ -97,7 +97,7 @@ def with_run_up(frames: int, run_up: int) -> list[int]:
     return [*range(min(run_up, frames - 1), 0, -1), *range(frames)]
 
 
-def people_in(ids: UInt8[ndarray, "h w"], people: tuple[int, ...]) -> dict[int, TrackedObject]:
+def people_in(ids: UInt8[ndarray, "h w"], people: tuple[int, ...], device: torch.device) -> dict[int, TrackedObject]:
     """The people of one picture with their boxes, from its id image."""
     seen: dict[int, TrackedObject] = {}
     for person in people:
@@ -106,11 +106,11 @@ def people_in(ids: UInt8[ndarray, "h w"], people: tuple[int, ...]) -> dict[int, 
             continue
         rows, columns = np.flatnonzero(mask.any(axis=1)), np.flatnonzero(mask.any(axis=0))
         box: Float32[ndarray, "4"] = np.array([columns[0], rows[0], columns[-1] + 1, rows[-1] + 1], dtype=np.float32)
-        seen[person] = TrackedObject(obj_id=person, mask=torch.from_numpy(mask).cuda(), bbox_xyxy=box, score=1.0)
+        seen[person] = TrackedObject(obj_id=person, mask=torch.from_numpy(mask).to(device), bbox_xyxy=box, score=1.0)
     return seen
 
 
-def fitted_person(person: int, fits: dict[int, FitResult], model: "np.lib.npyio.NpzFile") -> FittedPerson:
+def fitted_person(person: int, fits: dict[int, FitResult], model: Mapping[str, ndarray]) -> FittedPerson:
     """One person's fits in the terms of plain skinning: a rest skin of their own shape, and turns in which a zero hand is flat."""
     rows: list[int] = sorted(fits)
     betas: Float64[ndarray, " nb"] = np.median(np.stack([fits[row].betas for row in rows]), axis=0).astype(np.float64)

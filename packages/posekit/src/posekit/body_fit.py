@@ -58,8 +58,6 @@ class FittedPerson:
 class BodyFits:
     """The fitter's answer. People whom it could not fit are missing."""
 
-    request: BodyRequest
-    """What was asked, so that an old answer is known as such."""
     faces: Int64[ndarray, "f 3"]
     weights: Float32[ndarray, "v bones"]
     """How much every bone moves a vertex."""
@@ -77,10 +75,7 @@ def read_request(folder: Path) -> BodyRequest:
 
 
 def write_fits(folder: Path, fits: BodyFits) -> None:
-    """Written beside its place first: a fitter that is stopped leaves no half answer."""
-    part: Path = folder / "fits.json.part"
-    part.write_text(to_json(fits))
-    part.replace(folder / "fits.json")
+    (folder / "fits.json").write_text(to_json(fits))
 
 
 def read_fits(folder: Path) -> BodyFits:

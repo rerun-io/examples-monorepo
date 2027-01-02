@@ -4,7 +4,7 @@ StudioRecon trains its room on such views from another model. The generator sees
 camera with the people in it, a caption, and the cameras of the loop (``view_path``). It does not quite follow them, so
 ``view_poses`` finds the cameras that the views were really made with; the layer keeps both.
 
-ViewNeXt runs as one process in its own environment (``viewnext_manifest``) and leaves its answer in the scene folder. An answer
+ViewNeXt runs as one process in its own environment (``pixi_manifest``) and leaves its answer in the scene folder. An answer
 that exists is used again, whatever loop it was asked for, when it was made from the same input cameras and caption. Photos of any
 shape go in and views of that shape come out (``canvas``).
 """
@@ -94,20 +94,19 @@ def _input_lenses(clip: MultiViewClip, canvas: Canvas) -> Float64[ndarray, "c 3 
     return canvas.canvas_from_view(np.stack([canvas.view_from_photo(k) for k in clip.K.double().numpy()])) + HALF_PIXEL
 
 
-def viewnext_manifest() -> Path:
-    """The ``pixi.toml`` with ViewNeXt's environment: ``$VIEWNEXT_MANIFEST``, else that of the checkout this package runs from.
+def pixi_manifest(variable: str, tool: str, otherwise: str = "") -> Path:
+    """The ``pixi.toml`` with the environment of ``tool``: the one that the environment variable names, else that of the checkout this package runs from.
 
     Raises:
         FileNotFoundError: If there is no such file.
     """
-    named: str | None = os.environ.get(MANIFEST_VARIABLE)
+    named: str | None = os.environ.get(variable)
     manifest: Path = Path(named).expanduser().resolve() if named else CHECKOUT_MANIFEST
     if not manifest.is_file():
-        found: str = f"{MANIFEST_VARIABLE}={named} is not a file" if named else "studiorecon does not run from a checkout of examples-monorepo"
+        found: str = f"{variable}={named} is not a file" if named else "studiorecon does not run from a checkout of examples-monorepo"
         raise FileNotFoundError(
-            f"ViewNeXt's pixi environment was not found: {found}. Set {MANIFEST_VARIABLE} to the path of the pixi.toml of a checkout of "
-            f"https://github.com/rerun-io/examples-monorepo, e.g. {MANIFEST_VARIABLE}=/path/to/examples-monorepo/pixi.toml, or go without "
-            "generated views (--no-generated-room)"
+            f"{tool}'s pixi environment was not found: {found}. Set {variable} to the path of the pixi.toml of a checkout of "
+            f"https://github.com/rerun-io/examples-monorepo, e.g. {variable}=/path/to/examples-monorepo/pixi.toml{otherwise}"
         )
     return manifest
 
@@ -116,10 +115,11 @@ def render_views(request: Path, caption: str, seed: int) -> None:
     """Have ViewNeXt answer a saved request; the video and ``summary.json`` go into the same folder.
 
     Raises:
-        FileNotFoundError: If ViewNeXt's environment is not known (``viewnext_manifest``).
+        FileNotFoundError: If ViewNeXt's environment is not known (``pixi_manifest``).
         CalledProcessError: If the render fails.
     """
-    pixi: list[str] = ["pixi", "run", "--manifest-path", str(viewnext_manifest()), "-e", "viewnext-rerun", "--frozen"]
+    manifest: Path = pixi_manifest(MANIFEST_VARIABLE, "ViewNeXt", ", or go without generated views (--no-generated-room)")
+    pixi: list[str] = ["pixi", "run", "--manifest-path", str(manifest), "-e", "viewnext-rerun", "--frozen"]
     task: list[str] = ["viewnext-oneshot", str(request.resolve()), "--prompt", caption, "--mode", "video", "--resolution", "768p", "--seed", str(seed)]
     subprocess.run([*pixi, *task], env=child_environment(os.environ), check=True)
 
