@@ -49,7 +49,6 @@ import torch._inductor.config
 from einops import rearrange
 from jaxtyping import Float32, Float64, Int64
 from torch import Tensor, nn
-from torchmetrics.image.lpip import LearnedPerceptualImagePatchSimilarity
 from trigs.core.camera import CameraConfig
 from trigs.core.trainer import TrigsTrainer, TrigsTrainingConfig, TrigsTrainingResult
 from trigs.strategy.motion_guided_relocation import MotionGuidedRelocationStrategy
@@ -415,7 +414,12 @@ class Open4dgsTrainer(TrigsTrainer):
         self.camera_weights: tuple[float, ...] | None = camera_weights
         self.camera_shares: tuple[float, ...] | None = camera_shares
         self.lambda_lpips: float = lambda_lpips
-        self._lpips_net = LearnedPerceptualImagePatchSimilarity(net_type="vgg").net.to(self.device) if lambda_lpips else None
+        self._lpips_net: nn.Module | None = None
+        if lambda_lpips:
+            # 2 s to import: fdanyone-run imports this module and trains without LPIPS
+            from torchmetrics.image.lpip import LearnedPerceptualImagePatchSimilarity
+
+            self._lpips_net = LearnedPerceptualImagePatchSimilarity(net_type="vgg").net.to(self.device)
         self._strided_of: CameraConfig | None = None
         self._strided: dict[tuple[int, int], CameraConfig] = {}
         self._const_cache: dict[tuple[object, str, torch.dtype], Tensor] = {}
