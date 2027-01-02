@@ -25,7 +25,6 @@ from studiorecon.clip import Scene, clip_frames, read_clip, serve_clip
 from studiorecon.contract import (
     BODIES_LAYER,
     GENERATED_ROOM_LAYER,
-    HELD_LAYER,
     JOINTS_LAYER,
     PEOPLE_LAYER,
     REFINED_ROOM_LAYER,
@@ -96,14 +95,12 @@ def clean_up_references(folder: Path, device: torch.device) -> MultiViewClip:
     return room_clip(clip, make_plates(clip, people, RoomConfig(), device))
 
 
-def made_layers(folder: Path, segment: str, way: PeopleWay, held: bool) -> tuple[str, ...]:
+def made_layers(folder: Path, segment: str, way: PeopleWay) -> tuple[str, ...]:
     """The layers of a scene folder that went into its models, in the order of the stages; each says how long its stage took. Layers that are left
     from people made another way do not count."""
     people, scene = window_layer(PEOPLE_LAYER, WINDOW), window_layer(SCENE_LAYER, WINDOW)
     others: set[str] = {BODIES_LAYER} if way == "free" else {JOINTS_LAYER, scene}
-    if not held:
-        others.add(HELD_LAYER)
-    stages: tuple[str, ...] = (MASKS_LAYER, JOINTS_LAYER, GENERATED_ROOM_LAYER, REFINED_ROOM_LAYER, ROOM_LAYER, BODIES_LAYER, HELD_LAYER, people, scene)
+    stages: tuple[str, ...] = (MASKS_LAYER, JOINTS_LAYER, GENERATED_ROOM_LAYER, REFINED_ROOM_LAYER, ROOM_LAYER, BODIES_LAYER, people, scene)
     return tuple(layer for layer in stages if layer not in others and layer_file(folder, layer, segment).exists())
 
 
@@ -142,7 +139,7 @@ def score_run(scene: BenchmarkScene, run: Path, seed: int, clean_up: bool) -> Re
         report = dataclasses.replace(report, authors_camera=alone.scores)
     if models is None:
         return report
-    layers: tuple[str, ...] = made_layers(folder, segment, *way_of(read_meta(checkpoint_file(folder, trained[1], segment))))
+    layers: tuple[str, ...] = made_layers(folder, segment, way_of(read_meta(checkpoint_file(folder, trained[1], segment))))
     with serve_clip(folder, layers) as local:
         records: dict[str, RunRecord] = {layer: read_run_record(local.dataset, segment, layer) for layer in layers}
     commits: list[str] = [records[layer].git_commit + ("-dirty" if records[layer].git_dirty_sha256 else "") for layer in trained]

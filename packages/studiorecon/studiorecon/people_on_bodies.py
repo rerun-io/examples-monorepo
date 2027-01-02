@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from jaxtyping import Bool, Float32, UInt8
+from jaxtyping import Bool, Float32
 from monopriors.models.moge_v2 import MoGeV2TorchPredictor
 from numpy import ndarray
 from open4dgs.catalog_clip import MultiViewClip
@@ -26,13 +26,12 @@ from trigs.core.camera import CameraConfig
 from studiorecon.body import Body
 from studiorecon.body_fit import denied_by, read_bodies
 from studiorecon.clip import raster_clip, read_clip, serve_clip
-from studiorecon.contract import BODIES_LAYER, HELD_LAYER, PEOPLE_LAYER, checkpoint_file, layer_file, window_layer
-from studiorecon.held import HELD_ID, read_held, rod_body
+from studiorecon.contract import BODIES_LAYER, PEOPLE_LAYER, checkpoint_file, layer_file, window_layer
 from studiorecon.masks import MASKS_LAYER, ClipPeople, read_people_masks
 from studiorecon.skinned import Film, FrameOfSplats, SkinnedConfig, SkinnedPeople, rasterize, train_skinned
 
 
-@serde
+@serde(deny_unknown_fields=True)
 @dataclass(frozen=True, slots=True)
 class SkinnedMeta:
     """What a checkpoint of skinned people says of its making; the same names as ``CheckpointMeta`` where a scene folder is checked."""
@@ -102,30 +101,29 @@ def draw(splats: FrameOfSplats, cameras: CameraConfig, cam: int, near_m: float) 
 
 def read_meta(path: Path) -> CheckpointMeta | SkinnedMeta:
     """What a checkpoint of a room or of people, made either way, says of its making."""
-    held = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-    return from_json(SkinnedMeta, held["meta"]) if "skinned" in held else TrainedClip.load(path, torch.device("cpu")).meta
+    saved = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    return from_json(SkinnedMeta, saved["meta"]) if "skinned" in saved else TrainedClip.load(path, torch.device("cpu")).meta
 
 
 def load_people(path: Path, device: torch.device) -> TrainedClip | SkinnedClip:
     """The people of a checkpoint, whichever way they were made."""
-    held = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-    if "skinned" not in held:
+    saved = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    if "skinned" not in saved:
         return TrainedClip.load(path, device)
-    meta: SkinnedMeta = from_json(SkinnedMeta, held["meta"])
-    people = SkinnedPeople([Body(**body) for body in held["skinned"]], meta.train, device)
-    people.load_state_dict(held["state"])
+    meta: SkinnedMeta = from_json(SkinnedMeta, saved["meta"])
+    people = SkinnedPeople([Body(**body) for body in saved["skinned"]], meta.train, device)
+    people.load_state_dict(saved["state"])
     return SkinnedClip(people.requires_grad_(False), meta)
 
 
-def shown_masks(people: ClipPeople, bodies: list[Body], held: tuple[UInt8[Tensor, "frames h w"], ...] | None) -> list[Bool[Tensor, "frames h w"]]:
-    """Per camera the pixels of every body in the frames in which it is there: people's from their masks, held things' from the id images of
-    ``held.read_held``. In the other frames the model draws nothing of them, so nothing may ask for them."""
+def shown_masks(people: ClipPeople, bodies: list[Body]) -> list[Bool[Tensor, "frames h w"]]:
+    """Per camera the pixels of everybody in the frames in which they have a body. In the other frames the model draws nothing of them, so nothing
+    may ask for them."""
     masks: list[Bool[Tensor, "frames h w"]] = []
-    for camera, ids in enumerate(people.ids):
+    for ids in people.ids:
         shown: Bool[Tensor, "frames h w"] = torch.zeros(ids.shape, dtype=torch.bool)
         for body in bodies:
-            pixels: UInt8[Tensor, "frames h w"] = held[camera] if held is not None and body.person >= HELD_ID else ids
-            shown |= (pixels == body.person % HELD_ID + 1) & body.present[:, None, None]
+            shown |= (ids == body.person + 1) & body.present[:, None, None]
         masks.append(shown)
     return masks
 
@@ -138,8 +136,8 @@ def train_on_bodies(
     config: SkinnedConfig,
     device: torch.device,
 ) -> SkinnedClip:
-    """Splats on the bodies, from the colours that the cameras show there, trained on every frame of every camera. Held things are bodies too
-    (``held.rod_body``); ``masks`` has the pixels of all bodies, per camera."""
+    """Splats on the bodies, from the colours that the cameras show there, trained on every frame of every camera;
+    ``masks`` has the pixels of all bodies, per camera."""
     started: float = time.perf_counter()
     K: Float32[Tensor, "c 3 3"] = raster_clip(clip).K.float()
     films: list[Film] = [
@@ -162,28 +160,25 @@ def train_on_bodies(
 def build_people_on_bodies(
     folder: Path, segment: str, window: int, frames: tuple[int, int], config: SkinnedConfig, seed: int
 ) -> None:
-    """Reconstruct the people of one window of a scene folder on their fitted bodies, with what they hold when ``config.held`` (it needs that layer).
+    """Reconstruct the people of one window of a scene folder on their fitted bodies.
 
     Raises:
         ValueError: If nobody in the window has a body.
     """
     config = dataclasses.replace(config, seed=seed)
     run: RunStart = start_run(config, source=Path(__file__))
-    with serve_clip(folder, (MASKS_LAYER, BODIES_LAYER, *((HELD_LAYER,) if config.held else ()))) as local:
+    with serve_clip(folder, (MASKS_LAYER, BODIES_LAYER)) as local:
         clip: MultiViewClip = read_clip(local, frames)
         people: ClipPeople = read_people_masks(local, clip)
         bodies: list[Body] = [body for body in read_bodies(local, clip) if body.person in people.people and body.present.any()]
-        rods, held_ids = read_held(local, clip) if config.held else ((), None)
     left_out: dict[int, str] = {person: "no body was fitted" for person in people.people if person not in {body.person for body in bodies}}
     left_out |= {body.person: f"the body stands before {name}, which never shows them" for body in bodies if (name := denied_by(body, clip, people))}
     bodies = [body for body in bodies if body.person not in left_out]
     if not bodies:
         raise ValueError(f"{segment}: nobody has a body in the frames {frames}")
-    holders: set[int] = {body.person for body in bodies}
-    bodies += [rod_body(rod, bodies[0].parents) for rod in rods if rod.person in holders]
     priors: ClipPriors = compute_clip_priors(clip, clip.camera_names, MoGeV2TorchPredictor())
     free_gpu()
-    trained: SkinnedClip = train_on_bodies(clip, shown_masks(people, bodies, held_ids), bodies, priors, config, torch.device("cuda"))
+    trained: SkinnedClip = train_on_bodies(clip, shown_masks(people, bodies), bodies, priors, config, torch.device("cuda"))
     write_skinned_people(folder, segment, window, frames, trained, left_out, run)
 
 
@@ -192,12 +187,10 @@ def write_skinned_people(
 ) -> None:
     """Write the checkpoint, then the layer: who is in the model, who is not and why, and the run record."""
     layer: str = window_layer(PEOPLE_LAYER, window)
-    persons: list[int] = [body.person for body in trained.people.bodies]
     trained.save(checkpoint_file(folder, layer, segment))
     values = AnyValues(
         frames=list(frames),
-        people=np.array([person for person in persons if person < HELD_ID], dtype=np.int64),
-        holders=np.array([person - HELD_ID for person in persons if person >= HELD_ID], dtype=np.int64),
+        people=np.array([body.person for body in trained.people.bodies], dtype=np.int64),
         left_out=np.array(list(left_out), dtype=np.int64),
         left_out_why=list(left_out.values()),
         rows=len(trained.people.places),

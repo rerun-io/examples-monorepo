@@ -66,54 +66,35 @@ def test_people_on_bodies_need_the_bodies_which_make_no_room_old(tmp_path: Path)
     assert "joints" in free and "joints" not in body  # only the free people start from them
     assert body.index("room") < body.index("bodies") < body.index("people")
     assert "scene" not in body  # no viewer shows splats on a skeleton yet
-    armed = [stage.name for stage in scene_stages(scene, 0, tmp_path, SEGMENT, generated_room=True, people="body", held=True)]
-    assert armed.index("bodies") < armed.index("held") < armed.index("people") and [name for name in armed if name != "held"] == body
 
 
 @pytest.mark.parametrize(
-    ("asked", "way", "held", "message"),
+    ("asked", "way", "message"),
     [
-        (Config.__dataclass_fields__["stages"].default, "body", False, None),  # nobody asked for the scene
-        (("bodies", "people"), "body", False, None),
-        (("bodies", "held", "people"), "body", True, None),
-        (("joints", "people", "scene"), "free", False, None),
-        (("people", "scene"), "body", False, "scene.*--people body.*no viewer"),
-        (("bodies",), "free", False, "bodies.*--people free"),
-        (("held",), "body", False, "held.*without --held"),
+        (Config.__dataclass_fields__["stages"].default, "body", None),  # nobody asked for the scene
+        (("bodies", "people"), "body", None),
+        (("joints", "people", "scene"), "free", None),
+        (("people", "scene"), "body", "scene.*--people body.*no viewer"),
+        (("bodies",), "free", "bodies.*--people free"),
     ],
 )
 def test_a_stage_that_the_people_do_not_have_is_refused_when_asked_for(
-    tmp_path: Path, asked: tuple[StageName, ...], way: PeopleWay, held: bool, message: str | None
+    tmp_path: Path, asked: tuple[StageName, ...], way: PeopleWay, message: str | None
 ) -> None:
     scene = Scene("take", tmp_path / "source.rrd", ("a", "b"), (0, 8), (0, 8))
-    stages = scene_stages(scene, 0, tmp_path, SEGMENT, generated_room=True, people=way, held=held)
+    stages = scene_stages(scene, 0, tmp_path, SEGMENT, generated_room=True, people=way)
     with pytest.raises(ValueError, match=message) if message else contextlib.nullcontext():
         check_stages(asked, stages, way)
 
 
-def test_held_things_need_bodies(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="--held needs --people body"):
-        main(Config("take", tmp_path / "none.toml", tmp_path, tmp_path, held=True))
-
-
 def test_people_made_the_other_way_are_refused(tmp_path: Path) -> None:
+    check_people(tmp_path, SEGMENT, "free")  # nothing there yet
     scene = synthetic_scene(frames=4)
-
-    def save(held: bool) -> None:
-        people = SkinnedPeople(synthetic_bodies(scene), SkinnedConfig(splats=50, held=held), torch.device("cpu"))
-        SkinnedClip.for_clip(people, scene.clip).save(checkpoint_file(tmp_path, "people_w000", SEGMENT))
-
-    check_people(tmp_path, SEGMENT, "free", held=False)  # nothing there yet
-    save(held=False)
-    check_people(tmp_path, SEGMENT, "body", held=False)
+    people = SkinnedPeople(synthetic_bodies(scene), SkinnedConfig(splats=50), torch.device("cpu"))
+    SkinnedClip.for_clip(people, scene.clip).save(checkpoint_file(tmp_path, "people_w000", SEGMENT))
+    check_people(tmp_path, SEGMENT, "body")
     with pytest.raises(ValueError, match="--people body"):
-        check_people(tmp_path, SEGMENT, "free", held=False)
-    with pytest.raises(ValueError, match="without --held"):
-        check_people(tmp_path, SEGMENT, "body", held=True)
-    save(held=True)  # asked for, and nobody holds anything
-    check_people(tmp_path, SEGMENT, "body", held=True)
-    with pytest.raises(ValueError, match="with --held"):
-        check_people(tmp_path, SEGMENT, "body", held=False)
+        check_people(tmp_path, SEGMENT, "free")
 
 
 def test_a_stage_that_fails_stops_the_run(tmp_path: Path) -> None:

@@ -21,7 +21,6 @@ from studiorecon.contract import (
     BODIES_LAYER,
     CLIP_LAYER,
     GENERATED_ROOM_LAYER,
-    HELD_LAYER,
     JOINTS_LAYER,
     PEOPLE_LAYER,
     REFINED_ROOM_LAYER,
@@ -33,7 +32,6 @@ from studiorecon.contract import (
     window_layer,
 )
 from studiorecon.generated_room import build_generated_room
-from studiorecon.held import build_held
 from studiorecon.joints import write_joints
 from studiorecon.masks import MASKS_LAYER, read_people, write_people_masks
 from studiorecon.people import PeopleConfig, build_people, read_people_layer
@@ -43,7 +41,7 @@ from studiorecon.scene import build_scene
 from studiorecon.skinned import SkinnedConfig
 from studiorecon.view import write_view
 
-StageName: TypeAlias = Literal["clip", "masks", "joints", "views", "refine", "room", "bodies", "held", "people", "scene"]
+StageName: TypeAlias = Literal["clip", "masks", "joints", "views", "refine", "room", "bodies", "people", "scene"]
 """The stages in the order in which they run."""
 PeopleWay: TypeAlias = Literal["free", "body"]
 """How the people are made."""
@@ -70,8 +68,6 @@ class Config:
     people: PeopleWay = "free"
     """``free``: splats that move on their own. ``body``: splats on a fitted SMPL-X body, carried by its skeleton (the stage ``bodies``, by mamma in
     its own environment, then ``people``). No viewer shows those yet, so there is no stage ``scene``: score them, or render them from Python."""
-    held: bool = False
-    """Reconstruct one long straight thing in each person's hand too, such as a practice sword (the stage ``held``); only with ``--people body``."""
     room: Path | None = None
     """A finished room to use as it is, ``<scene folder>/room/<segment>.pt``, built from any frames of the same cameras: the stages
     ``views``, ``refine`` and ``room`` do not run. After a change to another room, delete the scene folder's ``scene_w000``."""
@@ -98,11 +94,10 @@ def scene_stages(
     given_room: Path | None = None,
     refine: bool = True,
     people: PeopleWay = "free",
-    held: bool = False,
 ) -> tuple[Stage, ...]:
     """The stages of a scene, without the views when ``generated_room`` is False, and without those of the room when there is a ``given_room``;
     ``refine`` cleans views of the half-trained room, which needs the generated ones; ``people`` on a body need the stage
-    ``bodies``, not ``joints``, and have no ``scene`` yet, and ``held`` adds what they hold."""
+    ``bodies``, not ``joints``, and have no ``scene`` yet."""
     people_layer: str = window_layer(PEOPLE_LAYER, WINDOW)
     clip_file: Path = layer_file(folder, CLIP_LAYER, segment)
     views_config: ViewsConfig | None = None if not generated_room else ViewsConfig() if refine else ViewsConfig(refine=None)
@@ -134,8 +129,7 @@ def scene_stages(
     )
     body_stages: tuple[Stage, ...] = (
         Stage("bodies", (layer_file(folder, BODIES_LAYER, segment),), lambda: build_bodies(folder, segment)),
-        *((Stage("held", (layer_file(folder, HELD_LAYER, segment),), lambda: build_held(folder, segment)),) if held else ()),
-        Stage("people", files, lambda: build_people_on_bodies(folder, segment, WINDOW, scene.window, SkinnedConfig(held=held), seed)),
+        Stage("people", files, lambda: build_people_on_bodies(folder, segment, WINDOW, scene.window, SkinnedConfig(), seed)),
     )
     return (
         Stage("clip", (clip_file,), lambda: write_clip(clip_file, read_cameras(scene.rrd, scene.cameras, scene.frames, scene.max_side))),
@@ -204,17 +198,16 @@ def check_stages(asked: tuple[StageName, ...], stages: tuple[Stage, ...], people
     known: set[StageName] = {"views", "refine", "room", *(stage.name for stage in stages)}  # a given room takes the place of its stages
     if asked != get_args(StageName) and (lost := [stage for stage in asked if stage not in known]):
         why: str = "; no viewer shows splats on a body, so there is no scene to build" if "scene" in lost else ""
-        without: str = " without --held" if "held" in lost and people == "body" else ""
-        raise ValueError(f"--stages {' '.join(lost)}: no such stage with --people {people}{without}{why}")
+        raise ValueError(f"--stages {' '.join(lost)}: no such stage with --people {people}{why}")
 
 
-def way_of(meta: CheckpointMeta | SkinnedMeta) -> tuple[PeopleWay, bool]:
-    """How the people of a checkpoint were made: ``--people`` and ``--held`` of their run."""
-    return ("body", meta.train.held) if isinstance(meta, SkinnedMeta) else ("free", False)
+def way_of(meta: CheckpointMeta | SkinnedMeta) -> PeopleWay:
+    """How the people of a checkpoint were made."""
+    return "body" if isinstance(meta, SkinnedMeta) else "free"
 
 
-def check_people(folder: Path, segment: str, way: PeopleWay, held: bool) -> None:
-    """Refuse a scene folder whose people were made the other way, or with ``--held`` when this run has it not, or the reverse.
+def check_people(folder: Path, segment: str, way: PeopleWay) -> None:
+    """Refuse a scene folder whose people were made the other way.
 
     Raises:
         ValueError: If they were.
@@ -222,12 +215,9 @@ def check_people(folder: Path, segment: str, way: PeopleWay, held: bool) -> None
     checkpoint: Path = checkpoint_file(folder, window_layer(PEOPLE_LAYER, WINDOW), segment)
     if not checkpoint.exists():
         return
-    made, with_held = way_of(read_meta(checkpoint))
+    made: PeopleWay = way_of(read_meta(checkpoint))
     if made != way:
         raise ValueError(f"the people in {checkpoint} were made with --people {made}: delete {checkpoint.parent} to make them with --people {way}")
-    if with_held != held:
-        was, now = ("with", "without") if with_held else ("without", "with")
-        raise ValueError(f"the people in {checkpoint} were made {was} --held: delete {checkpoint.parent} to make them {now} it")
 
 
 def check_given_room(room: Path, folder: Path, segment: str, scene: Scene) -> None:
@@ -263,17 +253,13 @@ def main(config: Config) -> None:
         ValueError: If the folder was made for another scene (``check_folder``), or the given room was (``check_given_room``), or a stage
             does not exist for these people (``check_stages``).
     """
-    if config.held and config.people == "free":
-        raise ValueError("--held needs --people body: only bodies have hands")
     scene, seed = read_scene(config.benchmark, config.data, config.scene)
     folder: Path = config.output_dir / scene.name
     segment: str = RrdReader(scene.rrd).recordings()[0].recording_id
-    stages: tuple[Stage, ...] = scene_stages(
-        scene, seed, folder, segment, config.generated_room, config.room, config.refine_room, config.people, config.held
-    )
+    stages: tuple[Stage, ...] = scene_stages(scene, seed, folder, segment, config.generated_room, config.room, config.refine_room, config.people)
     check_stages(config.stages, stages, config.people)
     check_folder(folder, segment, scene, seed)
-    check_people(folder, segment, config.people, config.held)
+    check_people(folder, segment, config.people)
     if config.room is not None:
         check_given_room(config.room, folder, segment, scene)
     run_stages(stages, config.stages)

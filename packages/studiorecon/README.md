@@ -20,7 +20,6 @@ skipped when its files exist and none is older than those of an earlier stage. T
 | refine | `room.refine_room(folder, segment, config, seed, caption)` | `clip`, `people_masks`, `generated_room` | `refined_room` + checkpoint of the half-trained room |
 | room | `room.build_room(folder, segment, config, seed)` | `clip`, `people_masks`, `generated_room`, `refined_room` + checkpoint | `room` + checkpoint |
 | bodies (only with `--people body`) | `body_fit.build_bodies(folder, segment)` / `read_bodies(local, clip) -> list[Body]` | `clip`, `people_masks` | `bodies`: an SMPL-X body per person, fitted by mamma in its own environment (`$MAMMA_MANIFEST`, else this checkout) |
-| held (only with `--held`) | `held.build_held(folder, segment)` / `read_held(local, clip)` | `clip`, `people_masks`, `bodies` | `held`: one long straight thing in each person's hand as a line in 3D, and the pixels that show it |
 | people | `people.build_people(folder, segment, window, frames, config, seed)` | `clip`, `people_masks`, `joints` | `people_wNNN` + checkpoint |
 | people with `--people body` | `people_on_bodies.build_people_on_bodies(folder, segment, window, frames, config, seed)` / `load_people(path, device)` | `clip`, `people_masks`, `bodies` | `people_wNNN` + checkpoint: splats on the bodies; no stage `scene` |
 | scene | `scene.join_models(room, people) -> TrainedClip`, `scene.build_scene(folder, segment, window, frames)` | both checkpoints | `scene_wNNN` |
@@ -221,23 +220,22 @@ Sword); the PSNR gain is smaller than that, so it is not a claim.
 
 `--people body` makes the people as the paper does: Gaussians in one rest pose on a fitted body, moved by its skeleton, trained on every frame of every
 input camera. It is off by default, because no viewer can show Gaussians on a skeleton yet: it writes no `scene` layer, and only the scorer and Python
-draw it. `--held` adds one long straight thing per person, for the swords.
+draw it.
 
 ```bash
-pixi run -e studiorecon --frozen studiorecon --benchmark benchmarks/public.toml --data <datasets> --scene sword --output-dir <runs> --people body --held
+pixi run -e studiorecon --frozen studiorecon --benchmark benchmarks/public.toml --data <datasets> --scene sword --output-dir <runs> --people body
 ```
 
 The held-out cameras, scored once, four per take, all 121 frames, seed 0, over the same rooms; the people's box, PSNR / SSIM / LPIPS:
 
 | Take | Free Gaussians (default) | On a body | The same, room cleaned: free | On a body |
 | --- | --- | --- | --- | --- |
-| Sword (`--held`) | 17.51 / 0.613 / 0.298 | 18.34 / 0.657 / 0.233 | 18.52 / 0.640 / 0.266 | 19.51 / 0.687 / 0.200 |
 | Karate | 17.61 / 0.606 / 0.269 | 18.23 / 0.656 / 0.198 | 18.01 / 0.619 / 0.256 | 18.67 / 0.669 / 0.186 |
 | Grappling | 18.94 / 0.677 / 0.263 | 19.44 / 0.711 / 0.208 | 19.82 / 0.696 / 0.226 | 20.44 / 0.732 / 0.169 |
 
-The full frame changes by +0.10, +0.18 and +0.01 dB: most of its error is the room's. One camera of twelve loses in one number (Grappling's rig_02,
-0.07 dB in the people's box). Warp-L2 in the people's box, the change from frame to frame along the true motion, rises but stays below the real film's own:
-0.027 to 0.037 on Sword (the film: 0.041), 0.053 to 0.061 on Karate (0.068), 0.046 to 0.048 on Grappling (0.053).
+Sword is not in the table: its held-out cameras were not scored with the people as they are here. The full frame changes by +0.18 and +0.01 dB: most of its
+error is the room's. One camera of eight loses in one number (Grappling's rig_02, 0.07 dB in the people's box). Warp-L2 in the people's box, the change from
+frame to frame along the true motion, rises but stays below the real film's own: 0.053 to 0.061 on Karate (the film: 0.068), 0.046 to 0.048 on Grappling (0.053).
 
 The settings were chosen on Sword without one input camera (rig_01), at that camera, in the box of the two fighters. Rows compare inside one line only:
 
@@ -248,7 +246,6 @@ The settings were chosen on Sword without one input camera (rig_01), at that cam
 | First colour | grey | what the inputs show there | LPIPS 0.012 to 0.015 better at three cameras, PSNR 0.14 to 0.46 dB worse |
 | Depth and normals in the loss | no | MoGe-2's, 0.05 each | PSNR +0.05 to +0.22 dB, LPIPS level |
 | Colour over time | a network, from step 3,000 | none | not: our 3,000 steps end before it starts |
-| Things in the hand | no | one straight rod per person | LPIPS 0.004 to 0.016 better, PSNR 0 to +0.15 dB |
 | Body | SMPL, from NLF's joints and points | SMPL-X, from mamma's 512 surface points | within 2 px of the landmarks (median) in every camera that the fit uses; 13 to 34 mm from the data set's own bodies, see below |
 
 - In an input camera that is left out the bodies stand 2.4 px off on average (seven fits, three takes). The causes are single cameras, not body shape: clocks up
@@ -258,12 +255,9 @@ The settings were chosen on Sword without one input camera (rig_01), at that cam
 - A body needs two cameras that see the person. One that the nearest camera should see and never shows is left out (`body_fit.denied_by`):
   two far cameras can take two people for one.
 - In a frame without a fit a person is not drawn, and their pixels count as background, also where they stand in front of somebody else.
-- Skin that no input camera sees well has specks. Generated views of each fighter (4DAnyone) remove most of them, 19.48 / 0.762 / 0.157 to
-  19.63 / 0.783 / 0.132 at Sword's rig_01 with one seed, but invent part of each face. They are not in the package.
-- `--held` knows one straight thing per person, always in the same hand; its limits were set on Sword. From three cameras, one of the swords pointed the
-  wrong way in about 12 of 121 frames.
+- Skin that no input camera sees well has specks.
 - Fights on the ground are not tested. mamma's weights and the SMPL-X models must be there; the `mamma` environment has tasks that fetch them.
-- Times with four cameras on an RTX 5090: `bodies` 41 to 46 s, `people` 64 to 78 s (free Gaussians: 60 to 71 s), `held` 138 s.
+- Times with four cameras on an RTX 5090: `bodies` 41 to 46 s, `people` 64 to 78 s (free Gaussians: 60 to 71 s).
 
 ### What differs from the paper
 
@@ -293,7 +287,7 @@ frame on an RTX 5090, adds lines to the floor and the walls, and does not repair
 
 ## Limits
 
-- Things that people hold or move are not reconstructed, but for `--held`: the people's masks leave them out, and the room's median removes them.
+- Things that people hold or move are not reconstructed: the people's masks leave them out, and the room's median removes them.
 - The room's defaults were first tuned on the held-out cameras of Sword, so its scores flatter us; the benchmark's table says so too.
 - Generated views are inventions where no input camera looks; the fitted cameras are weakest there, 2 to 4 px off at an input
   camera whose own picture is not in the fit. The loop does not close: its end lies 3.5 to 5.7 px off its start.

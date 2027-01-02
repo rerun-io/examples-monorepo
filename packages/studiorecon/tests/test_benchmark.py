@@ -94,16 +94,15 @@ def test_the_authors_camera_has_rows_of_its_own_and_changes_no_other_row() -> No
 
 
 @pytest.mark.parametrize(
-    ("way", "held", "made"),
+    ("way", "made"),
     [
-        ("free", False, ("people_masks", "joints", "room", "people_w000", "scene_w000")),
-        ("body", False, ("people_masks", "room", "bodies", "people_w000")),
-        ("body", True, ("people_masks", "room", "bodies", "held", "people_w000")),
+        ("free", ("people_masks", "joints", "room", "people_w000", "scene_w000")),
+        ("body", ("people_masks", "room", "bodies", "people_w000")),
     ],
 )
-def test_the_report_counts_only_the_stages_that_made_these_people(tmp_path: Path, way: PeopleWay, held: bool, made: tuple[str, ...]) -> None:
-    """The folder still has the layers of every other way."""
-    for layer in ("people_masks", "joints", "room", "bodies", "held", "people_w000", "scene_w000"):
+def test_the_report_counts_only_the_stages_that_made_these_people(tmp_path: Path, way: PeopleWay, made: tuple[str, ...]) -> None:
+    """The folder still has the layers of the other way."""
+    for layer in ("people_masks", "joints", "room", "bodies", "people_w000", "scene_w000"):
         (tmp_path / layer).mkdir()
         (tmp_path / layer / "take.rrd").touch()
-    assert made_layers(tmp_path, "take", way, held) == made
+    assert made_layers(tmp_path, "take", way) == made

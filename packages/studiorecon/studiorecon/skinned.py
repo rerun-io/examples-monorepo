@@ -32,7 +32,7 @@ BOX_STEP: int = 16
 """Boxes have sides that this divides, so that they come in few sizes; only the whole side of a picture may be another number."""
 
 
-@serde
+@serde(deny_unknown_fields=True)
 @dataclass(frozen=True, slots=True)
 class SkinnedConfig:
     """The paper's numbers, but where a field says otherwise. What was measured: Sword without one input camera at a time."""
@@ -69,8 +69,6 @@ class SkinnedConfig:
     """MoGe-2 depth, as open4dgs holds its people to it; not in the paper."""
     lambda_normal: float = 0.05
     box_margin_px: int = 24
-    held: bool = False
-    """Whether the run was asked for what the people hold (``people_on_bodies``); the training is the same."""
     seed: int = 0
 
 
