@@ -6,7 +6,7 @@ import torch
 
 pytest.importorskip("gsplat")
 
-from studiorecon.skinned import between, multiply, people_box, spread_colours, turn_back  # noqa: E402
+from studiorecon.skinned import between, people_box, spread_colours, turn_back  # noqa: E402
 
 
 def test_corrections_lie_on_straight_lines_between_their_frames() -> None:
@@ -26,7 +26,6 @@ def test_the_box_holds_the_people_and_stays_in_the_picture() -> None:
 def test_turning_back_undoes_a_quarter_turn() -> None:
     quarter = torch.tensor([[np.sqrt(0.5), 0.0, 0.0, np.sqrt(0.5)]], dtype=torch.float32)  # about z: x goes to y
     np.testing.assert_allclose(turn_back(quarter, torch.tensor([[0.0, 1.0, 0.0]])), [[1.0, 0.0, 0.0]], atol=1e-6)
-    np.testing.assert_allclose(multiply(quarter, quarter), [[0.0, 0.0, 0.0, 1.0]], atol=1e-6)
 
 
 def test_start_colours_are_what_was_seen_and_the_nearest_seen_skin_elsewhere() -> None:

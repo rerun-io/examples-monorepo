@@ -7,7 +7,7 @@ from synthetic_scene import RADII, SyntheticScene, _centres
 from studiorecon.body import Body
 
 
-def synthetic_bodies(scene: SyntheticScene) -> tuple[Body, ...]:
+def synthetic_bodies(scene: SyntheticScene) -> list[Body]:
     frames = len(scene.clip.frame_indices)
     rings, around = 24, 32
     up = np.linspace(0, np.pi, rings)
@@ -16,7 +16,7 @@ def synthetic_bodies(scene: SyntheticScene) -> tuple[Body, ...]:
     cells = [(r * around + k, r * around + (k + 1) % around) for r in range(rings - 1) for k in range(around)]
     faces = np.array([t for a, b in cells for t in ((a, a + around, b), (b, a + around, b + around))])
     walk = np.stack([_centres(frame) for frame in range(frames)])
-    return tuple(
+    return [
         Body(
             person=person,
             rest_vertices=torch.from_numpy(skin).float(),
@@ -29,4 +29,4 @@ def synthetic_bodies(scene: SyntheticScene) -> tuple[Body, ...]:
             present=torch.ones(frames, dtype=torch.bool),
         )
         for person in (0, 1)
-    )
+    ]

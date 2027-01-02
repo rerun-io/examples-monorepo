@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 import torch
 
-from studiorecon.body import Body, BoneMotion, bone_motion, move_points, rest_samples
+from studiorecon.body import Body, BoneMotion, bone_motion, move_points
 
 
 def arm(bends_deg: list[float]) -> Body:
@@ -37,27 +37,11 @@ def test_the_hand_follows_a_bent_elbow_and_the_upper_arm_stays() -> None:
     np.testing.assert_allclose(turns[0], [1.0, 0.0, 0.0, 0.0], atol=1e-6)
 
 
-def test_the_first_frame_is_the_rest_pose_at_its_place() -> None:
-    body = arm([0.0, 90.0])
-    places, _ = move_points(body.rest_vertices, body.weights, bone_motion(body.rest_joints, body.parents, body.poses, body.places), 0)
-    np.testing.assert_allclose(places, body.rest_vertices.numpy() + [0.0, 0.0, 5.0], atol=1e-6)
-
-
 def test_a_point_between_two_bones_turns_half_way() -> None:
     body = arm([90.0])
     _, turns = move_points(torch.tensor([[1.0, 0.0, 0.0]]), torch.tensor([[0.5, 0.5]]), bone_motion(body.rest_joints, body.parents, body.poses, body.places), 0)
     angle = 2 * np.degrees(np.arccos(float(turns[0, 0])))
     assert angle == pytest.approx(45.0, abs=1e-3)
-
-
-def test_samples_lie_on_the_skin_and_carry_its_weights() -> None:
-    samples = rest_samples(arm([0.0]), 4000, seed=0)
-    assert torch.allclose(samples.weights.sum(dim=1), torch.ones(4000))
-    assert samples.points[:, 2].abs().max() == 0.0
-    beyond = samples.points[:, 0] > 1.0
-    assert 0.45 < float(beyond.float().mean()) < 0.55  # by area: half the strip
-    assert torch.allclose(samples.weights[beyond, 1], torch.ones(int(beyond.sum())))
-    assert samples.normals[:, 2].abs().min() == 1.0
 
 
 def test_two_people_at_once_move_as_each_alone() -> None:

@@ -1,6 +1,7 @@
 """A person's body: a skin in a rest pose, a skeleton, and the pose of every frame. Linear blend skinning carries points of the
 rest pose to a frame. No body model is loaded here: whoever fits the body hands over its rest skin, weights and joints."""
 
+import dataclasses
 from dataclasses import dataclass
 
 import torch
@@ -32,17 +33,8 @@ class Body:
 
     def to(self, device: torch.device) -> "Body":
         """The same body with its numbers on ``device``."""
-        return Body(
-            person=self.person,
-            rest_vertices=self.rest_vertices.to(device),
-            faces=self.faces.to(device),
-            weights=self.weights.to(device),
-            rest_joints=self.rest_joints.to(device),
-            parents=self.parents.to(device),
-            poses=self.poses.to(device),
-            places=self.places.to(device),
-            present=self.present.to(device),
-        )
+        numbers: dict[str, Tensor] = {f.name: getattr(self, f.name).to(device) for f in dataclasses.fields(self) if f.name != "person"}
+        return dataclasses.replace(self, **numbers)
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,15 +43,6 @@ class BoneMotion:
 
     rotations: Float32[Tensor, "frames bones 3 3"]
     shifts: Float32[Tensor, "frames bones 3"]
-
-
-@dataclass(frozen=True, slots=True)
-class RestSamples:
-    """Points spread evenly over a rest skin."""
-
-    points: Float32[Tensor, "n 3"]
-    normals: Float32[Tensor, "n 3"]
-    weights: Float32[Tensor, "n bones"]
 
 
 def axis_angle_to_matrix(turns: Float32[Tensor, "*batch 3"]) -> Float32[Tensor, "*batch 3 3"]:
@@ -104,31 +87,17 @@ def bone_motion(
     the same skeleton can stand in for frames: then every row has rest joints of its own."""
     turns: Float32[Tensor, "frames bones 3 3"] = axis_angle_to_matrix(poses)
     rest: Float32[Tensor, "frames bones 3"] = rest_joints.expand(len(poses), -1, -1)
-    above: list[int] = parents.tolist()
     depth: list[int] = []
-    for parent in above:
+    for parent in parents.tolist():
         depth.append(0 if parent < 0 else depth[parent] + 1)
-    where: list[tuple[int, int]] = [(0, 0)] * len(above)
-    rotations: list[Float32[Tensor, "frames some 3 3"]] = []
-    joints: list[Float32[Tensor, "frames some 3"]] = []
-    order: list[int] = []
-    for level in range(max(depth) + 1):
-        bones: list[int] = [b for b, d in enumerate(depth) if d == level]
-        for slot, bone in enumerate(bones):
-            where[bone] = (level, slot)
-        order += bones
-        if level == 0:
-            rotations.append(turns[:, bones])
-            joints.append(rest[:, bones])
-            continue
-        carriers: list[int] = [above[b] for b in bones]
-        slots: list[int] = [where[c][1] for c in carriers]
-        carried: Float32[Tensor, "frames some 3 3"] = rotations[-1][:, slots]
-        rotations.append(carried @ turns[:, bones])
-        joints.append(joints[-1][:, slots] + (carried @ (rest[:, bones] - rest[:, carriers])[..., None]).squeeze(-1))
-    back: list[int] = [order.index(b) for b in range(len(above))]
-    world: Float32[Tensor, "frames bones 3 3"] = torch.cat(rotations, dim=1)[:, back]
-    ends: Float32[Tensor, "frames bones 3"] = torch.cat(joints, dim=1)[:, back]
+    world: Float32[Tensor, "frames bones 3 3"] = turns
+    ends: Float32[Tensor, "frames bones 3"] = rest
+    for level in range(1, max(depth) + 1):
+        bones: Int64[Tensor, " some"] = torch.tensor([bone for bone, d in enumerate(depth) if d == level], device=parents.device)
+        above: Int64[Tensor, " some"] = parents[bones]
+        carried: Float32[Tensor, "frames some 3 3"] = world[:, above]
+        world = world.index_copy(1, bones, carried @ turns[:, bones])
+        ends = ends.index_copy(1, bones, ends[:, above] + (carried @ (rest[:, bones] - rest[:, above])[..., None]).squeeze(-1))
     return BoneMotion(rotations=world, shifts=ends + places[:, None] - (world @ rest[..., None]).squeeze(-1))
 
 
@@ -143,19 +112,3 @@ def move_points(
     main: Float32[Tensor, "n 4"] = bones[weights.argmax(dim=1)]
     sides: Float32[Tensor, "n bones"] = torch.where(main @ bones.T < 0.0, -1.0, 1.0)
     return places, torch.nn.functional.normalize((weights * sides) @ bones, dim=-1)
-
-
-def rest_samples(body: Body, count: int, seed: int) -> RestSamples:
-    """Points drawn evenly by area on the rest skin, with its normals and weights."""
-    corners: Float32[Tensor, "f 3 3"] = body.rest_vertices[body.faces]
-    across: Float32[Tensor, "f 3"] = torch.linalg.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
-    generator: torch.Generator = torch.Generator().manual_seed(seed)
-    picked: Int64[Tensor, " n"] = torch.multinomial(across.norm(dim=-1).cpu(), count, replacement=True, generator=generator).to(body.faces.device)
-    u: Float32[Tensor, "n 2"] = torch.rand(count, 2, generator=generator).to(corners.device)
-    root: Float32[Tensor, " n"] = u[:, 0].sqrt()
-    shares: Float32[Tensor, "n 3"] = torch.stack([1.0 - root, root * (1.0 - u[:, 1]), root * u[:, 1]], dim=-1)
-    return RestSamples(
-        points=torch.einsum("nk,nkc->nc", shares, corners[picked]),
-        normals=torch.nn.functional.normalize(across[picked], dim=-1),
-        weights=torch.einsum("nk,nkb->nb", shares, body.weights[body.faces[picked]]),
-    )
