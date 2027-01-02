@@ -398,18 +398,21 @@ def generate_views(
             context = load_prompt_context(assets.prompt_context)
 
         with metrics.stage("pose_conditioning"):
-            pose_cache = build_pose_feature_cache(
-                conditioning=conditioning,
-                checkpoint_path=checkpoint_path,
-                devices=plan.candidate_devices,
-            )
+            pose_cache = conditioning.take_pose_cache()
+            if pose_cache is None:
+                pose_cache = build_pose_feature_cache(
+                    conditioning=conditioning,
+                    checkpoint_path=checkpoint_path,
+                    devices=plan.candidate_devices,
+                )
             rcp_pose_features = pose_cache.rcp
             target_pose_features = pose_cache.target
             del pose_cache
 
         with metrics.stage("model_load"):
             if prefetch is not None:
-                denoiser = prefetch.take_denoiser() if plan.needs_primary_denoiser else None
+                # Take the VAE now; defer take_denoiser() until after VAE encoding so the 13.6 s DiT load continues
+                # overlapping with source/reference encoding even when conditioning finishes early.
                 vae = VaeExecutor(prefetch.take_vae(), plan.candidate_devices)
             else:
                 denoiser = (
@@ -424,20 +427,28 @@ def generate_views(
                 )
                 vae = VaeExecutor.load(assets.vae, plan.candidate_devices)
 
-        with metrics.stage("source_encode"):
-            source_video = _channels_last_source_layout(conditioning.take_source_video())
-            source_latents = vae.encode(source_video)
-            del source_video
-        _merge_view_stage_peak(metrics, "source_encode", vae)
-
         references: list[Tensor] = []
-        if plan.view_plan.external_reference_count:
-            with metrics.stage("reference_encode"):
-                for index in range(plan.view_plan.external_reference_count):
-                    reference_video = _channels_last_source_layout(conditioning.take_reference_video(index))
-                    references.append(vae.encode(reference_video))
-                    del reference_video
-                    _merge_view_stage_peak(metrics, "reference_encode", vae)
+        with vae.encoding_session() as encode_vae:
+            with metrics.stage("source_encode"):
+                source_video = _channels_last_source_layout(conditioning.take_source_video())
+                source_latents = encode_vae(source_video)
+                del source_video
+            _merge_view_stage_peak(metrics, "source_encode", vae)
+
+            if plan.view_plan.external_reference_count:
+                with metrics.stage("reference_encode"):
+                    for index in range(plan.view_plan.external_reference_count):
+                        reference_video = _channels_last_source_layout(conditioning.take_reference_video(index))
+                        references.append(encode_vae(reference_video))
+                        del reference_video
+                        _merge_view_stage_peak(metrics, "reference_encode", vae)
+
+        if prefetch is not None and plan.needs_primary_denoiser:
+            import time
+
+            wait_started = time.monotonic()
+            denoiser = prefetch.take_denoiser()
+            metrics.elapsed_seconds["model_load"] += time.monotonic() - wait_started
 
         if plan.view_plan.enable_rcp:
             if denoiser is None or rcp_pose_features is None:

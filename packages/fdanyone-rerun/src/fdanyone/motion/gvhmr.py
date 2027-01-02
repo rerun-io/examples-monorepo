@@ -17,7 +17,7 @@ import sys
 import types
 import warnings
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -184,6 +184,10 @@ CROP_BATCH: int = 16
 CROP_DOWNSCALE: float = 0.5
 """GVHMR's ``get_batch(img_ds=0.5)``: the crops are cut from the clip at half size."""
 CROP_SIZE: int = 256
+_CROP_IMAGE_MEAN: tuple[float, float, float] = (0.485, 0.456, 0.406)
+"""GVHMR's ``hmr4d.network.hmr2.utils.preproc.IMAGE_MEAN`` (inlined so cropping does not pull in pytorch_lightning)."""
+_CROP_IMAGE_STD: tuple[float, float, float] = (0.229, 0.224, 0.225)
+"""GVHMR's ``hmr4d.network.hmr2.utils.preproc.IMAGE_STD``."""
 
 
 def _letterbox(frames: Tensor, size: int = YOLO_IMAGE_SIZE, stride: int = 32) -> Tensor:
@@ -208,22 +212,13 @@ def _letterbox(frames: Tensor, size: int = YOLO_IMAGE_SIZE, stride: int = 32) ->
     return out.div_(255.0)
 
 
-def _track_person(frames: Tensor, device: str) -> Tensor | None:
-    """GVHMR's ``Tracker.get_one_track`` on GPU frames: YOLOv8x person boxes, BoT-SORT ids, the track with the largest
-    summed area, gaps interpolated, smoothed twice. ``[frames, 4]`` xyxy on the CPU, or None when no track exists.
-
-    The detector reads the decoded clip (no second decode of the file); the boxes cross to the host for the tracker,
-    which is CPU code. Global motion compensation is off: the method assumes a static camera (``static_cam=true``),
-    and BoT-SORT's optical flow needs host frames.
-    """
+def _detect_yolo_tracks(frames: Tensor, device: str, root: Path) -> dict[int, list[tuple[int, np.ndarray]]]:
+    """Run YOLOv8x + BoT-SORT tracking without importing ``hmr4d`` or changing process cwd."""
 
     from collections import defaultdict
 
     import numpy as np
     import torch
-    from hmr4d import PROJ_ROOT
-    from hmr4d.utils.net_utils import moving_average_smooth
-    from hmr4d.utils.seq_utils import frame_id_to_mask, get_frame_id_list_from_mask, linear_interpolate_frame_ids, rearrange_by_mask
     from ultralytics import YOLO
     from ultralytics.engine.results import Boxes
     from ultralytics.nn.autobackend import AutoBackend
@@ -231,7 +226,8 @@ def _track_person(frames: Tensor, device: str) -> Tensor | None:
     from ultralytics.utils import YAML, IterableSimpleNamespace, nms, ops
     from ultralytics.utils.checks import check_yaml
 
-    yolo = YOLO(PROJ_ROOT / "inputs/checkpoints/yolo/yolov8x.pt")
+    yolo_ckpt = root / "inputs/checkpoints/yolo/yolov8x.pt"
+    yolo = YOLO(yolo_ckpt)
     model = AutoBackend(model=yolo.model, device=torch.device(device), fp16=False, fuse=True, verbose=False).eval()
     settings = YAML.load(check_yaml("botsort.yaml"))
     tracker = BOTSORT(args=IterableSimpleNamespace(**{**settings, "gmc_method": "none"}))
@@ -249,13 +245,33 @@ def _track_person(frames: Tensor, device: str) -> Tensor | None:
                     box = np.clip(track[:4], 0.0, (width, height, width, height)).astype(np.float32)
                     history[int(track[4])].append((start + offset, box))
     del model, yolo
+    return history
+
+
+def _track_person(
+    history: dict[int, list[tuple[int, np.ndarray]]],
+    num_frames: int,
+    height: int,
+    width: int,
+) -> Tensor | None:
+    """GVHMR's ``Tracker.get_one_track`` post-processing: largest summed-area track, gaps interpolated, smoothed twice.
+
+    Returns ``[frames, 4]`` xyxy on the CPU, or None when ``history`` is empty.
+    """
+
+    import numpy as np
+    import torch
+
     if not history:
         return None
+    from hmr4d.utils.net_utils import moving_average_smooth
+    from hmr4d.utils.seq_utils import frame_id_to_mask, get_frame_id_list_from_mask, linear_interpolate_frame_ids, rearrange_by_mask
+
     area = {key: sum(float((box[2] - box[0]) * (box[3] - box[1])) for _, box in rows) / (width * height) for key, rows in history.items()}
     rows = history[max(area, key=lambda key: area[key])]  # dict order breaks ties as GVHMR's sorted() does
     frame_ids = torch.tensor([frame for frame, _ in rows])
     boxes = torch.from_numpy(np.stack([box for _, box in rows]))
-    mask = frame_id_to_mask(frame_ids, frames.shape[0])
+    mask = frame_id_to_mask(frame_ids, num_frames)
     track = linear_interpolate_frame_ids(rearrange_by_mask(boxes, mask), get_frame_id_list_from_mask(~mask))
     track = moving_average_smooth(track, window_size=5, dim=0)
     return moving_average_smooth(track, window_size=5, dim=0).float()
@@ -268,7 +284,6 @@ def _person_crops(frames: Tensor, bbx_xys: Tensor) -> Tensor:
     import kornia
     import torch
     import torch.nn.functional as F
-    from hmr4d.network.hmr2.utils.preproc import IMAGE_MEAN, IMAGE_STD
 
     device = frames.device
     centers = bbx_xys[:, :2].to(device=device, dtype=torch.float32) * CROP_DOWNSCALE
@@ -282,8 +297,8 @@ def _person_crops(frames: Tensor, bbx_xys: Tensor) -> Tensor:
     affine[:, 1, 1] = scale
     affine[:, 0, 2] = -scale * (centers[:, 0] - half)
     affine[:, 1, 2] = -scale * (centers[:, 1] - half)
-    mean = IMAGE_MEAN.to(device).view(1, 3, 1, 1)
-    std = IMAGE_STD.to(device).view(1, 3, 1, 1)
+    mean = torch.tensor(_CROP_IMAGE_MEAN, device=device, dtype=torch.float32).view(1, 3, 1, 1)
+    std = torch.tensor(_CROP_IMAGE_STD, device=device, dtype=torch.float32).view(1, 3, 1, 1)
     height, width = frames.shape[-2:]
     out = torch.empty((frames.shape[0], 3, CROP_SIZE, CROP_SIZE), device=device)
     for start in range(0, frames.shape[0], CROP_BATCH):
@@ -315,44 +330,159 @@ class _Preprocessed:
     """HMR2 image features ``[frames, 1024]``."""
 
 
-def _run_preprocess(frames: Tensor, device: str, cancel: Event | None) -> _Preprocessed:
-    """Tracker, ViTPose and image features from the GPU clip (``[frames, 3, h, w]`` uint8)."""
+@contextmanager
+def _meta_init_allowing_cpu_linspace() -> Iterator[None]:
+    """Build ViT backbones on ``meta`` without mutating global ``torch.linspace``.
+
+    ViT's constructor computes ``[x.item() for x in torch.linspace(0, drop_path_rate, depth)]``, which fails on a meta
+    tensor. A thread-local ``TorchFunctionMode`` routes default-device ``torch.linspace`` calls to CPU while leaving
+    every parameter allocation on ``meta``.
+    """
 
     import torch
-    from hmr4d.utils.geo.hmr_cam import get_bbx_xys_from_xyxy
-    from hmr4d.utils.preproc.vitfeat_extractor import Extractor
+    from torch.overrides import TorchFunctionMode
+
+    class _CpuLinspaceMode(TorchFunctionMode):
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            kwargs = {} if kwargs is None else dict(kwargs)
+            if func is torch.linspace and "device" not in kwargs:
+                kwargs["device"] = "cpu"
+            return func(*args, **kwargs)
+
+    with torch.device("meta"), _CpuLinspaceMode():
+        yield
+
+
+def _load_vitpose_fast(root: Path, device: str):
+    """Load ViTPose-H via meta init + mmap + assign (bit-identical to ``VitPoseExtractor()``)."""
+
+    import torch
     from hmr4d.utils.preproc.vitpose import VitPoseExtractor
+    from hmr4d.utils.preproc.vitpose_pytorch import build_model
+
+    ckpt_path = root / "inputs/checkpoints/vitpose/vitpose-h-multi-coco.pth"
+    with _meta_init_allowing_cpu_linspace():
+        pose = build_model("ViTPose_huge_coco_256x192", None)
+    state_dict = torch.load(ckpt_path, map_location="cpu", mmap=True, weights_only=False)["state_dict"]
+    pose.load_state_dict(state_dict, strict=True, assign=True)
+    del state_dict
+    extractor = object.__new__(VitPoseExtractor)
+    extractor.pose = pose.to(device).eval()
+    extractor.flip_test = True
+    extractor.tqdm_leave = True
+    return extractor
+
+
+def _load_hmr2_fast(root: Path, device: str):
+    """Load HMR2 via meta init + mmap + assign (bit-identical to ``Extractor()``)."""
+
+    import torch
+    from hmr4d.network.hmr2 import HMR2, HMR2A_CKPT
+    from hmr4d.network.hmr2.configs import get_config
+    from hmr4d.utils.preproc.vitfeat_extractor import Extractor
+
+    cfg_path = str((root / "hmr4d/network/hmr2/configs/model_config.yaml").resolve())
+    model_cfg = get_config(cfg_path)
+    if (model_cfg.MODEL.BACKBONE.TYPE == "vit") and ("BBOX_SHAPE" not in model_cfg.MODEL):
+        model_cfg.defrost()
+        if model_cfg.MODEL.IMAGE_SIZE != 256:
+            raise ValueError(f"MODEL.IMAGE_SIZE ({model_cfg.MODEL.IMAGE_SIZE}) should be 256 for ViT backbone")
+        model_cfg.MODEL.BBOX_SHAPE = [192, 256]
+        model_cfg.freeze()
+
+    with _meta_init_allowing_cpu_linspace():
+        model = HMR2(model_cfg)
+    raw_state = torch.load(HMR2A_CKPT, map_location="cpu", mmap=True, weights_only=False)["state_dict"]
+    state_dict = {key: value for key, value in raw_state.items() if key.split(".")[0] in ("backbone", "smpl_head")}
+    model.load_state_dict(state_dict, strict=True, assign=True)
+    del raw_state, state_dict
+    extractor = object.__new__(Extractor)
+    extractor.extractor = model.to(device).eval()
+    extractor.tqdm_leave = True
+    return extractor
+
+
+def _load_demo_pl(output_root: Path):
+    """Instantiate GVHMR's ``DemoPL`` and assign its checkpoint via ``mmap=True`` (kept on CPU until inference)."""
+
+    import hydra
+    import torch
+    from hydra import compose, initialize_config_module
+
+    with initialize_config_module(version_base="1.3", config_module="hmr4d.configs"):
+        cfg = compose(
+            config_name="demo",
+            overrides=[
+                hydra_override("video_name", "canonical_clip"),
+                "static_cam=true",
+                "verbose=false",
+                "use_dpvo=false",
+                hydra_override("output_root", output_root),
+            ],
+        )
+    model = hydra.utils.instantiate(cfg.model, _recursive_=False)
+    state_dict = torch.load(cfg.ckpt_path, map_location="cpu", mmap=True, weights_only=False)["state_dict"]
+    model.load_state_dict(state_dict, strict=False, assign=True)
+    del state_dict
+    return model
+
+
+def _run_preprocess(
+    frames: Tensor,
+    root: Path,
+    device: str,
+    cancel: Event | None,
+    *,
+    history: dict[int, list[tuple[int, np.ndarray]]],
+    output_root: Path,
+) -> tuple[_Preprocessed, object]:
+    """Tracker post-processing, ViTPose and image features from the GPU clip (``[frames, 3, h, w]`` uint8).
+
+    ViTPose, HMR2 and ``DemoPL`` load on background threads with ``meta`` init + ``mmap=True`` + ``assign=True``.
+    """
+
+    import time
+
+    import torch
+
+    started = time.perf_counter()
+    height, width = frames.shape[-2:]
+    bbx_xyxy = _track_person(history, int(frames.shape[0]), height, width)
+    from hmr4d.utils.geo.hmr_cam import get_bbx_xys_from_xyxy
     from hmr4d.utils.pylogger import Log
 
-    started = Log.time()
-    height, width = frames.shape[-2:]
-    # ViTPose-H and HMR2 (~2.6 GB checkpoints each) build and load on threads while YOLO tracks: their constructors
-    # read the checkpoints and copy them to the GPU, independent of the boxes. CUDA's current device is per thread:
-    # the loads select this thread's device, or they would land on cuda:0.
+    if bbx_xyxy is None:
+        bbx_xyxy = torch.tensor(_full_frame_bbox_xyxy(width, height), dtype=torch.float32).repeat(frames.shape[0], 1)
+        Log.warning(f"GVHMR tracker produced no usable person track; using a full-frame bbox for all {frames.shape[0]} frames.")
+    bbx_xys = get_bbx_xys_from_xyxy(bbx_xyxy, base_enlarge=1.2).float()
+    raise_if_stopped(cancel)
+
+    device_index = torch.cuda.current_device()
     with ThreadPoolExecutor(
-        max_workers=2,
+        max_workers=3,
         thread_name_prefix="gvhmr-load",
         initializer=torch.cuda.set_device,
-        initargs=(torch.cuda.current_device(),),
+        initargs=(device_index,),
     ) as loads:
-        vitpose_model = loads.submit(VitPoseExtractor)
-        feature_model = loads.submit(Extractor)
-        bbx_xyxy = _track_person(frames, device)
-        if bbx_xyxy is None:
-            bbx_xyxy = torch.tensor(_full_frame_bbox_xyxy(width, height), dtype=torch.float32).repeat(frames.shape[0], 1)
-            Log.warning(f"GVHMR tracker produced no usable person track; using a full-frame bbox for all {frames.shape[0]} frames.")
-        bbx_xys = get_bbx_xys_from_xyxy(bbx_xyxy, base_enlarge=1.2).float()
-        raise_if_stopped(cancel)
+        vitpose_future = loads.submit(_load_vitpose_fast, root, device)
+        hmr2_future = loads.submit(_load_hmr2_fast, root, device)
+        demo_future = loads.submit(_load_demo_pl, output_root)
+
         crops = _person_crops(frames, bbx_xys)
-        extractor = vitpose_model.result()
-        keypoints = extractor.extract(crops, bbx_xys)
-        del extractor, vitpose_model
         raise_if_stopped(cancel)
-        extractor = feature_model.result()
-        features = extractor.extract_video_features(crops, bbx_xys)
-        del extractor, feature_model, crops
-    Log.info("[Preprocess] End. Time elapsed: %.2fs", Log.time() - started)
-    return _Preprocessed(bbx_xyxy=bbx_xyxy, bbx_xys=bbx_xys, kp2d=keypoints, f_imgseq=features)
+
+        vitpose = vitpose_future.result()
+        keypoints = vitpose.extract(crops, bbx_xys)
+        del vitpose, vitpose_future
+        raise_if_stopped(cancel)
+
+        hmr2 = hmr2_future.result()
+        features = hmr2.extract_video_features(crops, bbx_xys)
+        del hmr2, hmr2_future, crops
+        demo_model = demo_future.result()
+
+    Log.info("[Preprocess] End. Time elapsed: %.2fs", time.perf_counter() - started)
+    return _Preprocessed(bbx_xyxy=bbx_xyxy, bbx_xys=bbx_xys, kp2d=keypoints, f_imgseq=features), demo_model
 
 
 def _load_data(preprocessed: _Preprocessed, length: int, width: int, height: int) -> dict:
@@ -377,21 +507,20 @@ def _load_data(preprocessed: _Preprocessed, length: int, width: int, height: int
 def preload_gvhmr(gvhmr_root: str | Path) -> None:
     """Import what ``run_gvhmr`` imports (torch, Hydra, Lightning, GVHMR, ultralytics) ahead of the request.
 
-    It runs on a thread beside the clip decode: it puts the GVHMR tree on ``sys.path`` (as an installed package would
-    be) but does not change the working directory, which every thread shares (``run_gvhmr`` does, on its own thread).
+    It runs on a thread beside the clip decode and YOLO detection: it puts the GVHMR tree on ``sys.path`` (as an
+    installed package would be) without mutating process-global ``cwd`` or ``warnings.filters``.
     """
 
     root, _ = validate_gvhmr(gvhmr_root)
     if str(root) not in sys.path:
         sys.path.append(str(root))
-    with _legacy_checkpoint_loading():
-        install_pytorch3d_compat()
-        import hydra  # noqa: F401
-        import torch  # noqa: F401
-        from hmr4d.model.gvhmr.gvhmr_pl_demo import DemoPL  # noqa: F401
+    install_pytorch3d_compat()
+    import hydra  # noqa: F401
+    import torch  # noqa: F401
+    from hmr4d.model.gvhmr.gvhmr_pl_demo import DemoPL  # noqa: F401
 
-        _register_inference_store()
-        from hmr4d.utils.preproc import tracker, vitfeat_extractor, vitpose  # noqa: F401
+    _register_inference_store()
+    from hmr4d.utils.preproc import tracker, vitfeat_extractor, vitpose  # noqa: F401
 
 
 def run_gvhmr(
@@ -401,6 +530,7 @@ def run_gvhmr(
     gvhmr_root: str | Path,
     device: str,
     cancel: Event | None = None,
+    imported: Future[None] | None = None,
 ) -> MotionResult:
     """Recover static-camera human motion from the canonical source clip's decoded frames (``clip.pixels``); a set
     ``cancel`` stops between its steps (``RunCancelled``)."""
@@ -408,34 +538,32 @@ def run_gvhmr(
     root, revision = validate_gvhmr(gvhmr_root)
     output_root = Path(output_dir).expanduser().resolve()
 
+    # Run YOLO while preload_gvhmr finishes importing hmr4d/Lightning, then join preload BEFORE changing cwd/sys.path/warnings.
+    yolo_history = _detect_yolo_tracks(clip.pixels, device, root)
+    if imported is not None:
+        imported.result()
+    raise_if_stopped(cancel)
+
     with gvhmr_imports(root), _legacy_checkpoint_loading():
         install_pytorch3d_compat()
-        import hydra
-        import torch
-        from hmr4d.model.gvhmr.gvhmr_pl_demo import DemoPL
-        from hmr4d.utils.net_utils import detach_to_cpu
-        from hydra import compose, initialize_config_module
-
         _register_inference_store()
-        with initialize_config_module(version_base="1.3", config_module="hmr4d.configs"):
-            cfg = compose(
-                config_name="demo",
-                overrides=[
-                    hydra_override("video_name", "canonical_clip"),
-                    "static_cam=true",
-                    "verbose=false",
-                    "use_dpvo=false",
-                    hydra_override("output_root", output_root),
-                ],
-            )
-        preprocessed = _run_preprocess(clip.pixels, device, cancel)
+        import torch
+
+        preprocessed, model = _run_preprocess(
+            clip.pixels,
+            root,
+            device,
+            cancel,
+            history=yolo_history,
+            output_root=output_root,
+        )
         raise_if_stopped(cancel)
+        from hmr4d.utils.net_utils import detach_to_cpu
+
         data = _load_data(preprocessed, len(clip.frames), clip.width, clip.height)
         observed_keypoints_2d = data["kp2d"].detach().cpu()
         person_crops_xys = data["bbx_xys"].detach().cpu().float()
         person_boxes_xyxy = preprocessed.bbx_xyxy.float()  # kept for the run's Rerun view
-        model: DemoPL = hydra.utils.instantiate(cfg.model, _recursive_=False)
-        model.load_pretrained_model(cfg.ckpt_path)
         model = model.eval().to(device)
         with torch.inference_mode():
             prediction = detach_to_cpu(model.predict(data, static_cam=True))

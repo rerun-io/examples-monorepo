@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import gc
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from dataclasses import dataclass
@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from torch import Tensor
 
     from fdanyone.skeleton.pipeline import Conditioning, SkeletonVideo
+    from fdanyone.views import ViewPlan
 
 LOGGER = logging.getLogger("fdanyone")
 
@@ -171,6 +172,13 @@ def _encode_pose_view(pose_encoder, video: Tensor) -> Tensor:
     return encoded[0].cpu()
 
 
+def _write_pose_slice(destination: Tensor, prefix: int, fill_body: Callable[[Tensor], None]) -> None:
+    """Populate ``[3, frames + prefix, H, W]`` with the rendered body and repeat frame 0 over ``prefix``."""
+
+    fill_body(destination[:, prefix:])
+    destination[:, :prefix].copy_(destination[:, prefix : prefix + 1])
+
+
 def _encode_skeletons(
     jobs: Sequence[tuple[SkeletonVideo | None, Tensor]], *, pose_encoder, conditioning: Conditioning, device: str, stopped: Event
 ) -> None:
@@ -193,8 +201,7 @@ def _encode_skeletons(
             if shape != video_shape:
                 raise FourDAnyoneError(f"Skeleton {skeleton.path} has shape {shape}, expected {video_shape}.")
             # The exact contiguous input PoseEncoder's cat produced: the first frame repeated over the temporal prefix.
-            conditioning.prepare_skeleton(skeleton, device, video[0, :, prefix:])
-            video[0, :, :prefix].copy_(video[0, :, prefix : prefix + 1])
+            _write_pose_slice(video[0], prefix, lambda body, skel=skeleton: conditioning.prepare_skeleton(skel, device, body))
         feature.copy_(_encode_pose_view(pose_encoder, video))
 
 
@@ -269,3 +276,116 @@ def build_pose_feature_cache(
         rcp=PoseFeatureBank(rcp, null) if view_plan.enable_rcp else None,
         target=PoseFeatureBank(target, null.repeat(view_plan.target_packed_views, 1, 1, 1, 1)),
     )
+
+
+def _joined(features: list[Tensor]) -> Tensor:
+    """The views' features as one tensor. The list is emptied on the way: 48 views hold 8 GB, which would else be there twice."""
+
+    import torch
+
+    joined = torch.empty((len(features), *features[0].shape), dtype=features[0].dtype)
+    for view in joined:
+        view.copy_(features.pop(0))
+    return joined
+
+
+class InlinePoseEncoder:
+    """Encode skeletons one view at a time as they are rendered during conditioning.
+
+    Loads ``PoseEncoder`` on a background thread during BiRefNet/framing, encodes each rendered skeleton immediately
+    without re-rendering it in a second pass, and encodes the constant ``-1`` null pose feature once.
+    Every ``PoseEncoder`` call sees the exact ``[1, 3, prefix + frames, H, W]`` BF16 tensor that ``_encode_skeletons``
+    feeds it, so the resulting ``PoseFeatureCache`` is bit-identical.
+    """
+
+    def __init__(self, checkpoint_path: str | Path, device: str) -> None:
+        self._checkpoint_path: Path = Path(checkpoint_path)
+        self._device: str = device
+        self._pool: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pose-load")
+        self._load_future = self._pool.submit(self._load_on_cpu)
+        self._model = None
+        self._single_buf: Tensor | None = None
+        self._target_features: list[Tensor] = []
+        self._rcp_features: list[Tensor] = []
+
+    def __enter__(self) -> InlinePoseEncoder:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def _load_on_cpu(self):
+        from fdanyone.model.loader import load_pose_encoder
+
+        return load_pose_encoder(self._checkpoint_path, "cpu")
+
+    def _ensure_model(self):
+        if self._model is None:
+            model = self._load_future.result()
+            self._model = model.to(self._device)
+        return self._model
+
+    def _buffer(self, shape: tuple[int, int, int, int, int]) -> Tensor:
+        import torch
+
+        if self._single_buf is None or tuple(self._single_buf.shape) != shape:
+            self._single_buf = torch.empty(shape, dtype=torch.bfloat16, device=self._device)
+        return self._single_buf
+
+    def _encode_frames(self, frames: Tensor, crop) -> Tensor:
+        """Encode one rendered GPU skeleton ``[frames, h, w, 3]`` uint8 into CPU BF16 ``[3072, 31, 40, 22]``."""
+
+        from fdanyone.skeleton.pipeline import prepare_skeleton_frames
+
+        model = self._ensure_model()
+        prefix = model.temporal_prefix
+        buf = self._buffer((1, 3, prefix + int(frames.shape[0]), crop.output_height, crop.output_width))
+        _write_pose_slice(buf[0], prefix, lambda body: prepare_skeleton_frames(frames, crop, body))
+        return _encode_pose_view(model, buf)
+
+    def record_target(self, frames: Tensor, crop) -> None:
+        """Encode and append one target view's skeleton feature."""
+
+        self._target_features.append(self._encode_frames(frames, crop))
+
+    def record_rcp(self, frames: Tensor, crop) -> None:
+        """Encode and append one non-canonical RCP view's skeleton feature."""
+
+        self._rcp_features.append(self._encode_frames(frames, crop))
+
+    def finalize(
+        self,
+        num_frames: int,
+        output_height: int,
+        output_width: int,
+        view_plan: ViewPlan,
+    ) -> PoseFeatureCache:
+        """Build the final ``PoseFeatureCache``, encoding the constant ``-1`` null feature once."""
+
+        import torch
+
+        model = self._ensure_model()
+        buf = self._buffer((1, 3, model.temporal_prefix + num_frames, output_height, output_width))
+        buf.fill_(-1)
+        null = _encode_pose_view(model, buf).unsqueeze(0).contiguous()
+        target = _joined(self._target_features)
+        rcp_bank = None
+        if view_plan.enable_rcp:
+            rcp = target[list(view_plan.rcp_camera_ids)] if view_plan.is_canonical_target_ring else _joined(self._rcp_features)
+            rcp_bank = PoseFeatureBank(features=rcp, null_features=null)
+        return PoseFeatureCache(
+            rcp=rcp_bank, target=PoseFeatureBank(features=target, null_features=null.repeat(view_plan.target_packed_views, 1, 1, 1, 1))
+        )
+
+    def close(self) -> None:
+        import torch
+
+        if self._model is not None:
+            self._model.to("cpu")
+            self._model = None
+        self._single_buf = None
+        self._target_features.clear()
+        self._rcp_features.clear()
+        self._pool.shutdown(wait=True, cancel_futures=True)
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()

@@ -61,6 +61,7 @@ from fdanyone_rerun.rerun_log import (
     TRAIN_TIMELINE,
     TRAINING_LAYOUT,
     VIEWS_LAYOUT,
+    BodyTrack,
     TrainStep,
     load_body,
     log_body,
@@ -154,6 +155,8 @@ class RunStreamer:
         self._matte_jobs: list[Future[None]] = []
         self._skeletons: Path | None = None
         """The run's copy of the conditioning, once logged (the skeletons layer carries the camera ring)."""
+        self._body_track: BodyTrack | None = None
+        """The body track computed once for the body layer and reused by person training."""
         self._current: rr.RecordingStream | None = None
         """The layer of the stage under way: progress lines go there."""
         # Below the pipeline's priority: its video transcodes (and their FFmpeg children, which inherit it) must not slow
@@ -337,7 +340,9 @@ class RunStreamer:
     def _log_body(self, recording: rr.RecordingStream) -> None:
         """The body and the source camera at the canonical clip rate, from GVHMR's saved motion."""
         fps: float = float(MotionResult.load(self.output_dir / "gvhmr").fps)
-        log_body(load_body(self.output_dir, model_dir()), fps, recording)
+        body: BodyTrack = load_body(self.output_dir, model_dir())
+        self._body_track = body
+        log_body(body, fps, recording)
 
     def _next_stage(self, name: str) -> None:
         """The stage under way has ended: its seconds go to the live ``timing`` property; ``name`` starts now."""
@@ -404,10 +409,21 @@ class RunStreamer:
                     on_prior_view=self._on_prior_view,
                     on_train_step=self._on_train_step,
                 )
+                # Hand off the cached body track once so RunStreamer does not keep its arrays through ASOG/logging.
+                body_track: BodyTrack | None = self._body_track
+                self._body_track = None
                 # train_person pops each view as it reads it: no reference outlives its use.
                 person: TrainedPerson = train_person(
-                    self.output_dir, self.person, segment, report=self.message, cancel=self.stop, observer=observer, views=result.views
+                    self.output_dir,
+                    self.person,
+                    segment,
+                    report=self.message,
+                    cancel=self.stop,
+                    observer=observer,
+                    views=result.views,
+                    body=body_track,
                 )
+                del body_track
                 self._current = None
                 self._close_after(TRAIN, lambda _recording: None)  # after the queued training steps
                 self.person_summary = person.summary

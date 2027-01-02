@@ -18,7 +18,39 @@ def test_turbo_depth_equals_opencv() -> None:
     np.testing.assert_array_equal(turbo_depth(torch.from_numpy(depth), lo, hi).numpy(), expected)
 
 
-@pytest.mark.parametrize("values", [[3.0], [1.0, 2.0], [5.0, 5.0, 1.0, 5.0], list(np.random.default_rng(1).normal(size=1001))])
-def test_percentiles_equal_numpy(values: list[float]) -> None:
-    tensor: torch.Tensor = torch.tensor(values, dtype=torch.float32)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+@pytest.mark.parametrize(
+    "values",
+    [[3.0], [1.0, 2.0], [5.0, 5.0, 1.0, 5.0], [-0.0, 0.0, -2.5, 2.5, 1e-4], list(np.random.default_rng(1).normal(size=1001))],
+)
+def test_percentiles_equal_numpy(values: list[float], dtype: torch.dtype) -> None:
+    tensor: torch.Tensor = torch.tensor(values, dtype=dtype)
     np.testing.assert_allclose(percentiles(tensor, (1.0, 50.0, 99.0)), np.percentile(tensor.numpy().astype(np.float64), [1, 50, 99]), atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        [0.0] * 17,
+        [-0.0, 0.0, 6e-8, -6e-8, 65504.0, -65504.0],
+        [float("-inf"), -10.0, 0.0, 10.0, float("inf")],
+        [float("nan"), 1.0, 2.0, 3.0, 4.0],
+        [float("nan"), float("-nan"), float("inf"), float("-inf"), 0.0, 1.5],
+        list(np.random.default_rng(7).normal(size=2048)),
+    ],
+)
+def test_the_float16_histogram_equals_kthvalue(values: list[float]) -> None:
+    half: torch.Tensor = torch.tensor(values, dtype=torch.float16)  # float32 holds every float16 exactly and takes kthvalue
+    quantiles: tuple[float, ...] = (0.0, 1.0, 25.0, 50.0, 75.0, 99.0, 100.0)
+    np.testing.assert_array_equal(percentiles(half, quantiles), percentiles(half.float(), quantiles))
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_percentiles_exact_rank_with_infinities(dtype: torch.dtype) -> None:
+    assert percentiles(torch.tensor([1.0, float("inf")], dtype=dtype), (0.0, 100.0)) == (1.0, float("inf"))
+    assert percentiles(torch.tensor([float("-inf"), 1.0, float("inf")], dtype=dtype), (0.0, 50.0, 100.0)) == (float("-inf"), 1.0, float("inf"))
+    assert percentiles(torch.tensor([float("inf"), float("inf"), float("inf")], dtype=dtype), (0.0, 50.0, 100.0)) == (
+        float("inf"),
+        float("inf"),
+        float("inf"),
+    )

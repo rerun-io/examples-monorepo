@@ -174,18 +174,19 @@ def run_pipeline(
     turbo_lora = resolve_turbo_lora(model_dir) if enable_turbo else None
     gvhmr_root, gvhmr_revision = validate_gvhmr(gvhmr_root)
 
-    if checkpoint is None:
-        checkpoint = resolve_checkpoint(model_dir=model_dir)
-    base_assets = resolve_base_assets(model_dir)
-    regressor = resolve_regressor(mhr70_regressor_path, model_dir=model_dir)
-    foreground_model = resolve_foreground_model(model_dir)
-    PROGRESS.info("Preparing the 121-frame clip", extra={"fraction": 0.10})
+    # GVHMR's imports (torch, Hydra, Lightning, ultralytics; ~3 s) start before asset resolution and clip decode,
+    # and continue beside YOLO tracking and GPU cropping inside ``run_gvhmr``.
+    gvhmr_imports = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gvhmr-imports")
     prefetch = None
     scratch = None
-    # GVHMR's imports (torch, Hydra, Lightning, ultralytics; ~4 s) load beside the clip decode.
-    gvhmr_imports = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gvhmr-imports")
     try:
         imported = gvhmr_imports.submit(preload_gvhmr, gvhmr_root) if external_motion is None and not output.motion_dir.exists() else None
+        if checkpoint is None:
+            checkpoint = resolve_checkpoint(model_dir=model_dir)
+        base_assets = resolve_base_assets(model_dir)
+        regressor = resolve_regressor(mhr70_regressor_path, model_dir=model_dir)
+        foreground_model = resolve_foreground_model(model_dir)
+        PROGRESS.info("Preparing the 121-frame clip", extra={"fraction": 0.10})
         # Decoded once, on NVDEC; every stage reads these GPU frames.
         clip = decode_canonical_clip(
             video_path,
@@ -217,9 +218,15 @@ def run_pipeline(
                 _free_cuda()
             else:
                 save_run_request(destination, request_options)
-                imported.result()
                 raise_if_stopped(cancel)
-                motion = run_gvhmr(clip=clip, output_dir=scratch / "gvhmr", gvhmr_root=gvhmr_root, device=device, cancel=cancel)
+                motion = run_gvhmr(
+                    clip=clip,
+                    output_dir=scratch / "gvhmr",
+                    gvhmr_root=gvhmr_root,
+                    device=device,
+                    cancel=cancel,
+                    imported=imported,
+                )
                 _free_cuda()
             if motion.gvhmr_revision != gvhmr_revision:
                 raise ConfigurationError(
@@ -275,6 +282,7 @@ def run_pipeline(
                 view_plan=view_plan,
                 reference_video_paths=references,
                 cancel=cancel,
+                checkpoint_path=checkpoint if len(devices) == 1 else None,
             )
             _free_cuda()
             # Generation reads the conditioning's GPU source view; only provenance is needed from the clip now. Its
