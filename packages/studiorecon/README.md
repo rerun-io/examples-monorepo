@@ -257,6 +257,7 @@ The settings were chosen on Sword without one input camera (rig_01), at that cam
 - The data set's own bodies are no measure: on Karate and Grappling their soles stand 24 to 70 mm too high against the masks (ours: within about 20 mm).
 - A body needs two cameras that see the person. One that the nearest camera should see and never shows is left out (`body_fit.denied_by`):
   two far cameras can take two people for one.
+- In a frame without a fit a person is not drawn, and their pixels count as background, also where they stand in front of somebody else.
 - Skin that no input camera sees well has specks. Generated views of each fighter (4DAnyone) remove most of them, 19.48 / 0.762 / 0.157 to
   19.63 / 0.783 / 0.132 at Sword's rig_01 with one seed, but invent part of each face. They are not in the package.
 - `--held` knows one straight thing per person, always in the same hand; its limits were set on Sword. From three cameras, one of the swords pointed the
