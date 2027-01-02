@@ -171,7 +171,9 @@ def _denoise_rcp(
     pose_features: PoseFeatureBank,
     seed: int,
     device: str,
+    view_indices: tuple[int, ...] | None,
 ) -> Tensor:
+    """Denoise the proposals. ``view_indices``: the target views they stay (for the step hooks), None when they do not."""
     import torch
     from tqdm.auto import tqdm
 
@@ -203,6 +205,7 @@ def _denoise_rcp(
                 pose_feature_batch,
                 null_pose_feature,
                 step_index,
+                view_indices=view_indices,
             )
     return latents.detach().to("cpu")
 
@@ -216,6 +219,7 @@ def _denoise_targets_single(
     initial_latents: Tensor,
     routes: Routes,
     device: str,
+    exclude: tuple[int, ...] = (),
 ) -> Tensor:
     """Denoise view groups on the GPU while the full target state stays on the CPU."""
 
@@ -229,7 +233,7 @@ def _denoise_targets_single(
         raise FourDAnyoneError(
             f"Target generation requires {num_views} pose features, got {pose_features.num_features}."
         )
-    validate_routes(routes, num_views)
+    validate_routes(routes, num_views, exclude=exclude)
     num_timesteps = len(denoiser.scheduler.timesteps)
     if len(routes) != num_timesteps:
         raise FourDAnyoneError(
@@ -315,12 +319,13 @@ def _merge_view_stage_peak(metrics: GenerationMetrics, stage: str, vae: VaeExecu
     )
 
 
-def _target_routes(*, view_plan: ViewPlan, profile: DenoisingProfile) -> Routes:
+def _target_routes(*, view_plan: ViewPlan, profile: DenoisingProfile, exclude: tuple[int, ...] = ()) -> Routes:
     routes = routing_steps(
         view_plan=view_plan,
         num_steps=profile.num_inference_steps,
         tcr_stride=profile.tcr_stride,
         freeze_after_one_cycle=profile.freeze_tcr_after_one_cycle,
+        exclude=exclude,
     )
     if profile.kept_steps is None:
         return routes
@@ -453,6 +458,8 @@ def generate_views(
             denoiser = prefetch.take_denoiser()
             metrics.elapsed_seconds["model_load"] += time.monotonic() - wait_started
 
+        # Several GPUs split the target groups among them and denoise every view.
+        reused = () if plan.distributed else plan.view_plan.reused_proposals
         if plan.view_plan.enable_rcp:
             if denoiser is None or rcp_pose_features is None:
                 raise RuntimeError("RCP requires a primary denoiser and proposal pose features.")
@@ -468,6 +475,7 @@ def generate_views(
                     pose_features=rcp_pose_features,
                     seed=seed,
                     device=plan.primary_device,
+                    view_indices=reused or None,
                 )
                 # Target references use null pose features, not the RCP bank.
                 del rcp_pose_features
@@ -477,7 +485,6 @@ def generate_views(
                 _empty_cuda_cache()
             with metrics.stage("rcp_latent_handoff"):
                 references.append(rcp_latents[list(plan.view_plan.rcp_reference_indices)])
-            del rcp_latents
         target_sources = torch.cat([source_latents, *references], dim=0) if references else source_latents
         del source_latents, references
         # Parallel VAE replicas are stage-local. Retaining only the prototype
@@ -486,7 +493,7 @@ def generate_views(
 
         parallelism = None
         with metrics.stage("target_denoise"):
-            routes = _target_routes(view_plan=plan.view_plan, profile=denoising_profile)
+            routes = _target_routes(view_plan=plan.view_plan, profile=denoising_profile, exclude=reused)
             initial_latents = _noise(
                 vae=vae,
                 num_views=plan.view_plan.num_target_views,
@@ -522,7 +529,11 @@ def generate_views(
                     initial_latents=initial_latents,
                     routes=routes,
                     device=plan.primary_device,
+                    exclude=reused,
                 )
+                if reused:
+                    target_latents[list(reused)] = rcp_latents
+                    del rcp_latents
                 denoiser = None
                 _empty_cuda_cache()
             del initial_latents

@@ -109,7 +109,7 @@ def test_temporaries_stay_inside_the_chunk_budget() -> None:
     assert x.numel() * x.element_size() > 10 * budget  # the bound is meaningful
 
 
-def test_dit_swap_covers_exactly_the_interior_projections() -> None:
+def test_dit_swap_without_mxfp8_covers_exactly_the_interior_projections() -> None:
     from fdanyone.vendor.diffsynth.models.wan_video_dit import FourDAnyoneDiT
 
     with torch.device("meta"):

@@ -31,14 +31,14 @@ class InferenceConfig:
     """NVENC constant quality of the published target videos (encoded from the GPU frames; the 4D person trains on the
     frames themselves, so this sets what a viewer and the golden metric see)."""
     dit_fp8_w8a8: bool = os.environ.get("FDANYONE_DIT_FP8", "1") != "0"
-    """Row-wise FP8 W8A8 (``torch._scaled_mm``) on the interior DiT projections (blocks 3-26), as the 5090 port's
-    turbo. Activations are quantized in row chunks of at most 1 GiB of temporaries, so a six-view group fits beside
-    the resident DiT (the FP8 weights free 4.5 GiB). On by default; ``FDANYONE_DIT_FP8=0`` turns it off. RTX 5090, six-view example (busy host, load ~10):
-    denoise 112 -> 86 s, peak 29.2 -> 24.5 GB reserved, mean per-view SSIM vs the BF16 build 0.917."""
+    """8-bit weights and activations in the DiT's projections: MXFP8 in all 30 blocks on a GPU that multiplies it
+    (Blackwell), else row-wise FP8 in blocks 3-26, as the 5090 port's turbo. Activations are quantized in row chunks of at
+    most 1 GiB of temporaries, so a six-view group fits beside the resident DiT. ``FDANYONE_DIT_FP8=0`` runs BF16. RTX 5090,
+    six views (README, "Speed"): denoise 50 -> 40 s from row-wise FP8 to MXFP8."""
     dit_fused_glue: bool = os.environ.get("FDANYONE_DIT_FUSED", "1") != "0"
     """Fused Triton kernels (``fdanyone.model.fused``) for the DiT's memory-bound glue: RMSNorm + RoPE, LayerNorm +
     modulation (written frame-major for the multiview attention), gated residuals, and one FP8 row quantization per
-    projection input (GELU folded into the FFN's). Same BF16 rounding points as the eager code; the FP8 path is
+    projection input (GELU folded into the FFN's). Same BF16 rounding points as the eager code; the row-wise FP8 path is
     bit-exact. RTX 5090, six-view group: one forward 20 -> 11.6 s. ``FDANYONE_DIT_FUSED=0`` runs the eager code."""
     dit_regional_compile: bool = False
     """``torch.compile`` each DiT block in place (static shapes). Off by default: on an RTX 5090 a cold

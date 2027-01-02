@@ -694,14 +694,15 @@ def build_skeleton_conditioning(
         source_video = _source_video(clip.pixels, source_crop)
         cropped_target_cameras = tuple(_cropped_camera(camera, target_crop) for camera in raw_target_cameras)
 
+        shared = view_plan.proposal_target_ids
         if not view_plan.enable_rcp:
             raw_rcp_cameras: tuple[Camera, ...] = ()
             rcp_skeletons: tuple[SkeletonVideo, ...] = ()
             cropped_rcp_cameras: tuple[Camera, ...] = ()
-        elif view_plan.is_canonical_target_ring:
-            raw_rcp_cameras = tuple(raw_target_cameras[camera_id] for camera_id in view_plan.rcp_camera_ids)
-            rcp_skeletons = tuple(target_skeletons[camera_id] for camera_id in view_plan.rcp_camera_ids)
-            cropped_rcp_cameras = tuple(cropped_target_cameras[camera_id] for camera_id in view_plan.rcp_camera_ids)
+        elif shared is not None:
+            raw_rcp_cameras = tuple(raw_target_cameras[camera_id] for camera_id in shared)
+            rcp_skeletons = tuple(target_skeletons[camera_id] for camera_id in shared)
+            cropped_rcp_cameras = tuple(cropped_target_cameras[camera_id] for camera_id in shared)
         else:
             canonical_cameras = camera_ring(
                 center=center,

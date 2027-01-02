@@ -11,7 +11,7 @@ from fdanyone.errors import RunCancelled
 from fdanyone.model.denoise import STEP_HOOKS
 from fdanyone_rerun.core import RunConfig, observers
 from fdanyone_rerun.gradio_ui import app
-from fdanyone_rerun.gradio_ui.camera_layouts import DEFAULT_LAYOUT
+from fdanyone_rerun.layouts import DEFAULT_LAYOUT
 
 
 def test_a_run_after_a_stop_waits_for_the_stopped_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

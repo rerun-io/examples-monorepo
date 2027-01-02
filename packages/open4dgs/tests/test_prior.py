@@ -540,3 +540,33 @@ def test_clip_priors_hand_over_each_view_as_it_is_done() -> None:
     )  # fmt: skip
     assert seen == [(0, 2, 2.0), (1, 4, 2.0)], "each view is handed over before the next one is predicted"
     assert len(priors.depth) == 2
+
+
+def test_a_cropped_frame_without_maps_adds_nothing_to_the_loss() -> None:
+    from open4dgs.cropped import CroppedPriors, CroppedStack, matte_tiles
+    from open4dgs.prior import MonoPriorLoss, PriorConfig, encode_normals
+
+    cpu = torch.device("cpu")
+    depth, normals, hit = _sphere(torch.tensor([0.0, 0.0, 3.0]), 0.8)
+    mattes = torch.stack([hit.byte() * 255] * 4)
+    tiles = matte_tiles(mattes)
+
+    def loss(maps_on: range) -> MonoPriorLoss:
+        def cropped(frame: torch.Tensor) -> CroppedStack:
+            return CroppedStack.crop(torch.stack([frame if k in maps_on else torch.zeros_like(frame) for k in range(4)]), tiles.only(maps_on), cpu)
+
+        priors = CroppedPriors((cropped(depth.half()),), (cropped(encode_normals(normals, hit)),))
+        config = PriorConfig(start_step=0, ramp_end_step=0, log_every=1, depth_edge_max=1.0)
+        return MonoPriorLoss(config, priors, (CroppedStack.crop(mattes, tiles, cpu, unit=True),), (0,), _K()[None])
+
+    def score(prior: MonoPriorLoss, frame: int) -> tuple[float, float]:
+        rendered = (depth + 0.1 * _rays()[..., 0])[None].requires_grad_(True)
+        value = prior.batch(step=frame, frame_idx=frame, cams=(0,), draws=(1,), depth=rendered, alphas=hit.float()[None], offset=None)
+        assert value is not None
+        value.sum().backward()
+        assert rendered.grad is not None
+        return float(value[0].detach()), float(rendered.grad.abs().sum())
+
+    every, every_second = loss(range(4)), loss(range(0, 4, 2))
+    assert score(every_second, 2) == score(every, 2) and score(every, 2)[0] > 0.0
+    assert score(every_second, 1) == (0.0, 0.0)

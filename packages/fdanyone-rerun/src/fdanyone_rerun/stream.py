@@ -267,7 +267,9 @@ class RunStreamer:
                 copy: Path = shutil.copytree(
                     record.conditioning, self.output_dir.parent / "conditioning", ignore=shutil.ignore_patterns("*.npy", "rcp_*", "source.mkv"), copy_function=_link_or_copy
                 )
-                self._references = len(read_conditioning(copy)[0].rcp_cameras)
+                # Proposals that stay as views show in those views' own tiles.
+                reused: bool = bool(self.config.layout.plan(len(self.config.reference_video_paths)).reused_proposals)
+                self._references = 0 if reused else len(read_conditioning(copy)[0].rcp_cameras)
                 self._skeletons = copy
                 self._begin(SKELETONS, SKELETONS_LAYOUT, progress=False)
                 self._close_after(SKELETONS, lambda recording: log_conditioning(copy, recording))

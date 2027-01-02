@@ -1,7 +1,8 @@
 """The example run against the banked reference recording (``$FDANYONE_GOLDEN_RRD``): per-view SSIM in a band.
 
-SageAttention and Inductor make two runs of the same code differ slightly, so the check is a band, calibrated by a
-same-code repeat (README "Goldens"), never bit equality.
+Runs of the same code on the same kind of GPU are byte-identical (RTX 5090, 2027-01-02: three runs in one process, one in another).
+The band leaves room for a library or a compiler that rounds differently, not for other maths: the step from row-wise FP8 to MXFP8
+scored 0.885 (README "Goldens").
 """
 
 import os
@@ -14,18 +15,19 @@ import pytest
 import torch
 from jaxtyping import Float32, UInt8
 from numpy import ndarray
+from trtkit.mxfp8 import mxfp8_works
 
 from fdanyone_rerun.assets import PACKAGE_ROOT
+from fdanyone_rerun.catalog import VIDEO_TIME, pinhole_entity
 from fdanyone_rerun.outputs import read_camera_rig
 
 pytestmark = pytest.mark.golden
 
-GOLDEN_RRD: Path = Path(os.environ.get("FDANYONE_GOLDEN_RRD", PACKAGE_ROOT / "data" / "golden" / "example-fp8.rrd"))
-MEAN_SSIM_MIN: float = 0.91
-"""Mean over the six views. Two runs of the default (FP8) build on the RTX 5090 (2026-11-15) scored 0.942 mean,
-0.938-0.947 per view (frames 0/30/60/90/120); the band leaves ~0.03 for process-to-process variation."""
-VIEW_SSIM_MIN: float = 0.90
-"""Worst single view (same calibration)."""
+GOLDEN_RRD: Path = Path(os.environ.get("FDANYONE_GOLDEN_RRD", PACKAGE_ROOT / "data" / "golden" / "example-mxfp8.rrd"))
+MEAN_SSIM_MIN: float = 0.97
+"""Mean over the six views, at frames 0/30/60/90/120: 0.03 below a same-code repeat, which scores 1.0."""
+VIEW_SSIM_MIN: float = 0.96
+"""Worst single view."""
 SAMPLE_FRAMES: tuple[int, ...] = (0, 30, 60, 90, 120)
 
 
@@ -46,12 +48,13 @@ def _ssim(first: UInt8[ndarray, "h w 3"], second: UInt8[ndarray, "h w 3"]) -> fl
 def test_views_match_the_banked_reference(example_run: Path, rrd_video_frames: Callable[[Path, str, str], list[ndarray]]) -> None:
     if not GOLDEN_RRD.is_file():
         pytest.skip(f"needs the banked reference recording {GOLDEN_RRD} (README 'Goldens')")
+    if not mxfp8_works():
+        pytest.skip("the banked reference is an MXFP8 run (Blackwell); row-wise FP8 gives other pixels")
     rig = read_camera_rig(example_run)
     scores: list[float] = []
     for camera in rig.cameras:
         ours: list[UInt8[ndarray, "h w 3"]] = _frames_from_mp4(example_run / camera.video)
-        # The banked reference predates the catalog layout: its views sit at world/cameras/<NN>/video on ``time``.
-        reference: list[UInt8[ndarray, "h w 3"]] = rrd_video_frames(GOLDEN_RRD, f"/world/cameras/{camera.camera_id:02d}/video", "time")
+        reference: list[UInt8[ndarray, "h w 3"]] = rrd_video_frames(GOLDEN_RRD, f"{pinhole_entity(camera.camera_id)}/video", VIDEO_TIME)
         assert len(reference) == len(ours) == 121
         scores.append(float(np.mean([_ssim(ours[index], reference[index]) for index in SAMPLE_FRAMES])))
     print("per-view SSIM", [round(score, 4) for score in scores])

@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass
 
 import torch
+from trtkit.mxfp8 import Mxfp8Linear, mxfp8_works, quantize_on_gpu
 
 from fdanyone.model import fused
 
@@ -16,7 +17,11 @@ _DIT_PROJECTION_PATTERN: re.Pattern[str] = re.compile(
 )
 
 QUANTIZED_BLOCK_RANGE: tuple[int, int] = (3, 26)
-"""Inclusive interior DiT block range quantized to FP8; the first and last blocks stay BF16."""
+"""First and last DiT block in row-wise FP8; the outer three at each end stay BF16, as in the 5090 port."""
+
+QUANTIZED_BLOCK_RANGE_MXFP8: tuple[int, int] = (0, 29)
+"""First and last DiT block in MXFP8: all of them. Its scale per 32 values is finer than one per row, and on real cameras
+the outer blocks cost no quality (README, "Speed")."""
 
 FP8_DTYPE: torch.dtype = torch.float8_e4m3fn
 FP8_MAX: float = float(torch.finfo(torch.float8_e4m3fn).max)
@@ -29,14 +34,16 @@ _TINY_AMAX: float = 2.0**-100
 """Floor of a row maximum, so an all-zero row gets a finite scale."""
 
 
-def is_quantizable_dit_projection(fqn: str) -> bool:
-    """Return whether an FQN is an attention or FFN projection inside ``QUANTIZED_BLOCK_RANGE``."""
+def is_quantizable_dit_projection(
+    fqn: str, block_range: tuple[int, int] = QUANTIZED_BLOCK_RANGE
+) -> bool:
+    """Return whether an FQN is an attention or FFN projection inside ``block_range``."""
 
     match: re.Match[str] | None = _DIT_PROJECTION_PATTERN.fullmatch(fqn)
     if match is None:
         return False
     block_index: int = int(match.group("block"))
-    first_block, last_block = QUANTIZED_BLOCK_RANGE
+    first_block, last_block = block_range
     return first_block <= block_index <= last_block
 
 
@@ -46,6 +53,8 @@ class FP8W8A8Report:
 
     module_count: int
     """Number of Linear modules replaced by FP8 linears."""
+    mode: str
+    """``MXFP8`` or ``row-wise FP8``."""
 
 
 class Fp8RowwiseLinear(torch.nn.Module):
@@ -87,6 +96,10 @@ class Fp8RowwiseLinear(torch.nn.Module):
         )
 
 
+QuantizedLinear = Fp8RowwiseLinear | Mxfp8Linear
+"""The two W8A8 linears: row-wise FP8, and MXFP8 on GPUs that multiply it (Blackwell)."""
+
+
 def _quantize_rows_eager(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """The eager reference of ``fused.quantize_rows_fp8``: e4m3fn rows and their FP32 dequantization scale."""
 
@@ -97,9 +110,9 @@ def _quantize_rows_eager(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
 
 
 def project_fp8_shared(
-    linears: tuple[Fp8RowwiseLinear, ...], x: torch.Tensor, *, gelu: bool = False
+    linears: tuple[QuantizedLinear, ...], x: torch.Tensor, *, gelu: bool = False
 ) -> list[torch.Tensor]:
-    """Apply FP8 linears that read the same input, quantizing each row chunk of it once.
+    """Apply W8A8 linears that read the same input, quantizing each row chunk of it once.
 
     ``gelu`` projects ``gelu_tanh(x)`` with the activation folded into the fused quantization; it has no eager form
     here (the eager caller applies ``gelu_tanh`` in place first).
@@ -110,6 +123,9 @@ def project_fp8_shared(
     use_fused = fused.active(rows)
     if gelu and not use_fused:
         raise ValueError("The GELU-folded projection needs the fused path (fdanyone.model.fused.active).")
+    if isinstance(first, Mxfp8Linear):
+        outs = _project_mxfp8(linears, rows, gelu=gelu)
+        return [out.view(*x.shape[:-1], linear.out_features) for linear, out in zip(linears, outs, strict=True)]
     outs = [torch.empty((rows.shape[0], linear.out_features), dtype=torch.bfloat16, device=x.device) for linear in linears]
     # The fused kernel keeps only the FP8 copy (1 B per element) of a chunk; eager also keeps a BF16 scaled copy.
     rows_per_chunk = max(16, first.chunk_budget_bytes // first.in_features) if use_fused else first.rows_per_chunk
@@ -124,16 +140,37 @@ def project_fp8_shared(
     return [out.view(*x.shape[:-1], linear.out_features) for linear, out in zip(linears, outs, strict=True)]
 
 
-def quantize_dit_fp8_w8a8(dit: torch.nn.Module) -> FP8W8A8Report:
-    """Replace the approved projections with chunked row-wise FP8 W8A8 linears."""
+def _project_mxfp8(linears: tuple[Mxfp8Linear, ...], rows: torch.Tensor, *, gelu: bool) -> list[torch.Tensor]:
+    """The products of ``rows``, quantized once per chunk; the chunks are whole 128-row tiles of the scale layout."""
 
+    quantize = fused.quantize_gelu_mxfp8 if gelu else quantize_on_gpu
+    rows_per_chunk = FP8_ROW_CHUNK_BUDGET_BYTES // rows.shape[1] // 128 * 128
+    with torch.autocast(device_type=rows.device.type, enabled=False):
+        if len(rows) <= rows_per_chunk:  # the products are the outputs: no second copy of them
+            quantized, scales = quantize(rows)
+            return [linear.forward_quantized(quantized, scales) for linear in linears]
+        outs = [torch.empty((len(rows), linear.out_features), dtype=torch.bfloat16, device=rows.device) for linear in linears]
+        for start in range(0, len(rows), rows_per_chunk):
+            quantized, scales = quantize(rows[start : start + rows_per_chunk])
+            for linear, out in zip(linears, outs, strict=True):
+                out[start : start + rows_per_chunk] = linear.forward_quantized(quantized, scales)
+            del quantized, scales  # before the next chunk allocates its own
+    return outs
+
+
+def quantize_dit_fp8_w8a8(dit: torch.nn.Module) -> FP8W8A8Report:
+    """Replace the approved projections with W8A8 linears: MXFP8 where the DiT's GPU multiplies it, else row-wise FP8."""
+
+    use_mxfp8 = next(dit.parameters()).is_cuda and mxfp8_works()
+    block_range = QUANTIZED_BLOCK_RANGE_MXFP8 if use_mxfp8 else QUANTIZED_BLOCK_RANGE
     selected: list[str] = [
         fqn
         for fqn, module in dit.named_modules()
-        if isinstance(module, torch.nn.Linear) and is_quantizable_dit_projection(fqn)
+        if isinstance(module, torch.nn.Linear) and is_quantizable_dit_projection(fqn, block_range)
     ]
     for fqn in selected:
         parent_name, _, child_name = fqn.rpartition(".")
         parent = dit.get_submodule(parent_name)
-        setattr(parent, child_name, Fp8RowwiseLinear(parent.get_submodule(child_name)))
-    return FP8W8A8Report(module_count=len(selected))
+        linear = parent.get_submodule(child_name)
+        setattr(parent, child_name, Mxfp8Linear(linear.weight.detach(), linear.bias) if use_mxfp8 else Fp8RowwiseLinear(linear))
+    return FP8W8A8Report(module_count=len(selected), mode="MXFP8" if use_mxfp8 else "row-wise FP8")

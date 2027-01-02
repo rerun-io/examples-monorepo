@@ -52,7 +52,7 @@ class Denoiser:
                 from fdanyone.model.quantization import quantize_dit_fp8_w8a8
 
                 report = quantize_dit_fp8_w8a8(self.model)
-                LOGGER.info("FP8 W8A8 DiT: %d projections (row-wise, chunked)", report.module_count)
+                LOGGER.info("DiT: %d projections in %s", report.module_count, report.mode)
             if INFERENCE.dit_regional_compile:
                 # Module.compile swaps only each block's call; parameter names and identity survive.
                 for block in self.model.blocks:

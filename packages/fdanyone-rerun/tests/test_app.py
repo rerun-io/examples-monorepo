@@ -15,8 +15,8 @@ from rerun.chunk import RrdReader
 
 from fdanyone_rerun.gradio_ui import app
 from fdanyone_rerun.gradio_ui.app import APP_STEPS, build, run_app
-from fdanyone_rerun.gradio_ui.camera_layouts import DEFAULT_LAYOUT
 from fdanyone_rerun.layers import RunLayers
+from fdanyone_rerun.layouts import DEFAULT_LAYOUT
 from fdanyone_rerun.person4d import PersonConfig
 
 

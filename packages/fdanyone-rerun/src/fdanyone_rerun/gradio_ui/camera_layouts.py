@@ -1,4 +1,4 @@
-"""The app's camera layouts, and the recording that shows in 3D where each one puts its cameras before anything runs.
+"""The app's camera layout menu, and the recording that shows in 3D where each one puts its cameras before anything runs.
 
 The preview is one small recording that the viewer loads with the page. Each layout is one step of
 :data:`LAYOUT_TIMELINE`, so a pick only moves the viewer's time cursor (:func:`preview_js`): it runs in the browser and
@@ -8,7 +8,6 @@ needs no request to the server, and a step replaces the cameras of the one befor
 import json
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -21,40 +20,8 @@ from numpy import ndarray
 from fdanyone.config import FRAMING, INFERENCE
 from fdanyone.geometry.cameras import Camera, camera_grid, reference_intrinsics
 from fdanyone_rerun.core import ViewLayout
+from fdanyone_rerun.layouts import CAMERA_LAYOUTS
 from fdanyone_rerun.rerun_log import camera_color
-
-
-@dataclass(frozen=True, slots=True)
-class CameraLayout:
-    """One choice of the app's layout dropdown."""
-
-    layout: ViewLayout
-    """The run's camera rig."""
-    time: str = ""
-    """What is known of a run's time (the example clip, RTX 5090)."""
-
-    @property
-    def hint(self) -> str:
-        """What the app says under the dropdown when this layout is picked."""
-        return "The viewer shows where the new cameras stand." + (f" Time: {self.time}." if self.time else "")
-
-
-TIME_OF_24: str = "about 8 min with training, about 5 min views only, for the example clip on an RTX 5090"
-"""Measured on both 24-view layouts with the app's settings (481 s and 475 s; the views alone 305 s)."""
-
-CAMERA_LAYOUTS: dict[str, CameraLayout] = {
-    "6 views, full circle": CameraLayout(ViewLayout(views_per_layer=6)),
-    "24 views, full circle": CameraLayout(ViewLayout(views_per_layer=24), time=TIME_OF_24),
-    "48 views, full circle at three heights": CameraLayout(
-        ViewLayout(views_per_layer=16, layer_pitches=(-10, 15, 35)),
-        time="about 15 min with training, about 9 min views only, for the example clip on an RTX 5090",  # 867 s; the views alone 546 s
-    ),
-    "24 views, front half at two heights": CameraLayout(
-        ViewLayout(views_per_layer=12, layer_pitches=(0, 30), start_yaw=-90, yaw_span=180), time=TIME_OF_24
-    ),
-}
-"""Upstream's four example layouts by name (https://github.com/robbyant-research/4DAnyone#inference); the first is the app's default."""
-DEFAULT_LAYOUT: str = next(iter(CAMERA_LAYOUTS))
 
 LAYOUT_TIMELINE: str = "layout"
 """The preview's one timeline: step k shows the k-th of :data:`CAMERA_LAYOUTS`."""
@@ -149,6 +116,13 @@ def hint_js() -> str:
     """The browser's function for a pick, ``layout name -> update of the dropdown``: the layout's hint."""
     updates: dict[str, dict[str, str]] = {name: {"__type__": "update", "info": choice.hint} for name, choice in CAMERA_LAYOUTS.items()}
     return f"(name) => ({json.dumps(updates)})[name]"
+
+
+def steps_js(default: int) -> str:
+    """The browser's function for a pick, ``(layout name, the user typed the steps) -> update of the steps field``: the
+    layout's steps (``default`` for a layout without its own), or none when the number is the user's."""
+    steps: dict[str, int] = {name: choice.steps or default for name, choice in CAMERA_LAYOUTS.items()}
+    return f"(name, typed) => typed ? {{__type__: 'update'}} : {{__type__: 'update', value: ({json.dumps(steps)})[name]}}"
 
 
 def preview_js() -> str:

@@ -330,3 +330,19 @@ def test_matte_layer_stores_each_frame_as_an_exact_greyscale_png(tmp_path: Path)
     for image, original in zip(decoded, mattes.numpy(), strict=True):
         assert image is not None and image.dtype == np.uint8
         np.testing.assert_array_equal(image, original)
+
+
+def test_a_coarse_matte_keeps_a_sharp_edge() -> None:
+    """A smaller input side enlarges the logits, not the probabilities: the soft edge stays as narrow as the model's."""
+    from open4dgs.masks import predict_mattes
+
+    def model(images: torch.Tensor) -> list[torch.Tensor]:
+        size = images.shape[-1]
+        assert size == 64
+        return [torch.linspace(-32.0, 32.0, size).expand(len(images), 1, size, size)]  # one logit a pixel, the edge in the middle
+
+    frames = torch.zeros((2, 256, 256, 3), dtype=torch.uint8)
+    mattes = predict_mattes(model, frames, np.full((2, 4), np.nan, dtype=np.float32), torch.device("cpu"), model_size=64)
+    soft = ((mattes > 12) & (mattes < 243)).sum(dim=-1)
+    assert mattes.shape == (2, 256, 256) and mattes[0, 0, 0] == 0 and mattes[0, 0, -1] == 255
+    assert soft.unique().tolist() == [pytest.approx(19, abs=2)], "logits of +-3 at 1.25 times 0.25 a pixel"

@@ -7,6 +7,7 @@ with zeros in the other tiles, on the GPU when a step reads it. The stack itself
 """
 
 from dataclasses import dataclass
+from itertools import accumulate, pairwise
 from typing import NamedTuple
 
 import torch
@@ -33,6 +34,12 @@ class Tiles:
     def grid_hw(self) -> tuple[int, int]:
         """Rows and columns of tiles; the last ones may reach past the frame."""
         return -(-self.full_hw[0] // TILE), -(-self.full_hw[1] // TILE)
+
+    def only(self, frames: range) -> "Tiles":
+        """The tiles of ``frames``; every other frame keeps none."""
+        spans: list[tuple[int, int]] = list(pairwise(self.starts))
+        counts: list[int] = [end - start if frame in frames else 0 for frame, (start, end) in enumerate(spans)]
+        return Tiles(torch.cat([self.ids[slice(*spans[frame])] for frame in frames]), tuple(accumulate(counts, initial=0)), self.full_hw)
 
 
 def matte_tiles(mattes: UInt8[Tensor, "frames h w"]) -> Tiles:

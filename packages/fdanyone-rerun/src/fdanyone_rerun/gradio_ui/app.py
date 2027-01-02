@@ -1,8 +1,8 @@
 """The 4DAnyone app: pick a clip, press Run, watch the phases stream into the embedded Rerun viewer.
 
 The run is :class:`fdanyone_rerun.stream.RunStreamer`, the same core as ``fdanyone-run``; this module only adds
-the widgets, a worker thread and the byte pump into the viewer. The widgets start at a short training run
-(:data:`APP_STEPS`); everything else, the MoGe-2 prior included, is the CLI's default.
+the widgets, a worker thread and the byte pump into the viewer. The steps are the layout's, or
+a short training run (:data:`APP_STEPS`); everything else, the MoGe-2 prior included, is the CLI's default.
 
 The page has our apps' shared look and layout (:mod:`simplecv.app_theme`): Input and Outputs tabs, Run, Stop and the status
 on the left, the viewer filling the rest of the window. When the browser has no WebGPU, a notice above the viewer says so
@@ -33,8 +33,9 @@ from trtkit.on_demand import clear_error_frames
 from fdanyone.errors import RunCancelled, raise_if_stopped
 from fdanyone_rerun.assets import EXAMPLE_VIDEO, PACKAGE_ROOT
 from fdanyone_rerun.core import RunConfig, free_gpu
-from fdanyone_rerun.gradio_ui.camera_layouts import CAMERA_LAYOUTS, DEFAULT_LAYOUT, hint_js, preview_js, write_preview
+from fdanyone_rerun.gradio_ui.camera_layouts import hint_js, preview_js, steps_js, write_preview
 from fdanyone_rerun.layers import LayerTarget, RunLayers, merge_layers
+from fdanyone_rerun.layouts import CAMERA_LAYOUTS, DEFAULT_LAYOUT
 from fdanyone_rerun.person4d import PersonConfig, PersonSummary
 from fdanyone_rerun.stream import RunStreamer
 
@@ -46,7 +47,7 @@ PUMP_SECONDS: float = 0.5
 RUN_LOG_LINES: int = 100
 """Lines the run log keeps."""
 APP_STEPS: int = 5_000
-"""The steps setting's start value: a short training run (the CLI's default is :class:`PersonConfig`'s)."""
+"""The steps setting for a layout without its own: a short training run (the CLI's default is :class:`PersonConfig`'s)."""
 PRIOR_INFO: str = (
     "MoGe-2 depth and normals on every view shape the person's surface: on the 18-view example the held-out normal error "
     "falls from 30° to 16° at the same PSNR. Uses up to 11 GB of GPU memory; turn it off for a faster run."
@@ -58,7 +59,7 @@ DESCRIPTION: str = (
     "One casual video of a person becomes synchronized videos from new cameras around them "
     "([4DAnyone](https://github.com/ant-research/4DAnyone)-Turbo), then a 4D Gaussian model of the person trains on those views "
     "([Open4DGS](https://github.com/ASU-NEM-Labs/open4dgs-trigs) TRiGS) and plays in 3D. **Pick an example or upload a clip, then "
-    "press Run:** motion recovery, the views as they denoise, the camera rig, then the person training (the example takes about 3.5 min on "
+    "press Run:** motion recovery, the views as they denoise, the camera rig, then the person training (the example takes about 2 min on "
     "an RTX 5090)."
 )
 """Markdown above the app: Rerun's wordmark, then two short lines."""
@@ -318,7 +319,8 @@ def build(examples: list[Path] | None = None) -> gr.Blocks:
                         with gr.Accordion("Advanced settings", open=False):
                             seed: gr.Number = gr.Number(label="Seed", value=RunConfig().seed, precision=0)
                             train: gr.Checkbox = gr.Checkbox(label="Train the 4D person after the views", value=True)
-                            steps: gr.Number = gr.Number(label="Training steps", value=APP_STEPS, precision=0, minimum=100)
+                            steps: gr.Number = gr.Number(label="Training steps", value=CAMERA_LAYOUTS[DEFAULT_LAYOUT].steps or APP_STEPS, precision=0, minimum=100, elem_id="steps")
+                            steps_typed: gr.Checkbox = gr.Checkbox(value=False, visible="hidden", elem_id="steps-typed")
                             prior: gr.Checkbox = gr.Checkbox(label="Depth + normal prior (MoGe-2)", value=PersonConfig().prior, info=PRIOR_INFO)
                         gr.Examples(
                             examples=[[str(path)] for path in clips], inputs=[video], examples_per_page=EXAMPLES_PER_PAGE, cache_examples=False, elem_id="examples"
@@ -347,6 +349,8 @@ def build(examples: list[Path] | None = None) -> gr.Blocks:
         # In the browser alone (no fn): the cameras of a pick show at once, however far away the server is.
         gr.on([demo.load, layout.change], fn=None, js=preview_js(), inputs=[layout, run_shows], outputs=[viewer])
         layout.change(fn=None, js=hint_js(), inputs=[layout], outputs=[layout])
+        steps.input(fn=None, js="() => true", outputs=[steps_typed])  # the user's keys only, not a pick's update
+        layout.change(fn=None, js=steps_js(APP_STEPS), inputs=[layout, steps_typed], outputs=[steps])
         run_event.success(latest_recording, outputs=[recording])
         stop_button.click(stop_status, outputs=[status], cancels=[run_event])
     return demo

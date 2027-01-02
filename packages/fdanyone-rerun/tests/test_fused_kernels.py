@@ -151,6 +151,32 @@ def test_shared_fp8_projections_equal_the_eager_linears(monkeypatch: pytest.Monk
     assert all(torch.equal(a, b) for a, b in zip(eager, shared, strict=True))
 
 
+def test_mxfp8_projections_equal_the_plain_quantization(monkeypatch: pytest.MonkeyPatch) -> None:
+    from trtkit.mxfp8 import Mxfp8Linear, dequantize, mxfp8_works, quantize
+
+    import fdanyone.model.quantization as quantization
+
+    if not mxfp8_works():
+        pytest.skip("needs a GPU that multiplies MXFP8 (Blackwell)")
+    torch.manual_seed(0)
+    biases = torch.randn(3, 128, device=DEVICE).to(torch.bfloat16)
+    linears = tuple(Mxfp8Linear(torch.randn(128, 256, device=DEVICE), bias) for bias in biases)
+    x = (torch.randn(2, 300, 256, device=DEVICE) * 3).to(torch.bfloat16)
+    with torch.inference_mode():
+        whole = quantization.project_fp8_shared(linears, x)
+        folded = quantization.project_fp8_shared(linears[:1], x, gelu=True)[0]
+        monkeypatch.setattr(quantization, "FP8_ROW_CHUNK_BUDGET_BYTES", 256 * 256)  # 256 rows a chunk, the last one ragged
+        chunked = quantization.project_fp8_shared(linears, x)
+        folded_chunked = quantization.project_fp8_shared(linears[:1], x, gelu=True)[0]
+        activated = torch.nn.functional.gelu(x, approximate="tanh")
+        plain = torch.nn.functional.linear(
+            dequantize(*quantize(activated.view(-1, 256))), dequantize(linears[0].weight, linears[0].weight_scale), biases[0].float()
+        )
+    assert all(torch.equal(a, linear(x)) and torch.equal(a, b) for a, b, linear in zip(whole, chunked, linears, strict=True))
+    assert torch.equal(folded, folded_chunked)
+    torch.testing.assert_close(folded.view(-1, 128).float(), plain, rtol=2e-2, atol=2e-2)
+
+
 def test_dit_block_fused_path_stays_near_the_eager_block(monkeypatch: pytest.MonkeyPatch) -> None:
     """One random FP8 DiT block on a 3-view, 4-frame grid: the fused glue changes only FP32 reduction order."""
 

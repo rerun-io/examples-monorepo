@@ -94,6 +94,28 @@ class ViewPlan:
         return tuple(RCP_CAMERA_ORDER.index(camera) for camera in cameras)
 
     @property
+    def proposal_target_ids(self) -> tuple[int, ...] | None:
+        """The target cameras that serve as the proposal cameras, so one skeleton does for both; None: the proposals get
+        cameras of their own. On the canonical ring they are the same cameras. On another full circle at the proposals' pitch
+        they are the nearest ones, at most half a step away: 7.5 degrees with 16 cameras, 15 with 12, the fewest allowed."""
+        if not self.enable_rcp:
+            return None
+        if self.is_canonical_target_ring:
+            return RCP_CAMERA_ORDER
+        full_circle = self.start_yaw == 0 and self.yaw_span == 360
+        pitch = int(CAMERA.pitch_degrees)
+        if self.external_reference_count or not full_circle or self.views_per_layer < 12 or pitch not in self.layer_pitches:
+            return None
+        first = self.layer_pitches.index(pitch) * self.views_per_layer
+        return tuple(first + round(camera * self.views_per_layer / CAMERA.count) for camera in RCP_CAMERA_ORDER)
+
+    @property
+    def reused_proposals(self) -> tuple[int, ...]:
+        """The target views that are the finished proposals, so the target pass denoises one group less. Empty beside
+        reference videos: reuse was not measured there."""
+        return () if self.external_reference_count else self.proposal_target_ids or ()
+
+    @property
     def is_canonical_target_ring(self) -> bool:
         return (
             self.views_per_layer == CAMERA.count
