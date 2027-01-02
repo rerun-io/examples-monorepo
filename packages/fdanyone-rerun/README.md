@@ -158,8 +158,20 @@ After the views, `fdanyone-run` (and the app's second step) trains a 4D Gaussian
 as the person, BiRefNet mattes in a crop around the projected body, a body-surface init, optionally the MoGe-2 prior,
 then TRiGS. It trains on the generated views only; the input videos are not training views. The model is encoded as
 Animated SOG and logged as the run's `asog` layer; there is no other output file.
-CLI defaults: 20,000 steps of the 25,000-step schedule (`--person.train.schedule-steps`), prior on (`--person.no-prior`); the app starts at 5,000 steps with the prior on (six views: about 2 min on an
-RTX 5090; held-out normal error 30° -> 16°). "Depth + normal prior (MoGe-2)" under Advanced settings turns it off for a faster run.
+Training steps, by camera layout (`fdanyone_rerun.layouts`):
+
+| layout | app | `fdanyone-run` |
+| --- | --- | --- |
+| 48 views at three heights | 20,000 | 20,000 |
+| every other | 5,000 | 20,000 of a 25,000-step schedule |
+
+Where one number stands, the schedule is as long as the run. 48 views have their own number because it was measured there: on
+three public clips, against cameras the model never saw, 20,000 steps instead of 5,000 give 9 % less LPIPS (10 % on the face) for
+0.3 dB less PSNR, a little more flicker and about 100 s. "Training steps" under Advanced settings shows the chosen layout's number and keeps one you typed. On the
+command line, `--person.train.steps` or `--person.train.schedule-steps` with another number than the default wins over the layout.
+
+The prior is on (`--person.no-prior`; "Depth + normal prior (MoGe-2)" in the app): held-out normal error 30° -> 16°. Six views in
+the app take about 2 min on an RTX 5090, less without it.
 MoGe-2 runs through TensorRT when monopriors' engine cache already holds an engine for the frames' size on this machine
 (built by an earlier `MoGeV2TrtPredictor` run), else through torch. BiRefNet's engine (`open4dgs.birefnet_trt`) is
 built on the first run, once per machine (ONNX export ~40-50 s on the CPU, engine build 81 s on an RTX 5090), and once
@@ -198,7 +210,7 @@ with the banked reference recording (below).
 
 "Camera layout" offers upstream's four example layouts (6, 24 or 48 views on a full circle, 24 on the front half), and the
 viewer shows each one's cameras as soon as it is picked. The example clip on an RTX 5090: 24 views take
-about 8 min (5 min without training the 4D person), 48 views about 8.5 min (7 min without).
+about 8 min (5 min without training the 4D person), 48 views about 10 min (7 min without).
 
 `pixi run -e fdanyone-rerun fdanyone-app` serves a Gradio app on the same core as `fdanyone-run`
 (`fdanyone_rerun.stream.RunStreamer`). Pick the example or upload a clip, press Run, and the embedded viewer follows
@@ -225,13 +237,14 @@ idles most of its life, and that would block every other job for as long as it i
 
 ## Speed
 
-RTX 5090, quiet host, warm caches, PyTorch capped at 65 % of the card; whole runs with live previews and 5,000 training
-steps with the prior (2027-01-01):
+RTX 5090, quiet host, warm caches, PyTorch capped at 65 % of the card; whole runs with live previews, the app's
+training steps and the prior (2027-01-01):
 
 | clip and layout | whole run | views | person |
 | --- | ---: | ---: | ---: |
 | example, 6 views | 122 s | 60 s | 61 s |
-| example, 48 views (median of 3; 534 s with empty compile caches) | 505 s | 405 s | 98 s |
+| example, 48 views, 20,000 steps | 601 s | 405 s | 194 s |
+| example, 48 views, 5,000 steps (median of 3; 534 s with empty compile caches) | 505 s | 405 s | 98 s |
 | public dance clip, 6 views from five input cameras | 150 s | | |
 | public dance clip, 24 views on a full circle | 286 s | | |
 

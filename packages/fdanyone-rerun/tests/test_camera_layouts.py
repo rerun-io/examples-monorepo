@@ -11,14 +11,16 @@ import pytest
 from rerun.chunk import RrdReader
 
 from fdanyone_rerun.gradio_ui.camera_layouts import (
-    CAMERA_LAYOUTS,
     LAYOUT_TIMELINE,
     PREVIEW_CAMERAS,
     hint_js,
     layout_cameras,
     preview_js,
+    steps_js,
     write_preview,
 )
+from fdanyone_rerun.layouts import CAMERA_LAYOUTS
+from fdanyone_rerun.person4d import PersonConfig
 
 SIX, ORBIT, THREE_RINGS, FRONT_HALF = CAMERA_LAYOUTS
 
@@ -69,7 +71,7 @@ def test_the_preview_holds_every_layout_whole_at_its_own_step(tmp_path: Path) ->
 
 def test_a_pick_says_how_long_the_layout_takes() -> None:
     picks = _in_the_browser(f"const pick = {hint_js()}; {json.dumps([ORBIT, FRONT_HALF, THREE_RINGS])}.map(pick)")
-    for pick, time in zip(picks, ("about 8 min with training", "about 8 min with training", "about 8.5 min with training"), strict=True):
+    for pick, time in zip(picks, ("about 8 min with training", "about 8 min with training", "about 10 min with training"), strict=True):
         assert time in pick["info"]
 
 
@@ -79,3 +81,20 @@ def test_a_pick_moves_the_preview_and_leaves_a_run_alone() -> None:
     command = before_run["_command"]
     assert (command["timeline"], command["kind"], command["time"], command["play"]) == (LAYOUT_TIMELINE, "sequence", "2", False)
     assert "_command" not in after_run
+
+
+def test_a_pick_sets_the_steps_of_the_layout_unless_the_user_typed_them() -> None:
+    picks = _in_the_browser(f"const pick = {steps_js(5_000)}; [...{json.dumps(list(CAMERA_LAYOUTS))}.map((name) => pick(name, false)), pick({json.dumps(THREE_RINGS)}, true)]")
+    assert [pick.get("value") for pick in picks] == [5_000, 5_000, 20_000, 5_000, None]
+
+
+def test_the_cli_trains_48_views_as_the_app_does_and_keeps_what_the_user_asked_for() -> None:
+    from fdanyone_rerun.apis.run import layout_training
+
+    default = PersonConfig()
+    assert layout_training(default, CAMERA_LAYOUTS[THREE_RINGS].layout) == PersonConfig().with_steps(20_000)
+    assert layout_training(default, CAMERA_LAYOUTS[THREE_RINGS].layout).train.horizon == 20_000
+    for name in (SIX, ORBIT, FRONT_HALF):
+        assert layout_training(default, CAMERA_LAYOUTS[name].layout) == default
+    typed = PersonConfig().with_steps(3_000)
+    assert layout_training(typed, CAMERA_LAYOUTS[THREE_RINGS].layout) == typed
