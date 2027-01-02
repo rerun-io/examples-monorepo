@@ -19,12 +19,11 @@ skipped when its files exist and none is older than those of an earlier stage. T
 | views | `generated_room.build_generated_room(folder, segment, stands, caption, seed)` | `clip`, `people_masks`, positions of all cameras | `generated_room` |
 | refine | `room.refine_room(folder, segment, config, seed, caption)` | `clip`, `people_masks`, `generated_room` | `refined_room` + checkpoint of the half-trained room |
 | room | `room.build_room(folder, segment, config, seed)` | `clip`, `people_masks`, `generated_room`, `refined_room` + checkpoint | `room` + checkpoint |
-| bodies (only with `--people body`) | `body_fit.build_bodies(folder, segment)` / `read_bodies(local, clip) -> tuple[Body, ...]` | `clip`, `people_masks` | `bodies`: an SMPL-X body per person, fitted by mamma in its own environment (`$MAMMA_MANIFEST`, else this checkout) |
+| bodies (only with `--people body`) | `body_fit.build_bodies(folder, segment)` / `read_bodies(local, clip) -> list[Body]` | `clip`, `people_masks` | `bodies`: an SMPL-X body per person, fitted by mamma in its own environment (`$MAMMA_MANIFEST`, else this checkout) |
 | held (only with `--held`) | `held.build_held(folder, segment)` / `read_held(local, clip)` | `clip`, `people_masks`, `bodies` | `held`: one long straight thing in each person's hand as a line in 3D, and the pixels that show it |
 | people | `people.build_people(folder, segment, window, frames, config, seed)` | `clip`, `people_masks`, `joints` | `people_wNNN` + checkpoint |
 | people with `--people body` | `people_on_bodies.build_people_on_bodies(folder, segment, window, frames, config, seed)` / `load_people(path, device)` | `clip`, `people_masks`, `bodies` | `people_wNNN` + checkpoint: splats on the bodies; no stage `scene` |
 | scene | `scene.join_models(room, people) -> TrainedClip`, `scene.build_scene(folder, segment, window, frames)` | both checkpoints | `scene_wNNN` |
-| (no stage yet) | `skinned_scene.load_models(room, people, device) -> SkinnedScene` | both checkpoints, people made with `--people body` | nothing: room and people drawn in one pass, for the scorer and from Python |
 | score | `score.score_scene(...) -> Report` | the source segment (held-out cameras), the joined model | a `Report` as JSON |
 
 ## Generated views of the room
@@ -236,15 +235,9 @@ The held-out cameras, scored once, four per take, all 121 frames, seed 0, over t
 | Karate | 17.61 / 0.606 / 0.269 | 18.23 / 0.656 / 0.198 | 18.01 / 0.619 / 0.256 | 18.67 / 0.669 / 0.186 |
 | Grappling | 18.94 / 0.677 / 0.263 | 19.44 / 0.711 / 0.208 | 19.82 / 0.696 / 0.226 | 20.44 / 0.732 / 0.169 |
 
-The full frame changes little, by +0.10, +0.18 and +0.01 dB: most of its error is the room's. One camera of twelve loses in one number: Grappling's rig_02,
-0.07 dB in the people's box. Warp-L2 in the people's box, the change from
-frame to frame along the true motion, is higher on a body than with free Gaussians, but not higher than the real film's own:
-
-| Take | Free Gaussians | On a body | The real film |
-| --- | --- | --- | --- |
-| Sword | 0.027 | 0.037 | 0.041 |
-| Karate | 0.053 | 0.061 | 0.068 |
-| Grappling | 0.046 | 0.048 | 0.053 |
+The full frame changes by +0.10, +0.18 and +0.01 dB: most of its error is the room's. One camera of twelve loses in one number (Grappling's rig_02,
+0.07 dB in the people's box). Warp-L2 in the people's box, the change from frame to frame along the true motion, rises but stays below the real film's own:
+0.027 to 0.037 on Sword (the film: 0.041), 0.053 to 0.061 on Karate (0.068), 0.046 to 0.048 on Grappling (0.053).
 
 The settings were chosen on Sword without one input camera (rig_01), at that camera, in the box of the two fighters. Rows compare inside one line only:
 
@@ -254,23 +247,18 @@ The settings were chosen on Sword without one input camera (rig_01), at that cam
 | Steps | 10,000 (released code: 5,000) | 3,000 | 10,000: 17.92 / 0.650 / 0.240; 3,000: 17.98 / 0.655 / 0.238 |
 | First colour | grey | what the inputs show there | LPIPS 0.012 to 0.015 better at three cameras, PSNR 0.14 to 0.46 dB worse |
 | Depth and normals in the loss | no | MoGe-2's, 0.05 each | PSNR +0.05 to +0.22 dB, LPIPS level |
+| Colour over time | a network, from step 3,000 | none | not: our 3,000 steps end before it starts |
 | Things in the hand | no | one straight rod per person | LPIPS 0.004 to 0.016 better, PSNR 0 to +0.15 dB |
 | Body | SMPL, from NLF's joints and points | SMPL-X, from mamma's 512 surface points | within 2 px of the landmarks (median) in every camera that the fit uses; 13 to 34 mm from the data set's own bodies, see below |
 
-- In an input camera that is left out the bodies stand 2.4 px off on average, over seven fits on three takes. Three causes, and body shape is not one of them:
-  - Clocks: some cameras run up to about a frame early or late (Karate's rig_01 by 0.9, its rig_13 by 0.7 the other way). Against the real frame one step away
-    our finished frames gain 1.15 and 0.90 dB there. The data set has no capture times.
-  - Camera poses: Grappling's rig_14 and Sword's rig_06 show both fighters 1 to 4 px to one side.
-  - The data set's own bodies cannot tell: on Karate and Grappling their soles stand 24 to 70 mm too high against the masks (ours: within about 20 mm), and on Karate
-    they miss by 4 to 37 mm sideways (ours: 1 to 7 mm).
-
-  A clock and a small pose correction per camera, estimated from the input cameras, change nothing (2.43 to 2.38 px): the camera that is left out keeps its own error.
-- Hair and loose cloth hold 3 to 6 % of the squared error on Sword.
+- In an input camera that is left out the bodies stand 2.4 px off on average (seven fits, three takes). The causes are single cameras, not body shape: clocks up
+  to about a frame early or late (Karate's rig_01 by 0.9, its rig_13 by 0.7 the other way; the data set has no capture times), and poses (Grappling's rig_14 and
+  Sword's rig_06 show both fighters 1 to 4 px to one side). Corrections per camera, estimated from the inputs, change nothing: the left-out camera keeps its own error.
+- The data set's own bodies are no measure: on Karate and Grappling their soles stand 24 to 70 mm too high against the masks (ours: within about 20 mm).
 - A body needs two cameras that see the person. One that the nearest camera should see and never shows is left out (`body_fit.denied_by`):
   two far cameras can take two people for one.
-- Skin that no input camera sees well has specks. Generated views of each fighter (4DAnyone, 24 per person, weight 0.3 in 30 % of the steps) remove most of
-  them: 19.48 / 0.762 / 0.157 to 19.63 / 0.783 / 0.132 at Sword's rig_01, one seed. They are not in the package: part of each face is then invented, and one fighter's
-  first set came out wrong.
+- Skin that no input camera sees well has specks. Generated views of each fighter (4DAnyone) remove most of them, 19.48 / 0.762 / 0.157 to
+  19.63 / 0.783 / 0.132 at Sword's rig_01 with one seed, but invent part of each face. They are not in the package.
 - `--held` knows one straight thing per person, always in the same hand; its limits were set on Sword. From three cameras, one of the swords pointed the
   wrong way in about 12 of 121 frames.
 - Fights on the ground are not tested. mamma's weights and the SMPL-X models must be there; the `mamma` environment has tasks that fetch them.
