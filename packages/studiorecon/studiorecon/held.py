@@ -18,6 +18,7 @@ import torch
 from jaxtyping import Bool, Float32, Float64, Int64, UInt8
 from numpy import ndarray
 from open4dgs.catalog_clip import FRAME_TIMELINE, MultiViewClip
+from posekit.apis.people_masks import PeopleMasker
 from scipy.ndimage import gaussian_filter1d
 from scipy.spatial.transform import Rotation
 from simplecv.catalog_layers import LocalSegment, atomic_recording
@@ -27,9 +28,9 @@ from torch import Tensor
 
 from studiorecon.body import Body, BoneMotion, bone_motion
 from studiorecon.body_fit import read_bodies
-from studiorecon.clip import clip_frames, read_clip, serve_clip
+from studiorecon.clip import clip_frames, layer_rows, read_clip, serve_clip
 from studiorecon.contract import BODIES_LAYER, HELD_LAYER, PRED_ROOT, layer_file
-from studiorecon.generated_room import find
+from studiorecon.generated_room import MASK_BATCH
 from studiorecon.masks import MASKS_LAYER, ClipPeople, read_people_masks
 from studiorecon.room import STICKS
 
@@ -65,9 +66,13 @@ class Rod:
     """Where it ends behind the hand, along ``ways``: negative."""
     tip: float
 
+    def ends(self) -> Float64[ndarray, "frames 2 3"]:
+        """Both ends in every frame, the one behind the hand first."""
+        return self.places[:, None] + self.ways[:, None] * np.array([self.back, self.tip])[:, None]
+
 
 @dataclass(frozen=True, slots=True)
-class _Eye:
+class Eye:
     """One camera: how far every pixel is from a find, and where a person may hide the rod."""
 
     K: Float64[ndarray, "3 3"]
@@ -94,19 +99,22 @@ def build_held(folder: Path, segment: str) -> None:
     with serve_clip(folder, (MASKS_LAYER, BODIES_LAYER)) as local:
         clip: MultiViewClip = read_clip(local, clip_frames(local))
         people: ClipPeople = read_people_masks(local, clip)
-        bodies: tuple[Body, ...] = read_bodies(local, clip)
+        bodies: list[Body] = read_bodies(local, clip)
     finds: list[Bool[Tensor, "frames h w"]] = find_sticks(clip, people)
-    anybody: list[Bool[Tensor, "frames h w"]] = [people.mask(camera) for camera in range(len(clip.frames))]
-    rods: tuple[Rod, ...] = tuple(
-        rod for body in bodies if body.present.all() and (rod := fit_rod(clip, finds, anybody, body.person, hands(body))) is not None
-    )
-    for rod in rods:
-        print(f"person_{rod.person:02d} holds something that reaches {rod.tip:.2f} m before the hand and {-rod.back:.2f} m behind it")
+    eyes: list[Eye] = open_eyes(clip, finds, [people.mask(camera) for camera in range(len(clip.frames))])
+    rods: list[Rod] = []
+    for body in bodies:
+        if not body.present.all():
+            print(f"person_{body.person:02d} has no body in {int((~body.present).sum())} frames, so nothing is looked for in their hands")
+        elif (rod := fit_rod(eyes, body.person, hands(body))) is not None:
+            print(f"person_{rod.person:02d} holds something that reaches {rod.tip:.2f} m before the hand and {-rod.back:.2f} m behind it")
+            rods.append(rod)
     write_held(folder, segment, clip, rods, rod_masks(clip, finds, rods), run)
 
 
 def find_sticks(clip: MultiViewClip, people: ClipPeople) -> list[Bool[Tensor, "frames h w"]]:
     """Long thin things in every picture, looked for on a cut around the people, where a blade has more pixels."""
+    masker = PeopleMasker(STICKS, "cuda")
     found: list[Bool[Tensor, "frames h w"]] = []
     for camera, frames in enumerate(clip.frames):
         height, width = frames.shape[1:3]
@@ -116,7 +124,7 @@ def find_sticks(clip: MultiViewClip, people: ClipPeople) -> list[Bool[Tensor, "f
             margin: int = height // 5
             (top, left), (bottom, right) = (where.amin(dim=0) - margin).clamp(min=0).tolist(), (where.amax(dim=0) + margin).tolist()
             cut: tuple[slice, slice, slice] = (slice(None), slice(top, min(bottom, height)), slice(left, min(right, width)))
-            mask[cut] = torch.from_numpy(find(frames[cut].cpu().contiguous().numpy(), STICKS))
+            mask[cut] = torch.from_numpy(np.concatenate([masker(part.contiguous().cuda()) for part in frames[cut].split(MASK_BATCH)]))
         found.append(mask)
     return found
 
@@ -129,20 +137,10 @@ def hands(body: Body) -> tuple[Float64[ndarray, "frames 3"], Float64[ndarray, "f
     return left, right
 
 
-def fit_rod(
-    clip: MultiViewClip,
-    finds: Sequence[Bool[Tensor, "frames h w"]],
-    people: Sequence[Bool[Tensor, "frames h w"]],
-    person: int,
-    palms: Sequence[Float64[ndarray, "frames 3"]],
-) -> Rod | None:
-    """The rod from one of the palms that lies best on the finds of all cameras; None when none does.
-
-    Every frame tries all directions, and the best path through the frames is taken. That gives the length; the search is then done
-    again with it, because a rod that goes on over a find behind its tip points wrongly in depth. Last, place and way are refined by small
-    random changes, with a pull to the neighbouring frames."""
-    eyes: list[_Eye] = [
-        _Eye(
+def open_eyes(clip: MultiViewClip, finds: Sequence[Bool[Tensor, "frames h w"]], people: Sequence[Bool[Tensor, "frames h w"]]) -> list[Eye]:
+    """The cameras of a clip, with the finds and the people in their pictures."""
+    return [
+        Eye(
             K,
             pose,
             np.stack([_distance(image) for image in found.numpy()]),
@@ -150,6 +148,14 @@ def fit_rod(
         )
         for K, pose, found, hidden in zip(clip.K.double().numpy(), clip.world_T_cam.double().numpy(), finds, people, strict=True)
     ]
+
+
+def fit_rod(eyes: list[Eye], person: int, palms: Sequence[Float64[ndarray, "frames 3"]]) -> Rod | None:
+    """The rod from one of the palms that lies best on the finds of all cameras; None when none does.
+
+    Every frame tries all directions, and the best path through the frames is taken. That gives the length; the search is then done
+    again with it, because a rod that goes on over a find behind its tip points wrongly in depth. Last, place and way are refined by small
+    random changes, with a pull to the neighbouring frames."""
     sphere: Float64[ndarray, "ways 3"] = _sphere(DIRECTIONS)
     along: Float64[ndarray, " n"] = np.linspace(*GUESS_M, 15)
     tries: list[tuple[float, Float64[ndarray, "frames 3"], Float64[ndarray, "frames 3"]]] = []
@@ -159,7 +165,7 @@ def fit_rod(
     support, palm, ways = max(tries, key=lambda item: item[0])
     if support < MIN_SUPPORT:
         return None
-    back, tip = _ends(eyes, palm, ways)
+    _, tip = _ends(eyes, palm, ways)
     ways, _ = _best_path(eyes, palm, sphere, np.linspace(0.12, tip - 0.03, 18), tip)
     places, ways = _refined(eyes, palm, ways, tip)
     back, tip = _ends(eyes, places, ways)
@@ -180,7 +186,7 @@ def _sphere(count: int) -> Float64[ndarray, "ways 3"]:
 
 
 def _score(
-    eyes: list[_Eye], frame: int, places: Float64[ndarray, "#m 3"], ways: Float64[ndarray, "m 3"], along: Float64[ndarray, " n"], tip: float | None
+    eyes: list[Eye], frame: int, places: Float64[ndarray, "#m 3"], ways: Float64[ndarray, "m 3"], along: Float64[ndarray, " n"], tip: float | None
 ) -> Float64[ndarray, " m"]:
     """Mean over the cameras of the share of the rod that lies on a find, less what does so beyond the tip. What a camera cannot tell pulls to 0."""
     total: Float64[ndarray, " m"] = np.zeros(len(ways))
@@ -194,7 +200,7 @@ def _score(
 
 
 def _best_path(
-    eyes: list[_Eye], palm: Float64[ndarray, "frames 3"], sphere: Float64[ndarray, "ways 3"], along: Float64[ndarray, " n"], tip: float | None
+    eyes: list[Eye], palm: Float64[ndarray, "frames 3"], sphere: Float64[ndarray, "ways 3"], along: Float64[ndarray, " n"], tip: float | None
 ) -> tuple[Float64[ndarray, "frames 3"], float]:
     """One direction per frame, which scores well and does not jump (Viterbi), and its mean score."""
     scores: Float64[ndarray, "frames ways"] = np.stack([_score(eyes, frame, palm[[frame]], sphere, along, tip) for frame in range(len(palm))])
@@ -202,9 +208,9 @@ def _best_path(
     cost: Float64[ndarray, " ways"] = -scores[0]
     before: list[Int64[ndarray, " ways"]] = []
     for score in scores[1:]:
-        reached: Float64[ndarray, "ways ways"] = cost[:, None] + jump
-        before.append(reached.argmin(axis=0))
-        cost = reached.min(axis=0) - score
+        reached: Float64[ndarray, "ways ways"] = cost + jump  # a jump costs the same both ways
+        before.append(reached.argmin(axis=1))
+        cost = reached.min(axis=1) - score
     path: list[int] = [int(cost.argmin())]
     for came_from in reversed(before):
         path.append(int(came_from[path[-1]]))
@@ -212,7 +218,7 @@ def _best_path(
     return sphere[path], float(scores[np.arange(len(palm)), path].mean())
 
 
-def _ends(eyes: list[_Eye], places: Float64[ndarray, "frames 3"], ways: Float64[ndarray, "frames 3"]) -> tuple[float, float]:
+def _ends(eyes: list[Eye], places: Float64[ndarray, "frames 3"], ways: Float64[ndarray, "frames 3"]) -> tuple[float, float]:
     """Where the rod ends behind and before the hand: as far as more than half of what the cameras can tell lies on a find."""
     steps: Float64[ndarray, " n"] = np.arange(-0.6, 2.001, 0.05)
     hits, told = np.zeros(len(steps)), np.zeros(len(steps))
@@ -232,7 +238,7 @@ def _ends(eyes: list[_Eye], places: Float64[ndarray, "frames 3"], ways: Float64[
 
 
 def _refined(
-    eyes: list[_Eye], palm: Float64[ndarray, "frames 3"], ways: Float64[ndarray, "frames 3"], tip: float
+    eyes: list[Eye], palm: Float64[ndarray, "frames 3"], ways: Float64[ndarray, "frames 3"], tip: float
 ) -> tuple[Float64[ndarray, "frames 3"], Float64[ndarray, "frames 3"]]:
     """Places within 10 cm of the palm, and ways, that score better: 8 rounds of 400 random changes per frame, each round smaller."""
     rng: np.random.Generator = np.random.default_rng(0)
@@ -279,8 +285,7 @@ def rod_masks(clip: MultiViewClip, finds: Sequence[Bool[Tensor, "frames h w"]], 
     for K, pose, found in zip(clip.K.double().numpy(), clip.world_T_cam.double().numpy(), finds, strict=True):
         ids: UInt8[ndarray, "frames h w"] = np.zeros(found.shape, dtype=np.uint8)
         for rod in rods:
-            ends: Float64[ndarray, "frames 2 3"] = rod.places[:, None] + rod.ways[:, None] * np.array([rod.back, rod.tip])[:, None]
-            cam: Float64[ndarray, "frames 2 3"] = (ends - pose[:3, 3]) @ pose[:3, :3]
+            cam: Float64[ndarray, "frames 2 3"] = (rod.ends() - pose[:3, 3]) @ pose[:3, :3]
             for frame in np.flatnonzero((cam[..., 2] > 0.1).all(axis=1)):
                 a, b = ((cam[frame] @ K.T)[:, :2] / cam[frame, :, 2:]).round().astype(int).tolist()
                 near: Bool[ndarray, "h w"] = cv2.line(np.zeros(found.shape[1:], np.uint8), a, b, 1, 2 * NEAR_PX + 1) > 0
@@ -331,7 +336,7 @@ def mask_entity(camera: str) -> str:
 
 
 def write_held(
-    folder: Path, segment: str, clip: MultiViewClip, rods: tuple[Rod, ...], masks: Sequence[UInt8[Tensor, "frames h w"]], run: RunStart
+    folder: Path, segment: str, clip: MultiViewClip, rods: Sequence[Rod], masks: Sequence[UInt8[Tensor, "frames h w"]], run: RunStart
 ) -> None:
     """The layer: per holder the rod as a line in every frame, with its ends, and per camera the id images."""
     frames = rr.TimeColumn(FRAME_TIMELINE, sequence=clip.frame_indices.numpy())
@@ -339,9 +344,8 @@ def write_held(
         layer_file(folder, HELD_LAYER, segment), application_id="studiorecon", recording_id=segment, send_properties=False
     ) as recording:
         for rod in rods:
-            lines: Float64[ndarray, "frames 2 3"] = rod.places[:, None] + rod.ways[:, None] * np.array([rod.back, rod.tip])[:, None]
             recording.log(rod_entity(rod.person), rr.AnyValues(back=[rod.back], tip=[rod.tip]), static=True)
-            recording.send_columns(rod_entity(rod.person), indexes=[frames], columns=rr.LineStrips3D.columns(strips=list(lines.astype(np.float32))))
+            recording.send_columns(rod_entity(rod.person), indexes=[frames], columns=rr.LineStrips3D.columns(strips=list(rod.ends().astype(np.float32))))
             sizes: list[int] = [3] * len(rod.places)
             places = rr.AnyValues.columns(places=rod.places.ravel()).partition(sizes)
             ways = rr.AnyValues.columns(ways=rod.ways.ravel()).partition(sizes)
@@ -359,15 +363,7 @@ def read_held(local: LocalSegment, clip: MultiViewClip) -> tuple[tuple[Rod, ...]
     Raises:
         ValueError: If the layer lacks one of the frames.
     """
-    table: pa.Table = (
-        local.dataset.filter_segments(local.segment).filter_contents(f"{PRED_ROOT}/held/**").reader(index=FRAME_TIMELINE).to_arrow_table()
-    )
-    wanted: Int64[ndarray, " frames"] = clip.frame_indices.numpy()
-    kept: Int64[ndarray, " rows"] = table.column(FRAME_TIMELINE).to_numpy().astype(np.int64)
-    missing: list[int] = np.setdiff1d(wanted, kept).tolist()
-    if missing:
-        raise ValueError(f"{local.segment}: nothing is known of held things at the frames {missing}")
-    table = table.take(np.searchsorted(kept, wanted))
+    table: pa.Table = layer_rows(local, clip, f"{PRED_ROOT}/held/**")
 
     def rod(entity: str) -> Rod:
         places, ways = (np.array(table.column(f"{entity}:{name}").to_pylist(), dtype=np.float64) for name in ("places", "ways"))

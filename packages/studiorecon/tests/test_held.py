@@ -12,7 +12,7 @@ from synthetic_scene import synthetic_scene
 from studiorecon.body import bone_motion, move_points
 from studiorecon.clip import read_clip, serve_clip
 from studiorecon.contract import HELD_LAYER
-from studiorecon.held import Rod, fit_rod, read_held, rod_body, rod_masks, write_held
+from studiorecon.held import Rod, fit_rod, open_eyes, read_held, rod_body, rod_masks, write_held
 
 BACK, TIP = -0.2, 0.9
 
@@ -50,7 +50,7 @@ def test_the_rod_is_found_in_the_right_hand_with_its_length() -> None:
     hand, way = swing(12)
     nobody = [torch.zeros(12, 240, 320, dtype=torch.bool)] * 4
     off = hand + [0.02, -0.02, 0.01]  # a fitted hand is never exact
-    rod = fit_rod(scene.clip, pictures(scene, hand, way, floor_line=True), nobody, 3, (hand + [0.0, 0.5, -0.4], off))
+    rod = fit_rod(open_eyes(scene.clip, pictures(scene, hand, way, floor_line=True), nobody), 3, (hand + [0.0, 0.5, -0.4], off))
     assert rod is not None and rod.person == 3
     assert degrees(rod.ways, way).max() < 4.0
     ends = rod.places + rod.tip * rod.ways
@@ -62,7 +62,7 @@ def test_empty_hands_hold_nothing() -> None:
     scene = synthetic_scene(frames=6, size=(320, 240))
     hand, _ = swing(6)
     nothing = [torch.zeros(6, 240, 320, dtype=torch.bool)] * 4
-    assert fit_rod(scene.clip, nothing, nothing, 0, (hand, hand)) is None
+    assert fit_rod(open_eyes(scene.clip, nothing, nothing), 0, (hand, hand)) is None
 
 
 def test_the_rods_body_goes_where_the_rod_goes_and_does_not_spin() -> None:
