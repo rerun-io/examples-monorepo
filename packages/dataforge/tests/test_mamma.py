@@ -15,8 +15,9 @@ from simplecv.catalog_calibration import read_lens
 from dataforge import paths, schema
 from dataforge.datasets.mamma import MammaConfig, MammaDataset
 from dataforge.datasets.mamma_body import BODY_FILES, landmark_vertices
-from dataforge.datasets.mamma_source import VERTICES, MammaCamera, MammaSequence, read_camera
+from dataforge.datasets.mamma_source import VERTICES, MammaSequence, read_camera
 from dataforge.meshes import BODY_MESH_STRIDE
+from dataforge.static_cameras import StaticCamera
 
 pytestmark = pytest.mark.integration
 
@@ -311,7 +312,7 @@ def test_an_eval_sequence_carries_what_each_camera_sees_of_each_person(staged: t
     landmarks: np.ndarray = landmark_vertices(MODEL_ROOT)
     expected_times: list[int] = [frame * 1_000_000_000 // FPS for frame in range(FRAMES)]
     for rig, (name, (width, height)) in enumerate(CAMERAS.items(), start=1):
-        camera: MammaCamera = read_camera(sequence.calibration(name))
+        camera: StaticCamera = read_camera(sequence.calibration(name))
         scale: float = 0.5 if width * height > 3_200_000 else 1.0
         for person in range(2):
             path: str = schema.person_visibility_path(rig, 0, person)

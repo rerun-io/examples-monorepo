@@ -15,12 +15,12 @@ from typing import ClassVar, TypeVar
 import rerun.blueprint as rrb
 
 from dataforge import blueprints, paths, schema, writing
+from dataforge.clocks import Clock
 from dataforge.datasets.base import DataforgeDataset, FrameLimitedConfig, RemoteSequence
 from dataforge.datasets.mamma_body import PosedPerson, SmplxBody, fetch_models
 from dataforge.datasets.mamma_download import fetch_sequence, verify_release
 from dataforge.datasets.mamma_layers import (
     PREDICTIONS,
-    Clock,
     write_base,
     write_body_mesh,
     write_body_pose,
@@ -29,9 +29,10 @@ from dataforge.datasets.mamma_layers import (
     write_masks,
     write_projections,
 )
-from dataforge.datasets.mamma_source import Family, MammaCamera, MammaSequence, SequenceLabels, discover_sequences, read_camera
+from dataforge.datasets.mamma_source import Family, MammaSequence, SequenceLabels, discover_sequences, read_camera
 from dataforge.datasets.mamma_syn_source import SynFamily
 from dataforge.identity import SequenceIdentity
+from dataforge.static_cameras import StaticCamera
 
 PANES: int = 8
 """Camera panes per tab of the default layout; a rig of more than 16 cameras shows every n-th one (Pablo, 2026-10-10)."""
@@ -266,8 +267,8 @@ class MammaDataset(DataforgeDataset[MammaConfig, MammaSequence]):
             return targets[paths.BASE_LAYER]
         with self.timer.stage("read"):
             labels: SequenceLabels = source.labels()
-            cameras: list[MammaCamera] = [read_camera(source.calibration(camera)) for camera in source.cameras]
-        clock: Clock = Clock.of(labels, self.config.frame_limit)
+            cameras: list[StaticCamera] = [read_camera(source.calibration(camera)) for camera in source.cameras]
+        clock: Clock = Clock.of(labels.frames, labels.fps, self.config.frame_limit)
         pred: str | None = PREDICTIONS.get(labels.method)  # the markerless families' bodies are model output
         posed: list[PosedPerson] = []
         if {paths.BODY_POSE_LAYER, paths.BODY_MESH_LAYER, paths.PROJECTIONS_LAYER, paths.VISIBILITY_LAYER} & set(pending):

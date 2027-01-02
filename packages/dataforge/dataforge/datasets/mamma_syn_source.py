@@ -23,8 +23,9 @@ from serde import field, serde
 from serde.json import to_json
 
 from dataforge import writing
-from dataforge.datasets.mamma_source import VERTICES, Gender, MammaCamera, PersonFit, SmplxModel, flags
+from dataforge.datasets.mamma_source import VERTICES, Gender, PersonFit, SmplxModel, flags
 from dataforge.records import decode_values, read_json, unpickle
+from dataforge.static_cameras import StaticCamera
 
 SynFamily: TypeAlias = Literal["syn", "syn-bedlam"]
 SYN_DIR: str = "MammaSyn"
@@ -393,7 +394,7 @@ class RenderLabels:
     """One fit per person index, over the rows; absent where no view labels the person."""
     joints3d: list[Float64[ndarray, "t 127 3"]]
     """Each person's shipped joints over the rows, NaN where absent."""
-    cameras: list[MammaCamera]
+    cameras: list[StaticCamera]
     """The fixed cameras, in name order (pinhole: a render has no lens)."""
     contacts: list[PersonContact]
     """Each person's contact over the rows, in ``people`` order."""
@@ -443,7 +444,7 @@ def assemble_render(views: list[RenderView], sizes: dict[str, tuple[int, int]]) 
     blind: list[str] = sorted(set(sizes) - set(calibration))
     if blind:
         raise ValueError(f"cameras {blind} see nobody in any frame: their labels carry no calibration")
-    cameras: list[MammaCamera] = [MammaCamera(name, K, cam_T_world, *sizes[name], lens=None) for name, (K, cam_T_world) in sorted(calibration.items())]
+    cameras: list[StaticCamera] = [StaticCamera(name, K, cam_T_world, *sizes[name], lens=None) for name, (K, cam_T_world) in sorted(calibration.items())]
 
     keys: list[int] = sorted({key for view in views for key in view.people})
     if len(keys) != 2 and any(label.sdf_vertices is not None for view in views for label in view.people.values()):

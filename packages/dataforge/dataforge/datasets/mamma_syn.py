@@ -24,7 +24,7 @@ from jaxtyping import Bool, Float32, Float64, Int64
 from numpy import ndarray
 
 from dataforge import blueprints, hands, paths, schema, transports, writing
-from dataforge.clocks import frame_times
+from dataforge.clocks import Clock, frame_times
 from dataforge.datasets.base import DataforgeDataset, RemoteSequence
 from dataforge.datasets.mamma import MammaConfig, layout, refuse_selection_without_fetch_into, scene_view, select_sequences
 from dataforge.datasets.mamma_body import PosedPerson, SmplxBody, fetch_models
@@ -34,13 +34,10 @@ from dataforge.datasets.mamma_layers import (
     MASK_WORKERS,
     SOURCE_TAGS,
     CameraVisibility,
-    Clock,
     decode_gray,
-    log_cameras,
     log_person_masks,
     row_lists,
     stored_pixels,
-    stored_size,
     write_body_mesh,
     write_body_pose,
     write_projections,
@@ -91,6 +88,7 @@ from dataforge.logging_toolkit import (
 )
 from dataforge.masks import palette_png
 from dataforge.records import read_json
+from dataforge.static_cameras import log_cameras, stored_size
 from dataforge.timing import SequenceTimer
 from dataforge.transports import HfFileInfo
 from dataforge.video_encoding import AV1_CQ, AV1_GOP, FrameSource, encode_frames_to_mp4, work_dir
@@ -318,7 +316,7 @@ def write_render_base(
     rr.log("/", rr.ViewCoordinates.RIGHT_HAND_Y_DOWN, static=True, recording=recording)  # the renders' world: y down, as BEDLAM's
     rr.log("/", annotation_context(), static=True, recording=recording)
     floor_xz: Float64[ndarray, "c 2"] = np.array([camera.world_T_cam[[0, 2], 3] for camera in labels.cameras])
-    resolutions, _ = log_cameras(recording, labels.cameras, layout_frustum_m(floor_xz))
+    resolutions, _ = log_cameras(recording, labels.cameras, layout_frustum_m(floor_xz), first_rig=1)
     for rig, read in enumerate(reads, start=1):
         clock: Clock = camera_clock(read, RENDER_FPS)
         with timer.stage("write:video"):

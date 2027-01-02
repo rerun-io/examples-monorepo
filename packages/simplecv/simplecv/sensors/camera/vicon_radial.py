@@ -4,7 +4,7 @@ The lens maps a distorted (image) pixel ``d`` to its undistorted (pinhole) pixel
 ``u = c + (d - c) (1 + k1 r^2 + k2 r^4 + k3 r^6)``, ``r = |d - c|``, in the camera's native pixel grid. Projection is a
 pinhole followed by the inverse of this map, found by fixed-point iteration (``distort``).
 
-On the catalog the lens is three AnyValues cells on the camera node (dataforge ``mamma_layers.log_cameras``):
+On the catalog the lens is three AnyValues cells on the camera node (dataforge ``static_cameras.log_cameras``):
 ``camera_model`` = ``vicon_radial_2``, ``vicon_radial_2`` = ``[cx, cy, k1, k2, k3]``, and the native grid as the shared
 camera-source keys ``source_width`` / ``source_height``. ``simplecv.catalog_calibration.read_lens`` reads them back.
 """
