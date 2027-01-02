@@ -4,7 +4,7 @@ Upstream owns these files (``cameras.json``, ``metadata.json``); we read the fie
 """
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -119,11 +119,22 @@ class GenerationRecord:
 
 @serde
 @dataclass(frozen=True, slots=True)
+class MotionRecord:
+    """``metadata.json`` ``motion``: where the body motion came from."""
+
+    method: str
+    """``GVHMR``, or ``external: `` and an external motion file's ``source``."""
+
+
+@serde
+@dataclass(frozen=True, slots=True)
 class RunMetadata:
     """``metadata.json``: the fields of upstream's run summary that we read."""
 
     input: InputRecord
     """The canonical clip."""
+    motion: MotionRecord
+    """The body motion."""
     generation: GenerationRecord
     """The generation stage."""
 
@@ -202,12 +213,25 @@ class SourceCrop:
 
 @serde
 @dataclass(frozen=True, slots=True)
+class ReferenceVideo:
+    """One synchronized input video beside the source."""
+
+    filename: str
+    """Input video file name."""
+    preview: str
+    """What the model sees of it (its crop, half size), relative to the conditioning directory."""
+
+
+@serde
+@dataclass(frozen=True, slots=True)
 class ConditioningMetadata:
     """The skeleton stage's ``metadata.json``: the fields we read."""
 
     fps_num: int
     fps_den: int
     source_crop: SourceCrop
+    references: list[ReferenceVideo] = field(default_factory=list)
+    """The synchronized input videos beside the source, in input order."""
 
     @property
     def fps(self) -> Fraction:

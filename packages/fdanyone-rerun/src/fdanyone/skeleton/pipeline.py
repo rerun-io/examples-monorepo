@@ -18,7 +18,7 @@ from open4dgs.birefnet_snapshot import BIREFNET_REPO_ID, BIREFNET_REVISION
 
 from fdanyone.assets import DOWNLOAD_COMMAND
 from fdanyone.config import CAMERA, CROP, FOREGROUND, INFERENCE, SKELETON, CameraConfig
-from fdanyone.errors import AssetError, FourDAnyoneError, raise_if_stopped
+from fdanyone.errors import AssetError, FourDAnyoneError, VideoContractError, raise_if_stopped
 from fdanyone.foreground import predict_foreground_masks
 from fdanyone.geometry.cameras import (
     CAMERA_FRAME,
@@ -37,7 +37,7 @@ from fdanyone.motion.result import MotionResult
 from fdanyone.skeleton.keypoints import KEYPOINT_NAMES
 from fdanyone.skeleton.renderer import estimate_body_height, goliath40_primitives, projected_body_scales
 from fdanyone.vendor.pytorch3d_compat import install_if_needed as install_pytorch3d_compat
-from fdanyone.video import CanonicalClip
+from fdanyone.video import CanonicalClip, decode_canonical_clip
 from fdanyone.views import ViewPlan
 
 if TYPE_CHECKING:
@@ -84,6 +84,9 @@ class Conditioning:
     source_video: Tensor | None
     """The model's source view: bf16 ``[1, 3, frames, height, width]`` in [-1, 1] (channels-last 3D, the layout the
     released VAE encode ran on), on the clip's device; None once :meth:`take_source_video` has handed it over."""
+    reference_videos: list[Tensor | None]
+    """The synchronized input videos beside the source, in input order: each as ``source_video``, but on the CPU (up to
+    four of ~0.7 GB wait for the VAE while the pose encoder runs); None once :meth:`take_reference_video` took it."""
 
     def take_source_video(self) -> Tensor:
         """The source view, released from the conditioning (it is ~0.7 GB of GPU memory that only the VAE encode reads)."""
@@ -91,6 +94,15 @@ class Conditioning:
         if self.source_video is None:
             raise FourDAnyoneError("The source view was already handed to the VAE.")
         video, self.source_video = self.source_video, None
+        return video
+
+    def take_reference_video(self, index: int) -> Tensor:
+        """Reference ``index``, released from the conditioning."""
+
+        video = self.reference_videos[index]
+        if video is None:
+            raise FourDAnyoneError(f"Reference {index + 1} was already handed to the VAE.")
+        self.reference_videos[index] = None
         return video
 
     def prepare_skeleton(self, skeleton: SkeletonVideo, device: str, out: Tensor) -> None:
@@ -169,6 +181,68 @@ def _source_video(pixels: Tensor, crop: Crop) -> Tensor:
     return video
 
 
+def _foreground_crop(masks: Tensor) -> Crop:
+    """One fixed crop that holds the person over the whole clip."""
+
+    height, width = masks.shape[-2:]
+    return crop_from_bounds(
+        bounds=mask_bounds(masks, CROP.mask_threshold),
+        image_height=height,
+        image_width=width,
+        output_height=INFERENCE.height,
+        output_width=INFERENCE.width,
+        margins=CROP.margins,
+        allow_upscale=CROP.allow_upscale,
+    )
+
+
+def _prepare_references(
+    paths: tuple[Path, ...], clip: CanonicalClip, foreground_model_path: str | Path, root: Path, cancel: Event | None
+) -> tuple[list[Tensor | None], list[dict]]:
+    """Sample each input video on the source's clock (same start time and rate) and fit one crop to its person; one
+    video's frames are on the GPU at a time (~3 GB at 4K). Each crop's half-size copy is for the run's Rerun view."""
+
+    import torch
+
+    videos: list[Tensor | None] = []
+    records: list[dict] = []
+    for index, path in enumerate(paths):
+        raise_if_stopped(cancel)
+        LOGGER.info("Preparing reference %d/%d: %s", index + 1, len(paths), path.name)
+        try:
+            reference = decode_canonical_clip(
+                path, num_frames=len(clip.frames), start_time=float(clip.start_time), fps=clip.fps, device=str(clip.pixels.device)
+            )
+        except VideoContractError as exc:
+            raise VideoContractError(f"Reference {index + 1} ({path.name}): {exc}") from exc
+        crop = _foreground_crop(predict_foreground_masks(reference.pixels, foreground_model_path))
+        records.append(
+            {
+                "filename": path.name,
+                "preview": f"reference-{index:02d}.preview.mp4",
+                "crop": asdict(crop),
+                "input_fps": f"{reference.input_rate.numerator}/{reference.input_rate.denominator}",
+                "width": reference.width,
+                "height": reference.height,
+            }
+        )
+        video = _source_video(reference.pixels, crop)
+        del reference  # the full-size frames go before the preview is made
+        videos.append(video.cpu())
+        half = torch.cat(
+            [
+                opencv_area_downscale_uint8(
+                    chunk.permute(1, 2, 3, 0).float().add_(1.0).mul_(127.5).clamp_(0.0, 255.0).to(torch.uint8).contiguous(),
+                    (INFERENCE.height // 4 * 2, INFERENCE.width // 4 * 2),
+                )
+                for chunk in video[0].split(MEDIA_PREP_CHUNK_FRAMES, dim=1)
+            ]
+        )
+        encode_h264(half.permute(0, 3, 1, 2), float(clip.fps), root / records[-1]["preview"])
+        del video, half
+    return videos, records
+
+
 def _safe_regressor_metadata(support_shape: tuple[int, ...]) -> dict[str, int | str]:
     return {
         "format": "sparse_vertex_regressor",
@@ -200,6 +274,21 @@ def _gvhmr_geometry_context(gvhmr_root: Path):
     if str(gvhmr_root) not in sys.path:
         sys.path.append(str(gvhmr_root))
     yield
+
+
+def rest_pelvis(betas: np.ndarray, gvhmr_root: Path) -> np.ndarray:
+    """The unposed SMPL-X pelvis of each frame's shape (``[frames, 10]`` betas), float64 ``[frames, 3]``: the point the
+    model turns the body about."""
+
+    import torch
+
+    with _gvhmr_geometry_context(gvhmr_root):
+        from hmr4d.utils.smplx_utils import make_smplx
+
+        body = make_smplx("supermotion").bm
+    row = body.J_regressor[0].double()
+    basis = torch.einsum("v,vck->ck", row, body.shapedirs[:, :, :10].double())
+    return (row @ body.v_template.double() + torch.from_numpy(np.asarray(betas, dtype=np.float64)) @ basis.T).numpy()
 
 
 def _body_geometry(
@@ -372,6 +461,7 @@ def build_skeleton_conditioning(
     output_dir: str | Path,
     device: str,
     view_plan: ViewPlan,
+    reference_video_paths: tuple[Path, ...] = (),
     cancel: Event | None = None,
 ) -> Conditioning:
     """Build source, RCP, and target conditioning on one camera grid; a set ``cancel`` stops between its steps."""
@@ -379,6 +469,8 @@ def build_skeleton_conditioning(
     gvhmr_root, _ = validate_gvhmr(gvhmr_root)
     root = Path(output_dir).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
+
+    reference_videos, reference_records = _prepare_references(reference_video_paths, clip, foreground_model_path, root, cancel)
 
     LOGGER.info("Estimating source foreground masks with BiRefNet")
     masks = predict_foreground_masks(clip.pixels, foreground_model_path)
@@ -458,15 +550,7 @@ def build_skeleton_conditioning(
         yaw_span=view_plan.yaw_span,
     )
 
-    source_crop = crop_from_bounds(
-        bounds=mask_bounds(masks, CROP.mask_threshold),
-        image_height=clip.height,
-        image_width=clip.width,
-        output_height=INFERENCE.height,
-        output_width=INFERENCE.width,
-        margins=CROP.margins,
-        allow_upscale=CROP.allow_upscale,
-    )
+    source_crop = _foreground_crop(masks)
     target_crop = center_crop(clip.height, clip.width, INFERENCE.height, INFERENCE.width)
     skeleton_root = root / "goliath40"
     skeleton_root.mkdir()
@@ -574,6 +658,7 @@ def build_skeleton_conditioning(
             "fps_num": clip.fps_num,
             "fps_den": clip.fps_den,
             "source_crop": asdict(source_crop),
+            "references": reference_records,
             "source_crop_policy": {
                 "subject": "fmask",
                 "threshold": CROP.mask_threshold,
@@ -602,6 +687,7 @@ def build_skeleton_conditioning(
     return Conditioning(
         root=root,
         source_video=source_video,
+        reference_videos=reference_videos,
         source_crop=source_crop,
         target_skeletons=target_skeletons,
         rcp_skeletons=rcp_skeletons,

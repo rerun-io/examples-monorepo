@@ -61,7 +61,9 @@ def _conditioning(root: Path) -> Path:
 
     rig = {"cameras": [camera(0, "goliath40"), camera(1, "goliath40")], "rcp_cameras": [camera(4, "rcp_goliath40")], "front_camera_ids": [0]}
     (root / "cameras.json").write_text(json.dumps(rig))
-    (root / "metadata.json").write_text(json.dumps({"fps_num": 25, "fps_den": 1, "source_crop": {"left": 2, "top": 0, "width": 28, "height": 64}}))
+    (root / "metadata.json").write_text(json.dumps({"fps_num": 25, "fps_den": 1, "source_crop": {"left": 2, "top": 0, "width": 28, "height": 64},
+                                                   "references": [{"filename": "back.mp4", "preview": "reference-00.preview.mp4"}]}))  # fmt: skip
+    encode_h264(half, 25.0, root / "reference-00.preview.mp4")
     encode_h264(full, 25.0, root / SOURCE_MASK_VIDEO)
     return root
 
@@ -69,7 +71,7 @@ def _conditioning(root: Path) -> Path:
 def test_the_conditioning_gives_the_ring_skeletons_crop_and_mask(tmp_path: Path) -> None:
     from fdanyone_rerun.catalog import SOURCE_PINHOLE, camera_entity, pinhole_entity
     from fdanyone_rerun.outputs import read_conditioning
-    from fdanyone_rerun.rerun_log import SOURCE_MASK, log_conditioning, skeleton_entity
+    from fdanyone_rerun.rerun_log import SOURCE_MASK, log_conditioning, reference_entity, skeleton_entity
 
     root: Path = _conditioning(tmp_path / "conditioning")
     assert len(read_conditioning(root)[0].rcp_cameras) == 1
@@ -82,7 +84,7 @@ def test_the_conditioning_gives_the_ring_skeletons_crop_and_mask(tmp_path: Path)
     for view in (0, 1):
         assert {camera_entity(view), pinhole_entity(view), f"{skeleton_entity(view)}/video"} <= entities
         assert f"{pinhole_entity(view)}/skeleton" not in entities, "the skeleton canvas is not the view's image"
-    assert {f"{SOURCE_PINHOLE}/crop", f"{SOURCE_MASK}/video"} <= entities
+    assert {f"{SOURCE_PINHOLE}/crop", f"{SOURCE_MASK}/video", f"{reference_entity(0)}/video"} <= entities
     assert not any(entity.endswith("/video") and "/world/rig_" in entity for entity in entities), "the views' videos come later"
     from simplecv.testing import read_video_stream_from_rrd
 

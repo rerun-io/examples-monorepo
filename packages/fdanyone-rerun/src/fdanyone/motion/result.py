@@ -35,6 +35,8 @@ class MotionResult:
     person_crops_xys: Any = None
     """The square crop ViTPose and the image features saw per frame: centre ``x y`` and side, pixels; None as above."""
     motion_world: str = "gvhmr_gravity_aligned_y_up"
+    method: str = "GVHMR"
+    """What estimated the motion: ``GVHMR``, or ``external: `` and an external motion file's ``source``."""
 
     @property
     def num_frames(self) -> int:
@@ -126,6 +128,22 @@ class MotionResult:
         ):
             raise FourDAnyoneError("Cached GVHMR motion belongs to a different source file.")
 
+    def same_body(self, other: MotionResult) -> bool:
+        """Whether both hold the same body, camera and keypoints from the same source."""
+
+        import torch
+
+        return (
+            self.method == other.method
+            and all(
+                torch.equal(mine[name], theirs[name])
+                for mine, theirs in ((self.smpl_params_global, other.smpl_params_global), (self.smpl_params_incam, other.smpl_params_incam))
+                for name in SMPL_PARAMETER_NAMES
+            )
+            and torch.equal(self.K_fullimg, other.K_fullimg)
+            and torch.equal(self.observed_keypoints_2d, other.observed_keypoints_2d)
+        )
+
     def save(self, directory: str | Path) -> Path:
         from safetensors.torch import save_file
 
@@ -160,6 +178,7 @@ class MotionResult:
             "image_height": self.image_height,
             "image_width": self.image_width,
             "motion_world": self.motion_world,
+            "method": self.method,
             "tensor_file": tensor_path.name,
         }
         (root / "motion.json").write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
@@ -197,6 +216,7 @@ class MotionResult:
             person_boxes_xyxy=owned.get("person_boxes_xyxy"),
             person_crops_xys=owned.get("person_crops_xys"),
             motion_world=str(metadata["motion_world"]),
+            method=str(metadata.get("method", "GVHMR")),
         )
         result.validate()
         return result

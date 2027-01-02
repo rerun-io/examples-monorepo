@@ -162,9 +162,10 @@ def write_output(
             "num_frames": clip.num_frames,
             "width": clip.width,
             "height": clip.height,
+            "references": conditioning_metadata["references"],
         },
         "motion": {
-            "method": "GVHMR",
+            "method": motion.method,
             "revision": motion.gvhmr_revision,
         },
         "preprocessing": {

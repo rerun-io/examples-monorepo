@@ -108,10 +108,11 @@ def _summary() -> TrainedPerson:
 def _fake_run(monkeypatch: pytest.MonkeyPatch, log_cameras: Callable[..., None], train_person: Callable[..., TrainedPerson | None]) -> list[Path]:
     """``RunStreamer.run`` with the views, the camera logging and the training replaced."""
     from fdanyone_rerun import stream
-    from fdanyone_rerun.outputs import GenerationRecord, InputRecord, RunMetadata
+    from fdanyone_rerun.outputs import GenerationRecord, InputRecord, MotionRecord, RunMetadata
 
     metadata = RunMetadata(
         input=InputRecord(filename="clip.mp4", fps="25/1", start_time_seconds=0.0, num_frames=121, width=704, height=1280),
+        motion=MotionRecord(method="GVHMR"),
         generation=GenerationRecord(
             seed=0,
             attention_backend="sdpa",

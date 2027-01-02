@@ -33,6 +33,99 @@ video: one person, full or upper body, mild camera motion, at least 121 frames; 
 view count must be a multiple of six (upstream denoises groups of six; more than six views first generate six reference
 proposals).
 
+## Several input cameras
+
+```bash
+pixi run -e fdanyone-rerun fdanyone-run --run.video front.mp4 --run.reference-video-paths left.mp4 back.mp4 right.mp4
+```
+
+```python
+run_views(RunConfig(video=Path("front.mp4"), reference_video_paths=(Path("left.mp4"), Path("back.mp4"))), Path("out"))
+```
+
+One main video and up to four references: five cameras (upstream PR #62, `--reference_video_paths`). The main video
+drives the motion and the clock; the references only show the model how the person looks from there. No calibration.
+
+- **Sync**: every reference is sampled on the main video's clock: same `start_time`, same clip rate, 121 frames, nearest
+  frame. The files must start at the same moment and be long enough; their frame rates and sizes may differ.
+- **Order**: it names no angle; the model gets no camera pose for a reference.
+- **Free places**: the model reads the main video alone, or with exactly four references. Generated views fill the rest,
+  at these yaws (0 faces the person): one reference: 180, 285, 60; two: 180, 285; three: 180. With four references the
+  proposal pass is skipped; with one to three it runs, for six views too.
+- **One person**: each reference is cropped to what BiRefNet finds. Crop bystanders away first.
+
+## External body motion
+
+```bash
+pixi run -e fdanyone-rerun fdanyone-run --run.video front.mp4 --run.save-motion motion.json   # write GVHMR's estimate
+pixi run -e fdanyone-rerun fdanyone-run --run.video front.mp4 --run.motion motion.json        # use a motion file; GVHMR does not run
+```
+
+In Python: `RunConfig(motion=Path("motion.json"))`. The file is JSON (`fdanyone_rerun.body_motion.BodyMotionFile`; build
+one in Python and write `serde.json.to_json(file)`). Unknown keys, wrong shapes and non-finite values are refused.
+
+| Key | Shape | Meaning |
+| --- | --- | --- |
+| `format` | string | `fdanyone.smplx-motion.v1` |
+| `fps` | string | `num/den`; must equal the clip rate (48/50/60/120 fps videos become 24/25/30/30) |
+| `world` | object | the body in a fixed world: metres, **+Y up**. Origin and heading are free |
+| `camera` or `cam_T_world` | object, or `[121, 4, 4]` | exactly one: the same body in the main camera, or that camera's extrinsics (world point to camera point). OpenCV axes: x right, y down, z forward; metres |
+| `camera_K` | `[121, 3, 3]` | the main video's pinhole intrinsics, pixels of the upright full frame |
+| `keypoints_2d` | `[121, 17, 3]`, optional | COCO-17 `x y score` seen in the main video; without it the body's own joints are projected |
+| `source` | string, optional | what fitted the motion; the run records it (`property:episode:body_source`) |
+
+A body object holds SMPL-X parameters (neutral model, 10 betas), float32, one row per frame: `betas` `[121, 10]`,
+`body_pose` `[121, 63]` (axis-angle, radians), `global_orient` `[121, 3]` (axis-angle), `transl` `[121, 3]` (metres, added
+after the body turns about its pelvis, as the `smplx` package does). Frame `k` is the main video at `start_time + k / fps`.
+
+- **Works**: SMPL-X, and SOMA after conversion (below). **Does not work**: ready skeleton videos (the camera ring is
+  computed from the 3D body, so there is no body to frame), gendered or template SMPL-X (fit neutral betas), finger poses
+  (hands stay at the model's mean).
+- The camera is needed because the framing of the generated views copies how much of the body the main video shows.
+
+### SOMA to SMPL-X
+
+```bash
+pixi run -e fdanyone-rerun fdanyone-soma-motion --soma soma.npz --camera camera.json --video front.mp4 --output motion.json
+pixi run -e fdanyone-rerun fdanyone-run --run.video front.mp4 --run.motion motion.json
+```
+
+In Python: `convert(read_soma_motion(path), camera, source_fps=..., clip_fps=..., ...)` in `fdanyone_rerun.soma_motion`. Give
+both commands the same start: `--start-time 2` here, `--run.start-time 2` to `fdanyone-run`.
+
+`--soma` is SOMA-X's own animation file (`soma.io.save_soma_npz`; FORM-HOI ships it):
+
+| Key | Shape | Meaning |
+| --- | --- | --- |
+| `poses` | `[n, 77, 3]` or `[n, 77, 3, 3]` | rotation per joint, axis-angle in radians or matrices, as `rotation_repr` (`rotvec`, `matrix`) says. With 78 joints the first, `Root`, must be the identity and is dropped |
+| `joint_names` | `[77]` | SOMA-X's public joints in its order: `Hips`, `Spine1` ... `RightToeEnd` |
+| `absolute_pose` | bool | false: relative to the T-pose; true: relative to the parent joint's axes |
+| `transl` | `[n, 3]` | hips position in `unit` (`meters`, `centimeters`, `millimeters`) |
+| `identity_model_type` | string | `mhr`, `soma` or `smplx` (neutral) |
+| `identity_coeffs` | `[1 or n, 45 / 128 / 10]` | the shape; it must be the same in every frame |
+| `scale_params` | `[1 or n, 68]` for `mhr` | body-part scales, the same in every frame; required for `mhr`, optional for `soma`, refused for `smplx` |
+| `bone_length_flexibles` | `[1 or n, 6]` | optional, `mhr` only |
+| `global_scale` | number above 0 | optional |
+
+The file has no frame rate: give it with `--source-fps`. Without it the command assumes 30 and says so. It prints the length of the
+motion and of the clip, warns when the motion and the main video are not equally long, and refuses a motion that does not cover the clip. Its frame 0 is the main video at 0 s. The body is taken
+at the time of each of the 121 pictures the run takes from the video. They are source frames as they are when the times agree, else rotations are interpolated along the shortest arc; the command prints which.
+
+`--camera` is the main video's camera in the SOMA file's world: `{"K": [1 or n, 3, 3], "cam_T_world": [1 or n, 4, 4], "up": [x, y, z]}`,
+OpenCV axes, metres, pixels of the upright full frame. `up` points against gravity in that world (default `[0, 1, 0]`); the output world is turned so that it is +Y.
+
+How it works: SOMA-X poses its mesh and carries it to SMPL-X's vertices with its published correspondence; a Gauss-Newton
+fit then finds every frame's SMPL-X pose and one neutral shape for the clip, on the SMPL-X model the pipeline poses.
+
+Measured on five public FORM-HOI clips (121 frames each, real SOMA fits): the drawn body keypoints are 3.6-5.7 mm off on average (worst
+24 mm), the skin without fingers 6.5-10.3 mm; the thighs of strongly bent legs are worst (up to 100 mm). The body is 9.8-16.5 mm from
+FORM-HOI's own MHR70 keypoints, which the converter never sees.
+
+The motion is as steady as the source (frame-to-frame jitter equal within 1 %). Round trip SMPL-X -> SOMA -> SMPL-X on a MAMMA clip: the 30
+drawn body keypoints come back 10.6 mm off (p95 27, worst 34). The rest is the difference between the two models' skins (14-28 mm at torso,
+arms and thighs), not the fit: on a mesh SMPL-X can reach exactly it lands within 0.9 mm. Scores leave out the shoulder and
+hip centres: their regressor weighs skin vertices by up to +-200, so skin detail of millimetres shows as centimetres.
+
 ## Recording and catalog
 
 The run logs straight into the catalog's `exoego:v2` rig layout, so the live recording is the catalog segment
@@ -53,6 +146,8 @@ layers.
 | `train` | `/train/preview`, `/train/loss_rgb` on `train_step` | not with `--no-train` |
 | `asog` | `/world/person/splats`: Animated SOG + a one-pose stock preview; properties `person:*`, `timing:*` | not with `--no-train` |
 
+`skeletons` (conditioning) also holds `/input/reference_NN/video`: what the model sees of each reference video, half size.
+
 Clip data sits on `frame_index` and `video_time`; `/log` holds the progress lines of each layer's stage. Every layer
 carries its run record (`run_<layer>`, `simplecv.run_record`).
 
@@ -61,16 +156,36 @@ carries its run record (`run_<layer>`, `simplecv.run_record`).
 After the views, `fdanyone-run` (and the app's second step) trains a 4D Gaussian model of the person on the generated views
 (`fdanyone_rerun.person4d`, Open4DGS / TRiGS from `packages/open4dgs`): every view at 704x1280 with the GVHMR SMPL-X body
 as the person, BiRefNet mattes in a crop around the projected body, a body-surface init, optionally the MoGe-2 prior,
-then TRiGS. The model is encoded as Animated SOG and logged as the run's `asog` layer; there is no other output file.
-The custom gsplat viewer (`packages/gsplat-rust-renderer`) plays it on `video_time`; a stock viewer shows one still pose. The
-app embeds that viewer: its gradio-rerun comes from `recipes/gradio-rerun-src` (the fdanyone envs do not take the PyPI
-wheel). CLI defaults: 20,000 steps of the 25,000-step schedule (`--person.train.schedule-steps`), prior on (`--person.no-prior`); the app starts at 5,000 steps with the prior on (about 3 to 3.5 min on an
+then TRiGS. It trains on the generated views only; the input videos are not training views. The model is encoded as
+Animated SOG and logged as the run's `asog` layer; there is no other output file.
+CLI defaults: 20,000 steps of the 25,000-step schedule (`--person.train.schedule-steps`), prior on (`--person.no-prior`); the app starts at 5,000 steps with the prior on (about 3 to 3.5 min on an
 RTX 5090; held-out normal error 30° -> 16°). "Depth + normal prior (MoGe-2)" under Advanced settings turns it off for a faster run.
 MoGe-2 runs through TensorRT when monopriors' engine cache already holds an engine for the frames' size on this machine
 (built by an earlier `MoGeV2TrtPredictor` run), else through torch. BiRefNet's engine (`open4dgs.birefnet_trt`) is
 built on the first run, once per machine (ONNX export ~40-50 s on the CPU, engine build 81 s on an RTX 5090); the
 mattes then take 16 ms per frame instead of 42 ms. If the engine cannot be built or loaded, the mattes run in torch and
 the run says why; `--person.matte-backend torch` skips TensorRT.
+
+### How the 4D Gaussians are logged
+
+One entity, `/world/person/splats`, in layer `asog` (`<layers-dir>/<segment>/asog.rrd`), logged once, **static**: no
+timeline has rows on it. It carries two archetypes (`gsplat_rust_renderer.sog3d.log_asog`):
+
+| Component | Type | Content |
+| --- | --- | --- |
+| `AnimatedSogSplats3D:format` | Utf8 x1 | `asog/1` |
+| `AnimatedSogSplats3D:asog` | UInt8 xN | the whole `.asog` file: Gaussians and their motion |
+| `AnimatedSogSplats3D:frame_origin` | Float64 x1 | `0`: the `frame_index` at clip time 0 |
+| `AnimatedSogSplats3D:active_threshold` | Float32 x1 | `0.05`: a Gaussian with less temporal weight is not drawn |
+| `GaussianSplats3D:centers`, `:quaternions` (xyzw), `:scales`, `:colors` | stock Rerun | a preview: at most 16,384 Gaussians in one pose, the middle of the clip |
+
+`AnimatedSogSplats3D` is our own archetype, not a stock Rerun one. The viewer evaluates the motion at the time cursor, so
+the person plays on `video_time` (seconds) and `frame_index` (0-120) with the body and the views in `/world` (metres, Y
+up). During training `/train/splats` gets a stock `GaussianSplats3D` snapshot on `train_step`.
+
+**Viewer**: `rerun-canonical` 0.46.1 (`packages/canonical-viewer`; the fleet installs the conda package) plays it.
+The app and web pages embed the same build (`gradio-rerun-canonical`, `/rerun-viewer/embed.js`). A stock Rerun viewer shows
+only the still preview. In a browser it needs WebGPU.
 
 ## Tests
 
@@ -130,5 +245,8 @@ versus 0.897 for the default).
   as `fdanyone-rerun/golden/example-fp8.rrd` in the shared storage area, outside this repository (RTX 5090, 2026-11-15).
 - The band is per-view SSIM at frames 0/30/60/90/120, calibrated from a same-code repeat of the default build
   (see `tests/test_golden.py`). FP8 (dynamic activation scales) and SageAttention do not give bit-identical runs.
+- The skeletons are encoded one view at a time. Six in one call want 20 GB: when that is not free, PyTorch catches cuDNN's
+  out-of-memory error and tries another convolution, so the views changed with the free GPU memory (worst view 0.905 or
+  0.888 for the same code). `tests/test_pose_encoder_memory.py` holds this down.
 - The earlier BF16 + full-VAE reference stays banked beside it as `fdanyone-rerun/golden/example.rrd`: against it the
   default scores 0.897 mean SSIM.
