@@ -22,12 +22,12 @@ class CameraLayout:
         return "The viewer shows where the new cameras stand." + (f" Time: {self.time}." if self.time else "")
 
 
-TIME_OF_24: str = "about 8 min with training, about 5 min views only, for the example clip on an RTX 5090"
-"""Measured on both 24-view layouts with the app's settings (481 s and 475 s; the views alone 305 s)."""
-
 CAMERA_LAYOUTS: dict[str, CameraLayout] = {
     "6 views, full circle": CameraLayout(ViewLayout(views_per_layer=6)),
-    "24 views, full circle": CameraLayout(ViewLayout(views_per_layer=24), time=TIME_OF_24),
+    "24 views, full circle": CameraLayout(
+        ViewLayout(views_per_layer=24),
+        time="about 5 min with training, about 3.5 min views only, for the example clip on an RTX 5090",  # 287 s; without the person 207 s
+    ),
     "48 views, full circle at three heights": CameraLayout(
         ViewLayout(views_per_layer=16, layer_pitches=(-10, 15, 35)),
         # Against 5,000 steps, on real cameras the model never saw (three public clips, one seed): LPIPS -9.1 %, face LPIPS -10.2 %,
@@ -36,7 +36,8 @@ CAMERA_LAYOUTS: dict[str, CameraLayout] = {
         time="about 10 min with training, about 7 min views only, for the example clip on an RTX 5090",  # 601 s; the views alone 405 s
     ),
     "24 views, front half at two heights": CameraLayout(
-        ViewLayout(views_per_layer=12, layer_pitches=(0, 30), start_yaw=-90, yaw_span=180), time=TIME_OF_24
+        ViewLayout(views_per_layer=12, layer_pitches=(0, 30), start_yaw=-90, yaw_span=180),
+        time="about 5.5 min with training, about 4.5 min views only, for the example clip on an RTX 5090",  # 336 s; without the person 257 s
     ),
 }
 """Upstream's four example layouts by name (https://github.com/robbyant-research/4DAnyone#inference); the first is the app's default."""

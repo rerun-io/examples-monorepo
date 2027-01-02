@@ -210,7 +210,7 @@ with the banked reference recording (below).
 
 "Camera layout" offers upstream's four example layouts (6, 24 or 48 views on a full circle, 24 on the front half), and the
 viewer shows each one's cameras as soon as it is picked. The example clip on an RTX 5090: 24 views take
-about 8 min (5 min without training the 4D person), 48 views about 10 min (7 min without).
+about 5 min on the full circle and 5.5 min on the front half (3.5 and 4.5 min without training the 4D person), 48 views about 10 min (7 min without).
 
 `pixi run -e fdanyone-rerun fdanyone-app` serves a Gradio app on the same core as `fdanyone-run`
 (`fdanyone_rerun.stream.RunStreamer`). Pick the example or upload a clip, press Run, and the embedded viewer follows
@@ -247,6 +247,8 @@ training steps and the prior (2027-01-01):
 | example, 48 views, 5,000 steps (median of 3; 534 s with empty compile caches) | 505 s | 405 s | 98 s |
 | public dance clip, 6 views from five input cameras | 150 s | | |
 | public dance clip, 24 views on a full circle | 286 s | | |
+| example, 24 views on a full circle | 287 s | 206 s | 80 s |
+| example, 24 views on the front half circle | 336 s | 256 s | 79 s |
 
 What a run leaves out, and when:
 
@@ -274,12 +276,14 @@ versus 0.897 for the default).
 ## Goldens
 
 - `tests-golden` compares a fresh example run (six views, seed 42) with the banked reference recording
-  `$FDANYONE_GOLDEN_RRD`, by default `data/golden/example-fp8.rrd`. The default (FP8) build's copy is banked
-  as `fdanyone-rerun/golden/example-fp8.rrd` in the shared storage area, outside this repository (RTX 5090, 2026-11-15).
-- The band is per-view SSIM at frames 0/30/60/90/120, calibrated from a same-code repeat of the default build
-  (see `tests/test_golden.py`). FP8 (dynamic activation scales) and SageAttention do not give bit-identical runs.
+  `$FDANYONE_GOLDEN_RRD`, by default `data/golden/example-mxfp8.rrd`: the `views` layer of a run on an RTX 5090 (2027-01-02).
+  It is banked as `fdanyone-rerun/golden/example-mxfp8.rrd` in the shared storage area, outside this repository. A GPU without
+  MXFP8 skips the test, because row-wise FP8 gives other pixels.
+- The floors are a per-view SSIM of 0.97 on average and 0.96 for the worst view, at frames 0/30/60/90/120. Runs of the same code
+  are byte-identical and score 1.0. When a library update or other maths changes the pixels, judge the quality against real
+  cameras first, then bank a new reference beside the old ones.
 - The skeletons are encoded one view at a time. Six in one call want 20 GB: when that is not free, PyTorch catches cuDNN's
   out-of-memory error and tries another convolution, so the views changed with the free GPU memory (worst view 0.905 or
   0.888 for the same code). `tests/test_pose_encoder_memory.py` holds this down.
-- The earlier BF16 + full-VAE reference stays banked beside it as `fdanyone-rerun/golden/example.rrd`: against it the
-  default scores 0.897 mean SSIM.
+- Two earlier references stay beside it: `example-fp8.rrd` (row-wise FP8, 2026-11-15), against which the code now scores 0.885 on
+  average and 0.822 for the worst view, and `example.rrd` (BF16 and the full VAE), against which the row-wise FP8 code scored 0.897.
