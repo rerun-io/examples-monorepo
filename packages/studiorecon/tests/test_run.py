@@ -1,5 +1,6 @@
 """The command: order, skipping, and the recording that it leaves for a person to open."""
 
+import contextlib
 import dataclasses
 import os
 import shutil
@@ -9,14 +10,18 @@ from pathlib import Path
 import pytest
 import torch
 from scene_files import SEGMENT, write_benchmark, write_scene_folder
+from synthetic_bodies import synthetic_bodies
 from synthetic_models import write_models
 from synthetic_scene import SyntheticScene, synthetic_scene
 
 pytest.importorskip("trigs", reason="TRiGS comes from recipes/open4dgs-trigs-src (open4dgs envs)")
 
 from studiorecon.apis import benchmark, run  # noqa: E402
-from studiorecon.apis.run import Config, Stage, main, run_stages, scene_stages  # noqa: E402
+from studiorecon.apis.run import Config, PeopleWay, Stage, StageName, check_people, check_stages, main, run_stages, scene_stages  # noqa: E402
 from studiorecon.clip import Scene  # noqa: E402
+from studiorecon.contract import checkpoint_file  # noqa: E402
+from studiorecon.people_on_bodies import SkinnedClip  # noqa: E402
+from studiorecon.skinned import SkinnedConfig, SkinnedPeople  # noqa: E402
 
 SIZE: tuple[int, int] = (192, 144)
 
@@ -52,6 +57,44 @@ def test_the_views_come_before_the_room_and_can_be_left_out(tmp_path: Path) -> N
     assert without == [name for name in with_views if name not in ("views", "refine")]
     unrefined = [stage.name for stage in scene_stages(scene, 0, tmp_path, SEGMENT, generated_room=True, refine=False)]
     assert unrefined == [name for name in with_views if name != "refine"]
+
+
+def test_people_on_bodies_need_the_bodies_which_make_no_room_old(tmp_path: Path) -> None:
+    scene = Scene("take", tmp_path / "source.rrd", ("a", "b"), (0, 8), (0, 8))
+    free, body = ([stage.name for stage in scene_stages(scene, 0, tmp_path, SEGMENT, generated_room=True, people=way)] for way in ("free", "body"))
+    assert "bodies" not in free and free[-1] == "scene"
+    assert "joints" in free and "joints" not in body  # only the free people start from them
+    assert body.index("room") < body.index("bodies") < body.index("people")
+    assert "scene" not in body  # no viewer shows splats on a skeleton yet
+
+
+@pytest.mark.parametrize(
+    ("asked", "way", "message"),
+    [
+        (Config.__dataclass_fields__["stages"].default, "body", None),  # nobody asked for the scene
+        (("bodies", "people"), "body", None),
+        (("joints", "people", "scene"), "free", None),
+        (("people", "scene"), "body", "scene.*--people body.*no viewer"),
+        (("bodies",), "free", "bodies.*--people free"),
+    ],
+)
+def test_a_stage_that_the_people_do_not_have_is_refused_when_asked_for(
+    tmp_path: Path, asked: tuple[StageName, ...], way: PeopleWay, message: str | None
+) -> None:
+    scene = Scene("take", tmp_path / "source.rrd", ("a", "b"), (0, 8), (0, 8))
+    stages = scene_stages(scene, 0, tmp_path, SEGMENT, generated_room=True, people=way)
+    with pytest.raises(ValueError, match=message) if message else contextlib.nullcontext():
+        check_stages(asked, stages, way)
+
+
+def test_people_made_the_other_way_are_refused(tmp_path: Path) -> None:
+    check_people(tmp_path, SEGMENT, "free")  # nothing there yet
+    scene = synthetic_scene(frames=4)
+    people = SkinnedPeople(synthetic_bodies(scene), SkinnedConfig(splats=50), torch.device("cpu"))
+    SkinnedClip.for_clip(people, scene.clip).save(checkpoint_file(tmp_path, "people_w000", SEGMENT))
+    check_people(tmp_path, SEGMENT, "body")
+    with pytest.raises(ValueError, match="--people body"):
+        check_people(tmp_path, SEGMENT, "free")
 
 
 def test_a_stage_that_fails_stops_the_run(tmp_path: Path) -> None:

@@ -240,3 +240,18 @@ def check_clip(folder: Path, cameras: tuple[str, ...], frames: tuple[int, int], 
 def read_clip(local: LocalSegment, frames: tuple[int, int], *, step: int = 1) -> MultiViewClip:
     """Every ``step``-th frame of a served clip."""
     return read_catalog_clip(local.url, DATASET, local.segment, frames[0], len(range(frames[0], frames[1], step)), frame_step=step)
+
+
+def layer_rows(local: LocalSegment, clip: MultiViewClip, entities: str) -> pa.Table:
+    """What a served layer holds of some entities, one row per frame of the clip.
+
+    Raises:
+        ValueError: If one of the frames is missing.
+    """
+    table: pa.Table = local.dataset.filter_segments(local.segment).filter_contents(entities).reader(index=FRAME_TIMELINE).to_arrow_table()
+    wanted: Int64[ndarray, " frames"] = clip.frame_indices.numpy()
+    held: Int64[ndarray, " rows"] = table.column(FRAME_TIMELINE).to_numpy().astype(np.int64)
+    missing: list[int] = np.setdiff1d(wanted, held).tolist()
+    if missing:
+        raise ValueError(f"{local.segment}: nothing in {entities} at the frames {missing}")
+    return table.take(np.searchsorted(held, wanted))

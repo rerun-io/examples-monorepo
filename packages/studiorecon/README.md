@@ -15,11 +15,13 @@ skipped when its files exist and none is older than those of an earlier stage. T
 | --- | --- | --- | --- |
 | clip | `clip.read_cameras`, `clip.write_clip` | the source segment | `clip` |
 | masks | `masks.write_people_masks` / `read_people_masks` | `clip` | `people_masks` (posekit's layer) |
-| joints | `joints.write_joints(folder, segment)` / `read_joints(local, clip) -> Joints` | `clip`, `people_masks` | `joints` |
+| joints (not with `--people body`) | `joints.write_joints(folder, segment)` / `read_joints(local, clip) -> Joints` | `clip`, `people_masks` | `joints` |
 | views | `generated_room.build_generated_room(folder, segment, stands, caption, seed)` | `clip`, `people_masks`, positions of all cameras | `generated_room` |
 | refine | `room.refine_room(folder, segment, config, seed, caption)` | `clip`, `people_masks`, `generated_room` | `refined_room` + checkpoint of the half-trained room |
 | room | `room.build_room(folder, segment, config, seed)` | `clip`, `people_masks`, `generated_room`, `refined_room` + checkpoint | `room` + checkpoint |
+| bodies (only with `--people body`) | `body_fit.build_bodies(folder, segment)` / `read_bodies(local, clip) -> list[Body]` | `clip`, `people_masks` | `bodies`: an SMPL-X body per person, fitted by mamma in its own environment (`$MAMMA_MANIFEST`, else this checkout) |
 | people | `people.build_people(folder, segment, window, frames, config, seed)` | `clip`, `people_masks`, `joints` | `people_wNNN` + checkpoint |
+| people with `--people body` | `people_on_bodies.build_people_on_bodies(folder, segment, window, frames, config, seed)` / `load_people(path, device)` | `clip`, `people_masks`, `bodies` | `people_wNNN` + checkpoint: splats on the bodies; no stage `scene` |
 | scene | `scene.join_models(room, people) -> TrainedClip`, `scene.build_scene(folder, segment, window, frames)` | both checkpoints | `scene_wNNN` |
 | score | `score.score_scene(...) -> Report` | the source segment (held-out cameras), the joined model | a `Report` as JSON |
 
@@ -214,6 +216,49 @@ on Sword and not tuned again for the other takes:
 All six are better in all three numbers, on average by 0.24 dB, 0.015 and 0.035. SSIM and LPIPS gain more than another seed changes them (measured on
 Sword); the PSNR gain is smaller than that, so it is not a claim.
 
+### People on a body
+
+`--people body` makes the people as the paper does: Gaussians in one rest pose on a fitted body, moved by its skeleton, trained on every frame of every
+input camera. It is off by default, because no viewer can show Gaussians on a skeleton yet: it writes no `scene` layer, and only the scorer and Python
+draw it.
+
+```bash
+pixi run -e studiorecon --frozen studiorecon --benchmark benchmarks/public.toml --data <datasets> --scene sword --output-dir <runs> --people body
+```
+
+The held-out cameras, scored once, four per take, all 121 frames, seed 0, over the same rooms; the people's box, PSNR / SSIM / LPIPS:
+
+| Take | Free Gaussians (default) | On a body | The same, room cleaned: free | On a body |
+| --- | --- | --- | --- | --- |
+| Karate | 17.61 / 0.606 / 0.269 | 18.23 / 0.656 / 0.198 | 18.01 / 0.619 / 0.256 | 18.67 / 0.669 / 0.186 |
+| Grappling | 18.94 / 0.677 / 0.263 | 19.44 / 0.711 / 0.208 | 19.82 / 0.696 / 0.226 | 20.44 / 0.732 / 0.169 |
+
+Sword is not in the table: its held-out cameras were not scored with the people as they are here. The full frame changes by +0.18 and +0.01 dB: most of its
+error is the room's. One camera of eight loses in one number (Grappling's rig_02, 0.07 dB in the people's box). Warp-L2 in the people's box, the change from
+frame to frame along the true motion, rises but stays below the real film's own: 0.053 to 0.061 on Karate (the film: 0.068), 0.046 to 0.048 on Grappling (0.053).
+
+The settings were chosen on Sword without one input camera (rig_01), at that camera, in the box of the two fighters. Rows compare inside one line only:
+
+| | StudioRecon | Here | Measured |
+| --- | --- | --- | --- |
+| Pull on the poses | 50, against any move between frames | none | with it 17.07 / 0.629 / 0.255, without 17.91 / 0.653 / 0.241: it drags fast people off their place |
+| Steps | 10,000 (released code: 5,000) | 3,000 | 10,000: 17.92 / 0.650 / 0.240; 3,000: 17.98 / 0.655 / 0.238 |
+| First colour | grey | what the inputs show there | LPIPS 0.012 to 0.015 better at three cameras, PSNR 0.14 to 0.46 dB worse |
+| Depth and normals in the loss | no | MoGe-2's, 0.05 each | PSNR +0.05 to +0.22 dB, LPIPS level |
+| Colour over time | a network, from step 3,000 | none | not: our 3,000 steps end before it starts |
+| Body | SMPL, from NLF's joints and points | SMPL-X, from mamma's 512 surface points | within 2 px of the landmarks (median) in every camera that the fit uses; 13 to 34 mm from the data set's own bodies, see below |
+
+- In an input camera that is left out the bodies stand 2.4 px off on average (seven fits, three takes). The causes are single cameras, not body shape: clocks up
+  to about a frame early or late (Karate's rig_01 by 0.9, its rig_13 by 0.7 the other way; the data set has no capture times), and poses (Grappling's rig_14 and
+  Sword's rig_06 show both fighters 1 to 4 px to one side). Corrections per camera, estimated from the inputs, change nothing: the left-out camera keeps its own error.
+- The data set's own bodies are no measure: on Karate and Grappling their soles stand 24 to 70 mm too high against the masks (ours: within about 20 mm).
+- A body needs two cameras that see the person. One that the nearest camera should see and never shows is left out (`body_fit.denied_by`):
+  two far cameras can take two people for one.
+- In a frame without a fit a person is not drawn, and their pixels count as background, also where they stand in front of somebody else.
+- Skin that no input camera sees well has specks.
+- Fights on the ground are not tested. mamma's weights and the SMPL-X models must be there; the `mamma` environment has tasks that fetch them.
+- Times with four cameras on an RTX 5090: `bodies` 41 to 46 s, `people` 64 to 78 s (free Gaussians: 60 to 71 s).
+
 ### What differs from the paper
 
 | | StudioRecon | Here |
@@ -224,7 +269,7 @@ Sword); the PSNR gain is smaller than that, so it is not a claim.
 | Room, extra | | MoGe-2 depth and normals, an exposure per picture |
 | Real pictures of the room | the first frame, people masked | the median of the frames in which nobody covers a pixel |
 | Start points | Pi3 | DMap with the known cameras |
-| People | Gaussians on a fitted SMPL body, moved by its skeleton; LPIPS in the loss | free 4D Gaussians; joints only place the start |
+| People | Gaussians on a fitted SMPL body, moved by its skeleton; LPIPS in the loss | free 4D Gaussians, joints only place the start; with `--people body` as in the paper, see above |
 | Final picture | Difix on every frame, people included | ArtiFixer on the room, the people drawn over it |
 
 **Difix on the finished frames** was tested and left out. On Sword without one input camera (rig_01; room, people

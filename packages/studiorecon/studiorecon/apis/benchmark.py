@@ -18,11 +18,12 @@ from simplecv.catalog_layers import atomic_write
 from simplecv.run_record import RunRecord, read_run_record
 from torch import Tensor
 
-from studiorecon.apis.run import check_folder
+from studiorecon.apis.run import PeopleWay, check_folder, way_of
 from studiorecon.benchmark_file import Benchmark, BenchmarkScene, read_benchmark
 from studiorecon.clean_up import clean_view
 from studiorecon.clip import Scene, clip_frames, read_clip, serve_clip
 from studiorecon.contract import (
+    BODIES_LAYER,
     GENERATED_ROOM_LAYER,
     JOINTS_LAYER,
     PEOPLE_LAYER,
@@ -40,9 +41,10 @@ from studiorecon.contract import (
 )
 from studiorecon.masks import MASKS_LAYER, ClipPeople, read_people_masks
 from studiorecon.people import read_people_layer
+from studiorecon.people_on_bodies import read_meta
 from studiorecon.room import RoomConfig, make_plates, room_clip
-from studiorecon.scene import join_models
-from studiorecon.score import score_scene
+from studiorecon.score import DrawnClip, score_scene
+from studiorecon.skinned_scene import load_models
 
 PAPER: dict[str, tuple[float, float, float]] = {"sword": (20.14, 0.648, 0.206), "karate": (19.90, 0.688, 0.160), "grappling": (19.50, 0.646, 0.204)}
 """PSNR, SSIM and LPIPS of StudioRecon's full method per scene: arXiv 2607.09125, Table 1."""
@@ -93,6 +95,15 @@ def clean_up_references(folder: Path, device: torch.device) -> MultiViewClip:
     return room_clip(clip, make_plates(clip, people, RoomConfig(), device))
 
 
+def made_layers(folder: Path, segment: str, way: PeopleWay) -> tuple[str, ...]:
+    """The layers of a scene folder that went into its models, in the order of the stages; each says how long its stage took. Layers that are left
+    from people made another way do not count."""
+    people, scene = window_layer(PEOPLE_LAYER, WINDOW), window_layer(SCENE_LAYER, WINDOW)
+    others: set[str] = {BODIES_LAYER} if way == "free" else {JOINTS_LAYER, scene}
+    stages: tuple[str, ...] = (MASKS_LAYER, JOINTS_LAYER, GENERATED_ROOM_LAYER, REFINED_ROOM_LAYER, ROOM_LAYER, BODIES_LAYER, people, scene)
+    return tuple(layer for layer in stages if layer not in others and layer_file(folder, layer, segment).exists())
+
+
 def score_run(scene: BenchmarkScene, run: Path, seed: int, clean_up: bool) -> Report:
     """The report of one scene: the baselines, and ours when the run holds the room and the people.
 
@@ -103,12 +114,12 @@ def score_run(scene: BenchmarkScene, run: Path, seed: int, clean_up: bool) -> Re
     segment: str = RrdReader(scene.rrd).recordings()[0].recording_id
     check_folder(folder, segment, scene, seed)
     trained: tuple[str, str] = (ROOM_LAYER, window_layer(PEOPLE_LAYER, WINDOW))
-    models: tuple[TrainedClip, TrainedClip] | None = None
+    models: tuple[DrawnClip, DrawnClip] | None = None
     clean_room: Callable[[str, Tensor, Tensor], Tensor] | None = None
     if all(path(folder, layer, segment).exists() for layer in trained for path in (layer_file, checkpoint_file)):
         device: torch.device = torch.device("cuda")
-        room, people = (TrainedClip.load(checkpoint_file(folder, layer, segment), device) for layer in trained)
-        models = (join_models(room, people), people)
+        room: TrainedClip = TrainedClip.load(checkpoint_file(folder, ROOM_LAYER, segment), device)
+        models = load_models(room, checkpoint_file(folder, trained[1], segment), device)
         if clean_up:
             references: MultiViewClip = clean_up_references(folder, device)
             cleaned: dict[str, Tensor] = {}  # the authors' camera may be a held-out one
@@ -128,9 +139,7 @@ def score_run(scene: BenchmarkScene, run: Path, seed: int, clean_up: bool) -> Re
         report = dataclasses.replace(report, authors_camera=alone.scores)
     if models is None:
         return report
-    layers: tuple[str, ...] = tuple(
-        layer for layer in (MASKS_LAYER, JOINTS_LAYER, GENERATED_ROOM_LAYER, REFINED_ROOM_LAYER, *trained, window_layer(SCENE_LAYER, WINDOW)) if layer_file(folder, layer, segment).exists()
-    )
+    layers: tuple[str, ...] = made_layers(folder, segment, way_of(read_meta(checkpoint_file(folder, trained[1], segment))))
     with serve_clip(folder, layers) as local:
         records: dict[str, RunRecord] = {layer: read_run_record(local.dataset, segment, layer) for layer in layers}
     commits: list[str] = [records[layer].git_commit + ("-dirty" if records[layer].git_dirty_sha256 else "") for layer in trained]

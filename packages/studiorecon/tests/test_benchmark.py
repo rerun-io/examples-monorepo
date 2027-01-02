@@ -7,7 +7,8 @@ import pytest
 
 pytest.importorskip("trigs", reason="TRiGS comes from recipes/open4dgs-trigs-src (open4dgs envs)")
 
-from studiorecon.apis.benchmark import table  # noqa: E402
+from studiorecon.apis.benchmark import made_layers, table  # noqa: E402
+from studiorecon.apis.run import PeopleWay  # noqa: E402
 from studiorecon.benchmark_file import read_benchmark, read_scene  # noqa: E402
 from studiorecon.clip import Scene  # noqa: E402
 from studiorecon.contract import Report, Score  # noqa: E402
@@ -90,3 +91,18 @@ def test_the_authors_camera_has_rows_of_its_own_and_changes_no_other_row() -> No
         "| sword | full, authors' camera rig_11/cam_00 | ours | 16.00 | 0.500 | 0.250 | - | 0.000 | 16 deg | 1 | 121 |",
     ]
     assert "AlexNet" in "".join(new) and "web video" not in "".join(old)
+
+
+@pytest.mark.parametrize(
+    ("way", "made"),
+    [
+        ("free", ("people_masks", "joints", "room", "people_w000", "scene_w000")),
+        ("body", ("people_masks", "room", "bodies", "people_w000")),
+    ],
+)
+def test_the_report_counts_only_the_stages_that_made_these_people(tmp_path: Path, way: PeopleWay, made: tuple[str, ...]) -> None:
+    """The folder still has the layers of the other way."""
+    for layer in ("people_masks", "joints", "room", "bodies", "people_w000", "scene_w000"):
+        (tmp_path / layer).mkdir()
+        (tmp_path / layer / "take.rrd").touch()
+    assert made_layers(tmp_path, "take", way) == made

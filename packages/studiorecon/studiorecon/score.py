@@ -18,6 +18,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol, runtime_checkable
 
 import cv2
 import numpy as np
@@ -29,11 +30,12 @@ from jaxtyping import Bool, Float32, Float64, UInt8
 from numpy import ndarray
 from open4dgs.catalog_clip import FRAME_TIMELINE, MultiViewClip, resample_images, valid_mask
 from open4dgs.evaluate import MASK_THRESHOLD, Metrics, PairScores, cameras_up, mask_box, score_pairs
-from open4dgs.trigs_adapter import TrainedClip, camera_config
+from open4dgs.trigs_adapter import camera_config
 from posekit.multiview_people import layer
 from simplecv.catalog_layers import LocalSegment
 from torch import Tensor
 from torchvision.models.optical_flow import Raft_Large_Weights, raft_large
+from trigs.core.camera import CameraConfig
 
 from studiorecon.clip import NEAR_M, CameraFrames, Scene, check_clip, raster_clip, read_cameras, rig_focus, serve_clip, write_clip
 from studiorecon.contract import CLIP_LAYER, Method, Region, Report, Score, layer_file
@@ -43,6 +45,16 @@ FLOW_BATCH: int = 4
 """Frame pairs per call of the flow network."""
 MIN_BOX_PX: int = 32
 """A frame whose people box is narrower or lower has no people score: LPIPS cannot take a smaller picture."""
+
+
+@runtime_checkable
+class DrawnClip(Protocol):
+    """A model of the window that can be drawn: free splats (``TrainedClip``) or people on bodies, with the room or without."""
+
+    @property
+    def num_frames(self) -> int: ...
+
+    def render(self, cameras: CameraConfig, cam: int, frame: int, *, near_m: float = ...) -> tuple[Float32[Tensor, "h w 3"], Float32[Tensor, "h w 1"]]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,7 +231,7 @@ def score_scene(
     folder: Path,
     *,
     seed: int,
-    models: tuple[TrainedClip, TrainedClip] | None = None,
+    models: tuple[DrawnClip, DrawnClip] | None = None,
     clean_room: Callable[[str, Float32[Tensor, "3 3"], Float32[Tensor, "4 4"]], UInt8[Tensor, "h w 3"]] | None = None,
     only: str | None = None,
     field_of_view: tuple[float, float] = (1.0, 1.0),
