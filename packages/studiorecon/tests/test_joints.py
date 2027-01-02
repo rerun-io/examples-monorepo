@@ -108,7 +108,7 @@ def test_the_layer_gives_the_joints_of_the_people_to_reconstruct(tmp_path: Path,
     with serve_clip(tmp_path, (LAYER, JOINTS_LAYER)) as local:
         joints = read_joints(local, read_clip(local, (4, 20), step=3))
         assert read_run_record(local.dataset, SEGMENT, JOINTS_LAYER).wall_s > 0.0
-        with pytest.raises(ValueError, match="no joints"):
+        with pytest.raises(ValueError, match=r"nothing in .*people.* at the frames \[20, 21"):
             read_joints(local, dataclasses.replace(read_clip(local, (4, 20)), frame_indices=torch.arange(10, 26)))
     assert joints.people == (1,) and joints.frame_indices.tolist() == [4, 7, 10, 13, 16, 19]
     assert miss_mm(joints, scene.joints.xyz[1:, 4:20:3]).max() < 1.0
