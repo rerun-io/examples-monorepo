@@ -37,7 +37,7 @@ from studiorecon.held import HELD_ID, build_held
 from studiorecon.joints import write_joints
 from studiorecon.masks import MASKS_LAYER, read_people, write_people_masks
 from studiorecon.people import PeopleConfig, build_people, read_people_layer
-from studiorecon.people_on_bodies import SkinnedClip, SkinnedMeta, build_people_on_bodies, load_people
+from studiorecon.people_on_bodies import SkinnedMeta, build_people_on_bodies, read_meta
 from studiorecon.room import RoomConfig, ViewsConfig, build_room, refine_room
 from studiorecon.scene import build_scene
 from studiorecon.skinned import SkinnedConfig
@@ -188,23 +188,24 @@ def check_folder(folder: Path, segment: str, scene: Scene, seed: int) -> None:
         if not checkpoint.exists():
             continue
         # Also a model without its layer: the scene stage reads only the models.
-        meta: CheckpointMeta | SkinnedMeta = load_people(checkpoint, torch.device("cpu")).meta
+        meta: CheckpointMeta | SkinnedMeta = read_meta(checkpoint)
         if meta.train.seed != seed:
             raise ValueError(f"{checkpoint} was trained with seed {meta.train.seed}, not {seed}: delete the folder or use another one")
         if not _trained_on(meta, cameras):
             raise ValueError(f"{checkpoint} was trained on other cameras than {sorted(scene.cameras)} at {cameras.sizes[0]}: delete the folder or use another one")
 
 
-def check_stages(stages: tuple[StageName, ...], people: PeopleWay) -> None:
-    """Refuse a stage that somebody asked for and that this way to make the people does not have; the default, all stages, is fine.
+def check_stages(asked: tuple[StageName, ...], stages: tuple[Stage, ...], people: PeopleWay) -> None:
+    """Refuse a stage of the people that somebody asked for and that this run does not have; the default, all stages, is fine.
 
     Raises:
         ValueError: If there is one.
     """
-    others: tuple[StageName, ...] = ("bodies", "held") if people == "free" else ("joints", "scene")
-    if stages != get_args(StageName) and (lost := [stage for stage in stages if stage in others]):
+    known: set[StageName] = {"views", "refine", "room", *(stage.name for stage in stages)}  # a given room takes the place of its stages
+    if asked != get_args(StageName) and (lost := [stage for stage in asked if stage not in known]):
         why: str = "; no viewer shows splats on a body, so there is no scene to build" if "scene" in lost else ""
-        raise ValueError(f"--stages {' '.join(lost)}: no such stage with --people {people}{why}")
+        without: str = " without --held" if "held" in lost and people == "body" else ""
+        raise ValueError(f"--stages {' '.join(lost)}: no such stage with --people {people}{without}{why}")
 
 
 def check_people(folder: Path, segment: str, way: PeopleWay, held: bool = False) -> None:
@@ -216,11 +217,11 @@ def check_people(folder: Path, segment: str, way: PeopleWay, held: bool = False)
     checkpoint: Path = checkpoint_file(folder, window_layer(PEOPLE_LAYER, WINDOW), segment)
     if not checkpoint.exists():
         return
-    people: TrainedClip | SkinnedClip = load_people(checkpoint, torch.device("cpu"))
-    made: PeopleWay = "body" if isinstance(people, SkinnedClip) else "free"
+    meta: CheckpointMeta | SkinnedMeta = read_meta(checkpoint)
+    made: PeopleWay = "body" if isinstance(meta, SkinnedMeta) else "free"
     if made != way:
         raise ValueError(f"the people in {checkpoint} were made with --people {made}: delete {checkpoint.parent} to make them with --people {way}")
-    if isinstance(people, SkinnedClip) and not held and any(body.person >= HELD_ID for body in people.people.bodies):
+    if isinstance(meta, SkinnedMeta) and not held and max(meta.persons) >= HELD_ID:
         raise ValueError(f"the people in {checkpoint} were made with --held: delete {checkpoint.parent} to make them without")
 
 
@@ -257,19 +258,20 @@ def main(config: Config) -> None:
         ValueError: If the folder was made for another scene (``check_folder``), or the given room was (``check_given_room``), or a stage
             does not exist for these people (``check_stages``).
     """
-    check_stages(config.stages, config.people)
+    if config.held and config.people == "free":
+        raise ValueError("--held needs --people body: only bodies have hands")
     scene, seed = read_scene(config.benchmark, config.data, config.scene)
     folder: Path = config.output_dir / scene.name
     segment: str = RrdReader(scene.rrd).recordings()[0].recording_id
+    stages: tuple[Stage, ...] = scene_stages(
+        scene, seed, folder, segment, config.generated_room, config.room, config.refine_room, config.people, config.held
+    )
+    check_stages(config.stages, stages, config.people)
     check_folder(folder, segment, scene, seed)
     check_people(folder, segment, config.people, config.held)
-    if config.held and config.people == "free":
-        raise ValueError("--held needs --people body: only bodies have hands")
     if config.room is not None:
         check_given_room(config.room, folder, segment, scene)
-    run_stages(
-        scene_stages(scene, seed, folder, segment, config.generated_room, config.room, config.refine_room, config.people, config.held), config.stages
-    )
+    run_stages(stages, config.stages)
     if layer_file(folder, MASKS_LAYER, segment).exists():
         with serve_clip(folder, (MASKS_LAYER,)) as local:
             _, doubtful = read_people(local)

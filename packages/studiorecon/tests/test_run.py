@@ -1,5 +1,6 @@
 """The command: order, skipping, and the recording that it leaves for a person to open."""
 
+import contextlib
 import dataclasses
 import os
 import shutil
@@ -16,7 +17,7 @@ from synthetic_scene import SyntheticScene, synthetic_scene
 pytest.importorskip("trigs", reason="TRiGS comes from recipes/open4dgs-trigs-src (open4dgs envs)")
 
 from studiorecon.apis import benchmark, run  # noqa: E402
-from studiorecon.apis.run import Config, Stage, check_people, check_stages, main, run_stages, scene_stages  # noqa: E402
+from studiorecon.apis.run import Config, PeopleWay, Stage, StageName, check_people, check_stages, main, run_stages, scene_stages  # noqa: E402
 from studiorecon.body import Body  # noqa: E402
 from studiorecon.clip import Scene  # noqa: E402
 from studiorecon.contract import checkpoint_file  # noqa: E402
@@ -70,15 +71,30 @@ def test_people_on_bodies_need_the_bodies_which_make_no_room_old(tmp_path: Path)
     assert armed.index("bodies") < armed.index("held") < armed.index("people") and [name for name in armed if name != "held"] == body
 
 
-def test_a_stage_that_the_people_do_not_have_is_refused_when_asked_for() -> None:
-    every = Config.__dataclass_fields__["stages"].default
-    check_stages(every, "body")  # nobody asked for the scene
-    check_stages(("bodies", "people"), "body")
-    check_stages(("joints", "people", "scene"), "free")
-    with pytest.raises(ValueError, match="scene.*--people body.*no viewer"):
-        check_stages(("people", "scene"), "body")
-    with pytest.raises(ValueError, match="bodies.*--people free"):
-        check_stages(("bodies",), "free")
+@pytest.mark.parametrize(
+    ("asked", "way", "held", "message"),
+    [
+        (Config.__dataclass_fields__["stages"].default, "body", False, None),  # nobody asked for the scene
+        (("bodies", "people"), "body", False, None),
+        (("bodies", "held", "people"), "body", True, None),
+        (("joints", "people", "scene"), "free", False, None),
+        (("people", "scene"), "body", False, "scene.*--people body.*no viewer"),
+        (("bodies",), "free", False, "bodies.*--people free"),
+        (("held",), "body", False, "held.*without --held"),
+    ],
+)
+def test_a_stage_that_the_people_do_not_have_is_refused_when_asked_for(
+    tmp_path: Path, asked: tuple[StageName, ...], way: PeopleWay, held: bool, message: str | None
+) -> None:
+    scene = Scene("take", tmp_path / "source.rrd", ("a", "b"), (0, 8), (0, 8))
+    stages = scene_stages(scene, 0, tmp_path, SEGMENT, generated_room=True, people=way, held=held)
+    with pytest.raises(ValueError, match=message) if message else contextlib.nullcontext():
+        check_stages(asked, stages, way)
+
+
+def test_held_things_need_bodies(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="--held needs --people body"):
+        main(Config("take", tmp_path / "none.toml", tmp_path, tmp_path, held=True))
 
 
 def test_people_made_the_other_way_are_refused(tmp_path: Path) -> None:
@@ -88,7 +104,7 @@ def test_people_made_the_other_way_are_refused(tmp_path: Path) -> None:
         SkinnedClip.for_clip(SkinnedPeople(bodies, SkinnedConfig(splats=50), torch.device("cpu")), scene.clip).save(checkpoint_file(tmp_path, "people_w000", SEGMENT))
 
     check_people(tmp_path, SEGMENT, "free")  # nothing there yet
-    save(list(synthetic_bodies(scene)))
+    save(synthetic_bodies(scene))
     check_people(tmp_path, SEGMENT, "body")
     with pytest.raises(ValueError, match="--people body"):
         check_people(tmp_path, SEGMENT, "free")
