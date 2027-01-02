@@ -7,7 +7,7 @@ The calibration comes from ``simplecv.catalog_calibration.camera_models_from_sta
 ``simplecv.catalog_video.catalog_video_from_table``; both read one table this module queries once per segment.
 
 MAMMA's IOI cameras carry the Vicon lens as ``vicon_radial_2`` on the camera node (dataforge
-``mamma_layers.log_cameras``): ``[cx, cy, k1, k2, k3]`` in the camera's NATIVE pixel grid (``source_width`` x
+``static_cameras.log_cameras``): ``[cx, cy, k1, k2, k3]`` in the camera's NATIVE pixel grid (``source_width`` x
 ``source_height``), a polynomial that maps a distorted pixel ``d`` to its undistorted pinhole pixel
 ``u = c + (d - c) (1 + k1 r^2 + k2 r^4 + k3 r^6)``, ``r = |d - c|``. The logged ``Pinhole`` is the undistorted pinhole at
 the stored size. The lens is ``simplecv.sensors.camera.vicon_radial.ViconRadialLens`` (read by

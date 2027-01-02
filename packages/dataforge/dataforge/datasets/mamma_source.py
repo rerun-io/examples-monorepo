@@ -14,9 +14,10 @@ import numpy as np
 from jaxtyping import Bool, Float64
 from numpy import ndarray
 from serde import field, serde
-from simplecv.sensors.camera.vicon_radial import VICON_RADIAL_MODEL, ViconRadialLens
+from simplecv.sensors.camera.vicon_radial import VICON_RADIAL_MODEL
 
 from dataforge.records import decode_values
+from dataforge.static_cameras import StaticCamera
 
 Gender: TypeAlias = Literal["neutral", "male", "female"]
 VERTICES: int = 10475
@@ -65,39 +66,6 @@ subject templates with zero betas, exact with v1.1 (``docs/mamma.md``)."""
 
 MILLIMETRE_THRESHOLD: float = 200.0
 """An extrinsic translation larger than this many units is in millimetres: no MAMMA camera stands 200 m away."""
-
-
-@serde
-@dataclass(frozen=True, slots=True)
-class MammaCamera:
-    """One camera of one sequence, in the release's native pixel grid."""
-
-    name: str
-    """``IOI_XX`` or an iPhone's ``A001``."""
-    K: Float64[ndarray, "3 3"]
-    """Intrinsics, native pixels."""
-    cam_T_world: Float64[ndarray, "4 4"]
-    """World to camera (OpenCV axes), metres."""
-    width: int
-    """Native image width, pixels."""
-    height: int
-    """Native image height, pixels (portrait cameras ship upright)."""
-    lens: ViconRadialLens | None
-    """The Vicon radial lens (``native_wh`` is ``(width, height)``); None for the iPhones, which ship none."""
-
-    @property
-    def world_T_cam(self) -> Float64[ndarray, "4 4"]:
-        return np.linalg.inv(self.cam_T_world)
-
-    def project_cam(self, points_cam: Float64[ndarray, "n 3"]) -> Float64[ndarray, "n 2"]:
-        """Camera-frame points to native image pixels through the pinhole and lens; points behind the camera are NaN."""
-        depth: Float64[ndarray, "n 1"] = points_cam[:, 2:]
-        pinhole: Float64[ndarray, "n 2"] = (points_cam @ self.K.T)[:, :2] / np.where(depth > 0, depth, np.nan)
-        return pinhole if self.lens is None else self.lens.distort(pinhole)
-
-    def project(self, points: Float64[ndarray, "n 3"]) -> Float64[ndarray, "n 2"]:
-        """World points to native image pixels through the pinhole and the lens; points behind the camera are NaN."""
-        return self.project_cam(points @ self.cam_T_world[:3, :3].T + self.cam_T_world[:3, 3])
 
 
 @serde
@@ -247,7 +215,7 @@ def read_pred_labels(global_path: Path, pred_paths: list[Path]) -> SequenceLabel
     return decode_values(SequenceLabels, {**values, "people": people}, source=global_path)
 
 
-def read_camera(path: Path) -> MammaCamera:
+def read_camera(path: Path) -> StaticCamera:
     """Decode one calibration NPZ; per-frame arrays (``is_body_in_img``, ``visibility``, image paths) are not read."""
     with np.load(path, allow_pickle=False) as npz:
         cam_T_world: Float64[ndarray, "..."] = npz["cam_ext"].astype(np.float64)
@@ -262,7 +230,7 @@ def read_camera(path: Path) -> MammaCamera:
             "height": int(npz["cam_img_h"]),
             "lens": None if lens is None else {"centre": lens[:2], "radial": lens[2:], "native_wh": (int(npz["cam_img_w"]), int(npz["cam_img_h"]))},
         }
-    return decode_values(MammaCamera, values, source=path)
+    return decode_values(StaticCamera, values, source=path)
 
 
 def expected_people(collection: str, relative: str) -> int:

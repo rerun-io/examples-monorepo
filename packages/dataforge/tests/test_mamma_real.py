@@ -16,7 +16,8 @@ from dataforge import paths, schema
 from dataforge.datasets.mamma import MammaConfig, MammaDataset
 from dataforge.datasets.mamma_body import BODY_FILES, PosedPerson, SmplxBody
 from dataforge.datasets.mamma_layers import PREDICTIONS
-from dataforge.datasets.mamma_source import Family, MammaCamera, SequenceLabels, read_camera, read_eval_labels
+from dataforge.datasets.mamma_source import Family, SequenceLabels, read_camera, read_eval_labels
+from dataforge.static_cameras import StaticCamera
 from dataforge.video_encoding import MAX_STORED_PIXELS
 
 pytestmark = pytest.mark.golden
@@ -65,7 +66,7 @@ def test_a_preview_of_each_family_converts(sample: str, tmp_path: Path, nvenc_ff
     capture = recording_properties(base, "capture")
     assert (capture["num_frames"], capture["source_num_frames"], capture["num_cameras"]) == (PREVIEW, labels.frames, len(sequence.cameras))
     for rig, name in enumerate(sequence.cameras, start=1):
-        camera: MammaCamera = read_camera(sequence.calibration(name))
+        camera: StaticCamera = read_camera(sequence.calibration(name))
         samples = column_rows(base, f"{schema.video_path(rig, 0)}:VideoStream:sample")
         assert samples[schema.TIMELINE].cast("int64").to_pylist() == [round(frame * 10**9 / labels.fps) for frame in range(PREVIEW)]  # nearest ns
         values = static_values(base, schema.cam_path(rig, 0))
@@ -102,11 +103,11 @@ def test_the_vicon_lens_fits_the_eval_masks_better_than_a_pinhole() -> None:
     posed: list[PosedPerson] = [body.pose(person, frames) for person in labels.people]
     assert body.faces is not None
     candidates: list[tuple[float, str, int, int]] = []  # (mean lens shift in pixels, camera, frame row, person)
-    cameras: dict[str, tuple[MammaCamera, MammaCamera]] = {}
+    cameras: dict[str, tuple[StaticCamera, StaticCamera]] = {}
     for path in sorted((directory / "gt").glob("IOI_*.npz")):
-        camera: MammaCamera = read_camera(path)
+        camera: StaticCamera = read_camera(path)
         assert camera.lens is not None
-        pinhole_camera: MammaCamera = replace(camera, lens=None)
+        pinhole_camera: StaticCamera = replace(camera, lens=None)
         cameras[camera.name] = (camera, pinhole_camera)
         for row in range(len(frames)):
             boxes: list[tuple[np.ndarray, np.ndarray]] = []

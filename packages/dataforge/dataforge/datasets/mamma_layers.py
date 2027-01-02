@@ -16,17 +16,14 @@ import pyarrow as pa
 import rerun as rr
 from jaxtyping import Bool, Float32, Float64, Int64, UInt8
 from numpy import ndarray
-from simplecv.camera_parameters import Extrinsics, Intrinsics, PinholeParameters
-from simplecv.sensors.camera.vicon_radial import VICON_RADIAL_MODEL
 
 from dataforge import hands, meshes, paths, projections, schema, writing
-from dataforge.clocks import frame_times
+from dataforge.clocks import Clock
 from dataforge.datasets.mamma_body import MODEL_FILES, PosedPerson
 from dataforge.datasets.mamma_source import (
     MARKER_FILES,
     VERTICES,
     CameraSight,
-    MammaCamera,
     MammaSequence,
     Method,
     PersonFit,
@@ -36,17 +33,14 @@ from dataforge.datasets.mamma_source import (
 from dataforge.identity import SequenceIdentity
 from dataforge.logging_toolkit import (
     annotation_context,
-    frame_index_column,
     layout_frustum_m,
-    log_camera_node,
-    log_camera_source,
-    log_rig_node,
     log_video_stream,
-    time_column,
 )
+from dataforge.markers import log_markers
 from dataforge.masks import MASK_OPACITY, palette_png
+from dataforge.static_cameras import StaticCamera, log_cameras, stored_projection, stored_size
 from dataforge.timing import SequenceTimer
-from dataforge.video_encoding import AV1_CQ, AV1_GOP, MAX_STORED_PIXELS, halvings, mp4_frame_count, parallel_clips, transcode_mp4, work_dir
+from dataforge.video_encoding import AV1_CQ, AV1_GOP, MAX_STORED_PIXELS, mp4_frame_count, parallel_clips, transcode_mp4, work_dir
 
 SOURCE_TAGS: dict[Method, str] = {
     "mosh_v_template": "mosh_gt",
@@ -81,114 +75,21 @@ HIDDEN_COLOUR: tuple[int, int, int] = (25, 25, 25)
 LANDMARKS_SOURCE: str = "MammaNet's 512 surface landmarks (farthest-point samples of SMPL-X, MAMMA paper Fig. 3)"
 
 
-def stored_size(width: int, height: int) -> tuple[int, int]:
-    """The size a camera's video is stored at: halved until it has at most ``MAX_STORED_PIXELS``."""
-    count: int = halvings(width, height)
-    return width >> count, height >> count
-
-
-def pinhole(camera: MammaCamera, width: int, height: int) -> PinholeParameters:
-    """The camera's pinhole (K and pose) at its stored size; the Vicon lens is not part of a Rerun pinhole."""
-    scale: float = width / camera.width
-    world_T_cam: Float64[ndarray, "4 4"] = camera.world_T_cam
-    return PinholeParameters(
-        name=camera.name,
-        extrinsics=Extrinsics(world_R_cam=world_T_cam[:3, :3], world_t_cam=world_T_cam[:3, 3]),
-        intrinsics=Intrinsics.from_focal_principal_point(
-            camera_conventions="RDF",
-            fl_x=float(camera.K[0, 0]) * scale,
-            fl_y=float(camera.K[1, 1]) * scale,
-            cx=float(camera.K[0, 2]) * scale,
-            cy=float(camera.K[1, 2]) * scale,
-            width=width,
-            height=height,
-        ),
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class Clock:
-    """The frames a conversion writes and their times."""
-
-    frames: Int64[ndarray, "t"]
-    """Release frame indices, from 0."""
-    times_ns: Int64[ndarray, "t"]
-    """``frames`` / fps, nanoseconds."""
-
-    @classmethod
-    def of(cls, labels: SequenceLabels, frame_limit: int | None) -> "Clock":
-        frames: Int64[ndarray, "t"] = np.arange(min(labels.frames, frame_limit or labels.frames), dtype=np.int64)
-        return cls(frames, frame_times(frames, labels.fps))
-
-    @property
-    def rows(self) -> Int64[ndarray, "t"]:
-        """Row of each frame in the labels' arrays (MPI: the frame itself; MammaSyn: its place among the source frames)."""
-        return np.arange(len(self.frames), dtype=np.int64)
-
-    @property
-    def indexes(self) -> list[rr.TimeColumn]:
-        """Both recording clocks at every frame."""
-        return [time_column(self.times_ns), frame_index_column(self.frames)]
-
-
-def log_cameras(recording: rr.RecordingStream, cameras: list[MammaCamera], frustum_m: float) -> tuple[list[str], list[tuple[int, int] | None]]:
-    """One rig per camera (pinhole at the stored size, the Vicon lens as data where there is one); returns each camera's
-    resolution summary and its rescale (None when stored native)."""
-    resolutions: list[str] = []
-    rescales: list[tuple[int, int] | None] = []
-    for rig, camera in enumerate(cameras, start=1):
-        size: tuple[int, int] = stored_size(camera.width, camera.height)
-        rescale: tuple[int, int] | None = None if size == (camera.width, camera.height) else size
-        rescales.append(rescale)
-        log_rig_node(recording, rig, reference=None, num_cameras=1, name=camera.name, kind="exo")
-        log_camera_node(
-            recording,
-            rig,
-            0,
-            pinhole(camera, *size),
-            name=camera.name,
-            kind="rgb",
-            image_plane_distance=frustum_m,
-            camera_model="pinhole" if camera.lens is None else VICON_RADIAL_MODEL,
-        )
-        if camera.lens is not None:  # native pixels: u = c + d (1 + k1 r^2 + k2 r^4 + k3 r^6); simplecv.catalog_calibration.read_lens reads it
-            rr.log(
-                schema.cam_path(rig, 0),
-                rr.AnyValues().with_component_from_data(VICON_RADIAL_MODEL, np.concatenate([camera.lens.centre, camera.lens.radial])),
-                static=True,
-                recording=recording,
-            )
-        resolutions.append(
-            log_camera_source(
-                recording,
-                rig,
-                0,
-                name=camera.name,
-                source_width=camera.width,
-                source_height=camera.height,
-                stored_width=None if rescale is None else rescale[0],
-                stored_height=None if rescale is None else rescale[1],
-                video_codec="av1",
-                cq=AV1_CQ,
-                gop=AV1_GOP,
-            )
-        )
-    return resolutions, rescales
-
-
 def write_base(
     recording: rr.RecordingStream,
     identity: SequenceIdentity,
     sequence: MammaSequence,
     labels: SequenceLabels,
-    cameras: list[MammaCamera],
+    cameras: list[StaticCamera],
     clock: Clock,
     timer: SequenceTimer,
 ) -> None:
     """Cameras (pinhole at the stored size, Vicon lens as data) and every camera's video, re-encoded to AV1 4:2:0."""
     rr.log("/", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True, recording=recording)
     rr.log("/", annotation_context(), static=True, recording=recording)
-    resolutions, rescales = log_cameras(recording, cameras, layout_frustum_m(np.array([camera.world_T_cam[:2, 3] for camera in cameras])))
+    resolutions, rescales = log_cameras(
+        recording, cameras, layout_frustum_m(np.array([camera.world_T_cam[:2, 3] for camera in cameras])), first_rig=1
+    )
     with timer.stage("probe"):
         for camera in cameras:  # -frames:v would silently cut a longer video
             count: int = mp4_frame_count(sequence.video(camera.name))
@@ -197,7 +98,7 @@ def write_base(
     with work_dir("mamma-") as work:
         clips: list[Path] = [work / f"rig_{rig:02d}.mp4" for rig in range(1, len(cameras) + 1)]
 
-        def encode(camera: MammaCamera, clip: Path, rescale: tuple[int, int] | None) -> None:
+        def encode(camera: StaticCamera, clip: Path, rescale: tuple[int, int] | None) -> None:
             transcode_mp4(
                 sequence.video(camera.name),
                 clip,
@@ -309,15 +210,9 @@ def write_body_mesh(recording: rr.RecordingStream, posed: list[PosedPerson], clo
         )
 
 
-def _mamma_stored_lens(camera: MammaCamera) -> projections.Lens:
-    """Camera-frame pinhole + optional Vicon radial lens scaled to stored pixels (no image-bounds clip)."""
-    scale: float = stored_size(camera.width, camera.height)[0] / camera.width
-    return projections.CallableLens(lambda points_cam: camera.project_cam(points_cam) * scale, size=None)
-
-
 def write_projections(
     recording: rr.RecordingStream,
-    cameras: list[MammaCamera],
+    cameras: list[StaticCamera],
     posed: list[PosedPerson],
     clock: Clock,
     *,
@@ -328,16 +223,7 @@ def write_projections(
     """Every person's COCO-133 keypoints through every camera's lens (Vicon radial, or pinhole), in stored pixels (under ``pred``,
     see PREDICTIONS)."""
     hands.log_projections_property(recording, camera_model=camera_model, calibration_source=calibration_source)
-    proj_cameras: list[tuple[int, projections.ProjectionCamera]] = [
-        (
-            rig,
-            projections.ProjectionCamera(
-                pose=projections.StaticPose(cam_T_world=camera.cam_T_world),
-                lens=_mamma_stored_lens(camera),
-            ),
-        )
-        for rig, camera in enumerate(cameras, start=1)
-    ]
+    proj_cameras: list[tuple[int, projections.ProjectionCamera]] = [(rig, stored_projection(camera)) for rig, camera in enumerate(cameras, start=1)]
     for pose in posed:
         projections.write_projections_layer(
             recording,
@@ -378,7 +264,7 @@ def log_person_masks(
     rr.send_columns(path, indexes=indexes, columns=rr.EncodedImage.columns(blob=blobs), recording=recording)
 
 
-def write_masks(recording: rr.RecordingStream, sequence: MammaSequence, cameras: list[MammaCamera], people: int, clock: Clock) -> None:
+def write_masks(recording: rr.RecordingStream, sequence: MammaSequence, cameras: list[StaticCamera], people: int, clock: Clock) -> None:
     """Every camera's shipped per-person masks (``mask_<frame>_<person>.png``, person from 1), one palette PNG per person and frame."""
     recording.send_property(
         paths.MASKS_LAYER,
@@ -411,39 +297,22 @@ def write_markers(recording: rr.RecordingStream, sequence: MammaSequence, clock:
     """The held-out Vicon markers and the MoSh++ baseline's markers (eval Extra), labelled, world metres."""
     names, vicon, baseline = MARKER_FILES
     labels: list[str] = [str(label) for label in np.load(sequence.markers_dir / names, allow_pickle=False)]
-    indexes: list[rr.TimeColumn] = clock.indexes
     for kind, name in (("vicon", vicon), ("mosh_baseline", baseline)):
         positions: Float32[ndarray, "f m 3"] = np.load(sequence.markers_dir / name, allow_pickle=False)
         if positions.shape[1:] != (len(labels), 3) or len(positions) < len(clock.frames):
             raise ValueError(f"{sequence.markers_dir / name}: shape {positions.shape} for {len(labels)} labels and {len(clock.frames)} frames")
-        path: str = schema.markers_path(kind)
-        rr.log(
-            path,
-            rr.Points3D.from_fields(labels=labels, colors=MARKER_COLOURS[kind], radii=0.008, show_labels=False),
-            static=True,
-            recording=recording,
-        )
-        rr.send_columns(
-            path,
-            indexes=indexes,
-            columns=rr.Points3D.columns(positions=positions[clock.frames].reshape(-1, 3)).partition([len(labels)] * len(clock.frames)),
-            recording=recording,
-        )
+        log_markers(recording, schema.markers_path(kind), labels, positions[clock.frames], colour=MARKER_COLOURS[kind], indexes=clock.indexes)
 
 
-def stored_pixels(camera: MammaCamera, points: Float32[ndarray, "t n 3"]) -> Float32[ndarray, "t n 2"]:
+def stored_pixels(camera: StaticCamera, points: Float32[ndarray, "t n 3"]) -> Float32[ndarray, "t n 2"]:
     """World points through a camera's full lens model, in stored-image pixels; NaN where a point is NaN or behind the camera."""
-    proj_camera: projections.ProjectionCamera = projections.ProjectionCamera(
-        pose=projections.StaticPose(cam_T_world=camera.cam_T_world),
-        lens=_mamma_stored_lens(camera),
-    )
-    return projections.project_points(proj_camera, points)
+    return projections.project_points(stored_projection(camera), points)
 
 
 def write_eval_visibility(
     recording: rr.RecordingStream,
     sequence: MammaSequence,
-    cameras: list[MammaCamera],
+    cameras: list[StaticCamera],
     labels: SequenceLabels,
     posed: list[PosedPerson],
     landmark_ids: Int64[ndarray, "l"],

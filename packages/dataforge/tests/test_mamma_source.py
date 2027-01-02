@@ -9,8 +9,8 @@ from conftest import read_back
 from simplecv.catalog_calibration import read_lens
 
 from dataforge import schema
-from dataforge.datasets.mamma_layers import log_cameras
-from dataforge.datasets.mamma_source import MammaCamera, SequenceLabels, discover_sequences, read_camera, read_eval_labels, read_pred_labels
+from dataforge.datasets.mamma_source import SequenceLabels, discover_sequences, read_camera, read_eval_labels, read_pred_labels
+from dataforge.static_cameras import StaticCamera, log_cameras
 
 K: list[list[float]] = [[1000.0, 0.0, 100.0], [0.0, 1000.0, 50.0], [0.0, 0.0, 1.0]]
 
@@ -35,7 +35,7 @@ def write_camera(path: Path, *, translation: tuple[float, float, float] = (0.0, 
 
 
 def test_read_camera_keeps_the_release_calibration(tmp_path: Path) -> None:
-    camera: MammaCamera = read_camera(write_camera(tmp_path / "IOI_03.npz", translation=(0.5, -0.25, 3.0)))
+    camera: StaticCamera = read_camera(write_camera(tmp_path / "IOI_03.npz", translation=(0.5, -0.25, 3.0)))
     assert camera.name == "IOI_03"
     assert (camera.width, camera.height) == (2056, 1504)
     np.testing.assert_array_equal(camera.K, np.array(K))
@@ -45,7 +45,7 @@ def test_read_camera_keeps_the_release_calibration(tmp_path: Path) -> None:
 
 
 def test_read_camera_converts_millimetre_extrinsics(tmp_path: Path) -> None:
-    camera: MammaCamera = read_camera(write_camera(tmp_path / "IOI_03.npz", translation=(1500.0, -250.0, 3000.0)))
+    camera: StaticCamera = read_camera(write_camera(tmp_path / "IOI_03.npz", translation=(1500.0, -250.0, 3000.0)))
     np.testing.assert_allclose(camera.cam_T_world[:3, 3], [1.5, -0.25, 3.0])
 
 
@@ -61,7 +61,7 @@ def test_a_malformed_camera_names_its_file(tmp_path: Path) -> None:
 
 def test_the_vicon_lens_maps_distorted_to_undistorted_pixels(tmp_path: Path) -> None:
     # Centre (100, 50), k1 = 1e-4: the distorted pixel (110, 50) is 10 px out, r^2 = 100, so it scales by 1.01 to (110.1, 50).
-    camera: MammaCamera = read_camera(write_camera(tmp_path / "IOI_03.npz"))
+    camera: StaticCamera = read_camera(write_camera(tmp_path / "IOI_03.npz"))
     assert camera.lens is not None
     np.testing.assert_allclose(camera.lens.undistort(np.array([[110.0, 50.0]])), [[110.1, 50.0]])
     np.testing.assert_allclose(camera.lens.distort(np.array([[110.1, 50.0]])), [[110.0, 50.0]], atol=1e-9)
@@ -69,7 +69,7 @@ def test_the_vicon_lens_maps_distorted_to_undistorted_pixels(tmp_path: Path) -> 
 
 def test_a_point_behind_the_camera_leaves_the_rest_of_the_batch_projected(tmp_path: Path) -> None:
     # A whole sequence of keypoints goes through one call: one invalid point must not stop the others' iterations.
-    camera: MammaCamera = read_camera(write_camera(tmp_path / "IOI_03.npz"))
+    camera: StaticCamera = read_camera(write_camera(tmp_path / "IOI_03.npz"))
     edge: np.ndarray = np.array([[0.04, 0.03, 1.0]])
     alone: np.ndarray = camera.project(edge)
     together: np.ndarray = camera.project(np.concatenate([edge, [[0.0, 0.0, -1.0]]]))
@@ -80,7 +80,7 @@ def test_a_point_behind_the_camera_leaves_the_rest_of_the_batch_projected(tmp_pa
 
 def test_project_applies_the_pinhole_then_the_lens(tmp_path: Path) -> None:
     # The camera sits at the world origin: (0.0101, 0, 1) m lands on the undistorted pixel (110.1, 50), which the lens moves to (110, 50).
-    camera: MammaCamera = read_camera(write_camera(tmp_path / "IOI_03.npz"))
+    camera: StaticCamera = read_camera(write_camera(tmp_path / "IOI_03.npz"))
     np.testing.assert_allclose(camera.project(np.array([[0.0101, 0.0, 1.0]])), [[110.0, 50.0]], atol=1e-9)
     assert np.isnan(camera.project(np.array([[0.0, 0.0, -1.0]]))).all()  # behind the camera
 
@@ -201,12 +201,12 @@ def test_a_markerless_sequence_missing_a_person_is_skipped(tmp_path: Path) -> No
 
 def test_the_logged_lens_reads_back_through_simplecv(tmp_path: Path) -> None:
     """``log_cameras`` writes the lens as AnyValues cells; ``simplecv.catalog_calibration.read_lens`` reads the same lens."""
-    lensed: MammaCamera = read_camera(write_camera(tmp_path / "IOI_03.npz"))
-    plain: MammaCamera = read_camera(write_camera(tmp_path / "A001.npz", lens=False))
+    lensed: StaticCamera = read_camera(write_camera(tmp_path / "IOI_03.npz"))
+    plain: StaticCamera = read_camera(write_camera(tmp_path / "A001.npz", lens=False))
     path: Path = tmp_path / "base.rrd"
     with rr.RecordingStream("mamma-lens", recording_id="lens") as recording:
         recording.save(path)
-        log_cameras(recording, [lensed, plain], frustum_m=0.1)
+        log_cameras(recording, [lensed, plain], frustum_m=0.1, first_rig=1)
     table = read_back(path).reader(index=None).to_arrow_table()
     lens = read_lens(table, schema.cam_path(1, 0))
     assert lens is not None and lensed.lens is not None

@@ -11,11 +11,11 @@ import numpy as np
 import pytest
 import rerun as rr
 
+from dataforge.clocks import Clock
 from dataforge.datasets import mamma_syn_source
 from dataforge.datasets.mamma import MammaConfig
 from dataforge.datasets.mamma_body import PosedPerson
-from dataforge.datasets.mamma_layers import Clock
-from dataforge.datasets.mamma_source import VERTICES, MammaCamera, PersonFit
+from dataforge.datasets.mamma_source import VERTICES, PersonFit
 from dataforge.datasets.mamma_syn import MammaSynDataset, check_joints, write_contacts
 from dataforge.datasets.mamma_syn_source import (
     BEDLAM_DATASET,
@@ -40,6 +40,7 @@ from dataforge.datasets.mamma_syn_source import (
     sequence_samples,
     stage_shards,
 )
+from dataforge.static_cameras import StaticCamera
 
 RENDER_PREFIX: str = "/tmp/bedlam_lab_20251031_191434/interhand_2-6_NC_200_00/png/be_NB-NZj2zRkeQ_seq_000002"
 BEDLAM_PREFIX: str = "/ps/project/bedlam/public/b0_all/20221010_3-10_500_batch01hand_zoom_suburb_d/png"
@@ -221,7 +222,7 @@ def test_render_views_assemble_each_person_over_the_sequence_frames() -> None:
     np.testing.assert_array_equal(first.betas, np.arange(16))
     assert (first.subject, first.gender, first.model, first.flat_hand_mean) == ("person_00", "neutral", "locked_head_neutral", True)
     assert np.isnan(labels.joints3d[1][1]).all() and (labels.joints3d[1][2] == 1.7).all()
-    cameras: list[MammaCamera] = labels.cameras
+    cameras: list[StaticCamera] = labels.cameras
     assert [(camera.name, camera.width, camera.height) for camera in cameras] == [("IOI_01", 2056, 1504), ("IOI_02", 1504, 2056)]
     np.testing.assert_array_equal(cameras[1].cam_T_world, moved)
     assert cameras[0].lens is None
