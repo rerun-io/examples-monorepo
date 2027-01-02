@@ -38,8 +38,6 @@ class SkinnedMeta:
     """What a checkpoint of skinned people says of its making; the same names as ``CheckpointMeta`` where a scene folder is checked."""
 
     train: SkinnedConfig
-    persons: tuple[int, ...]
-    """Who is in the model; what a person holds counts as one more, ``HELD_ID`` + the holder."""
     num_frames: int
     world_T_cam: Float32[ndarray, "c 4 4"]
     """The training cameras, in the clip's order."""
@@ -66,7 +64,7 @@ class SkinnedClip:
         """The people who were trained on ``clip``."""
         raster: MultiViewClip = raster_clip(clip)
         meta = SkinnedMeta(
-            train=people.config, persons=tuple(body.person for body in people.bodies), num_frames=people.frames, sizes=tuple(clip.sizes),
+            train=people.config, num_frames=people.frames, sizes=tuple(clip.sizes),
             world_T_cam=clip.world_T_cam.float().cpu().numpy(), K=raster.K.float().cpu().numpy(),
         )  # fmt: skip
         return cls(people, meta, train_seconds)
@@ -119,13 +117,17 @@ def load_people(path: Path, device: torch.device) -> TrainedClip | SkinnedClip:
     return SkinnedClip(people.requires_grad_(False), meta)
 
 
-def shown_masks(people: ClipPeople, who: tuple[int, ...], held: tuple[UInt8[Tensor, "frames h w"], ...] | None) -> list[Bool[Tensor, "frames h w"]]:
-    """Per camera the pixels of some people, and of what they hold when there are id images of it (``held.read_held``)."""
-    masks: list[Bool[Tensor, "frames h w"]] = [people.mask(camera, who) for camera in range(len(people.ids))]
-    if held is None:
-        return masks
-    ids: UInt8[Tensor, " people"] = torch.tensor([person + 1 for person in who], dtype=torch.uint8)
-    return [mask | torch.isin(things, ids) for mask, things in zip(masks, held, strict=True)]
+def shown_masks(people: ClipPeople, bodies: list[Body], held: tuple[UInt8[Tensor, "frames h w"], ...] | None) -> list[Bool[Tensor, "frames h w"]]:
+    """Per camera the pixels of every body in the frames in which it is there: people's from their masks, held things' from the id images of
+    ``held.read_held``. In the other frames the model draws nothing of them, so nothing may ask for them."""
+    masks: list[Bool[Tensor, "frames h w"]] = []
+    for camera, ids in enumerate(people.ids):
+        shown: Bool[Tensor, "frames h w"] = torch.zeros(ids.shape, dtype=torch.bool)
+        for body in bodies:
+            pixels: UInt8[Tensor, "frames h w"] = held[camera] if held is not None and body.person >= HELD_ID else ids
+            shown |= (pixels == body.person % HELD_ID + 1) & body.present[:, None, None]
+        masks.append(shown)
+    return masks
 
 
 def train_on_bodies(
@@ -158,30 +160,30 @@ def train_on_bodies(
 
 
 def build_people_on_bodies(
-    folder: Path, segment: str, window: int, frames: tuple[int, int], config: SkinnedConfig, seed: int, held: bool = False
+    folder: Path, segment: str, window: int, frames: tuple[int, int], config: SkinnedConfig, seed: int
 ) -> None:
-    """Reconstruct the people of one window of a scene folder on their fitted bodies, with what they hold when ``held`` (it needs that layer).
+    """Reconstruct the people of one window of a scene folder on their fitted bodies, with what they hold when ``config.held`` (it needs that layer).
 
     Raises:
         ValueError: If nobody in the window has a body.
     """
     config = dataclasses.replace(config, seed=seed)
     run: RunStart = start_run(config, source=Path(__file__))
-    with serve_clip(folder, (MASKS_LAYER, BODIES_LAYER, *((HELD_LAYER,) if held else ()))) as local:
+    with serve_clip(folder, (MASKS_LAYER, BODIES_LAYER, *((HELD_LAYER,) if config.held else ()))) as local:
         clip: MultiViewClip = read_clip(local, frames)
         people: ClipPeople = read_people_masks(local, clip)
         bodies: list[Body] = [body for body in read_bodies(local, clip) if body.person in people.people and body.present.any()]
-        rods, held_ids = read_held(local, clip) if held else ((), None)
+        rods, held_ids = read_held(local, clip) if config.held else ((), None)
     left_out: dict[int, str] = {person: "no body was fitted" for person in people.people if person not in {body.person for body in bodies}}
     left_out |= {body.person: f"the body stands before {name}, which never shows them" for body in bodies if (name := denied_by(body, clip, people))}
     bodies = [body for body in bodies if body.person not in left_out]
     if not bodies:
         raise ValueError(f"{segment}: nobody has a body in the frames {frames}")
-    who: tuple[int, ...] = tuple(body.person for body in bodies)
-    things: list[Body] = [rod_body(rod, bodies[0].parents) for rod in rods if rod.person in who]
+    holders: set[int] = {body.person for body in bodies}
+    bodies += [rod_body(rod, bodies[0].parents) for rod in rods if rod.person in holders]
     priors: ClipPriors = compute_clip_priors(clip, clip.camera_names, MoGeV2TorchPredictor())
     free_gpu()
-    trained: SkinnedClip = train_on_bodies(clip, shown_masks(people, who, held_ids), [*bodies, *things], priors, config, torch.device("cuda"))
+    trained: SkinnedClip = train_on_bodies(clip, shown_masks(people, bodies, held_ids), bodies, priors, config, torch.device("cuda"))
     write_skinned_people(folder, segment, window, frames, trained, left_out, run)
 
 
@@ -190,11 +192,12 @@ def write_skinned_people(
 ) -> None:
     """Write the checkpoint, then the layer: who is in the model, who is not and why, and the run record."""
     layer: str = window_layer(PEOPLE_LAYER, window)
+    persons: list[int] = [body.person for body in trained.people.bodies]
     trained.save(checkpoint_file(folder, layer, segment))
     values = AnyValues(
         frames=list(frames),
-        people=np.array([person for person in trained.meta.persons if person < HELD_ID], dtype=np.int64),
-        holders=np.array([person - HELD_ID for person in trained.meta.persons if person >= HELD_ID], dtype=np.int64),
+        people=np.array([person for person in persons if person < HELD_ID], dtype=np.int64),
+        holders=np.array([person - HELD_ID for person in persons if person >= HELD_ID], dtype=np.int64),
         left_out=np.array(list(left_out), dtype=np.int64),
         left_out_why=list(left_out.values()),
         rows=len(trained.people.places),

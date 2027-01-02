@@ -18,7 +18,6 @@ pytest.importorskip("trigs", reason="TRiGS comes from recipes/open4dgs-trigs-src
 
 from studiorecon.apis import benchmark, run  # noqa: E402
 from studiorecon.apis.run import Config, PeopleWay, Stage, StageName, check_people, check_stages, main, run_stages, scene_stages  # noqa: E402
-from studiorecon.body import Body  # noqa: E402
 from studiorecon.clip import Scene  # noqa: E402
 from studiorecon.contract import checkpoint_file  # noqa: E402
 from studiorecon.people_on_bodies import SkinnedClip  # noqa: E402
@@ -100,19 +99,21 @@ def test_held_things_need_bodies(tmp_path: Path) -> None:
 def test_people_made_the_other_way_are_refused(tmp_path: Path) -> None:
     scene = synthetic_scene(frames=4)
 
-    def save(bodies: list[Body]) -> None:
-        SkinnedClip.for_clip(SkinnedPeople(bodies, SkinnedConfig(splats=50), torch.device("cpu")), scene.clip).save(checkpoint_file(tmp_path, "people_w000", SEGMENT))
+    def save(held: bool) -> None:
+        people = SkinnedPeople(synthetic_bodies(scene), SkinnedConfig(splats=50, held=held), torch.device("cpu"))
+        SkinnedClip.for_clip(people, scene.clip).save(checkpoint_file(tmp_path, "people_w000", SEGMENT))
 
-    check_people(tmp_path, SEGMENT, "free")  # nothing there yet
-    save(synthetic_bodies(scene))
-    check_people(tmp_path, SEGMENT, "body")
+    check_people(tmp_path, SEGMENT, "free", held=False)  # nothing there yet
+    save(held=False)
+    check_people(tmp_path, SEGMENT, "body", held=False)
     with pytest.raises(ValueError, match="--people body"):
-        check_people(tmp_path, SEGMENT, "free")
-    first, second = synthetic_bodies(scene)
-    save([first, dataclasses.replace(second, person=100)])
+        check_people(tmp_path, SEGMENT, "free", held=False)
+    with pytest.raises(ValueError, match="without --held"):
+        check_people(tmp_path, SEGMENT, "body", held=True)
+    save(held=True)  # asked for, and nobody holds anything
     check_people(tmp_path, SEGMENT, "body", held=True)
-    with pytest.raises(ValueError, match="--held"):
-        check_people(tmp_path, SEGMENT, "body")
+    with pytest.raises(ValueError, match="with --held"):
+        check_people(tmp_path, SEGMENT, "body", held=False)
 
 
 def test_a_stage_that_fails_stops_the_run(tmp_path: Path) -> None:

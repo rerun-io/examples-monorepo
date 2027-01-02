@@ -29,7 +29,7 @@ from studiorecon.clip import raster_clip  # noqa: E402
 from studiorecon.contract import checkpoint_file, layer_file  # noqa: E402
 from studiorecon.held import Rod, write_held  # noqa: E402
 from studiorecon.people import read_people_layer  # noqa: E402
-from studiorecon.people_on_bodies import SkinnedClip, load_people, read_meta, shown_masks, train_on_bodies, write_skinned_people  # noqa: E402
+from studiorecon.people_on_bodies import SkinnedClip, load_people, shown_masks, train_on_bodies, write_skinned_people  # noqa: E402
 from studiorecon.skinned import SkinnedConfig, SkinnedPeople  # noqa: E402
 
 CPU = torch.device("cpu")
@@ -40,14 +40,34 @@ def untrained(scene) -> SkinnedClip:
     return SkinnedClip.for_clip(SkinnedPeople(synthetic_bodies(scene), SMALL, CPU), scene.clip)
 
 
-def test_what_a_person_holds_is_shown_when_the_person_is_in_the_model() -> None:
+def test_what_a_person_holds_is_shown_when_it_is_in_the_model() -> None:
     scene = synthetic_scene(frames=4)
     held = tuple(torch.zeros_like(image) for image in scene.people.ids)
     for image in held:
         image[:, :5, :5], image[:, 5:9, :5] = 1, 2  # held by person 0, and by person 1
-    shown = shown_masks(scene.people, (1,), held)[0]
+    person = synthetic_bodies(scene)[1]
+    shown = shown_masks(scene.people, [person, dataclasses.replace(person, person=101)], held)[0]
     np.testing.assert_array_equal(shown[:, 9:], scene.people.mask(0, (1,))[:, 9:])
     assert shown[:, 5:9, :5].all() and not shown[:, :5, :5].any()
+
+
+def test_a_frame_without_a_fit_asks_the_others_for_nothing() -> None:
+    """Splats of who is not there are clear, so their pixels must not be a target: not the person's, and not those of what they hold."""
+    scene = synthetic_scene(frames=5)
+    held = tuple(torch.zeros_like(image) for image in scene.people.ids)
+    for image in held:
+        image[:, :5, :5] = 2  # held by person 1
+    first, second = synthetic_bodies(scene)
+    gone = torch.tensor([True, True, False, True, True])
+    bodies = [first, dataclasses.replace(second, present=gone), dataclasses.replace(second, person=101, present=gone)]
+    for camera, shown in enumerate(shown_masks(scene.people, bodies, held)):
+        both = scene.people.mask(camera, (0, 1)) | (held[camera] > 0)
+        np.testing.assert_array_equal(shown[gone], both[gone])
+        np.testing.assert_array_equal(shown[2], scene.people.mask(camera, (0,))[2])
+    nobody = shown_masks(scene.people, bodies[1:], held)
+    assert not any(shown[2].any() for shown in nobody)
+    thing = dataclasses.replace(second, person=101)  # a thing has frames of its own
+    assert shown_masks(scene.people, [bodies[1], thing], held)[0][2].sum() == 25
 
 
 def test_who_has_no_right_body_is_left_out_with_what_they_hold(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -72,7 +92,7 @@ def test_who_has_no_right_body_is_left_out_with_what_they_hold(tmp_path: Path, m
     monkeypatch.setattr(people_on_bodies, "compute_clip_priors", lambda clip, names, model: moge_maps(scene))
     monkeypatch.setattr(people_on_bodies, "train_on_bodies", train)
     first_frame = int(clip.frame_indices[0])
-    people_on_bodies.build_people_on_bodies(tmp_path, SEGMENT, 0, (first_frame, first_frame + 4), SMALL, 7, held=True)
+    people_on_bodies.build_people_on_bodies(tmp_path, SEGMENT, 0, (first_frame, first_frame + 4), dataclasses.replace(SMALL, held=True), 7)
     assert trained == [[0, 100]]
     members, left_out = read_people_layer(tmp_path, SEGMENT, 0)
     assert members == (0,) and list(left_out) == [1] and clip.camera_names[2] in left_out[1]
@@ -89,7 +109,7 @@ def test_the_checkpoint_gives_the_same_people_back(tmp_path: Path) -> None:
     assert isinstance(loaded, SkinnedClip)
     for mine, theirs in zip(clip.people.at(4), loaded.people.at(4), strict=True):
         np.testing.assert_allclose(mine.detach(), theirs.detach(), atol=1e-6)
-    assert read_meta(tmp_path / "people.pt").persons == (0, 1)
+    assert [body.person for body in loaded.people.bodies] == [0, 1]
     assert loaded.num_frames == 6 and loaded.meta.train.seed == 7 and loaded.meta.sizes == scene.clip.sizes
     np.testing.assert_allclose(loaded.meta.K, raster_clip(scene.clip).K)
     np.testing.assert_allclose(loaded.meta.world_T_cam, scene.clip.world_T_cam)
@@ -118,7 +138,7 @@ def test_the_skinned_people_hold_in_a_camera_between_the_inputs() -> None:
         pytest.skip("needs a CUDA GPU (gsplat rasterization)")
     scene, between = synthetic_scene(size=(320, 240)), synthetic_scene(size=(320, 240), start=np.pi / 4)
     off = [dataclasses.replace(body, places=body.places + torch.tensor([0.02, 0.0, 0.0])) for body in synthetic_bodies(scene)]  # a fit is never exact
-    model = train_on_bodies(scene.clip, shown_masks(scene.people, (0, 1), None), off, moge_maps(scene), SkinnedConfig(steps=800, splats=4000), torch.device("cuda"))
+    model = train_on_bodies(scene.clip, shown_masks(scene.people, off, None), off, moge_maps(scene), SkinnedConfig(steps=800, splats=4000), torch.device("cuda"))
     raster = raster_clip(between.clip)
     cameras = camera_config(raster.world_T_cam, raster.K, raster.sizes, torch.device("cuda"))
     for camera in range(4):

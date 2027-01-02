@@ -29,7 +29,7 @@ from studiorecon.body import Body, BoneMotion, bone_motion, move_points
 SH_DC: float = 0.28209479
 SH_1: float = 0.48860251
 BOX_STEP: int = 16
-"""Boxes have sides that this divides."""
+"""Boxes have sides that this divides, so that they come in few sizes; only the whole side of a picture may be another number."""
 
 
 @serde
@@ -69,6 +69,8 @@ class SkinnedConfig:
     """MoGe-2 depth, as open4dgs holds its people to it; not in the paper."""
     lambda_normal: float = 0.05
     box_margin_px: int = 24
+    held: bool = False
+    """Whether the run was asked for what the people hold (``people_on_bodies``); the training is the same."""
     seed: int = 0
 
 
@@ -78,7 +80,7 @@ class Film:
 
     pictures: UInt8[Tensor, "frames h w 3"]
     masks: Bool[Tensor, "frames h w"]
-    """Where the people of the model are."""
+    """Where the people of the model are, in the frames in which they have a body."""
     world_T_cam: Float32[Tensor, "4 4"]
     K: Float32[Tensor, "3 3"]
     """The first pixel's centre is at 0.5."""
@@ -195,8 +197,20 @@ class SkinnedPeople(nn.Module):
 
 
 def train_skinned(model: SkinnedPeople, films: list[Film]) -> None:
-    """Train in place on the films, one frame of one of them per step."""
+    """Train in place on the films, one frame of one of them per step.
+
+    Raises:
+        ValueError: If no film shows the people in any frame.
+    """
     config: SkinnedConfig = model.config
+    boxes: dict[tuple[int, int], tuple[int, int, int, int]] = {
+        (camera, frame): box
+        for camera, film in enumerate(films)
+        for frame in range(model.frames)
+        if (box := people_box(film.masks[frame], config.box_margin_px)) is not None
+    }
+    if not boxes:
+        raise ValueError(f"no camera shows any of the people {[body.person for body in model.bodies]} in a frame in which they have a body")
     lpips = _LPIPS(net="vgg").to(model.places.device).eval().requires_grad_(False)
     groups = [
         {"params": [model.places], "lr": config.lr_places[0]},
@@ -208,12 +222,6 @@ def train_skinned(model: SkinnedPeople, films: list[Film]) -> None:
     ]
     splats = torch.optim.Adam(groups, eps=1e-15)
     skeleton = torch.optim.Adam([{"params": [model.root_change], "lr": config.lr_root}, {"params": [model.pose_change], "lr": config.lr_pose}])
-    boxes: dict[tuple[int, int], tuple[int, int, int, int]] = {
-        (camera, frame): box
-        for camera, film in enumerate(films)
-        for frame in range(model.frames)
-        if (box := people_box(film.masks[frame], config.box_margin_px)) is not None
-    }
     torch.manual_seed(config.seed)
     for step, (camera, frame) in zip(range(1, config.steps + 1), shuffled(list(boxes), config.seed), strict=False):
         share: float = min(step / config.lr_places_steps, 1.0)
@@ -269,13 +277,13 @@ def shuffled(views: list[tuple[int, int]], seed: int) -> Iterator[tuple[int, int
 
 
 def people_box(mask: Bool[Tensor, "h w"], margin: int) -> tuple[int, int, int, int] | None:
-    """``x0, y0, x1, y1`` around the people with a margin, sides divisible by ``BOX_STEP``, inside the picture."""
+    """``x0, y0, x1, y1`` around the people with a margin: sides of a multiple of ``BOX_STEP``, or the whole side of the picture."""
     tight: tuple[int, int, int, int] | None = mask_box(mask, pad=0.0)
     if tight is None:
         return None
     edges: list[tuple[int, int]] = []
     for low, high, size in ((tight[0], tight[2], mask.shape[1]), (tight[1], tight[3], mask.shape[0])):
-        length: int = min(max(math.ceil((high - low + 2 * margin) / BOX_STEP), 8), size // BOX_STEP) * BOX_STEP
+        length: int = min(max(math.ceil((high - low + 2 * margin) / BOX_STEP), 8) * BOX_STEP, size)
         start: int = min(max(low - margin, 0), size - length)
         edges.append((start, start + length))
     return edges[0][0], edges[1][0], edges[0][1], edges[1][1]

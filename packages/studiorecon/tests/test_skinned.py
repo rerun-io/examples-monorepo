@@ -6,7 +6,19 @@ import torch
 
 pytest.importorskip("gsplat")
 
-from studiorecon.skinned import between, people_box, spread_colours, turn_back  # noqa: E402
+from synthetic_bodies import synthetic_bodies  # noqa: E402
+from synthetic_scene import synthetic_scene  # noqa: E402
+
+from studiorecon.skinned import (  # noqa: E402
+    Film,
+    SkinnedConfig,
+    SkinnedPeople,
+    between,
+    people_box,
+    spread_colours,
+    train_skinned,
+    turn_back,
+)
 
 
 def test_corrections_lie_on_straight_lines_between_their_frames() -> None:
@@ -21,6 +33,24 @@ def test_the_box_holds_the_people_and_stays_in_the_picture() -> None:
     x0, y0, x1, y1 = people_box(mask, 24)
     assert (x0, y1) == (0, 720) and x1 >= 324 and y0 <= 676
     assert (x1 - x0) % 16 == 0 and (y1 - y0) % 16 == 0
+
+
+@pytest.mark.parametrize(("width", "height"), [(1278, 718), (100, 90)])
+def test_the_box_holds_people_who_reach_opposite_edges_of_any_picture(width: int, height: int) -> None:
+    mask = torch.zeros(height, width, dtype=torch.bool)
+    mask[0, 0] = mask[-1, -1] = True
+    assert people_box(mask, 24) == (0, 0, width, height)
+
+
+def test_training_without_a_view_of_the_people_is_refused() -> None:
+    scene = synthetic_scene(frames=4)
+    clip = scene.clip
+    film = Film(
+        pictures=clip.frames[0], masks=torch.zeros(clip.frames[0].shape[:3], dtype=torch.bool), world_T_cam=clip.world_T_cam[0].float(), K=clip.K[0].float(),
+        depth=torch.ones(clip.frames[0].shape[:3]), normals=clip.frames[0],
+    )  # fmt: skip
+    with pytest.raises(ValueError, match="no camera shows"):
+        train_skinned(SkinnedPeople(synthetic_bodies(scene), SkinnedConfig(splats=50), torch.device("cpu")), [film])
 
 
 def test_turning_back_undoes_a_quarter_turn() -> None:

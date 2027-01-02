@@ -33,7 +33,7 @@ from studiorecon.contract import (
     window_layer,
 )
 from studiorecon.generated_room import build_generated_room
-from studiorecon.held import HELD_ID, build_held
+from studiorecon.held import build_held
 from studiorecon.joints import write_joints
 from studiorecon.masks import MASKS_LAYER, read_people, write_people_masks
 from studiorecon.people import PeopleConfig, build_people, read_people_layer
@@ -135,7 +135,7 @@ def scene_stages(
     body_stages: tuple[Stage, ...] = (
         Stage("bodies", (layer_file(folder, BODIES_LAYER, segment),), lambda: build_bodies(folder, segment)),
         *((Stage("held", (layer_file(folder, HELD_LAYER, segment),), lambda: build_held(folder, segment)),) if held else ()),
-        Stage("people", files, lambda: build_people_on_bodies(folder, segment, WINDOW, scene.window, SkinnedConfig(), seed, held)),
+        Stage("people", files, lambda: build_people_on_bodies(folder, segment, WINDOW, scene.window, SkinnedConfig(held=held), seed)),
     )
     return (
         Stage("clip", (clip_file,), lambda: write_clip(clip_file, read_cameras(scene.rrd, scene.cameras, scene.frames, scene.max_side))),
@@ -208,8 +208,13 @@ def check_stages(asked: tuple[StageName, ...], stages: tuple[Stage, ...], people
         raise ValueError(f"--stages {' '.join(lost)}: no such stage with --people {people}{without}{why}")
 
 
-def check_people(folder: Path, segment: str, way: PeopleWay, held: bool = False) -> None:
-    """Refuse a scene folder whose people were made the other way, and one with held things when they are not wanted.
+def way_of(meta: CheckpointMeta | SkinnedMeta) -> tuple[PeopleWay, bool]:
+    """How the people of a checkpoint were made: ``--people`` and ``--held`` of their run."""
+    return ("body", meta.train.held) if isinstance(meta, SkinnedMeta) else ("free", False)
+
+
+def check_people(folder: Path, segment: str, way: PeopleWay, held: bool) -> None:
+    """Refuse a scene folder whose people were made the other way, or with ``--held`` when this run has it not, or the reverse.
 
     Raises:
         ValueError: If they were.
@@ -217,12 +222,12 @@ def check_people(folder: Path, segment: str, way: PeopleWay, held: bool = False)
     checkpoint: Path = checkpoint_file(folder, window_layer(PEOPLE_LAYER, WINDOW), segment)
     if not checkpoint.exists():
         return
-    meta: CheckpointMeta | SkinnedMeta = read_meta(checkpoint)
-    made: PeopleWay = "body" if isinstance(meta, SkinnedMeta) else "free"
+    made, with_held = way_of(read_meta(checkpoint))
     if made != way:
         raise ValueError(f"the people in {checkpoint} were made with --people {made}: delete {checkpoint.parent} to make them with --people {way}")
-    if isinstance(meta, SkinnedMeta) and not held and max(meta.persons) >= HELD_ID:
-        raise ValueError(f"the people in {checkpoint} were made with --held: delete {checkpoint.parent} to make them without")
+    if with_held != held:
+        was, now = ("with", "without") if with_held else ("without", "with")
+        raise ValueError(f"the people in {checkpoint} were made {was} --held: delete {checkpoint.parent} to make them {now} it")
 
 
 def check_given_room(room: Path, folder: Path, segment: str, scene: Scene) -> None:
